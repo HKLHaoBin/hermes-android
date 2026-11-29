@@ -63,6 +63,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("processWideCommandLock", self.service)
         self.assertIn("processWideTeardownOwner", self.service)
         self.assertIn("CountDownLatch", self.service)
+        self.assertIn("EXTRA_TEARDOWN_HANDOFF", self.service)
         teardown = method(self.service, "teardownLoop")
         self.assertIn("var generationMatched = false", teardown)
         self.assertNotIn("if (generation != activeTeardownGeneration) continue", teardown)
@@ -117,10 +118,17 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("attachToTeardownLocked", self.service)
         self.assertIn("awaitTeardownHandoff", self.service)
         self.assertIn("stopForegroundCompat()", method(self.service, "onStartCommand"))
+        self.assertIn("if (!restart && stopSelfWhenDone) attachToTeardownLocked", self.service)
         self.assertIn("claimAutoRestart", self.service)
         teardown = method(self.service, "teardownLoop")
         self.assertIn("teardownInProgress = false", teardown)
         self.assertIn("return teardownLease.result.get() == true", self.service)
+
+    def test_repeated_activity_start_is_idempotent_for_live_worker(self):
+        start = method(self.service, "onStartCommand")
+        self.assertNotIn("worker?.isAlive == true", start)
+        self.assertIn("else if (worker?.isAlive != true)", start)
+        self.assertIn("acceptTeardownHandoff", self.service)
 
     def test_manifest_matches_all_links_and_requires_existing_regular_launcher(self):
         validate = method(self.installer, "validateManifestEntries")
@@ -146,6 +154,13 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("payload metadata is not a regular file", self.installer)
         self.assertIn("payload path traverses special file", self.installer)
         self.assertIn("拒绝写入特殊 state metadata", self.installer)
+
+    def test_legacy_migration_retry_uses_persisted_migrated_manifest(self):
+        finish = method(self.installer, "finishLegacyMigration")
+        self.assertIn('put("legacy_migrated", true)', finish)
+        self.assertIn("validateSlot(destination, migratedManifest)", finish)
+        self.assertLess(finish.index("val migratedManifest"), finish.index("if (stateActive != null)"))
+        self.assertLess(finish.index("writeState(id, null, pending = false"), finish.rindex("legacyMarker.delete()"))
 
     def test_workflow_keeps_contract_command_continuation_intact(self):
         continuation = "scripts.test_issue7_smoke_contract " + "\\" + "\n" + "            scripts.test_issue7_parent_gate"

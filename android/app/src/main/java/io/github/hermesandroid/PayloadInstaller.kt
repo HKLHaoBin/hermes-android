@@ -505,10 +505,11 @@ class PayloadInstaller(private val context: Context) {
         val id = marker.optString("slot")
         validateSlotId(id)
         val legacyManifest = marker.optJSONObject("manifest") ?: return
+        val migratedManifest = JSONObject(legacyManifest.toString()).put("legacy_migrated", true)
         val stateActive = activeSlotId()
         val destination = slotDir(id)
         if (stateActive != null) {
-            if (stateActive == id && validateSlot(destination, legacyManifest)) {
+            if (stateActive == id && validateSlot(destination, migratedManifest)) {
                 if (FileTools.isSymlink(legacyMarker)) throw IOException("迁移标记是 symlink")
                 legacyMarker.delete()
                 return
@@ -526,10 +527,8 @@ class PayloadInstaller(private val context: Context) {
             throw IOException("无法迁移旧运行环境到 slot")
         }
         val priorState = readState()
-        val migratedManifest: JSONObject
         try {
             rewriteLegacyPaths(destination, legacyPath, legacyManifest)
-            migratedManifest = JSONObject(legacyManifest.toString()).put("legacy_migrated", true)
             writeAtomicNoFollow(destination, ID_FILE, id)
             writeAtomicNoFollow(destination, MANIFEST_FILE, migratedManifest.toString())
             writeAtomicNoFollow(
