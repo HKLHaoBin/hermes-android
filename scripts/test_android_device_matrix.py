@@ -156,8 +156,12 @@ def receipt_fixture() -> dict:
             "battery": {
                 "optimization": "optimized",
                 "optimization_evidence": "reported-by-deviceidle-whitelist-absent",
-                "oem_policy": "authorized-oem-policy-observation",
-                "oem_policy_evidence": "authorized-oem-policy-source",
+                "oem_policy": "allowed",
+                "oem_policy_evidence": {
+                    "source": "adb:oem-policy:vendor-settings",
+                    "observed_at": "2026-11-26T00:00:00Z",
+                    "evidence": "sha256:" + "0" * 64,
+                },
             },
             "notification_permission": "default",
             "network": {"mode": "connected", "backend_id": "controlled-lab"},
@@ -407,6 +411,36 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertTrue(matrix._evidence_content_findings(("{\"note\":\"" + escaped + "\"}").encode("ascii"), "evidence", embedded_digest))
         self.assertTrue(matrix._evidence_content_findings(("{\"" + escaped + "\":\"x\"}").encode("ascii"), "evidence", embedded_digest))
         self.assertTrue(matrix._evidence_content_findings(("{\"note\":\"" + escaped + "\",\"note\":\"expected\"}").encode("ascii"), "evidence", embedded_digest))
+        safe_minified = (b'{"phase":"running","payload":"' + b"x" * 400 + b'"}')
+        self.assertEqual(matrix._evidence_content_findings(safe_minified, "evidence", embedded_digest, embedded_serial[-4:], len(embedded_serial)), [])
+        self.assertEqual(matrix._evidence_content_findings(b"safe-token-" + b"z" * 400, "evidence", embedded_digest, embedded_serial[-4:], len(embedded_serial)), [])
+        self.assertEqual(matrix._evidence_content_findings(b"safe-token-" + b"z" * 400, "evidence", embedded_digest), [])
+        safe_long_with_serial_suffix = b"z" * 300 + embedded_serial[-4:].encode("ascii") + b"z" * 300
+        self.assertEqual(
+            matrix._evidence_content_findings(
+                safe_long_with_serial_suffix,
+                "evidence",
+                embedded_digest,
+                embedded_serial[-4:],
+                len(embedded_serial),
+            ),
+            [],
+        )
+        long_embedded = b"z" * 300 + embedded_serial.encode("ascii") + b"z" * 300
+        self.assertTrue(
+            matrix._evidence_content_findings(
+                long_embedded,
+                "evidence",
+                embedded_digest,
+                embedded_serial[-4:],
+                len(embedded_serial),
+            )
+        )
+        hex_serial = "deadbeefcafe"
+        hex_digest = hashlib.sha256(hex_serial.encode("ascii")).hexdigest()
+        hex_token = "a" * 20 + hex_serial + "b" * 32
+        self.assertEqual(len(hex_token), 64)
+        self.assertTrue(matrix._evidence_content_findings(hex_token.encode("ascii"), "evidence", hex_digest, hex_serial[-4:], len(hex_serial)))
         long_serial = "R" + "9" * 64
         long_digest = hashlib.sha256(long_serial.encode("utf-8")).hexdigest()
         self.assertTrue(matrix._evidence_content_findings(f"prefix-{long_serial}-suffix".encode("ascii"), "evidence", long_digest))
@@ -548,6 +582,28 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertFalse(result["eligible"])
                 self.assertTrue(any(case in reason or "identity" in reason for reason in result["reasons"]), result)
 
+    def test_gate_rejects_any_wildcard_identity_for_required_large_screen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipts = []
+            roots = []
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                slot_root = root / slot["slot_id"]
+                updates = None
+                if slot["slot_id"] == "Large-screen":
+                    updates = {
+                        "device_id": "any",
+                        "manufacturer": "any",
+                        "oem": "any",
+                        "build_fingerprint": "any/pixel/pixel8:13/2026/1234567:user/release-keys",
+                    }
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"], device_updates=updates))
+                roots.append(slot_root)
+            result = matrix.evaluate_gate(receipts, matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH), receipt_roots=roots)
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertFalse(result["eligible"])
+            self.assertTrue(any("wildcard" in reason or "concrete" in reason or "identity" in reason for reason in result["reasons"]), result)
+
     def test_identity_validation_rejects_malformed_fingerprint_and_deviceidle_oem_policy(self):
         for fingerprint in (
             "not-a-fingerprint",
@@ -559,14 +615,31 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertTrue(any("fingerprint" in error for error in matrix.validate_receipt(malformed)))
 
         deviceidle = receipt_fixture()
-        deviceidle["device"]["battery"]["oem_policy"] = "reported-by-deviceidle"
-        deviceidle["device"]["battery"]["oem_policy_evidence"] = "reported-by-deviceidle"
+        deviceidle["device"]["battery"]["oem_policy_evidence"]["evidence"] = "reported-by-deviceidle"
         self.assertTrue(any("OEM policy" in error or "device-idle" in error for error in matrix.validate_receipt(deviceidle)))
 
         unicode_deviceidle = receipt_fixture()
-        unicode_deviceidle["device"]["battery"]["oem_policy"] = "reported-by-device\u00a0idle"
-        unicode_deviceidle["device"]["battery"]["oem_policy_evidence"] = "reported-by-device\u00a0idle"
+        unicode_deviceidle["device"]["battery"]["oem_policy_evidence"]["evidence"] = "reported-by-device\u00a0idle"
         self.assertTrue(any("OEM policy" in error or "device-idle" in error for error in matrix.validate_receipt(unicode_deviceidle)))
+
+        operator_asserted = receipt_fixture()
+        operator_asserted["device"]["battery"]["oem_policy_evidence"]["source"] = "adb:oem-policy:operator"
+        self.assertTrue(any("OEM policy" in error for error in matrix.validate_receipt(operator_asserted)))
+
+        unknown_source = receipt_fixture()
+        unknown_source["device"]["battery"]["oem_policy_evidence"]["source"] = "adb:oem-policy:unknown"
+        self.assertTrue(any("OEM policy" in error for error in matrix.validate_receipt(unknown_source)))
+
+        for forbidden_source in (
+            "adb:oem-policy:Unknown",
+            "adb:oem-policy:Operator",
+            "adb:oem-policy:Device-Idle",
+            "adb:oem-policy:DEVICEIDLE",
+        ):
+            with self.subTest(forbidden_source=forbidden_source):
+                forbidden = receipt_fixture()
+                forbidden["device"]["battery"]["oem_policy_evidence"]["source"] = forbidden_source
+                self.assertTrue(any("OEM policy" in error for error in matrix.validate_receipt(forbidden)))
 
         unsupported_provenance = receipt_fixture()
         unsupported_provenance["device"]["battery"]["optimization_evidence"] = "operator-asserted"
@@ -1078,6 +1151,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         def run_exempt(_adb, _serial, *args):
             calls.append(args)
             if args == ("shell", "dumpsys", "deviceidle"):
+                return "DeviceIdleController state: active\n"
+            if args == ("shell", "dumpsys", "deviceidle", "whitelist"):
                 return f"Whitelist user apps:\n  {package}\n"
             raise AssertionError(args)
 
@@ -1085,7 +1160,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             exempt, exempt_evidence = matrix._battery_optimization("adb", "serial", package)
         self.assertEqual(exempt, "exempt")
         self.assertIn("deviceidle", exempt_evidence)
-        self.assertEqual(calls, [("shell", "dumpsys", "deviceidle")])
+        self.assertEqual(calls, [("shell", "dumpsys", "deviceidle"), ("shell", "dumpsys", "deviceidle", "whitelist")])
 
         def run_query_failure(_adb, _serial, *args):
             if args == ("shell", "dumpsys", "deviceidle"):
@@ -1109,6 +1184,30 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(malformed, "unknown")
         self.assertIn("malformed", malformed_evidence)
 
+        def run_malformed_bare(_adb, _serial, *args):
+            if args == ("shell", "dumpsys", "deviceidle"):
+                return "DeviceIdleController state: active\n"
+            if args == ("shell", "dumpsys", "deviceidle", "whitelist"):
+                return "Unknown\n"
+            raise AssertionError(args)
+
+        with patch.object(matrix, "_run_adb", side_effect=run_malformed_bare):
+            bare_malformed, bare_malformed_evidence = matrix._battery_optimization("adb", "serial", package)
+        self.assertEqual(bare_malformed, "unknown")
+        self.assertIn("malformed", bare_malformed_evidence)
+
+        def run_malformed_summary(_adb, _serial, *args):
+            if args == ("shell", "dumpsys", "deviceidle"):
+                return f"malformed output {package}\n"
+            if args == ("shell", "dumpsys", "deviceidle", "whitelist"):
+                return f"malformed output {package}\n"
+            raise AssertionError(args)
+
+        with patch.object(matrix, "_run_adb", side_effect=run_malformed_summary):
+            malformed_summary, malformed_summary_evidence = matrix._battery_optimization("adb", "serial", package)
+        self.assertEqual(malformed_summary, "unknown")
+        self.assertIn("malformed", malformed_summary_evidence)
+
         def run_aosp_whitelist(_adb, _serial, *args):
             if args == ("shell", "dumpsys", "deviceidle"):
                 return "DeviceIdleController state: active\n"
@@ -1119,6 +1218,30 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         with patch.object(matrix, "_run_adb", side_effect=run_aosp_whitelist):
             aosp_optimized, _ = matrix._battery_optimization("adb", "serial", package)
         self.assertEqual(aosp_optimized, "optimized")
+
+        def run_empty_header(_adb, _serial, *args):
+            if args == ("shell", "dumpsys", "deviceidle"):
+                return "DeviceIdleController state: active\n"
+            if args == ("shell", "dumpsys", "deviceidle", "whitelist"):
+                return "Whitelist user apps:\n"
+            raise AssertionError(args)
+
+        with patch.object(matrix, "_run_adb", side_effect=run_empty_header):
+            header_optimized, header_evidence = matrix._battery_optimization("adb", "serial", package)
+        self.assertEqual(header_optimized, "optimized")
+        self.assertIn("whitelist-absent", header_evidence)
+
+        def run_multiple_empty_headers(_adb, _serial, *args):
+            if args == ("shell", "dumpsys", "deviceidle"):
+                return "DeviceIdleController state: active\n"
+            if args == ("shell", "dumpsys", "deviceidle", "whitelist"):
+                return "Whitelist system apps:\nWhitelist user apps:\nWhitelist (except idle) user apps:\n"
+            raise AssertionError(args)
+
+        with patch.object(matrix, "_run_adb", side_effect=run_multiple_empty_headers):
+            multiple_optimized, multiple_evidence = matrix._battery_optimization("adb", "serial", package)
+        self.assertEqual(multiple_optimized, "optimized")
+        self.assertIn("whitelist-absent", multiple_evidence)
 
         serial = "R58M1234567"
         props = "\n".join(
@@ -1161,7 +1284,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                      patch.object(matrix, "_installed_apk_metadata", return_value=installed_apk_fixture()), \
                      patch.object(matrix, "_notification_permission", return_value="default"), \
                      patch.object(matrix, "_battery_optimization", return_value=(battery_value, "reported-by-deviceidle" if battery_value == "exempt" else "reported-by-deviceidle-whitelist-absent")), \
-                     patch.object(matrix, "_oem_policy", return_value=("authorized-oem-policy-observation", "authorized-oem-policy-source")), \
+                     patch.object(matrix, "_oem_policy", return_value=("allowed", {"source": "adb:oem-policy:vendor-settings", "observed_at": "2026-11-26T00:00:00Z", "evidence": "sha256:" + "0" * 64})), \
                      patch.object(matrix, "_network_mode", return_value="connected"), \
                      patch.object(matrix, "_screen_state", return_value=("interactive", "mWakefulness=Awake")):
                     receipt = matrix.capture_receipt(
@@ -1186,7 +1309,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                  patch.object(matrix, "_installed_apk_metadata", return_value=installed_apk_fixture()), \
                  patch.object(matrix, "_notification_permission", return_value="default"), \
                  patch.object(matrix, "_battery_optimization", return_value=("unknown", "unknown")), \
-                 patch.object(matrix, "_oem_policy", return_value=("authorized-oem-policy-observation", "authorized-oem-policy-source")), \
+                 patch.object(matrix, "_oem_policy", return_value=("allowed", {"source": "adb:oem-policy:vendor-settings", "observed_at": "2026-11-26T00:00:00Z", "evidence": "sha256:" + "0" * 64})), \
                  patch.object(matrix, "_network_mode", return_value="connected"), \
                  patch.object(matrix, "_screen_state", return_value=("interactive", "mWakefulness=Awake")):
                 with self.assertRaises(matrix.BlockedError):
@@ -1266,7 +1389,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                  patch.object(matrix, "_installed_apk_metadata", return_value=installed_apk_fixture()), \
                  patch.object(matrix, "_notification_permission", return_value="default"), \
                  patch.object(matrix, "_battery_optimization", return_value=("optimized", "reported-by-deviceidle-whitelist-absent")), \
-                 patch.object(matrix, "_oem_policy", return_value=("unknown", "unknown: no authoritative OEM policy observation")), \
+                 patch.object(matrix, "_oem_policy", return_value=("unknown", {"source": "unknown", "observed_at": "2026-11-26T00:00:00Z", "evidence": "sha256:" + "0" * 64})), \
                  patch.object(matrix, "_network_mode", return_value="connected"), \
                  patch.object(matrix, "_screen_state", return_value=("interactive", "mWakefulness=Awake")):
                 with self.assertRaises(matrix.BlockedError):

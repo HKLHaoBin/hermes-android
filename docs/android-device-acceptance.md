@@ -88,7 +88,7 @@ Device identity includes:
 - WebView package, exact version and provider;
 - display width/height/density, default IME, TalkBack state;
 - `battery.optimization` and `battery.optimization_evidence`, observed from the authoritative device-idle exemption query; a listed package is `exempt`, an authoritative successful query showing it absent is `optimized`, and a failed query is `unknown`;
-- `battery.oem_policy` and `battery.oem_policy_evidence`, observed through an authoritative OEM background/autostart policy source. `reported-by-deviceidle` is not OEM policy evidence; if no such source is available, OEM policy is `unknown` and capture/release eligibility remains blocked.
+- `battery.oem_policy` is the observed state (`allowed` or `restricted`) and `battery.oem_policy_evidence` must carry an authoritative OEM `adb:oem-policy:<vendor-observer>` source, UTC `observed_at`, and a `sha256:<64-lowercase-hex>` digest of captured evidence. `reported-by-deviceidle` is not OEM policy evidence; operator labels, missing provenance, or absent authoritative observation keep capture/release eligibility blocked.
 
 Artifact identity includes:
 

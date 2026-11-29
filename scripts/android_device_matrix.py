@@ -170,8 +170,20 @@ _FINGERPRINT = re.compile(
     r"(?P<variant>[^/:\s]+)/(?P<tags>[^/:\s]+)$"
 )
 _MAX_SERIAL_LENGTH = 256
-_SERIAL_SUBSTRING_SCAN_MAX = 128
+_SERIAL_SCAN_TOKEN_MAX = 4096
 _DEVICE_IDLE_POLICY = re.compile(r"device(?:[^\w]|_)*idle", re.IGNORECASE)
+_REPOSITORY_PATTERN = r"^[^/\s]+/[^/\s]+(?![\s\S])"
+_REPOSITORY = re.compile(_REPOSITORY_PATTERN)
+_OEM_POLICY_SOURCE_PATTERN = (
+    r"^adb:oem-policy:"
+    r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"
+    r"(?![oO][pP][eE][rR][aA][tT][oO][rR](?:$|[-_.]))"
+    r"(?![dD][eE][vV][iI][cC][eE](?:[^\w]|_)*[iI][dD][lL][eE])"
+    r"[A-Za-z0-9_.-]+(?![\s\S])"
+)
+_OEM_POLICY_EVIDENCE_PATTERN = r"^sha256:[0-9a-f]{64}(?![\s\S])"
+_OEM_POLICY_SOURCE = re.compile(_OEM_POLICY_SOURCE_PATTERN)
+_OEM_POLICY_EVIDENCE = re.compile(_OEM_POLICY_EVIDENCE_PATTERN)
 _SECRET_KEY = re.compile(
     r"(?:^|_)(?:api[_-]?key|password|secret|token|cookie|authorization|"
     r"private[_-]?key|access[_-]?token|refresh[_-]?token)(?:_|$)",
@@ -230,6 +242,7 @@ _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
     r"^(?!.*[uU][nN][kK][nN][oO][wW][nN])"
+    r"(?!.*(?:^|[-_\s])[aA][nN][yY](?:$|[-_\s]))"
     r"(?!.*(?:^|[-_\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|"
     r"[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|"
     r"[nN][oO][tT][-_ ]+[aA][vV][aA][iI][lL][aA][bB][lL][eE]|"
@@ -282,9 +295,26 @@ def _known_precondition(value: Any, name: str, errors: list[str]) -> None:
 
 
 def _oem_policy_value(value: Any, name: str, errors: list[str]) -> None:
-    _known_precondition(value, name, errors)
-    if isinstance(value, str) and _DEVICE_IDLE_POLICY.search(value):
-        errors.append(f"{name} must come from an authoritative OEM policy observation, not device-idle")
+    if not isinstance(value, str) or value not in {"allowed", "restricted"}:
+        errors.append(f"{name} must be an observed OEM policy state: allowed or restricted")
+
+
+def _oem_policy_evidence(value: Any, name: str, errors: list[str]) -> None:
+    if not _object_shape(
+        value,
+        name,
+        required={"source", "observed_at", "evidence"},
+        allowed={"source", "observed_at", "evidence"},
+        errors=errors,
+    ):
+        return
+    source = value.get("source")
+    if not isinstance(source, str) or not _OEM_POLICY_SOURCE.fullmatch(source):
+        errors.append(f"{name}.source must identify an authoritative OEM policy adb:oem-policy vendor observer")
+    _timestamp(value.get("observed_at"), f"{name}.observed_at", errors)
+    evidence = value.get("evidence")
+    if not isinstance(evidence, str) or not _OEM_POLICY_EVIDENCE.fullmatch(evidence):
+        errors.append(f"{name}.evidence must be a SHA-256 digest of captured OEM policy evidence")
 
 
 def _battery_optimization_evidence(value: Any, name: str, errors: list[str]) -> None:
@@ -421,7 +451,6 @@ def _evidence_content_findings(
 
 
 _SERIAL_TOKEN = re.compile(r"\S+")
-_SERIAL_COMPONENT = re.compile(r"[A-Za-z0-9]+")
 
 
 def _serial_value_findings(
@@ -452,26 +481,56 @@ def _serial_digest_matches(
     serial_suffix: str | None = None,
     serial_length: int | None = None,
 ) -> bool:
-    def matches(candidate: str) -> bool:
-        return len(candidate) >= 9 and hashlib.sha256(candidate.encode("utf-8")).hexdigest() == serial_sha256
+    known_length = serial_length if type(serial_length) is int and 9 <= serial_length <= _MAX_SERIAL_LENGTH else None
 
-    tokens = [value] if not any(char.isspace() for char in value) else _SERIAL_TOKEN.findall(value)
-    for token in tokens:
+    def matches(candidate: str) -> bool:
+        if known_length is not None:
+            if len(candidate) != known_length:
+                return False
+        elif not 9 <= len(candidate) <= _SERIAL_SCAN_TOKEN_MAX:
+            return False
+        return hashlib.sha256(candidate.encode("utf-8")).hexdigest() == serial_sha256
+
+    def scan_token(token: str) -> bool:
+        if known_length is not None:
+            if isinstance(serial_suffix, str) and serial_suffix:
+                search_from = 0
+                while True:
+                    suffix_start = token.find(serial_suffix, search_from)
+                    if suffix_start < 0:
+                        return False
+                    end = suffix_start + len(serial_suffix)
+                    start = end - known_length
+                    if start >= 0 and matches(token[start:end]):
+                        return True
+                    search_from = suffix_start + 1
+            if len(token) > _SERIAL_SCAN_TOKEN_MAX:
+                return True
+            return any(matches(token[start:start + known_length]) for start in range(len(token) - known_length + 1))
         if matches(token):
             return True
-        if len(token) > _SERIAL_SUBSTRING_SCAN_MAX:
+        if len(token) > _SERIAL_SCAN_TOKEN_MAX:
             return True
-        components = _SERIAL_COMPONENT.findall(token)
-        for component in components:
-            if matches(component):
-                return True
-        if _SHA256.fullmatch(token) or _SHA1.fullmatch(token):
-            continue
+        if isinstance(serial_suffix, str) and serial_suffix:
+            search_from = 0
+            while True:
+                suffix_start = token.find(serial_suffix, search_from)
+                if suffix_start < 0:
+                    return False
+                end = suffix_start + len(serial_suffix)
+                earliest_start = max(0, end - _SERIAL_SCAN_TOKEN_MAX)
+                for start in range(end - 9, earliest_start - 1, -1):
+                    if matches(token[start:end]):
+                        return True
+                search_from = suffix_start + 1
         for start in range(len(token)):
-            for end in range(start + 9, len(token) + 1):
+            for end in range(start + 9, min(len(token), start + _SERIAL_SCAN_TOKEN_MAX) + 1):
                 if matches(token[start:end]):
                     return True
-    return False
+        return False
+
+    tokens = [value] if not any(char.isspace() for char in value) else _SERIAL_TOKEN.findall(value)
+    return any(scan_token(token) for token in tokens)
 
 
 def _receipt_serial_findings(receipt: Any) -> list[str]:
@@ -909,7 +968,7 @@ def validate_artifact(artifact: Any) -> list[str]:
     ):
         for field in ("repository", "workflow", "artifact_name"):
             _known_identity(build.get(field), f"artifact.build.{field}", errors)
-        if isinstance(build.get("repository"), str) and not re.fullmatch(r"[^/\s]+/[^/\s]+", build["repository"]):
+        if isinstance(build.get("repository"), str) and not _REPOSITORY.fullmatch(build["repository"]):
             errors.append("artifact.build.repository must be an owner/repository value")
         if not isinstance(build.get("run_id"), str) or not _RUN_ID.fullmatch(build["run_id"]):
             errors.append("artifact.build.run_id must contain only digits")
@@ -1074,7 +1133,7 @@ def validate_device(device: Any) -> list[str]:
         if optimization == "exempt" and optimization_evidence not in {"reported-by-deviceidle", "reported-by-deviceidle-whitelist"}:
             errors.append("device.battery.optimization_evidence must prove an authoritative whitelist exemption")
         _oem_policy_value(battery.get("oem_policy"), "device.battery.oem_policy", errors)
-        _oem_policy_value(battery.get("oem_policy_evidence"), "device.battery.oem_policy_evidence", errors)
+        _oem_policy_evidence(battery.get("oem_policy_evidence"), "device.battery.oem_policy_evidence", errors)
     if device.get("notification_permission") not in {"allow", "deny", "default"}:
         errors.append("device.notification_permission has an invalid value")
     network = device.get("network")
@@ -1416,7 +1475,7 @@ def _resolve_repository(
         value = f"{owner.strip()}/{repo.strip()}"
     else:
         raise ValueError("explicit repository provenance is required")
-    if not re.fullmatch(r"[^/\s]+/[^/\s]+", value):
+    if not _REPOSITORY.fullmatch(value):
         raise ValueError("repository provenance must be an owner/repository value")
     return value
 
@@ -1581,6 +1640,10 @@ def _device_identity_coherence_errors(device: Any) -> list[str]:
     errors: list[str] = []
     manufacturer = device.get("manufacturer")
     oem = device.get("oem")
+    for field in ("device_id", "manufacturer", "model", "oem"):
+        value = device.get(field)
+        if isinstance(value, str) and value.strip().casefold() == "any":
+            errors.append(f"device {field} must contain a concrete captured identity, not 'any'")
     if isinstance(manufacturer, str) and isinstance(oem, str) and _normalize_oem(manufacturer).casefold() != oem.casefold():
         errors.append("device manufacturer/OEM identity is incoherent")
     api_level = device.get("api_level")
@@ -1597,6 +1660,8 @@ def _device_identity_coherence_errors(device: Any) -> list[str]:
         for field in ("brand", "product", "device", "build", "incremental", "variant", "tags"):
             if not re.fullmatch(_KNOWN_IDENTITY_PATTERN, fingerprint_parts.group(field)):
                 errors.append(f"device build fingerprint {field} is an unknown placeholder")
+            if fingerprint_parts.group(field).casefold() == "any":
+                errors.append(f"device build fingerprint {field} must contain a concrete captured identity, not 'any'")
     fingerprint_release = fingerprint_parts.group("release") if fingerprint_parts is not None else None
     if isinstance(release, str) and release_match and fingerprint_release and _release_identity(fingerprint_release) != _release_identity(release):
         errors.append("device build fingerprint release does not match Android release identity")
@@ -1649,9 +1714,8 @@ def _battery_optimization(adb: str, serial: str, package: str) -> tuple[str, str
         raw = _run_adb(adb, serial, "shell", "dumpsys", "deviceidle")
     except BlockedError:
         return "unknown", "unknown: deviceidle query failed"
-    package_pattern = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(package)}(?![A-Za-z0-9_.-])")
-    if package_pattern.search(raw):
-        return "exempt", "reported-by-deviceidle"
+    if not raw.strip():
+        return "unknown", "unknown: deviceidle response was empty"
     try:
         whitelist = _run_adb(adb, serial, "shell", "dumpsys", "deviceidle", "whitelist")
     except BlockedError:
@@ -1659,18 +1723,31 @@ def _battery_optimization(adb: str, serial: str, package: str) -> tuple[str, str
     lines = [line.strip() for line in whitelist.splitlines() if line.strip()]
     if not lines:
         return "optimized", "reported-by-deviceidle-whitelist-absent"
-    entry_pattern = re.compile(r"^(?:system-excidle|system|user),[A-Za-z0-9_.-]+(?:,[0-9]+)?$")
-    header_pattern = re.compile(r"^whitelist(?:\s+(?:user apps|system apps|except idle))?\s*:$", re.IGNORECASE)
-    valid_entries = [line for line in lines if entry_pattern.fullmatch(line)]
-    header_with_package_lines = bool(lines) and header_pattern.fullmatch(lines[0]) and len(lines) > 1 and all(re.fullmatch(r"[A-Za-z0-9_.-]+", line) for line in lines[1:])
-    if (valid_entries and len(valid_entries) != len(lines)) or (not valid_entries and not header_with_package_lines):
-        return "unknown", "unknown: authoritative deviceidle whitelist response was malformed"
-    if package_pattern.search(whitelist):
+    package_name = r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+"
+    entry_pattern = re.compile(rf"^(?:system-excidle|system|user),(?P<package>{package_name})(?:,[0-9]+)?$")
+    package_line_pattern = re.compile(rf"^(?P<package>{package_name})$")
+    header_pattern = re.compile(
+        r"^whitelist(?:\s+(?:user apps|system apps|except idle|\(except idle\)(?:\s+(?:user apps|system apps))?))?\s*:$",
+        re.IGNORECASE,
+    )
+    observed_packages: list[str] = []
+    for line in lines:
+        if header_pattern.fullmatch(line):
+            continue
+        entry_match = entry_pattern.fullmatch(line)
+        package_match = package_line_pattern.fullmatch(line)
+        if entry_match:
+            observed_packages.append(entry_match.group("package"))
+        elif package_match:
+            observed_packages.append(package_match.group("package"))
+        else:
+            return "unknown", "unknown: authoritative deviceidle whitelist response was malformed"
+    if package in observed_packages:
         return "exempt", "reported-by-deviceidle-whitelist"
     return "optimized", "reported-by-deviceidle-whitelist-absent"
 
 
-def _oem_policy(adb: str, serial: str, package: str) -> tuple[str, str]:
+def _oem_policy(adb: str, serial: str, package: str) -> tuple[str, dict[str, str]]:
     """Return only an authoritative OEM background-policy observation.
 
     Android's generic device-idle service does not expose vendor autostart or
@@ -1678,7 +1755,11 @@ def _oem_policy(adb: str, serial: str, package: str) -> tuple[str, str]:
     supplied, fail closed rather than relabeling device-idle evidence.
     """
     del adb, serial, package
-    return "unknown", "unknown: no authoritative OEM background policy observation"
+    return "unknown", {
+        "source": "unknown",
+        "observed_at": utc_now(),
+        "evidence": "sha256:" + "0" * 64,
+    }
 
 
 def _network_mode(adb: str, serial: str) -> str:
@@ -2079,6 +2160,11 @@ def evaluate_gate(
             continue
         device = receipt["device"]
         mismatch = []
+        if slot["required"]:
+            for field in ("manufacturer", "oem", "build_fingerprint"):
+                value = device.get(field)
+                if isinstance(value, str) and value.strip().casefold() == "any":
+                    mismatch.append(f"{field} cannot be wildcard 'any' for a required slot")
         if slot["api_level"] and device["api_level"] != slot["api_level"]:
             mismatch.append(f"api {device['api_level']} != {slot['api_level']}")
         if slot["oem"] != "any" and device["oem"] != slot["oem"]:

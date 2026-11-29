@@ -146,6 +146,9 @@ class ReceiptSchemaParityTests(unittest.TestCase):
         self.assertEqual(self.schema["$defs"]["known_precondition"]["pattern"], matrix._KNOWN_IDENTITY_PATTERN)
         self.assertEqual(self.schema["$defs"]["installed_path"]["pattern"], matrix._INSTALLED_PATH.pattern)
         self.assertEqual(self.schema["$defs"]["evidence"]["properties"]["path"]["pattern"], matrix._EVIDENCE_PATH.pattern)
+        self.assertEqual(self.schema["$defs"]["oem_policy_observation"]["properties"]["source"]["pattern"], matrix._OEM_POLICY_SOURCE_PATTERN)
+        self.assertEqual(self.schema["$defs"]["oem_policy_observation"]["properties"]["evidence"]["pattern"], matrix._OEM_POLICY_EVIDENCE_PATTERN)
+        self.assertEqual(self.schema["$defs"]["artifact"]["properties"]["build"]["properties"]["repository"]["pattern"], matrix._REPOSITORY_PATTERN)
 
     def test_schema_and_runtime_reject_whitespace_float_and_invalid_utc_calendar_values(self):
         mutations = (
@@ -159,6 +162,9 @@ class ReceiptSchemaParityTests(unittest.TestCase):
             ("device.build_fingerprint", "google/pixel/pixel8:13/2026/1234567:user/none"),
             ("device.battery.oem_policy", "reported-by-deviceidle"),
             ("device.battery.optimization_evidence", "operator-asserted"),
+            ("artifact.build.repository", "owner"),
+            ("artifact.build.repository", "owner/repo\n"),
+            ("device.oem", "any"),
             ("schema_version", 1.0),
             ("artifact.schema_version", 1.0),
             ("artifact.build.run_id", "123\n"),
