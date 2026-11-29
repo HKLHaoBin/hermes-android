@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from android_toolchain import (
+    TERMUX_PREFIX,
     Catalog,
     CatalogError,
     HostFacts,
@@ -90,7 +91,7 @@ class AndroidToolchainTests(unittest.TestCase):
                 "source": {"package": "tool", "homepage": "https://packages.invalid/tool"},
                 "license": "MIT",
                 "entrypoints": ["bin/tool"],
-                "exports": {"path": ["bin"], "ld_library_path": []},
+                "exports": {"path": ["bin"], "ld_library_path": ["lib"]},
                 "install_bytes": 120,
                 "artifact": {
                     "url": f"https://packages.invalid/tool_{tool_version}.zip",
@@ -415,6 +416,55 @@ class AndroidToolchainTests(unittest.TestCase):
             store.install_closure(["tool"], self.host(), {"libfoo": lib, "tool": tool})
         self.assertGreaterEqual(sampled.call_count, 3)
 
+    def test_install_closure_commits_once_after_all_packages_stage(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        with patch.object(store, "_commit", wraps=store._commit) as commit:
+            result = store.install_closure(["tool"], self.host(), {"libfoo": lib, "tool": tool})
+        self.assertEqual(commit.call_count, 1)
+        self.assertEqual(result["active"].keys(), {"libfoo", "tool"})
+
+    def test_install_closure_failure_restores_prior_state_and_discards_staged_entries(self):
+        lib_v1, lib_hash_v1, lib_size_v1 = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash_v1, lib_size_v1),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib_v1, self.host())
+        before_state = (self.root / "tools" / "state.json").read_bytes()
+        before_entry = store._state()["active"]["libfoo"]["entry"]
+
+        lib_v2, lib_hash_v2, lib_size_v2 = self.archive("libfoo", "2.0.0", "updated")
+        updated_doc = catalog.to_dict()
+        lib_record = updated_doc["packages"][0]
+        lib_record["version"] = "2.0.0"
+        lib_record["artifact"].update({
+            "url": "https://packages.invalid/libfoo_2.0.0.zip",
+            "filename": "libfoo_2.0.0.zip",
+            "sha256": lib_hash_v2,
+            "size": lib_size_v2,
+        })
+        updated = ToolchainStore(self.root / "tools", Catalog.from_dict(updated_doc))
+        bad = self.root / "bad-tool.zip"
+        bad.write_bytes(b"not the locked archive")
+        with self.assertRaises(TransactionError):
+            updated.install_closure(
+                ["tool"],
+                self.host(),
+                {"libfoo": lib_v2, "tool": bad},
+            )
+        self.assertEqual((self.root / "tools" / "state.json").read_bytes(), before_state)
+        self.assertEqual(updated._state()["active"]["libfoo"]["entry"], before_entry)
+        self.assertTrue((self.root / "tools" / before_entry).is_dir())
+        self.assertFalse((self.root / "tools" / "entries" / "libfoo" / "2.0.0").exists())
+
     def test_inventory_marks_old_active_version_and_install_closure_refreshes_it(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -706,6 +756,14 @@ class AndroidToolchainTests(unittest.TestCase):
         script.write_bytes(b"#!/data/data/com.termux/files/usr/bin/env node\nconsole.log(1)\n")
         subprocess_source = entry / "lib/python3.14/subprocess.py"
         subprocess_source.write_bytes(b'SHELL = "/data/data/com.termux/files/usr/bin/sh"\n')
+        build_details = entry / "lib/python3.14/build-details.json"
+        build_details.write_text(
+            '{"prefix": "/data/data/com.termux/files/usr", "stdlib": "/data/data/com.termux/files/usr/lib/python3.14", "ldflags": "-L/data/data/com.termux/files/usr/lib"}\n',
+            encoding="utf-8",
+        )
+        non_runtime = entry / "share/doc/build-path.txt"
+        non_runtime.parent.mkdir(parents=True)
+        non_runtime.write_text("documentation /data/data/com.termux/files/usr only\n", encoding="utf-8")
         elf = entry / "bin/node"
         elf.write_bytes(b"\x7fELF" + b"/data/data/com.termux/files/usr/lib\0" + b"payload")
         nested_elf = entry / "lib/python3.14/lib-dynload/_ssl.so"
@@ -716,14 +774,48 @@ class AndroidToolchainTests(unittest.TestCase):
             symlink.symlink_to("/data/data/com.termux/files/usr/bin/env")
         except OSError as exc:
             self.skipTest(f"symlink test unavailable: {exc}")
-        store._relocate_entry(entry)
+        store._relocate_entry(entry, catalog.package("tool"))
         self.assertTrue(script.read_bytes().startswith(b"#!/system/bin/env node\n"))
-        self.assertEqual(subprocess_source.read_bytes(), b'SHELL = "sh"\n')
+        self.assertEqual(subprocess_source.read_bytes(), b'SHELL = "/system/bin/sh"\n')
+        self.assertEqual(
+            json.loads(build_details.read_text(encoding="utf-8"))["prefix"],
+            entry.as_posix(),
+        )
+        self.assertNotIn("/data/data/com.termux/files/usr", build_details.read_text(encoding="utf-8"))
+        self.assertIn("/data/data/com.termux/files/usr", non_runtime.read_text(encoding="utf-8"))
         relocated_elf = elf.read_bytes()
         self.assertNotIn(b"/data/data/com.termux/files/usr/lib", relocated_elf)
         self.assertIn(b"$ORIGIN/../lib", relocated_elf)
         self.assertIn(b"$ORIGIN/../..", nested_elf.read_bytes())
         self.assertEqual(os.readlink(symlink), "/system/bin/env")
+
+    def test_locked_roots_relocate_runtime_metadata_and_entrypoints(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        lock_path = Path(__file__).resolve().parents[1] / "toolchain/termux-catalog.lock.json"
+        catalog = Catalog.load(catalog_path)
+        roots = json.loads(lock_path.read_text(encoding="utf-8"))["roots"]
+        store = ToolchainStore(self.root / "tools", catalog)
+        for name in roots:
+            spec = catalog.package(name)
+            entry = self.root / "locked" / name
+            for relative in spec.entrypoints:
+                script = entry / relative
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.write_text("#!/data/data/com.termux/files/usr/bin/env sh\necho smoke\n", encoding="utf-8")
+                script.chmod(script.stat().st_mode | 0o100)
+            runtime_root = min(store._runtime_roots(spec))
+            metadata = entry / runtime_root / "build-details.json"
+            metadata.parent.mkdir(parents=True, exist_ok=True)
+            metadata.write_text(
+                '{"prefix": "/data/data/com.termux/files/usr", "root": "/data/data/com.termux/files/usr/'
+                + runtime_root
+                + '"}\n',
+                encoding="utf-8",
+            )
+            store._relocate_entry(entry, spec)
+            self.assertNotIn(TERMUX_PREFIX, metadata.read_text(encoding="utf-8"), name)
+            for relative in spec.entrypoints:
+                self.assertTrue((entry / relative).read_text(encoding="utf-8").startswith("#!/system/bin/env sh\n"), name)
 
     def test_tar_symlink_must_resolve_inside_staging_root(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")

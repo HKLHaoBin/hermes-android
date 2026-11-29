@@ -37,9 +37,6 @@ TARGET_ABI = "arm64-v8a"
 TARGET_LIBC = "bionic"
 TARGET_MIN_SDK = 24
 TERMUX_PREFIX = "/data/data/com.termux/files/usr"
-RUNTIME_TEXT_SUFFIXES = {
-    ".bash", ".cjs", ".cfg", ".ini", ".js", ".json", ".lua", ".mjs", ".py", ".rb", ".sh", ".toml",
-}
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX40 = re.compile(r"^[0-9A-Fa-f]{40}$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+._-]*$")
@@ -700,7 +697,15 @@ class ToolchainStore:
             if owned and os.name == "nt":
                 lock.path.unlink(missing_ok=True)
 
-    def preflight(self, name: str, host: HostFacts, *, abi: str | None = None) -> PackageSpec:
+    def _preflight_spec(
+        self,
+        name: str,
+        host: HostFacts,
+        active: dict[str, Any],
+        previous: dict[str, Any],
+        *,
+        abi: str | None = None,
+    ) -> PackageSpec:
         spec = self.catalog.package(name)
         expected = self.catalog.target
         actual_abi = abi or host.abi
@@ -715,8 +720,6 @@ class ToolchainStore:
         probe = _writable_probe(host.root)
         if not os.access(probe, os.W_OK):
             raise PreflightError("app-private tool root is not writable")
-        state = self._state()
-        active = state["active"]
         conflicts = [
             package_name
             for package_name in active
@@ -727,10 +730,14 @@ class ToolchainStore:
         missing = [dep for dep in spec.dependencies if not self._active_tree_valid(dep, active)]
         if missing:
             raise PreflightError(f"dependency not installed: {', '.join(missing)}")
-        required = self._required_bytes(spec, active, state["previous"])
+        required = self._required_bytes(spec, active, previous)
         if host.free_bytes < required:
             raise PreflightError(f"insufficient space: need {required}, have {host.free_bytes}")
         return spec
+
+    def preflight(self, name: str, host: HostFacts, *, abi: str | None = None) -> PackageSpec:
+        state = self._state()
+        return self._preflight_spec(name, host, state["active"], state["previous"], abi=abi)
 
     def _verify_artifact(self, spec: PackageSpec, archive: Path) -> None:
         try:
@@ -950,16 +957,20 @@ class ToolchainStore:
         data = path.read_bytes()
         if not data.startswith(b"\x7fELF"):
             return False
-        library_root = root / ("lib64" if (root / "lib64").is_dir() and not (root / "lib").is_dir() else "lib")
-        relative = os.path.relpath(library_root, path.parent).replace(os.sep, "/")
-        replacement = b"$ORIGIN" if relative == "." else f"$ORIGIN/{relative}".encode()
         changed = False
-        for old in (
-            f"{TERMUX_PREFIX}/lib64".encode(),
-            f"{TERMUX_PREFIX}/lib".encode(),
+        for old, library_name in (
+            (f"{TERMUX_PREFIX}/lib64".encode(), "lib64"),
+            (f"{TERMUX_PREFIX}/lib".encode(), "lib"),
         ):
-            if old not in data or len(replacement) > len(old):
+            if old not in data:
                 continue
+            library_root = root / library_name
+            if not library_root.is_dir():
+                raise TransactionError(f"ELF references missing library root: {library_name}")
+            relative = os.path.relpath(library_root, path.parent).replace(os.sep, "/")
+            replacement = b"$ORIGIN" if relative == "." else f"$ORIGIN/{relative}".encode()
+            if len(replacement) > len(old):
+                raise TransactionError(f"ELF runpath replacement is too long: {path}")
             padded = replacement + (b"\0" * (len(old) - len(replacement)))
             data = data.replace(old, padded)
             changed = True
@@ -967,28 +978,60 @@ class ToolchainStore:
             path.write_bytes(data)
         return changed
 
-    def _relocate_runtime_literals(self, path: Path, root: Path) -> bool:
+    @staticmethod
+    def _runtime_roots(spec: PackageSpec) -> set[str]:
+        roots: set[str] = set()
+        for relative in (*spec.path, *spec.ld_library_path, *spec.entrypoints):
+            parts = PurePosixPath(relative).parts
+            if parts:
+                roots.add(parts[0])
+        return roots
+
+    def _relocate_runtime_literals(
+        self,
+        path: Path,
+        root: Path,
+        spec: PackageSpec,
+        runtime_root: Path,
+    ) -> bool:
         relative = path.relative_to(root)
-        if path.suffix.lower() not in RUNTIME_TEXT_SUFFIXES:
-            return False
-        if not ({"bin", "lib", "libexec"} & set(relative.parts)) and "node_modules" not in relative.parts:
+        if not relative.parts or relative.parts[0] not in self._runtime_roots(spec):
             return False
         data = path.read_bytes()
-        if b"\0" in data[:8192] or TERMUX_PREFIX.encode() not in data:
+        if b"\0" in data:
             return False
-        replacements = {
-            f"{TERMUX_PREFIX}/bin/sh".encode(): b"sh",
-            f"{TERMUX_PREFIX}/bin/env".encode(): b"env",
-        }
-        for old, new in replacements.items():
-            data = data.replace(old, new)
-        if TERMUX_PREFIX.encode() in data:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        escaped_prefix = TERMUX_PREFIX.replace("/", r"\/")
+        if TERMUX_PREFIX not in text and escaped_prefix not in text:
+            return False
+        replacement_root = runtime_root.as_posix()
+        suffix_boundary = r"(?![A-Za-z0-9_.+-])"
+        text = re.sub(
+            re.escape(f"{TERMUX_PREFIX}/bin/sh") + suffix_boundary,
+            "/system/bin/sh",
+            text,
+        )
+        text = re.sub(
+            re.escape(f"{TERMUX_PREFIX}/bin/env") + suffix_boundary,
+            "/system/bin/env",
+            text,
+        )
+        text = text.replace(escaped_prefix + r"\/bin\/sh", r"\/system\/bin\/sh")
+        text = text.replace(escaped_prefix + r"\/bin\/env", r"\/system\/bin\/env")
+        text = re.sub(re.escape(TERMUX_PREFIX) + r"(?=$|[/\"'\s:])", replacement_root, text)
+        escaped_root = replacement_root.replace("/", r"\/")
+        text = text.replace(escaped_prefix, escaped_root)
+        if TERMUX_PREFIX in text or escaped_prefix in text:
             raise TransactionError(f"unrelocated Termux runtime literal: {relative}")
-        path.write_bytes(data)
+        path.write_bytes(text.encode("utf-8"))
         return True
 
-    def _relocate_entry(self, entry: Path) -> None:
+    def _relocate_entry(self, entry: Path, spec: PackageSpec, runtime_root: Path | None = None) -> None:
         """Make extracted Termux scripts, links, and ELF loaders app-private."""
+        runtime_root = entry if runtime_root is None else runtime_root
         for dirpath, dirnames, filenames in os.walk(entry, followlinks=False):
             current = Path(dirpath)
             for name in list(dirnames) + list(filenames):
@@ -999,7 +1042,7 @@ class ToolchainStore:
                 if path.is_file():
                     self._relocate_shebang(path)
                     self._relocate_elf_runpath(path, entry)
-                    self._relocate_runtime_literals(path, entry)
+                    self._relocate_runtime_literals(path, entry, spec, runtime_root)
 
     def _validate_entry(self, spec: PackageSpec, entry: Path) -> None:
         for relative in spec.entrypoints:
@@ -1056,55 +1099,90 @@ class ToolchainStore:
         # after process death and are regenerated by the next operation.
         _atomic_json(self.state_path, state)
 
+    def _stage_package(
+        self,
+        spec: PackageSpec,
+        archive: Path | None,
+        host: HostFacts,
+        active: dict[str, Any],
+        previous: dict[str, Any],
+        transaction: Path,
+        created_entries: list[Path],
+        *,
+        preflighted: bool = False,
+    ) -> None:
+        if not preflighted:
+            self._preflight_spec(spec.name, host, active, previous)
+        if archive is not None:
+            self._verify_artifact(spec, Path(archive))
+        package_transaction = transaction / spec.name
+        stage = package_transaction / "package"
+        entry = self.entries / spec.name / _storage_version(spec.version)
+        reserved = {
+            selected.get("entry")
+            for selection in (active, previous)
+            for selected in selection.values()
+            if isinstance(selected, dict)
+        }
+        if entry.exists() and entry.relative_to(self.root).as_posix() in reserved:
+            entry = self.entries / spec.name / f"{_storage_version(spec.version)}-{uuid.uuid4().hex[:12]}"
+        try:
+            stage.mkdir(parents=True)
+            source = Path(archive) if archive is not None else package_transaction / spec.artifact.filename
+            if archive is None:
+                self._download_artifact(spec, source)
+            self._verify_artifact(spec, source)
+            self._extract(source, stage)
+            self._relocate_entry(stage, spec, runtime_root=entry)
+            self._validate_entry(spec, stage)
+            self._write_manifest(spec, stage)
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            if entry.exists():
+                shutil.rmtree(entry)
+            os.replace(stage, entry)
+            created_entries.append(entry)
+            active[spec.name] = {
+                "version": spec.version,
+                "entry": entry.relative_to(self.root).as_posix(),
+            }
+        except (CatalogError, PreflightError, TransactionError):
+            raise
+        except (OSError, ValueError, zipfile.BadZipFile, tarfile.TarError) as exc:
+            raise TransactionError(f"install failed for {spec.name}: {exc}") from exc
+
+    @staticmethod
+    def _discard_created_entries(entries: Iterable[Path]) -> None:
+        for entry in reversed(list(entries)):
+            shutil.rmtree(entry, ignore_errors=True)
+
     def install(self, name: str, archive: Path | None, host: HostFacts) -> dict[str, Any]:
         with self._lock:
             transaction_lock = self._acquire_transaction()
+            transaction = self.staging / uuid.uuid4().hex
+            created_entries: list[Path] = []
             try:
-                # The cross-process lock must cover preflight and commit. Otherwise
-                # another writer can change dependencies/conflicts after preflight.
-                spec = self.preflight(name, host)
-                if archive is not None:
-                    self._verify_artifact(spec, Path(archive))
                 before = self._state()
-                transaction = self.staging / uuid.uuid4().hex
-                stage = transaction / "package"
-                entry = self.entries / spec.name / _storage_version(spec.version)
-                reserved = {
-                    selected.get("entry")
-                    for selection in (before["active"], before["previous"])
-                    for selected in selection.values()
-                    if isinstance(selected, dict)
-                }
-                if entry.exists() and entry.relative_to(self.root).as_posix() in reserved:
-                    entry = self.entries / spec.name / f"{_storage_version(spec.version)}-{uuid.uuid4().hex[:12]}"
-                try:
-                    stage.mkdir(parents=True)
-                    source = Path(archive) if archive is not None else transaction / spec.artifact.filename
-                    if archive is None:
-                        self._download_artifact(spec, source)
-                    self._verify_artifact(spec, source)
-                    self._extract(source, stage)
-                    self._relocate_entry(stage)
-                    self._validate_entry(spec, stage)
-                    self._write_manifest(spec, stage)
-                    entry.parent.mkdir(parents=True, exist_ok=True)
-                    if entry.exists():
-                        shutil.rmtree(entry)
-                    os.replace(stage, entry)
-                    active = dict(before["active"])
-                    active[spec.name] = {
-                        "version": spec.version,
-                        "entry": entry.relative_to(self.root).as_posix(),
-                    }
-                    self._commit(active, before["active"], "install")
-                    return self.inventory(host)
-                except (CatalogError, PreflightError, TransactionError):
-                    raise
-                except (OSError, ValueError, zipfile.BadZipFile, tarfile.TarError) as exc:
-                    raise TransactionError(f"install failed for {name}: {exc}") from exc
-                finally:
-                    shutil.rmtree(transaction, ignore_errors=True)
+                active = dict(before["active"])
+                sampled_host = self._sample_host_free_bytes(host)
+                self.preflight(name, sampled_host)
+                self._stage_package(
+                    self.catalog.package(name),
+                    archive,
+                    sampled_host,
+                    active,
+                    before["previous"],
+                    transaction,
+                    created_entries,
+                    preflighted=True,
+                )
+                self._commit(active, before["active"], "install")
+                created_entries.clear()
+                return self.inventory(self._sample_host_free_bytes(host))
+            except Exception:
+                self._discard_created_entries(created_entries)
+                raise
             finally:
+                shutil.rmtree(transaction, ignore_errors=True)
                 self._release_transaction(transaction_lock)
 
     def update(self, name: str, archive: Path | None, host: HostFacts) -> dict[str, Any]:
@@ -1145,15 +1223,41 @@ class ToolchainStore:
             raise TransactionError("at least one package is required")
         for package_name in requested:
             visit(package_name)
-        result = self.inventory(self._sample_host_free_bytes(host))
-        for package_name in order:
-            active = self._state()["active"].get(package_name)
-            valid, _ = self._selection_status(package_name, active)
-            if valid:
-                continue
-            archive = archives.get(package_name) if archives else None
-            result = self.install(package_name, archive, self._sample_host_free_bytes(host))
-        return result
+        with self._lock:
+            transaction_lock = self._acquire_transaction()
+            transaction = self.staging / uuid.uuid4().hex
+            created_entries: list[Path] = []
+            try:
+                before = self._state()
+                active = dict(before["active"])
+                for package_name in order:
+                    selected = active.get(package_name)
+                    valid, _ = self._selection_status(package_name, selected)
+                    if valid:
+                        continue
+                    archive = archives.get(package_name) if archives else None
+                    self._stage_package(
+                        self.catalog.package(package_name),
+                        archive,
+                        self._sample_host_free_bytes(host),
+                        active,
+                        before["previous"],
+                        transaction,
+                        created_entries,
+                    )
+                for package_name in requested:
+                    if not self._active_tree_valid(package_name, active):
+                        raise TransactionError(f"dependency closure is invalid for {package_name}")
+                if active != before["active"]:
+                    self._commit(active, before["active"], "install-closure")
+                created_entries.clear()
+                return self.inventory(self._sample_host_free_bytes(host))
+            except Exception:
+                self._discard_created_entries(created_entries)
+                raise
+            finally:
+                shutil.rmtree(transaction, ignore_errors=True)
+                self._release_transaction(transaction_lock)
 
     def environment(self, host: HostFacts) -> dict[str, list[str]]:
         state = self._state()

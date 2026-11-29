@@ -105,7 +105,22 @@ for mode in ld-path terminal-env; do
   fi
   "$S/files/run.sh" > "$S/server-$mode.log" 2>&1 &
   PID=$!
-  if ! "$S/files/run.sh" --py "$S/smoke_webui.py" "$PORT" "$R"; then
+  if [ "$mode" = terminal-env ]; then
+    # The package downloader has a bounded urllib timeout; keep the live WebUI
+    # process running while an update publishes a new state generation.
+    if "$S/files/run.sh" --py "$R/webui/android_toolchain.py" \
+        --catalog "$R/webui/toolchain/catalog.json" \
+        --root "$HERMES_ANDROID_TOOLCHAIN_ROOT" update uv > "$S/toolchain-live-update.json"; then
+      if "$S/files/run.sh" --py -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("active",{}).get("uv",{}).get("version"), d; print("TOOLCHAIN_LIVE_UPDATE_OK")' "$S/toolchain-live-update.json"; then
+        echo TOOLCHAIN_LIVE_UPDATE_OK
+      else
+        RC=1
+      fi
+    else
+      RC=1
+    fi
+  fi
+  if ! "$S/files/run.sh" --py "$S/smoke_webui.py" "$PORT" "$R" "$HERMES_ANDROID_TOOLCHAIN_ROOT"; then
     RC=1
     echo "== server log ($mode)"
     dump "$S/server-$mode.log"

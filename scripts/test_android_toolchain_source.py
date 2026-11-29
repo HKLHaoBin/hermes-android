@@ -99,6 +99,11 @@ class AndroidToolchainSourceTests(unittest.TestCase):
             self.assertIn(f'"{key}"', self.terminal_stage)
         self.assertIn("_toolchain_script", self.terminal_stage)
         self.assertIn('"env"', self.terminal_stage)
+        self.assertIn("_base_env = dict(os.environ)", self.terminal_stage)
+        self.assertIn("_child_env = dict(_base_env)", self.terminal_stage)
+        self.assertIn("env=_base_env", self.terminal_stage)
+        self.assertNotIn('os.environ["PATH"]', self.terminal_stage)
+        self.assertNotIn('os.environ["LD_LIBRARY_PATH"]', self.terminal_stage)
 
     def test_package_relocation_rewrites_runtime_paths(self):
         manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
@@ -115,6 +120,8 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("entrypoints", manager)
         self.assertIn('SelectionStatus("outdated"', manager)
         self.assertIn("activeTreeValid", manager)
+        self.assertIn("hostCompatible(context, catalog, record)", manager)
+        self.assertIn('SelectionStatus("unsupported"', manager)
         self.assertIn('optJSONObject("exports")', manager)
         self.assertIn('status.state != "active"', manager)
         self.assertIn("readState", manager)
@@ -123,6 +130,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("stateFile.exists()", manager)
         self.assertIn('state.optString("catalog_id")', manager)
         self.assertIn("validSelections", manager)
+        self.assertIn("validSelections(context, state.getJSONObject(\"active\"), catalog, requireHost = false)", manager)
+        self.assertIn("validSelections(context, state.getJSONObject(\"previous\"), catalog, requireHost = true)", manager)
+        self.assertIn("activeTreeValid(context, catalog, records, name, selection", manager)
         self.assertIn("canonicalPath", manager)
         self.assertIn("File.separator", manager)
         self.assertNotIn("toPath()", manager)
@@ -147,19 +157,29 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("for mode in ld-path terminal-env", self.smoke)
         self.assertNotIn("runpath-only", self.smoke)
         self.assertIn("env --shell", self.smoke)
+        self.assertIn("toolchain-live-update.json", self.smoke)
+        self.assertIn("TOOLCHAIN_LIVE_UPDATE_OK", self.smoke)
+        self.assertIn('"$PORT" "$R" "$HERMES_ANDROID_TOOLCHAIN_ROOT"', self.smoke)
 
     def test_smoke_environment_refreshes_from_installed_toolchain_state(self):
         self.assertIn("refresh_toolchain_env", self.smoke_env)
         self.assertIn("env --shell", self.smoke_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_PATH", self.smoke_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_LD_LIBRARY_PATH", self.smoke_env)
+        self.assertIn("HERMES_ANDROID_TOOLCHAIN_BASE_PATH", self.smoke_env)
+        self.assertIn("HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH", self.smoke_env)
 
     def test_smoke_webui_uses_real_terminal_api_for_tool_resolution(self):
         self.assertIn("/api/terminal/output", self.smoke_webui)
         self.assertIn("terminal/input", self.smoke_webui)
         self.assertIn("command -v", self.smoke_webui)
-        self.assertIn("/tools/entries/", self.smoke_webui)
-        for command in ("bash", "python", "node", "npm", "rg", "ffmpeg", "uv"):
+        self.assertIn("/entries/", self.smoke_webui)
+        self.assertIn("tool_root", self.smoke_webui)
+        self.assertIn("hermes", self.smoke_webui)
+        for command in (
+            "bash", "git", "curl", "wget", "tar", "unzip", "ls", "find",
+            "python", "node", "npm", "rg", "ffmpeg", "uv", "hermes",
+        ):
             self.assertIn(f"'{command}'", self.smoke_webui)
 
     def test_workflow_preserves_job_ledger_and_adds_toolchain_contracts(self):

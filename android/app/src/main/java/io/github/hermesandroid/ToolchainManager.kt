@@ -56,7 +56,7 @@ object ToolchainManager {
             } else {
                 readState(stateFile) ?: throw IOException("state.json is malformed")
             }
-            if (!validState(state, catalog)) throw IOException("state.json schema, identity, or selections are invalid")
+            if (!validState(context, state, catalog)) throw IOException("state.json schema, identity, or selections are invalid")
             val active = state.getJSONObject("active")
             val previous = state.getJSONObject("previous")
             val packages = JSONArray()
@@ -131,7 +131,7 @@ object ToolchainManager {
         val stateFile = File(root(context), "state.json")
         if (!stateFile.exists()) return emptyList()
         val state = readState(stateFile) ?: return emptyList()
-        if (!validState(state, catalog)) return emptyList()
+        if (!validState(context, state, catalog)) return emptyList()
         val active = state.getJSONObject("active")
         val records = catalog.optJSONArray("packages") ?: return emptyList()
         val output = ArrayList<String>()
@@ -173,10 +173,14 @@ object ToolchainManager {
         record: JSONObject?,
         selected: JSONObject?,
         selectedPresent: Boolean = selected != null,
+        requireHost: Boolean = true,
     ): SelectionStatus {
         if (!selectedPresent) return SelectionStatus("available")
         if (selected == null) return SelectionStatus("corrupt", "active selection is malformed")
         if (record == null) return SelectionStatus("corrupt", "active package is absent from catalog")
+        if (requireHost && !hostCompatible(context, catalog, record)) {
+            return SelectionStatus("unsupported", "host ABI/API/architecture does not match")
+        }
         val version = selected.optString("version")
         val catalogVersion = record.optString("version")
         if (version.isBlank()) return SelectionStatus("corrupt", "active version is missing")
@@ -252,16 +256,17 @@ object ToolchainManager {
         name: String,
         active: JSONObject,
         visiting: MutableSet<String>,
+        requireHost: Boolean = true,
     ): Boolean {
         if (!visiting.add(name)) return false
         return try {
             val record = findPackageRecord(records, name) ?: return false
             val selectedPresent = active.has(name)
-            val status = selectionStatus(context, catalog, name, record, active.optJSONObject(name), selectedPresent)
+            val status = selectionStatus(context, catalog, name, record, active.optJSONObject(name), selectedPresent, requireHost)
             if (status.state != "active") return false
             val dependencies = record.optJSONArray("dependencies") ?: JSONArray()
             for (i in 0 until dependencies.length()) {
-                if (!activeTreeValid(context, catalog, records, dependencies.optString(i), active, visiting)) return false
+                if (!activeTreeValid(context, catalog, records, dependencies.optString(i), active, visiting, requireHost)) return false
             }
             true
         } finally {
@@ -303,24 +308,28 @@ object ToolchainManager {
         put("previous", JSONObject())
     }
 
-    private fun validState(state: JSONObject, catalog: JSONObject): Boolean =
+    private fun validState(context: Context, state: JSONObject, catalog: JSONObject): Boolean =
         state.optInt("schema_version", 0) == SCHEMA_VERSION &&
             state.optString("catalog_id") == catalog.optString("catalog_id") &&
             state.optJSONObject("active") != null &&
             state.optJSONObject("previous") != null &&
-            validSelections(state.getJSONObject("active"), catalog) &&
-            validSelections(state.getJSONObject("previous"), catalog)
+            validSelections(context, state.getJSONObject("active"), catalog, requireHost = false) &&
+            validSelections(context, state.getJSONObject("previous"), catalog, requireHost = true)
 
-    private fun validSelections(selection: JSONObject, catalog: JSONObject): Boolean {
+    private fun validSelections(
+        context: Context,
+        selection: JSONObject,
+        catalog: JSONObject,
+        requireHost: Boolean,
+    ): Boolean {
         val records = catalog.optJSONArray("packages") ?: return false
         val keys = selection.keys()
         while (keys.hasNext()) {
             val name = keys.next()
             val selected = selection.optJSONObject(name) ?: return false
-            if (findPackageRecord(records, name) == null ||
-                selected.optString("version").isBlank() ||
-                selected.optString("entry").isBlank()
-            ) return false
+            val record = findPackageRecord(records, name) ?: return false
+            if (selectionStatus(context, catalog, name, record, selected, true, requireHost).state != "active") return false
+            if (!activeTreeValid(context, catalog, records, name, selection, HashSet(), requireHost)) return false
         }
         return true
     }

@@ -33,6 +33,12 @@ def main() -> int:
         "TMPDIR": f"{args.files}/cache/tmp",
         "LD_LIBRARY_PATH": ":".join(f"{r}/{d}" for d in m["ld_library_path"]),
         "PATH": ":".join([f"{r}/{d}" for d in m["path"]] + ["/system/bin", "/system/xbin", "/vendor/bin"]),
+        "HERMES_ANDROID_TOOLCHAIN_BASE_PATH": ":".join(
+            [f"{r}/{d}" for d in m["path"]] + ["/system/bin", "/system/xbin", "/vendor/bin"]
+        ),
+        "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH": ":".join(
+            f"{r}/{d}" for d in m["ld_library_path"]
+        ),
         "SHELL": "/system/bin/sh",
         "TERM": "xterm-256color",
         "LANG": "en_US.UTF-8",
