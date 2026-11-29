@@ -112,6 +112,18 @@ class ReceiptSchemaParityTests(unittest.TestCase):
                     target[path[-1]] = value
                     self.assert_both(receipt, False)
 
+    def test_embedded_wildcard_identity_tokens_are_rejected_without_rejecting_real_names(self):
+        for value in ("any.device", "device.any", "any/device", "any:device", "any_device"):
+            with self.subTest(value=value):
+                receipt = receipt_fixture()
+                receipt["device"]["device_id"] = value
+                self.assert_both(receipt, False)
+        for value in ("many.device", "company-device", "anybody-device"):
+            with self.subTest(value=value):
+                receipt = receipt_fixture()
+                receipt["device"]["device_id"] = value
+                self.assert_both(receipt, True)
+
     def test_all_hash_boundaries_reject_uppercase_whitespace_and_wrong_length(self):
         paths = (
             ("artifact", "apk", "sha256"), ("artifact", "apk", "signer_sha256"),
@@ -150,10 +162,31 @@ class ReceiptSchemaParityTests(unittest.TestCase):
         self.assertEqual(self.schema["$defs"]["oem_policy_observation"]["properties"]["evidence"]["pattern"], matrix._OEM_POLICY_EVIDENCE_PATTERN)
         self.assertEqual(self.schema["$defs"]["artifact"]["properties"]["build"]["properties"]["repository"]["pattern"], matrix._REPOSITORY_PATTERN)
 
+    def test_oem_deviceidle_components_are_rejected_but_other_vendor_names_are_accepted(self):
+        for source in (
+            "adb:oem-policy:vendor-device-idle",
+            "adb:oem-policy:vendor-deviceidle",
+            "adb:oem-policy:vendor.device_idle",
+        ):
+            with self.subTest(source=source):
+                receipt = receipt_fixture()
+                receipt["device"]["battery"]["oem_policy_evidence"]["source"] = source
+                self.assert_both(receipt, False)
+        for source in (
+            "adb:oem-policy:vendor-settings",
+            "adb:oem-policy:vendor-operator-tag",
+            "adb:oem-policy:vendor-unknown-tag",
+        ):
+            with self.subTest(source=source):
+                receipt = receipt_fixture()
+                receipt["device"]["battery"]["oem_policy_evidence"]["source"] = source
+                self.assert_both(receipt, True)
+
     def test_schema_and_runtime_reject_whitespace_float_and_invalid_utc_calendar_values(self):
         mutations = (
             ("receipt_id", "   "),
             ("device.serial_suffix", "\t\n"),
+            ("device.serial_suffix", "1234\n"),
             ("device.input.ime", "   "),
             ("tests[0].reason", " \t"),
             ("device.api_level", 33.0),
@@ -164,6 +197,8 @@ class ReceiptSchemaParityTests(unittest.TestCase):
             ("device.battery.optimization_evidence", "operator-asserted"),
             ("artifact.build.repository", "owner"),
             ("artifact.build.repository", "owner/repo\n"),
+            ("artifact.build.repository", "owner/repo\x00"),
+            ("artifact.build.repository", "owner/repo\x7f"),
             ("device.oem", "any"),
             ("schema_version", 1.0),
             ("artifact.schema_version", 1.0),

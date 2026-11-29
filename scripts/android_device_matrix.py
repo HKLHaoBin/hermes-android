@@ -170,15 +170,15 @@ _FINGERPRINT = re.compile(
     r"(?P<variant>[^/:\s]+)/(?P<tags>[^/:\s]+)$"
 )
 _MAX_SERIAL_LENGTH = 256
-_SERIAL_SCAN_TOKEN_MAX = 4096
+_SERIAL_SCAN_CANDIDATE_MAX = 1024
 _DEVICE_IDLE_POLICY = re.compile(r"device(?:[^\w]|_)*idle", re.IGNORECASE)
 _REPOSITORY_PATTERN = r"^[^/\s]+/[^/\s]+(?![\s\S])"
 _REPOSITORY = re.compile(_REPOSITORY_PATTERN)
 _OEM_POLICY_SOURCE_PATTERN = (
     r"^adb:oem-policy:"
-    r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"
-    r"(?![oO][pP][eE][rR][aA][tT][oO][rR](?:$|[-_.]))"
-    r"(?![dD][eE][vV][iI][cC][eE](?:[^\w]|_)*[iI][dD][lL][eE])"
+    r"(?![A-Za-z0-9_.-]*[uU][nN][kK][nN][oO][wW][nN])"
+    r"(?![A-Za-z0-9_.-]*[oO][pP][eE][rR][aA][tT][oO][rR])"
+    r"(?![A-Za-z0-9_.-]*[dD][eE][vV][iI][cC][eE](?:[^\w]|_)*[iI][dD][lL][eE])"
     r"[A-Za-z0-9_.-]+(?![\s\S])"
 )
 _OEM_POLICY_EVIDENCE_PATTERN = r"^sha256:[0-9a-f]{64}(?![\s\S])"
@@ -484,47 +484,20 @@ def _serial_digest_matches(
     known_length = serial_length if type(serial_length) is int and 9 <= serial_length <= _MAX_SERIAL_LENGTH else None
 
     def matches(candidate: str) -> bool:
-        if known_length is not None:
-            if len(candidate) != known_length:
-                return False
-        elif not 9 <= len(candidate) <= _SERIAL_SCAN_TOKEN_MAX:
+        if not 9 <= len(candidate) <= _SERIAL_SCAN_CANDIDATE_MAX:
             return False
         return hashlib.sha256(candidate.encode("utf-8")).hexdigest() == serial_sha256
 
     def scan_token(token: str) -> bool:
         if known_length is not None:
-            if isinstance(serial_suffix, str) and serial_suffix:
-                search_from = 0
-                while True:
-                    suffix_start = token.find(serial_suffix, search_from)
-                    if suffix_start < 0:
-                        return False
-                    end = suffix_start + len(serial_suffix)
-                    start = end - known_length
-                    if start >= 0 and matches(token[start:end]):
-                        return True
-                    search_from = suffix_start + 1
-            if len(token) > _SERIAL_SCAN_TOKEN_MAX:
-                return True
-            return any(matches(token[start:start + known_length]) for start in range(len(token) - known_length + 1))
+            return any(
+                hashlib.sha256(token[start:start + known_length].encode("utf-8")).hexdigest() == serial_sha256
+                for start in range(len(token) - known_length + 1)
+            )
         if matches(token):
             return True
-        if len(token) > _SERIAL_SCAN_TOKEN_MAX:
-            return True
-        if isinstance(serial_suffix, str) and serial_suffix:
-            search_from = 0
-            while True:
-                suffix_start = token.find(serial_suffix, search_from)
-                if suffix_start < 0:
-                    return False
-                end = suffix_start + len(serial_suffix)
-                earliest_start = max(0, end - _SERIAL_SCAN_TOKEN_MAX)
-                for start in range(end - 9, earliest_start - 1, -1):
-                    if matches(token[start:end]):
-                        return True
-                search_from = suffix_start + 1
         for start in range(len(token)):
-            for end in range(start + 9, min(len(token), start + _SERIAL_SCAN_TOKEN_MAX) + 1):
+            for end in range(start + 9, min(len(token), start + _SERIAL_SCAN_CANDIDATE_MAX) + 1):
                 if matches(token[start:end]):
                     return True
         return False
@@ -1714,8 +1687,6 @@ def _battery_optimization(adb: str, serial: str, package: str) -> tuple[str, str
         raw = _run_adb(adb, serial, "shell", "dumpsys", "deviceidle")
     except BlockedError:
         return "unknown", "unknown: deviceidle query failed"
-    if not raw.strip():
-        return "unknown", "unknown: deviceidle response was empty"
     try:
         whitelist = _run_adb(adb, serial, "shell", "dumpsys", "deviceidle", "whitelist")
     except BlockedError:

@@ -415,6 +415,18 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(matrix._evidence_content_findings(safe_minified, "evidence", embedded_digest, embedded_serial[-4:], len(embedded_serial)), [])
         self.assertEqual(matrix._evidence_content_findings(b"safe-token-" + b"z" * 400, "evidence", embedded_digest, embedded_serial[-4:], len(embedded_serial)), [])
         self.assertEqual(matrix._evidence_content_findings(b"safe-token-" + b"z" * 400, "evidence", embedded_digest), [])
+        self.assertEqual(matrix._evidence_content_findings(b"safe-token-" + b"z" * 4097, "evidence", embedded_digest), [])
+        for suffix in ("ZZ", embedded_serial[-4:] + "\n"):
+            with self.subTest(invalid_or_absent_suffix=suffix):
+                self.assertTrue(
+                    matrix._evidence_content_findings(
+                        f"prefix-{embedded_serial}-safe".encode("ascii"),
+                        "evidence",
+                        embedded_digest,
+                        suffix,
+                        len(embedded_serial),
+                    )
+                )
         safe_long_with_serial_suffix = b"z" * 300 + embedded_serial[-4:].encode("ascii") + b"z" * 300
         self.assertEqual(
             matrix._evidence_content_findings(
@@ -604,6 +616,21 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertFalse(result["eligible"])
             self.assertTrue(any("wildcard" in reason or "concrete" in reason or "identity" in reason for reason in result["reasons"]), result)
 
+    def test_gate_rejects_embedded_wildcard_identity_for_required_large_screen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipts = []
+            roots = []
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                slot_root = root / slot["slot_id"]
+                updates = {"device_id": "any.device"} if slot["slot_id"] == "Large-screen" else None
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"], device_updates=updates))
+                roots.append(slot_root)
+            result = matrix.evaluate_gate(receipts, matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH), receipt_roots=roots)
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertFalse(result["eligible"])
+            self.assertTrue(any("identity" in reason or "concrete" in reason for reason in result["reasons"]), result)
+
     def test_identity_validation_rejects_malformed_fingerprint_and_deviceidle_oem_policy(self):
         for fingerprint in (
             "not-a-fingerprint",
@@ -635,11 +662,23 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             "adb:oem-policy:Operator",
             "adb:oem-policy:Device-Idle",
             "adb:oem-policy:DEVICEIDLE",
+            "adb:oem-policy:vendor-deviceidle",
+            "adb:oem-policy:vendor-device-idle",
         ):
             with self.subTest(forbidden_source=forbidden_source):
                 forbidden = receipt_fixture()
                 forbidden["device"]["battery"]["oem_policy_evidence"]["source"] = forbidden_source
                 self.assertTrue(any("OEM policy" in error for error in matrix.validate_receipt(forbidden)))
+
+        for valid_source in (
+            "adb:oem-policy:vendor-settings",
+            "adb:oem-policy:vendor-operator-tag",
+            "adb:oem-policy:vendor-unknown-tag",
+        ):
+            with self.subTest(valid_source=valid_source):
+                valid = receipt_fixture()
+                valid["device"]["battery"]["oem_policy_evidence"]["source"] = valid_source
+                self.assertFalse(any("OEM policy" in error for error in matrix.validate_receipt(valid)), matrix.validate_receipt(valid))
 
         unsupported_provenance = receipt_fixture()
         unsupported_provenance["device"]["battery"]["optimization_evidence"] = "operator-asserted"
@@ -859,6 +898,11 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt = receipt_fixture()
         receipt["device"]["serial_suffix"] = "123456789"
         self.assertTrue(any("serial_suffix" in error for error in matrix.validate_receipt(receipt)))
+        for suffix in ("1234\n", "1234\x00", "1234\x7f"):
+            with self.subTest(suffix=suffix):
+                receipt = receipt_fixture()
+                receipt["device"]["serial_suffix"] = suffix
+                self.assertTrue(any("serial_suffix" in error for error in matrix.validate_receipt(receipt)))
 
     def test_unknown_battery_notification_and_oem_preconditions_are_not_release_valid(self):
         receipt = self._pass_receipt()
@@ -906,6 +950,19 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 repo="example-repo",
             )
             self.assertEqual(manifest["build"]["repository"], "ExampleOwner/example-repo")
+
+    def test_repository_provenance_does_not_strip_raw_whitespace_or_controls(self):
+        for value in (
+            "HKLHaoBin/hermes-android\n",
+            " HKLHaoBin/hermes-android",
+            "HKLHaoBin/hermes-android\t",
+            "HKLHaoBin/hermes-android\x00",
+            "HKLHaoBin/hermes-android\x7f",
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "repository"):
+                matrix._resolve_repository(value, None, None)
+        with self.assertRaisesRegex(ValueError, "repository"):
+            matrix._resolve_repository(None, "HKLHaoBin\n", "hermes-android")
 
     def test_artifact_manifest_cli_accepts_explicit_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1228,8 +1285,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
 
         with patch.object(matrix, "_run_adb", side_effect=run_empty_header):
             header_optimized, header_evidence = matrix._battery_optimization("adb", "serial", package)
-        self.assertEqual(header_optimized, "optimized")
-        self.assertIn("whitelist-absent", header_evidence)
+        self.assertEqual(header_optimized, "unknown")
+        self.assertIn("ambiguous", header_evidence)
 
         def run_multiple_empty_headers(_adb, _serial, *args):
             if args == ("shell", "dumpsys", "deviceidle"):
@@ -1240,8 +1297,20 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
 
         with patch.object(matrix, "_run_adb", side_effect=run_multiple_empty_headers):
             multiple_optimized, multiple_evidence = matrix._battery_optimization("adb", "serial", package)
-        self.assertEqual(multiple_optimized, "optimized")
-        self.assertIn("whitelist-absent", multiple_evidence)
+        self.assertEqual(multiple_optimized, "unknown")
+        self.assertIn("ambiguous", multiple_evidence)
+
+        def run_empty_summary(_adb, _serial, *args):
+            if args == ("shell", "dumpsys", "deviceidle"):
+                return ""
+            if args == ("shell", "dumpsys", "deviceidle", "whitelist"):
+                return ""
+            raise AssertionError(args)
+
+        with patch.object(matrix, "_run_adb", side_effect=run_empty_summary):
+            empty_summary_optimized, empty_summary_evidence = matrix._battery_optimization("adb", "serial", package)
+        self.assertEqual(empty_summary_optimized, "unknown")
+        self.assertIn("empty", empty_summary_evidence)
 
         serial = "R58M1234567"
         props = "\n".join(

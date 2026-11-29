@@ -99,7 +99,7 @@
       "additionalProperties": false,
       "required": ["source", "observed_at", "evidence"],
       "properties": {
-        "source": { "type": "string", "pattern": "^adb:oem-policy:(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))(?![oO][pP][eE][rR][aA][tT][oO][rR](?:$|[-_.]))(?![dD][eE][vV][iI][cC][eE](?:[^\\w]|_)*[iI][dD][lL][eE])[A-Za-z0-9_.-]+(?![\\s\\S])" },
+        "source": { "type": "string", "pattern": "^adb:oem-policy:(?![A-Za-z0-9_.-]*[uU][nN][kK][nN][oO][wW][nN])(?![A-Za-z0-9_.-]*[oO][pP][eE][rR][aA][tT][oO][rR])(?![A-Za-z0-9_.-]*[dD][eE][vV][iI][cC][eE](?:[^\\w]|_)*[iI][dD][lL][eE])[A-Za-z0-9_.-]+(?![\\s\\S])" },
         "observed_at": { "$ref": "#/$defs/timestamp" },
         "evidence": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])" }
       },
