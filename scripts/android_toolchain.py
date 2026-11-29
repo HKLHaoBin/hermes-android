@@ -44,6 +44,7 @@ _BINARY_SYSTEM_RUNTIME_LITERALS = {
     b"/bin/env": b"/system/bin/env",
     b"/dev/null": b"/dev/null",
 }
+_OPENSSL_BINARY_RUNTIME_LABELS = (b"MODULESDIR", b"ENGINESDIR", b"OPENSSLDIR")
 _TERMUX_LITERAL_START = r"(?:(?<![A-Za-z0-9_.+/-])|(?<=-L))"
 _TERMUX_LITERAL_END = r"(?![A-Za-z0-9_.+-])"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -1190,7 +1191,34 @@ class ToolchainStore:
                 return None
             return runtime_root.as_posix().encode() + b"/" + relative.as_posix().encode()
 
-        if ToolchainStore._binary_path_list(segment):
+        labeled_replacement = None
+        if spec is not None and spec.name == "openssl":
+            for label in _OPENSSL_BINARY_RUNTIME_LABELS:
+                if not segment.startswith(label):
+                    continue
+                remainder = segment[len(label):]
+                separator = next((item for item in (b"=", b":") if remainder.startswith(item)), None)
+                if separator is None:
+                    break
+                remainder = remainder[len(separator):]
+                whitespace = remainder[: len(remainder) - len(remainder.lstrip(b" \t"))]
+                remainder = remainder[len(whitespace):]
+                quote = b'"' if remainder.startswith(b'"') else b""
+                if quote:
+                    remainder = remainder[1:]
+                closing_quote = quote if quote and remainder.endswith(quote) else b""
+                if closing_quote:
+                    remainder = remainder[:-1]
+                replacement = replacement_for(remainder)
+                if replacement is not None:
+                    labeled_replacement = (
+                        label + separator + whitespace + quote + replacement + closing_quote
+                    )
+                break
+
+        if labeled_replacement is not None:
+            candidate = labeled_replacement
+        elif ToolchainStore._binary_path_list(segment):
             components = segment.split(b":")
             relocated: list[bytes] = []
             changed = False

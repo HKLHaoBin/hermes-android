@@ -117,14 +117,13 @@ try:
         for name, path in observed.items():
             if name == 'hermes':
                 expected_root = payload_root + '/'
+                assert path.startswith(expected_root), (name, path, expected_root, received[-2400:])
             else:
                 package = package_for_label[name]
                 selected = active_entries.get(package)
                 assert isinstance(selected, dict) and isinstance(selected.get('entry'), str), (name, active_entries)
-                expected_root = tool_root + '/' + selected['entry']
-            assert path.startswith(expected_root), (name, path, expected_root, received[-2400:])
-            if name != 'hermes':
-                assert path == expected_root, (name, path, expected_root, received[-2400:])
+                expected_command_path = tool_root + '/' + selected['entry'] + '/bin/' + terminal_commands[name]
+                assert path == expected_command_path, (name, path, expected_command_path, received[-2400:])
 finally:
     post('terminal/close', params)
 print('TERMINAL_OK')

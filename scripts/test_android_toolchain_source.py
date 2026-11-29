@@ -132,6 +132,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("_relocate_shebang", manager)
         self.assertIn("_relocate_symlink", manager)
         self.assertIn("_relocate_elf_runpath", manager)
+        self.assertIn("_OPENSSL_BINARY_RUNTIME_LABELS", manager)
+        for label in ("MODULESDIR", "ENGINESDIR", "OPENSSLDIR"):
+            self.assertIn(label, manager)
         self.assertIn("TERMUX_PREFIX", manager)
 
     def test_native_inventory_validates_authoritative_selection(self):
@@ -151,15 +154,42 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("emptyState", manager)
         self.assertIn("stateFile.exists()", manager)
         self.assertIn('state.optString("catalog_id")', manager)
-        self.assertIn("validSelections", manager)
-        self.assertIn("validSelections(context, state.getJSONObject(\"active\"), catalog, requireHost = false)", manager)
-        self.assertIn("validSelections(context, state.getJSONObject(\"previous\"), catalog, requireHost = true)", manager)
-        self.assertIn("activeTreeValid(context, catalog, records, name, selection", manager)
+        self.assertIn('state.optJSONObject("active") != null', manager)
+        self.assertIn('state.optJSONObject("previous") != null', manager)
+        self.assertIn("activeTreeValid(context, catalog, records, name, active", manager)
         self.assertIn("canonicalPath", manager)
         self.assertIn("File.separator", manager)
         self.assertNotIn("toPath()", manager)
         self.assertNotIn('readObject(File(root(context), "active.json"))', manager)
         self.assertNotIn('readObject(File(root(context), "previous.json"))', manager)
+
+        valid_state_start = manager.index("    private fun validState")
+        valid_state_end = manager.index("    private fun joinJson", valid_state_start)
+        valid_state = manager[valid_state_start:valid_state_end]
+        self.assertNotIn("selectionStatus", valid_state)
+        self.assertNotIn("activeTreeValid", valid_state)
+
+    def test_native_inventory_classifies_bad_rows_without_poisoning_healthy_environment(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        inventory_start = manager.index("    fun inventoryJson(context: Context)")
+        inventory_end = manager.index("    data class EnvironmentSnapshot", inventory_start)
+        inventory = manager[inventory_start:inventory_end]
+        self.assertIn("selectionStatus", inventory)
+        self.assertIn('selectedStatus.state != "active"', inventory)
+        self.assertIn('put("state", stateName)', inventory)
+        self.assertIn('"blocked"', inventory)
+
+        snapshot_start = manager.index("    fun environmentSnapshot(context: Context)")
+        snapshot_end = manager.index("    fun pathEntries(", snapshot_start)
+        snapshot = manager[snapshot_start:snapshot_end]
+        self.assertIn("validState(state, catalog)", snapshot)
+        self.assertIn('pathEntriesFromState(context, catalog, state, "path")', snapshot)
+        self.assertIn('pathEntriesFromState(context, catalog, state, "ld_library_path")', snapshot)
+        exports_start = manager.index("    private fun pathEntriesFromState")
+        exports_end = manager.index("    fun toolchainScript", exports_start)
+        exports = manager[exports_start:exports_end]
+        self.assertIn("activeTreeValid(context, catalog, records, name, active, HashSet())", exports)
+        self.assertNotIn("previous", exports)
 
     def test_relocator_stages_toolchain_script_catalog_and_manifest_paths(self):
         self.assertIn("toolchain_catalog", self.relocator)
@@ -214,6 +244,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("HERMES_VERSION_1", self.smoke_webui)
         self.assertIn("active_entries", self.smoke_webui)
         self.assertIn("hermes", self.smoke_webui)
+        self.assertIn("expected_command_path", self.smoke_webui)
+        self.assertIn("selected['entry'] + '/bin/' + terminal_commands[name]", self.smoke_webui)
+        self.assertNotIn("path == expected_root", self.smoke_webui)
         for command in (
             "bash", "git", "curl", "wget", "tar", "unzip", "ls", "find",
             "python", "node", "npm", "rg", "ffmpeg", "uv", "termux-info", "hermes",

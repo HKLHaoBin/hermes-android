@@ -938,6 +938,51 @@ class AndroidToolchainTests(unittest.TestCase):
             self.assertNotIn(literal + b"\0", data)
             self.assertNotIn(b"/system" + literal.split(prefix, 1)[-1] + b"\0", data)
 
+    def test_openssl_labeled_runtime_literals_relocate_without_touching_raw_strings(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        catalog = Catalog.load(catalog_path)
+        store = ToolchainStore(self.root / "tools", catalog)
+        prefix = TERMUX_PREFIX.encode()
+        runtime_root = Path("entries") / "openssl"
+        suffixes = {
+            b"MODULESDIR": b"/lib/ossl-modules",
+            b"ENGINESDIR": b"/lib/engines-3",
+            b"OPENSSLDIR": b"/etc/tls",
+        }
+        labeled = [
+            label + b': "' + prefix + suffix + b'"'
+            for label, suffix in suffixes.items()
+        ]
+        raw = b"compiler-data:" + prefix + b"/lib"
+        binary = self.root / "openssl-labeled.elf"
+        binary.write_bytes(b"\x7fELF\0" + raw + b"\0" + b"\0".join(labeled) + b"\0")
+
+        store._relocate_binary_runtime_literals(binary, runtime_root, catalog.package("openssl"))
+
+        data = binary.read_bytes()
+        self.assertIn(raw + b"\0", data)
+        for label, suffix in suffixes.items():
+            self.assertIn(label + b': "' + runtime_root.as_posix().encode() + suffix + b'"\0', data)
+            self.assertNotIn(label + b': "' + prefix + suffix + b'"\0', data)
+
+    def test_openssl_labeled_runtime_literal_fails_closed_when_target_is_longer(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        catalog = Catalog.load(catalog_path)
+        store = ToolchainStore(self.root / "tools", catalog)
+        prefix = TERMUX_PREFIX.encode()
+        runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / "openssl" / "version"
+        original_literal = b'MODULESDIR: "' + prefix + b"/lib/ossl-modules\""
+        expected = b'MODULESDIR: "' + runtime_root.as_posix().encode() + b"/lib/ossl-modules\""
+        self.assertGreater(len(expected), len(original_literal))
+        binary = self.root / "openssl-labeled-long.elf"
+        original = b"\x7fELF\0" + original_literal + b"\0"
+        binary.write_bytes(original)
+
+        with self.assertRaisesRegex(TransactionError, "binary runtime literal replacement is too long"):
+            store._relocate_binary_runtime_literals(binary, runtime_root, catalog.package("openssl"))
+
+        self.assertEqual(binary.read_bytes(), original)
+
     def test_binary_app_private_resource_relocation_fails_closed_when_target_is_longer(self):
         catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
         catalog = Catalog.load(catalog_path)
