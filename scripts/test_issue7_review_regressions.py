@@ -200,6 +200,41 @@ class ReviewedSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'missing production method'):
             method(fixture, 'missing')
 
+    def test_auto_restart_lease_survives_retired_worker_slot_clear(self):
+        auto = method(self.service, "scheduleAutoRestart")
+        delayed = auto[auto.index("failedWorker.join()"):]
+        self.assertIn("AutoRestartLease", self.service)
+        self.assertIn("autoRestartLease", auto)
+        self.assertIn("failedWorker.join()", auto)
+        self.assertIn("failedWorkerTerminated", delayed)
+        self.assertIn("autoRestartLease === lease", delayed)
+        self.assertNotIn("worker === failedWorker", delayed)
+
+    def test_explicit_restart_has_a_distinct_pending_intent_generation(self):
+        request = method(self.service, "requestTeardownLocked")
+        preserve = method(self.service, "preservePendingStart")
+        self.assertIn("pendingRestartGeneration", self.service)
+        self.assertIn("val teardownCommandGeneration = commandGeneration", request)
+        self.assertIn("markProcessWideTeardownRequested(teardownCommandGeneration)", request)
+        self.assertIn("pendingRestartGeneration = commandGeneration", request)
+        self.assertIn("pendingRestartGeneration", preserve)
+        self.assertIn("restartPreserved", preserve)
+        self.assertIn("pendingRestartGeneration == commandGeneration", preserve)
+        self.assertIn("pendingRestartGeneration = null", self.service)
+
+    def test_unexpected_running_publication_failure_is_not_command_cancellation(self):
+        run = method(self.service, "runRuntime")
+        publish = method(self.service, "publishRunningIfCurrent")
+        self.assertIn("RunningPublicationResult", self.service)
+        self.assertIn("COMMAND_CANCELLED", publish)
+        self.assertIn("UnexpectedRunningPublicationException", publish)
+        self.assertIn("!proc.isAliveCompat()", publish)
+        self.assertIn("!installer.markHealthy", publish)
+        self.assertIn("when (publishRunningIfCurrent(", run)
+        self.assertIn("RunningPublicationResult.COMMAND_CANCELLED", run)
+        self.assertIn("throw PayloadInstaller.InstallCancelledException", run)
+        self.assertNotIn("throw PayloadInstaller.InstallCancelledException", publish)
+
 
 if __name__ == "__main__":
     unittest.main()

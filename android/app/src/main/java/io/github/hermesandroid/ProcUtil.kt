@@ -9,7 +9,13 @@ import java.io.File
 /** Minimal /proc helpers to find and stop Hermes processes (the runtime and its children). */
 object ProcUtil {
 
-    data class Proc(val pid: Int, val ppid: Int, val cmdline: String, val startTime: Long)
+    data class Proc(
+        val pid: Int,
+        val ppid: Int,
+        val cmdline: String,
+        val startTime: Long,
+        val ownerToken: String?,
+    )
 
     fun list(): List<Proc> {
         val me = Process.myPid()
@@ -32,7 +38,7 @@ object ProcUtil {
             } catch (_: Exception) {
                 ""
             }
-            result.add(Proc(pid, ppid, cmd, startTime))
+            result.add(Proc(pid, ppid, cmd, startTime, readOwnerToken(pid)))
         }
         return result
     }
@@ -79,7 +85,7 @@ object ProcUtil {
     ): Boolean {
         if (expectedStartTime != null && proc.startTime != expectedStartTime) return false
         if (rootPath != null && !proc.cmdline.contains(rootPath)) return false
-        if (ownerToken != null && readOwnerToken(proc.pid) != ownerToken) return false
+        if (ownerToken != null && proc.ownerToken != ownerToken) return false
         return true
     }
 
@@ -136,11 +142,21 @@ object ProcUtil {
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
-    fun sweep(rootPath: String, permit: () -> Boolean = { true }): Int {
+    fun sweep(
+        rootPath: String,
+        ownerToken: String? = null,
+        permit: () -> Boolean = { true },
+    ): Int {
         var killed = 0
         for (p in list()) {
-            if (permit() && matches(p, p.startTime, rootPath = rootPath) &&
-                isCurrent(p.pid, p.startTime, rootPath = rootPath)) {
+            if (ownerToken == null) {
+                if (permit() && matches(p, p.startTime, rootPath = rootPath) &&
+                    isCurrent(p.pid, p.startTime, rootPath = rootPath)) {
+                    signal(p.pid, OsConstants.SIGKILL)
+                    killed++
+                }
+            } else if (permit() && ownerToken == p.ownerToken &&
+                isCurrent(p.pid, p.startTime, ownerToken = ownerToken)) {
                 signal(p.pid, OsConstants.SIGKILL)
                 killed++
             }

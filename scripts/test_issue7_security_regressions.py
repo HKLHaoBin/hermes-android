@@ -303,6 +303,18 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("val validPrevious", prune)
         self.assertIn("quiescence callback required", prune)
 
+    def test_orphan_cleanup_uses_durable_owner_identity_in_addition_to_cmdline(self):
+        self.assertIn("ownerToken: String?", self.procutil)
+        self.assertIn("readOwnerToken(pid)", self.procutil)
+        self.assertIn("ownerToken: String?", self.procutil[self.procutil.index("fun sweep"):])
+        self.assertIn("ownerToken", self.service)
+        self.assertIn("processOwnerRecord", self.service)
+        self.assertIn("writeProcessOwnerRecord", self.service)
+        self.assertIn("readProcessOwnerRecord", self.service)
+        self.assertIn("ProcUtil.sweep(root, ownerToken = ownerToken", self.service)
+        self.assertIn("ownerToken == p.ownerToken", self.service)
+        self.assertIn("ownerToken = ownerToken", self.service)
+
 
 if __name__ == "__main__":
     unittest.main()
