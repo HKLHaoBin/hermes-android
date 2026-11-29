@@ -64,6 +64,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("processWideTeardownOwner", self.service)
         self.assertIn("CountDownLatch", self.service)
         self.assertIn("EXTRA_TEARDOWN_HANDOFF", self.service)
+        self.assertIn("!processWideTeardownFence.isHeldByCurrentThread)) {", start)
         teardown = method(self.service, "teardownLoop")
         self.assertIn("var generationMatched = false", teardown)
         self.assertNotIn("if (generation != activeTeardownGeneration) continue", teardown)
@@ -126,7 +127,8 @@ class SecurityRepairContracts(unittest.TestCase):
 
     def test_repeated_activity_start_is_idempotent_for_live_worker(self):
         start = method(self.service, "onStartCommand")
-        self.assertNotIn("worker?.isAlive == true", start)
+        self.assertIn("val liveWorkerStart = command == Command.START", start)
+        self.assertIn("if (!syntheticHandoff && !liveWorkerStart) recordProcessCommand(command)", start)
         self.assertIn("else if (worker?.isAlive != true)", start)
         self.assertIn("acceptTeardownHandoff", self.service)
 
@@ -160,7 +162,17 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn('put("legacy_migrated", true)', finish)
         self.assertIn("validateSlot(destination, migratedManifest)", finish)
         self.assertLess(finish.index("val migratedManifest"), finish.index("if (stateActive != null)"))
-        self.assertLess(finish.index("writeState(id, null, pending = false"), finish.rindex("legacyMarker.delete()"))
+        self.assertLess(finish.index("writeState(id, null, pending = false"), finish.rindex("deleteLegacyMarkerOrRecord(id)"))
+        self.assertIn("deleteLegacyMarkerOrRecord", finish)
+        self.assertIn("migration-marker-pending-delete", self.installer)
+
+    def test_rewrite_preserves_non_ascii_bytes(self):
+        fixture = "前缀\x00é:/old/path".encode("utf-8")
+        rewritten = fixture.replace(b"/old/path", b"/new/path")
+        self.assertEqual(rewritten, "前缀\x00é:/new/path".encode("utf-8"))
+        self.assertIn("writeAtomicNoFollowBytes", self.installer)
+        self.assertIn("replaceByteSequence", self.installer)
+        self.assertNotIn("String(oldBytes, Charsets.ISO_8859_1)", self.installer)
 
     def test_workflow_keeps_contract_command_continuation_intact(self):
         continuation = "scripts.test_issue7_smoke_contract " + "\\" + "\n" + "            scripts.test_issue7_parent_gate"

@@ -6,6 +6,7 @@ import android.system.Os
 import android.system.OsConstants
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -391,6 +392,10 @@ class PayloadInstaller(private val context: Context) {
     }
 
     private fun writeAtomicNoFollow(root: File, relative: String, content: String) {
+        writeAtomicNoFollowBytes(root, relative, content.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeAtomicNoFollowBytes(root: File, relative: String, content: ByteArray) {
         val file = safeChild(root, relative)
         if (FileTools.isSymlink(file)) throw IOException("refusing to replace symlink metadata")
         if (FileTools.exists(file) && !isRegularNonSymlinkFile(file)) {
@@ -402,7 +407,7 @@ class PayloadInstaller(private val context: Context) {
         val temp = File(parent, ".${file.name}.tmp-${UUID.randomUUID()}")
         if (FileTools.exists(temp)) throw IOException("metadata temp path already exists")
         FileOutputStream(temp).use { output ->
-            output.write(content.toByteArray(Charsets.UTF_8))
+            output.write(content)
             output.fd.sync()
         }
         existingMode?.let {
@@ -415,6 +420,37 @@ class PayloadInstaller(private val context: Context) {
         if (FileTools.isSymlink(temp)) throw IOException("metadata temp path became symlink")
         if (FileTools.isSymlink(file)) throw IOException("metadata path became symlink")
         if (!temp.renameTo(file)) throw IOException("无法原子写入 payload metadata")
+    }
+
+    private fun replaceByteSequence(source: ByteArray, old: ByteArray, replacement: ByteArray): ByteArray {
+        if (old.isEmpty()) return source
+        val output = ByteArrayOutputStream(source.size)
+        var index = 0
+        while (index < source.size) {
+            val matches = index + old.size <= source.size && old.indices.all { source[index + it] == old[it] }
+            if (matches) {
+                output.write(replacement)
+                index += old.size
+            } else {
+                output.write(source[index].toInt())
+                index += 1
+            }
+        }
+        return output.toByteArray()
+    }
+
+    private fun rewriteBytes(source: ByteArray, replacements: List<Pair<String, String>>): ByteArray {
+        var result = source
+        for ((old, replacement) in replacements) {
+            if (old.isNotEmpty()) {
+                result = replaceByteSequence(
+                    result,
+                    old.toByteArray(Charsets.UTF_8),
+                    replacement.toByteArray(Charsets.UTF_8),
+                )
+            }
+        }
+        return result
     }
 
     /** Convert only a legacy install carrying its own real manifest. */
@@ -510,8 +546,7 @@ class PayloadInstaller(private val context: Context) {
         val destination = slotDir(id)
         if (stateActive != null) {
             if (stateActive == id && validateSlot(destination, migratedManifest)) {
-                if (FileTools.isSymlink(legacyMarker)) throw IOException("迁移标记是 symlink")
-                legacyMarker.delete()
+                deleteLegacyMarkerOrRecord(id)
                 return
             }
             throw IOException("旧运行环境迁移与现有 active slot 冲突")
@@ -544,14 +579,27 @@ class PayloadInstaller(private val context: Context) {
         } catch (_: Throwable) {
             val quarantine = File(filesDir, "hermes-agent-legacy-unusable-${UUID.randomUUID()}")
             if (FileTools.exists(destination)) destination.renameTo(quarantine)
-            if (FileTools.isSymlink(legacyMarker)) throw IOException("迁移标记是 symlink")
-            legacyMarker.delete()
+            deleteLegacyMarkerOrRecord(id)
             return
         }
         checkCancelled(cancelled)
         writeState(id, null, pending = false, generation = priorState.optLong("generation", 0L) + 1L)
+        deleteLegacyMarkerOrRecord(id)
+    }
+
+    private fun deleteLegacyMarkerOrRecord(id: String) {
         if (FileTools.isSymlink(legacyMarker)) throw IOException("迁移标记是 symlink")
-        legacyMarker.delete()
+        if (!legacyMarker.delete() && FileTools.exists(legacyMarker)) {
+            writeAtomicNoFollow(
+                filesDir,
+                LEGACY_STATUS_FILE,
+                JSONObject()
+                    .put("format", 1)
+                    .put("status", "migration-marker-pending-delete")
+                    .put("slot", id)
+                    .put("reason", "migration committed; marker deletion will be retried idempotently"),
+            )
+        }
     }
 
     private fun rewriteLegacyPaths(destination: File, legacyPath: String, manifest: JSONObject) {
@@ -571,9 +619,17 @@ class PayloadInstaller(private val context: Context) {
             for (i in 0 until rewrite.length()) {
                 val relative = rewrite.getString(i)
                 val oldBytes = readNoFollowBytes(destination, relative) ?: continue
-                val oldText = String(oldBytes, Charsets.ISO_8859_1)
-                val newText = oldText.replace(legacyPath, destination.absolutePath)
-                if (newText != oldText) writeAtomicNoFollow(destination, relative, newText)
+                val fixedBytes = rewriteBytes(
+                    oldBytes,
+                    listOf(
+                        legacyPath to destination.absolutePath,
+                        rootPh to destination.absolutePath,
+                        prefixPh to prefixDir,
+                    ),
+                )
+                if (!fixedBytes.contentEquals(oldBytes)) {
+                    writeAtomicNoFollowBytes(destination, relative, fixedBytes)
+                }
             }
         }
         val links = manifest.optJSONArray("symlinks")
@@ -743,9 +799,11 @@ class PayloadInstaller(private val context: Context) {
                 checkCancelled(cancelled)
                 val relative = rewrite.getString(i)
                 val bytes = readNoFollowBytes(staging, relative) ?: continue
-                val text = String(bytes, Charsets.ISO_8859_1)
-                val fixed = resolve(text)
-                if (fixed != text) writeAtomicNoFollow(staging, relative, fixed)
+                val fixed = rewriteBytes(
+                    bytes,
+                    listOf(rootPh to finalRoot, prefixPh to prefixDir),
+                )
+                if (!fixed.contentEquals(bytes)) writeAtomicNoFollowBytes(staging, relative, fixed)
             }
 
             val links = manifest.getJSONArray("symlinks")

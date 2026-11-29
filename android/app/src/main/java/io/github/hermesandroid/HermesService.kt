@@ -61,6 +61,7 @@ class HermesService : Service() {
     @Volatile private var stopping = false
     private var commandGeneration = 0L
     private var activeTeardownGeneration = 0L
+    private var activeTeardownProcessGeneration = 0L
     private var teardownStartId = 0
     private var teardownInProgress = false
     private var pendingStart = false
@@ -86,7 +87,11 @@ class HermesService : Service() {
             stopForegroundCompat()
             return START_NOT_STICKY
         }
-        if (!syntheticHandoff) recordProcessCommand(command)
+        val liveWorkerStart = command == Command.START && !syntheticHandoff && synchronized(lifecycleLock) {
+            worker?.isAlive == true && !stopping && !teardownInProgress &&
+                !processWideTeardownRequested.get() && !processWideTeardownFence.isLocked
+        }
+        if (!syntheticHandoff && !liveWorkerStart) recordProcessCommand(command)
         val processWideHandoff = if ((processWideTeardownRequested.get() || processWideTeardownFence.isLocked) &&
             command != Command.START && !processWideTeardownFence.isHeldByCurrentThread) {
             markProcessWideTeardownRequested()
@@ -94,7 +99,7 @@ class HermesService : Service() {
             null
         }
         if (processWideHandoff != null || ((processWideTeardownRequested.get() || processWideTeardownFence.isLocked) &&
-            !processWideTeardownFence.isHeldByCurrentThread) {
+            !processWideTeardownFence.isHeldByCurrentThread)) {
             synchronized(lifecycleLock) {
                 clearAutoRestartLocked()
                 latestCommand = command
@@ -115,6 +120,7 @@ class HermesService : Service() {
                         pendingStart = true
                         stopping = stopping && teardownInProgress
                         activeTeardownGeneration = commandGeneration
+                        activeTeardownProcessGeneration = currentProcessCommandGeneration()
                     }
                 }
             }
@@ -129,7 +135,7 @@ class HermesService : Service() {
                     attachToTeardownLocked(processWideHandoff, startId, command == Command.STOP)
                 }
                 if (command == Command.STOP) stopForegroundCompat()
-            } else if (command == Command.START || command == Command.RESTART) {
+            } else if (!syntheticHandoff && (command == Command.START || command == Command.RESTART)) {
                 queueProcessWideStart()
             }
             return if (action == ACTION_STOP) START_NOT_STICKY else START_STICKY
@@ -209,6 +215,7 @@ class HermesService : Service() {
         clearAutoRestartLocked()
         val lease = markProcessWideTeardownRequested()
         activeTeardownGeneration = commandGeneration
+        activeTeardownProcessGeneration = currentProcessCommandGeneration()
         teardownStartId = startId
         pendingRestart = restart
         pendingStart = restart
@@ -254,6 +261,7 @@ class HermesService : Service() {
             }
         }
         val success = lease.result.get() == true
+        var launchAfterHandoff = false
         synchronized(lifecycleLock) {
             teardownInProgress = false
             if (!success) {
@@ -262,7 +270,16 @@ class HermesService : Service() {
                 pendingRestart = false
             } else {
                 stopping = false
+                if (pendingStart && latestCommand == Command.START &&
+                    processWideStartHandoffClaimed() && worker?.isAlive != true) {
+                    pendingStart = false
+                    commandGeneration += 1L
+                    launchAfterHandoff = true
+                }
             }
+        }
+        if (launchAfterHandoff) {
+            synchronized(lifecycleLock) { launchLocked() }
         }
         if (success) {
             if (stopSelfWhenDone) {
@@ -282,6 +299,8 @@ class HermesService : Service() {
         synchronized(processWideCommandLock) {
             val generation = processWideCommandGeneration.incrementAndGet()
             processWideLastCommand.set(command)
+            processWideHandoffPending.set(false)
+            processWideHandoffClaimedOwner.set(null)
             if (command == Command.STOP || command == Command.DESTROY) processWidePendingStart.set(false)
             return generation
         }
@@ -296,6 +315,7 @@ class HermesService : Service() {
                 token != processWideTeardownToken ||
                 processWideTeardownOwner != null ||
                 processWideCommandGeneration.get() != generation ||
+                !processWideHandoffPending.get() ||
                 (processWideLastCommand.get() != Command.START &&
                     processWideLastCommand.get() != Command.RESTART)) {
                 false
@@ -303,6 +323,8 @@ class HermesService : Service() {
                 processWideCommandGeneration.incrementAndGet()
                 processWideLastCommand.set(Command.START)
                 processWidePendingStart.set(false)
+                processWideHandoffPending.set(false)
+                processWideHandoffClaimedOwner.set(serviceOwnerToken)
                 true
             }
         }
@@ -329,6 +351,7 @@ class HermesService : Service() {
                 processWideTeardownCompletion = CountDownLatch(1)
                 processWideTeardownResult = AtomicReference<Boolean?>(null)
                 processWideTeardownRequested.set(true)
+                processWideHandoffClaimedOwner.set(null)
                 processWideTeardownEpoch.incrementAndGet()
             }
             return TeardownLease(
@@ -343,6 +366,14 @@ class HermesService : Service() {
 
     private fun currentProcessCommandGeneration(): Long = synchronized(processWideCommandLock) {
         processWideCommandGeneration.get()
+    }
+
+    private fun processWideStartHandoffPending(): Boolean = synchronized(processWideCommandLock) {
+        processWideHandoffPending.get() || processWideHandoffClaimedOwner.get() != null
+    }
+
+    private fun processWideStartHandoffClaimedByThisService(): Boolean = synchronized(processWideCommandLock) {
+        processWideHandoffClaimedOwner.get() === serviceOwnerToken
     }
 
     private fun isProcessCommandCurrent(generation: Long): Boolean = synchronized(processWideCommandLock) {
@@ -374,6 +405,8 @@ class HermesService : Service() {
                     processWideLastCommand.get() != Command.STOP &&
                     processWideLastCommand.get() != Command.DESTROY) {
                     processWidePendingStart.set(false)
+                    processWideHandoffPending.set(true)
+                    processWideHandoffClaimedOwner.set(null)
                     shouldStart = true
                     handoffGeneration = processWideCommandGeneration.get()
                     handoffToken = processWideTeardownToken.orEmpty()
@@ -432,6 +465,11 @@ class HermesService : Service() {
                     teardownInProgress = false
                     stopping = false
                     crashTimes.clear()
+                    if (processWideStartHandoffPending()) {
+                        if (processWideStartHandoffClaimedByThisService()) launchLocked()
+                        return
+                    }
+                    if (currentProcessCommandGeneration() != activeTeardownProcessGeneration) return
                     launchLocked()
                     return
                 }
@@ -1106,6 +1144,8 @@ class HermesService : Service() {
         private val processWideCommandGeneration = AtomicLong(0L)
         private val processWideLastCommand = AtomicReference(Command.START)
         private val processWidePendingStart = AtomicBoolean(false)
+        private val processWideHandoffPending = AtomicBoolean(false)
+        private val processWideHandoffClaimedOwner = AtomicReference<Any?>(null)
         private val processWideCommandLock = Any()
         private var processWideTeardownOwner: Any? = null
         private var processWideTeardownToken: String? = null

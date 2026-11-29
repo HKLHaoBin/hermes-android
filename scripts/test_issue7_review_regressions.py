@@ -73,7 +73,7 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn('MANIFEST_FILE', finish)
         self.assertIn('writeState(id, null, pending = false', finish)
         self.assertIn("if (!FileTools.exists(destination) && !legacyRoot.renameTo(destination))", finish)
-        self.assertLess(finish.index("writeState(id, null, pending = false"), finish.rindex("legacyMarker.delete()"))
+        self.assertLess(finish.index("writeState(id, null, pending = false"), finish.rindex("deleteLegacyMarkerOrRecord(id)"))
         rewrite = method(self.installer, "rewriteLegacyPaths")
         self.assertIn("legacyPath", rewrite)
         self.assertIn("destination.absolutePath", rewrite)
