@@ -61,8 +61,18 @@ jobs:
       - name: Capability declaration regressions
         run: python3 scripts/test_capabilities.py
 
+      - name: Android gateway bridge regressions
+        run: |
+          python3 scripts/test_android_gateway_bridge.py
+          node --test scripts/test_android_shell_transport.js
+          node --test scripts/test_android_webview_contract.js
+
+
       - name: Issue #10 scheduler contract regressions
-        run: python3 scripts/test_issue10_scheduler.py
+        run: |
+          python3 scripts/test_issue10_scheduler.py
+          python3 scripts/test_issue10_recovery.py
+          node --test scripts/test_issue10_handoff.js
 
       - name: Integration preparation contract regressions
         run: python3 scripts/test_integration_prep.py
@@ -125,6 +135,8 @@ jobs:
           path: webui-source
           persist-credentials: false
 
+      - name: Pinned WebUI authentication and security contracts
+        run: HERMES_WEBUI_SOURCE=webui-source python3 scripts/test_android_webui_security.py
 
       - name: Stage WebUI source allowlist
         run: |
@@ -132,6 +144,7 @@ jobs:
           git -C webui-source archive HEAD LICENSE server.py api static mcp_server.py managed_agent_startup.py bootstrap.py scripts | tar -x -C build/webui
           test -f build/webui/static/index.html
           python3 scripts/stage_android_terminal.py build/webui
+          python3 scripts/patch_android_webui_security.py build/webui
           git -C webui-source rev-parse HEAD > build/webui/ANDROID_WEBUI_REVISION
 
       - name: Android import frontend regressions with pinned API helper

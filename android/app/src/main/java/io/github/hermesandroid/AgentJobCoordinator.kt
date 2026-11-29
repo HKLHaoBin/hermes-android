@@ -4,599 +4,917 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Canonical owner for Agent jobs. Runtime lifecycle records use a separate profile;
- * this coordinator only owns durable Agent records and their app-private payloads.
- */
+/** Agent jobs share the canonical JobLedger, not the runtime lifecycle profile. */
 object AgentJobCoordinator {
     const val AGENT_PROFILE = "default"
-
     private const val HEARTBEAT_INTERVAL_MS = 5_000L
     private const val TICK_INTERVAL_MS = 2_000L
     private const val UI_HANDOFF_TIMEOUT_MS = 60_000L
     private const val ALARM_MAX = Long.MAX_VALUE
 
+    // All local mutations, including teardown, payloads and alarms, share this gate.
+    // HTTP never holds it and always uses a captured runtime, never its successor.
     private val lock = Any()
-    private val actions = ConcurrentHashMap<String, JobAction>()
-    private val executing = AtomicBoolean(false)
+    private val actions = HashMap<String, JobAction>()
+    private val controlJobs = HashSet<String>()
+    private var appContext: Context? = null
+    private var ledger: JobLedger? = null
+    private var payloadStore: AgentJobPayloadStore? = null
+    private var executor: ScheduledExecutorService? = null
+    private var workerId = ""
+    private var workerGeneration = 0L
+    private var runtime = HermesRuntime.Snapshot()
+    private var activeJobId: String? = null
+    private var activeHeartbeatAt: Long? = null
+    private var lastRecoveryAt = 0L
 
-    @Volatile private var appContext: Context? = null
-    @Volatile private var ledger: JobLedger? = null
-    @Volatile private var payloadStore: AgentJobPayloadStore? = null
-    @Volatile private var executor: ScheduledExecutorService? = null
-    @Volatile private var workerId: String = ""
-    @Volatile private var runtime = HermesRuntime.Snapshot()
-    @Volatile private var activeJobId: String? = null
-    @Volatile private var activeHeartbeatAt: Long? = null
-    @Volatile private var lastRecoveryAt: Long = 0L
-
-    fun initialize(context: Context) {
-        val value = context.applicationContext
-        if (appContext === value) return
-        synchronized(lock) {
-            if (appContext === value) return
-            appContext = value
-            ledger = JobLedger(value)
-            payloadStore = AgentJobPayloadStore(value)
+    fun initialize(context: Context) = synchronized(lock) {
+        if (appContext == null) {
+            appContext = context.applicationContext
+            ledger = JobLedger(context.applicationContext)
+            payloadStore = AgentJobPayloadStore(context.applicationContext)
         }
     }
 
-    fun onRuntimeReady(snapshot: HermesRuntime.Snapshot) {
+    fun onRuntimeReady(snapshot: HermesRuntime.Snapshot) = synchronized(lock) {
+        if (executor != null && runtime.startedAt == snapshot.startedAt && runtime.port == snapshot.port) return@synchronized
+        invalidateWorkerLocked()
         runtime = snapshot
-        startWorker(appContext ?: return)
-        executor?.execute { tick() }
+        val generation = workerGeneration
+        val owner = "agent-worker-${UUID.randomUUID()}"
+        workerId = owner
+        val service = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "hermes-agent-worker").apply { isDaemon = true }
+        }
+        executor = service
+        service.scheduleWithFixedDelay({ runCatching { tick(generation, owner, snapshot) } },
+            0L, TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
 
-    fun onRuntimeUnavailable(snapshot: HermesRuntime.Snapshot = HermesRuntime.snapshot) {
-        runtime = snapshot
-        val current = activeJobId
-        if (current != null) actions.putIfAbsent(current, JobAction.PAUSE)
-    }
-
-    fun onServiceDestroyed() {
-        onRuntimeUnavailable(runtime.copy(phase = HermesRuntime.Phase.STOPPED, message = "runtime service destroyed"))
-        synchronized(lock) {
-            executor?.shutdownNow()
-            executor = null
-            workerId = ""
-            activeJobId = null
-            activeHeartbeatAt = null
-            executing.set(false)
+    fun onRuntimeUnavailable(snapshot: HermesRuntime.Snapshot = HermesRuntime.snapshot) = synchronized(lock) {
+        val currentId = activeJobId
+        invalidateWorkerLocked()
+        runtime = snapshot.copy(phase = HermesRuntime.Phase.STOPPED)
+        val current = currentId?.let { ledger?.get(AGENT_PROFILE, it) }
+        if (current != null && current.state in setOf(JobState.QUEUED, JobState.RUNNING)) {
+            ledger?.markRecoveryNeeded(
+                current.profileId,
+                current.jobId,
+                current.state,
+                current.updatedAt,
+                "runtime unavailable; journal recovery required",
+            )?.let { publishJobLocked(it) }
         }
     }
 
-    fun registerUiJob(sessionId: String, prompt: String, profileId: String = AGENT_PROFILE): String {
-        return createJob(
-            profileId = profileId,
-            sessionId = sessionId,
-            prompt = prompt,
-            mode = AgentJobMode.UI_HANDOFF,
-            nextRunAt = ALARM_MAX,
-            intervalMs = null,
-        )
+    fun onServiceDestroyed() { onRuntimeUnavailable() }
+
+
+    private fun invalidateWorkerLocked() {
+        workerGeneration += 1L
+        executor?.shutdownNow()
+        executor = null
+        workerId = ""
+        actions.clear()
+        controlJobs.clear()
+        activeJobId = null
+        activeHeartbeatAt = null
     }
 
-    fun activateJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean {
-        initialize(appContext ?: return false)
-        val jobLedger = ledger ?: return false
-        val current = jobLedger.get(profileId, jobId) ?: return false
-        if (current.state != JobState.QUEUED) return false
-        val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return false
-        val changed = jobLedger.setScheduleDue(profileId, schedule.scheduleId, schedule.updatedAt, System.currentTimeMillis())
-        if (changed == null) return false
-        scheduleAlarm(changed)
-        wakeService()
-        return true
-    }
-
-    fun scheduleNativeJob(
+    fun registerUiJob(
         sessionId: String,
         prompt: String,
-        delayMs: Long = 0L,
-        intervalMs: Long? = null,
+        goalContinuationId: String? = null,
+        operationToken: String? = null,
         profileId: String = AGENT_PROFILE,
-    ): String {
-        val delay = delayMs.coerceAtLeast(0L)
-        return createJob(
+    ): String = createJob(
+        profileId = profileId,
+        sessionId = sessionId,
+        prompt = prompt,
+        mode = AgentJobMode.UI_HANDOFF,
+        nextRunAt = ALARM_MAX,
+        intervalMs = null,
+        jobIdOverride = operationToken?.takeIf { it.isNotBlank() }?.let {
+            UUID.nameUUIDFromBytes("ui:$it".toByteArray(Charsets.UTF_8)).toString()
+        },
+        goalContinuationId = goalContinuationId?.takeIf { it.isNotBlank() },
+        operationToken = operationToken?.takeIf { it.isNotBlank() },
+    )
+
+    fun activateJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean = synchronized(lock) {
+        val record = ledger?.get(profileId, jobId) ?: return@synchronized false
+        if (record.state == JobState.RUNNING) return@synchronized true
+        if (record.state != JobState.QUEUED) return@synchronized false
+        val schedule = enableScheduleLocked(profileId, jobId, System.currentTimeMillis()) ?: return@synchronized false
+        runCatching { scheduleAlarm(schedule) }
+        wakeService()
+        true
+    }
+
+    /** Read back the deterministic UI job created for a caller operation token. */
+    fun reconcileUiJob(operationToken: String, profileId: String = AGENT_PROFILE): String = synchronized(lock) {
+        if (operationToken.isBlank()) return@synchronized ""
+        val candidates = ledger?.recoveryJobs(profileId).orEmpty()
+        for (record in candidates) {
+            val schedule = ledger?.scheduleForJob(profileId, record.jobId) ?: continue
+            val payload = loadPayloadLocked(record, schedule) ?: continue
+            if (payload.operationToken == operationToken && payload.mode == AgentJobMode.UI_HANDOFF) {
+                return@synchronized record.jobId
+            }
+        }
+        ""
+    }
+
+    fun bindUiStream(
+        jobId: String,
+        streamId: String,
+        runId: String? = null,
+        mirrorToken: String? = null,
+        executionGeneration: String? = null,
+        profileId: String = AGENT_PROFILE,
+    ): Boolean = synchronized(lock) {
+        if (streamId.isBlank() || streamId == "null") return@synchronized false
+        val record = ledger?.get(profileId, jobId) ?: return@synchronized false
+        // The worker may win the admission race before the UI receives the
+        // stream response. Binding that same local job must be idempotent;
+        // otherwise the UI treats a valid RUNNING/terminal result as a failed
+        // bind and cancels the remote turn it just submitted.
+        if (record.state.isTerminal) return@synchronized true
+        if (record.state != JobState.QUEUED && record.state != JobState.RUNNING) return@synchronized false
+        val schedule = ledger?.scheduleForJob(profileId, jobId) ?: return@synchronized false
+        val payload = loadPayloadLocked(record, schedule) ?: return@synchronized false
+        if (payload.mode != AgentJobMode.UI_HANDOFF || (payload.streamId != null && payload.streamId != streamId)) return@synchronized false
+        val normalizedRunId = runId?.takeIf { it.isNotBlank() }
+        val normalizedMirror = mirrorToken?.takeIf { it.isNotBlank() }
+        val normalizedGeneration = executionGeneration?.takeIf { it.isNotBlank() }
+        if (payload.runId != null && normalizedRunId != null && payload.runId != normalizedRunId) return@synchronized false
+        if (payload.mirrorToken != null && normalizedMirror != null && payload.mirrorToken != normalizedMirror) return@synchronized false
+        if (payload.executionGeneration != null && normalizedGeneration != null && payload.executionGeneration != normalizedGeneration) return@synchronized false
+        val boundPayload = payload.copy(
+            streamId = streamId,
+            runId = normalizedRunId,
+            mirrorToken = normalizedMirror ?: payload.mirrorToken,
+            executionGeneration = normalizedGeneration ?: payload.executionGeneration,
+            admissionPending = false,
+        )
+        payloadStore!!.save(schedule.payloadRef, boundPayload)
+        if (record.state == JobState.RUNNING) return@synchronized true
+        // Binding is durable first; reconcile a later schedule-write failure.
+        runCatching { enableScheduleLocked(profileId, jobId, System.currentTimeMillis())?.let { scheduleAlarm(it) } }
+        wakeService()
+        true
+    }
+
+    fun scheduleNativeJob(sessionId: String, prompt: String, delayMs: Long = 0L,
+        intervalMs: Long? = null, profileId: String = AGENT_PROFILE): String =
+        createJob(profileId, sessionId, prompt, AgentJobMode.NATIVE,
+            System.currentTimeMillis() + delayMs.coerceAtLeast(0L), intervalMs)
+
+    fun resumeJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean = synchronized(lock) {
+        val jobLedger = ledger ?: return@synchronized false
+        val record = jobLedger.get(profileId, jobId) ?: return@synchronized false
+        if (record.state !in setOf(JobState.PAUSED, JobState.FAILED)) return@synchronized false
+        val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return@synchronized false
+        val payload = loadPayloadLocked(record, schedule) ?: return@synchronized false
+        // Explicit Resume retries on an idle session; never wait on an expired UI stream.
+        if (payload.mode == AgentJobMode.UI_HANDOFF) {
+            payloadStore!!.save(schedule.payloadRef, payload.copy(
+                mode = AgentJobMode.NATIVE,
+                streamId = null,
+                runId = null,
+                mirrorToken = null,
+                executionGeneration = null,
+                pendingAction = null,
+                admissionPending = false,
+            ))
+        } else if (payload.pendingAction != null) {
+            payloadStore!!.save(schedule.payloadRef, payload.copy(pendingAction = null))
+        }
+        val resumed = runCatching { jobLedger.resumeWithSchedule(profileId, jobId) }.getOrNull() ?: return@synchronized false
+        actions.remove(jobId)
+        publishJobLocked(resumed.job)
+        if (resumed.job.state != JobState.QUEUED) return@synchronized false
+        runCatching { scheduleAlarm(resumed.schedule) }
+        wakeService()
+        true
+    }
+
+    fun pauseJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean = synchronized(lock) {
+        val current = ledger?.get(profileId, jobId) ?: return@synchronized false
+        requestQueuedBoundActionLocked(current, JobAction.PAUSE)?.let { return@synchronized it }
+        if (current.state == JobState.RUNNING && activeJobId == jobId && executor != null) {
+            if (actions[jobId] != JobAction.CANCEL) actions[jobId] = JobAction.PAUSE
+            return@synchronized true
+        }
+        if (current.state !in setOf(JobState.QUEUED, JobState.RUNNING)) return@synchronized false
+        finishLocked(current, JobState.PAUSED, "worker paused") != null
+    }
+
+    fun cancelJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean = synchronized(lock) {
+        val current = ledger?.get(profileId, jobId) ?: return@synchronized false
+        requestQueuedBoundActionLocked(current, JobAction.CANCEL)?.let { return@synchronized it }
+        if (current.state == JobState.RUNNING && activeJobId == jobId && executor != null) {
+            val schedule = ledger?.scheduleForJob(profileId, jobId) ?: return@synchronized false
+            val payload = loadPayloadLocked(current, schedule) ?: return@synchronized false
+            payloadStore!!.save(schedule.payloadRef, payload.copy(pendingAction = "cancel"))
+            actions[jobId] = JobAction.CANCEL
+            return@synchronized true
+        }
+        if (current.state == JobState.RUNNING) {
+            val schedule = ledger?.scheduleForJob(profileId, jobId) ?: return@synchronized false
+            val payload = loadPayloadLocked(current, schedule) ?: return@synchronized false
+            // A process-death/runtime-loss row can still own a remote stream
+            // even though this generation has no worker. Persist the cancel
+            // intent and let the next generation prove the exact stream's
+            // outcome; never delete its identity on a local-only transition.
+            payloadStore!!.save(schedule.payloadRef, payload.copy(pendingAction = "cancel"))
+            ledger?.markRecoveryNeeded(
+                profileId, jobId, JobState.RUNNING, current.updatedAt,
+                "cancel requested; exact remote outcome pending",
+            )?.also { publishJobLocked(it) }
+            enableScheduleLocked(profileId, jobId, System.currentTimeMillis())
+            wakeService()
+            return@synchronized true
+        }
+        if (!JobLedger.canTransition(current.state, JobState.CANCELLED)) return@synchronized false
+        finishLocked(current, JobState.CANCELLED, null) != null
+    }
+
+    /** Bound jobs already own a server run, unlike discarded unbound UI tracking. */
+    private fun requestQueuedBoundActionLocked(record: JobRecord, action: JobAction): Boolean? {
+        if (record.state != JobState.QUEUED) return null
+        val schedule = ledger?.scheduleForJob(record.profileId, record.jobId) ?: return null
+        val payload = loadPayloadLocked(record, schedule) ?: return null
+        val expectedIdentity = payload.runIdentity() ?: return null
+        if (actions[record.jobId] != JobAction.CANCEL) actions[record.jobId] = action
+        val durableAction = actions[record.jobId] ?: action
+        val persistedAction = runCatching {
+            payloadStore!!.save(
+                schedule.payloadRef,
+                payload.copy(pendingAction = if (durableAction == JobAction.CANCEL) "cancel" else "pause"),
+            )
+        }.isSuccess
+        if (!persistedAction) {
+            if (actions[record.jobId] == action) actions.remove(record.jobId)
+            return false
+        }
+        if (executor == null || runtime.phase != HermesRuntime.Phase.RUNNING) {
+            ledger?.markRecoveryNeeded(
+                record.profileId, record.jobId, record.state, record.updatedAt,
+                "${durableAction.name.lowercase()} requested; exact remote outcome pending",
+            )?.also { publishJobLocked(it) }
+            enableScheduleLocked(record.profileId, record.jobId, System.currentTimeMillis())
+            wakeService()
+            return true
+        }
+        if (!controlJobs.add(record.jobId)) return true
+        val generation = workerGeneration
+        val snapshot = runtime
+        Thread({
+            try {
+                val client = AgentJobClient {
+                    check(isGenerationActive(generation)) { "worker generation expired" }
+                    snapshot
+                }
+                val cancellation = client.cancel(expectedIdentity)
+                val settled = if (cancellation == AgentJobClient.CancelResult.CONFIRMED) {
+                    null
+                } else {
+                    runCatching {
+                        terminalOutcome(client.streamStatus(payload.sessionId, expectedIdentity))
+                    }.getOrNull()
+                }
+                synchronized(lock) {
+                    if (!isGenerationActive(generation)) return@synchronized
+                    val latest = ledger?.get(record.profileId, record.jobId) ?: return@synchronized
+                    if (latest.state != JobState.QUEUED || latest.updatedAt != record.updatedAt) return@synchronized
+                    if (cancellation == AgentJobClient.CancelResult.CONFIRMED ||
+                        cancellation == AgentJobClient.CancelResult.NOT_ACTIVE) {
+                        val requested = actions[record.jobId] ?: action
+                        finish(generation, latest, if (requested == JobAction.CANCEL) JobState.CANCELLED else JobState.PAUSED,
+                            null, honorActions = false)
+                    } else if (settled != null) {
+                        val completion = if (settled == JobState.SUCCEEDED) {
+                            ledger?.transition(latest.profileId, latest.jobId,
+                                JobState.QUEUED, latest.updatedAt, JobState.RUNNING,
+                                workerId = "agent-control-${UUID.randomUUID()}") ?: return@synchronized
+                        } else latest
+                        finish(generation, completion, settled,
+                            if (settled == JobState.FAILED) "Agent execution failed" else null, honorActions = false)
+                    } else {
+                        ledger?.markRecoveryNeeded(
+                            latest.profileId,
+                            latest.jobId,
+                            JobState.QUEUED,
+                            latest.updatedAt,
+                            "cancel delivery uncertain; journal recovery required",
+                        )?.also { publishJobLocked(it) }
+                        enableScheduleLocked(latest.profileId, latest.jobId, System.currentTimeMillis())
+                    }
+                }
+            } catch (_: Throwable) {
+                // Keep the action/payload for the worker; uncertainty is not cancellation.
+            } finally {
+                synchronized(lock) {
+                    if (isGenerationActive(generation)) controlJobs.remove(record.jobId)
+                }
+            }
+        }, "hermes-agent-control").apply { isDaemon = true; start() }
+        return true
+    }
+
+    fun onAlarm(context: Context, jobId: String, profileId: String = AGENT_PROFILE) = synchronized(lock) {
+        initialize(context)
+        val schedule = ledger?.scheduleForJob(profileId, jobId) ?: return@synchronized
+        if (!schedule.enabled) return@synchronized
+        if (schedule.nextRunAt > System.currentTimeMillis()) scheduleAlarm(schedule) else wakeService()
+    }
+
+    fun restoreAfterProcessStart(context: Context, wakeIfDue: Boolean = true) = synchronized(lock) {
+        initialize(context)
+        if (executor != null) return@synchronized
+        lastRecoveryAt = System.currentTimeMillis()
+        runCatching { ledger?.markStale(AGENT_PROFILE, emptySet(), lastRecoveryAt) }
+        runCatching { reconcileSchedules() }
+        runCatching {
+            ledger?.recoveryJobs(AGENT_PROFILE)?.forEach { record ->
+                ledger?.scheduleForJob(AGENT_PROFILE, record.jobId)?.let { runCatching { scheduleAlarm(it) } }
+                if (!record.state.isTerminal) runCatching { AgentJobNotification.show(context, record) }
+            }
+        }
+        runCatching { publishAgentSummary() }
+        runCatching {
+            if (wakeIfDue && ledger?.dueSchedules()?.isNotEmpty() == true) wakeService()
+        }
+    }
+
+    fun recoverAfterProcessDeath(context: Context) = restoreAfterProcessStart(context, wakeIfDue = false)
+
+    private fun createJob(profileId: String, sessionId: String, prompt: String, mode: AgentJobMode,
+        nextRunAt: Long, intervalMs: Long?, jobIdOverride: String? = null,
+        goalContinuationId: String? = null, operationToken: String? = null): String = synchronized(lock) {
+        require(profileId == AGENT_PROFILE) { "unsupported Agent job profile" }
+        require(sessionId.isNotBlank() && prompt.isNotBlank()) { "Agent payload must not be blank" }
+        val jobLedger = ledger ?: error("AgentJobCoordinator is not initialized")
+        val store = payloadStore!!
+        var jobId = jobIdOverride ?: UUID.randomUUID().toString()
+        var existing = jobLedger.get(profileId, jobId)
+        if (existing != null) {
+            val existingSchedule = jobLedger.scheduleForJob(profileId, jobId)
+            val existingPayload = existingSchedule?.let { loadPayloadLocked(existing!!, it) }
+            if (existing.state.isTerminal && existingPayload == null) {
+                // Terminal rows intentionally outlive their payload for history.
+                // The deterministic operation id is still the idempotency
+                // receipt; never create a second remote admission for it.
+                return@synchronized jobId
+            } else {
+                require(existingSchedule != null && existingPayload != null) {
+                    "idempotent Agent job is missing its schedule or payload"
+                }
+                require(existingPayload.sessionId == sessionId && existingPayload.prompt == prompt &&
+                    existingPayload.mode == mode && existingPayload.goalContinuationId == goalContinuationId &&
+                    existingPayload.operationToken == operationToken) {
+                    "operation token already belongs to another Agent job"
+                }
+                return@synchronized jobId
+            }
+        }
+        store.save(jobId, AgentJobPayload(
             profileId = profileId,
             sessionId = sessionId,
             prompt = prompt,
-            mode = AgentJobMode.NATIVE,
-            nextRunAt = System.currentTimeMillis() + delay,
-            intervalMs = intervalMs,
-        )
+            mode = mode,
+            createdAt = System.currentTimeMillis(),
+            goalContinuationId = goalContinuationId,
+            operationToken = operationToken,
+            admissionPending = false,
+        ))
+        val created = try {
+            jobLedger.createWithSchedule(profileId = profileId, jobId = jobId, sessionId = sessionId,
+                notificationId = "agent:$jobId", payloadRef = jobId, nextRunAt = nextRunAt, intervalMs = intervalMs)
+        } catch (error: Throwable) {
+            store.delete(jobId)
+            throw error
+        }
+        // Side-effect failure after commit must never delete a committed payload.
+        publishJobLocked(created.job)
+        runCatching { scheduleAlarm(created.schedule) }
+        if (nextRunAt <= System.currentTimeMillis()) wakeService()
+        jobId
     }
 
-    fun resumeJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean {
-        initialize(appContext ?: return false)
-        val jobLedger = ledger ?: return false
-        val resumed = runCatching { jobLedger.resume(profileId, jobId) }.getOrNull() ?: return false
-        if (resumed.state != JobState.QUEUED) {
-            AgentJobNotification.show(appContext!!, resumed)
-            return false
-        }
-        val schedule = jobLedger.scheduleForJob(profileId, jobId)
-        val updated = if (schedule == null) {
-            jobLedger.createSchedule(profileId, jobId, jobId, System.currentTimeMillis())
-        } else {
-            jobLedger.setScheduleDue(profileId, schedule.scheduleId, schedule.updatedAt, System.currentTimeMillis())
-                ?: return false
-        }
-        AgentJobNotification.show(appContext!!, updatedJob(resumed, notificationId = resumed.notificationId))
-        scheduleAlarm(updated)
-        wakeService()
-        publishAgentSummary()
-        return true
+    private fun enableScheduleLocked(profileId: String, jobId: String, at: Long): JobSchedule? {
+        val jobLedger = ledger ?: return null
+        val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return null
+        return jobLedger.setScheduleDue(profileId, schedule.scheduleId, schedule.updatedAt, at)
     }
 
-    fun pauseJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean {
-        initialize(appContext ?: return false)
-        val current = ledger?.get(profileId, jobId) ?: return false
-        return when (current.state) {
-            JobState.RUNNING -> {
-                actions[jobId] = JobAction.PAUSE
-                true
-            }
-            JobState.QUEUED -> {
-                val paused = ledger?.transition(
-                    profileId = profileId,
-                    jobId = jobId,
-                    expected = JobState.QUEUED,
-                    expectedUpdatedAt = current.updatedAt,
-                    next = JobState.PAUSED,
-                    error = "用户暂停了后台任务",
-                ) ?: return false
-                ledger?.scheduleForJob(profileId, jobId)?.let { schedule ->
-                    ledger?.setScheduleDue(profileId, schedule.scheduleId, schedule.updatedAt, ALARM_MAX, enabled = false)
-                    cancelAlarm(jobId)
-                }
-                AgentJobNotification.show(appContext!!, paused)
-                publishAgentSummary()
-                true
-            }
-            JobState.PAUSED, JobState.FAILED, JobState.SUCCEEDED, JobState.CANCELLED -> false
-        }
-    }
-
-    fun cancelJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean {
-        initialize(appContext ?: return false)
-        val jobLedger = ledger ?: return false
-        val current = jobLedger.get(profileId, jobId) ?: return false
-        if (current.state == JobState.RUNNING) {
-            actions[jobId] = JobAction.CANCEL
-            return true
-        }
-        if (!JobLedger.canTransition(current.state, JobState.CANCELLED)) return false
-        val cancelled = jobLedger.transition(
-            profileId = profileId,
-            jobId = jobId,
-            expected = current.state,
-            expectedUpdatedAt = current.updatedAt,
-            next = JobState.CANCELLED,
-        ) ?: return false
-        jobLedger.scheduleForJob(profileId, jobId)?.let { schedule ->
-            jobLedger.setScheduleDue(profileId, schedule.scheduleId, schedule.updatedAt, ALARM_MAX, enabled = false)
-            cancelAlarm(jobId)
-        }
-        AgentJobNotification.show(appContext!!, cancelled)
-        publishAgentSummary()
-        return true
-    }
-
-    fun onAlarm(context: Context, jobId: String, profileId: String = AGENT_PROFILE) {
-        initialize(context)
-        val schedule = ledger?.scheduleForJob(profileId, jobId)
-        if (schedule != null && schedule.enabled && schedule.nextRunAt > System.currentTimeMillis()) {
-            scheduleAlarm(schedule)
-            return
-        }
-        wakeService()
-    }
-
-    fun restoreAfterProcessStart(context: Context, wakeIfDue: Boolean = true) {
-        initialize(context)
+    private fun disableScheduleLocked(profileId: String, jobId: String) {
         val jobLedger = ledger ?: return
-        lastRecoveryAt = System.currentTimeMillis()
-        runCatching { jobLedger.markStale(AGENT_PROFILE, emptySet(), lastRecoveryAt) }
-        jobLedger.list(AGENT_PROFILE, 200)
-            .filter { it.state == JobState.PAUSED || it.state == JobState.FAILED }
-            .forEach { AgentJobNotification.show(context, it) }
-        publishAgentSummary()
-        rescheduleAlarms()
-        if (wakeIfDue && jobLedger.dueSchedules().isNotEmpty()) wakeService()
+        val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return
+        if (schedule.enabled) check(jobLedger.setScheduleDue(profileId, schedule.scheduleId,
+            schedule.updatedAt, ALARM_MAX, enabled = false) != null) { "schedule revision changed" }
+        runCatching { cancelAlarm(jobId, profileId) }
     }
 
-    fun recoverAfterProcessDeath(context: Context) {
-        restoreAfterProcessStart(context, wakeIfDue = false)
-    }
-
-    fun jobsJson(profileId: String = AGENT_PROFILE): String {
-        initialize(appContext ?: return JSONObject().put("jobs", JSONArray()).toString())
-        val jobLedger = ledger ?: return JSONObject().put("jobs", JSONArray()).toString()
-        publishAgentSummary()
-        val jobs = JSONArray()
-        jobLedger.list(profileId, 200).forEach { record ->
-            val schedule = jobLedger.scheduleForJob(profileId, record.jobId)
-            jobs.put(jobJson(record, schedule))
+    private fun loadPayloadLocked(record: JobRecord, schedule: JobSchedule): AgentJobPayload? {
+        if (schedule.payloadRef != record.jobId || schedule.profileId != record.profileId) return null
+        return runCatching { payloadStore?.load(schedule.payloadRef) }.getOrNull()?.takeIf {
+            it.profileId == record.profileId && it.sessionId == record.sessionId
         }
-        return JSONObject().put("profile", profileId).put("jobs", jobs).toString()
     }
 
-    fun jobDiagnosticsJson(): String {
-        val context = appContext ?: return JSONObject().put("initialized", false).toString()
-        initialize(context)
-        val jobLedger = ledger ?: return JSONObject().put("initialized", false).toString()
-        publishAgentSummary()
-        val schedules = jobLedger.dueSchedules(limit = 200)
-        val nextRun = jobLedger.list(AGENT_PROFILE, 200)
-            .mapNotNull { jobLedger.scheduleForJob(AGENT_PROFILE, it.jobId) }
-            .filter { it.enabled && it.nextRunAt != ALARM_MAX }
-            .minOfOrNull { it.nextRunAt }
-        val active = activeJobId?.let { jobLedger.get(AGENT_PROFILE, it) }
-        return JSONObject().apply {
+    private fun tick(generation: Long, owner: String, snapshot: HermesRuntime.Snapshot) = synchronized(lock) {
+        if (!isGenerationActive(generation) || activeJobId != null) return@synchronized
+        val jobLedger = ledger ?: return@synchronized
+        // Reconcile success + enabled periodic schedule before disabling terminal schedules.
+        reconcileSchedules()
+        for (schedule in jobLedger.dueSchedules(limit = 20)) {
+            if (schedule.profileId != AGENT_PROFILE) continue
+            val record = jobLedger.get(schedule.profileId, schedule.jobId) ?: continue
+            if (record.state != JobState.QUEUED) continue
+            if (record.jobId in controlJobs) continue
+            val payload = loadPayloadLocked(record, schedule)
+            if (payload == null) {
+                failMalformedLocked(record)
+                continue
+            }
+            activeJobId = record.jobId
+            executor?.execute {
+                try {
+                    execute(schedule, record, payload, generation, owner, snapshot)
+                } finally {
+                    synchronized(lock) {
+                        if (workerGeneration == generation && activeJobId == record.jobId) {
+                            activeJobId = null
+                            activeHeartbeatAt = null
+                            if (record.jobId !in controlJobs) actions.remove(record.jobId)
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+
+    /** Caller holds lock; teardown and every recovery mutation share the same gate. */
+    private fun reconcileSchedules() {
+        val jobLedger = ledger ?: return
+        val store = payloadStore ?: return
+        jobLedger.recoveryJobs(AGENT_PROFILE).forEach { record ->
+            val schedule = ledger?.scheduleForJob(record.profileId, record.jobId)
+            if (record.state == JobState.RUNNING && activeJobId != record.jobId) {
+                val flagged = jobLedger.markRecoveryNeeded(
+                    record.profileId,
+                    record.jobId,
+                    JobState.RUNNING,
+                    record.updatedAt,
+                    "worker missing; journal recovery required",
+                ) ?: jobLedger.get(record.profileId, record.jobId)
+                if (flagged?.recoveryNeeded == true) {
+                    jobLedger.requeueRecovery(
+                        flagged.profileId,
+                        flagged.jobId,
+                        JobState.RUNNING,
+                        flagged.updatedAt,
+                    )?.also { updated ->
+                        publishJobLocked(updated)
+                        if (updated.state == JobState.QUEUED) {
+                            enableScheduleLocked(updated.profileId, updated.jobId, System.currentTimeMillis())
+                        } else {
+                            disableScheduleLocked(updated.profileId, updated.jobId)
+                        }
+                    }
+                }
+                return@forEach
+            }
+            if (record.recoveryNeeded && record.state != JobState.RUNNING) {
+                jobLedger.requeueRecovery(record.profileId, record.jobId, record.state, record.updatedAt)
+                    ?.also { updated ->
+                        publishJobLocked(updated)
+                        if (updated.state == JobState.QUEUED) {
+                            enableScheduleLocked(updated.profileId, updated.jobId, System.currentTimeMillis())
+                        } else {
+                            disableScheduleLocked(updated.profileId, updated.jobId)
+                        }
+                    }
+                return@forEach
+            }
+            when {
+                record.state == JobState.SUCCEEDED && schedule?.enabled == true && schedule.intervalMs != null -> {
+                    val payload = loadPayloadLocked(record, schedule)
+                    if (payload == null) {
+                        disableScheduleLocked(record.profileId, record.jobId)
+                        store.delete(record.jobId)
+                    } else advanceCompletedLocked(record, schedule, payload)
+                }
+                record.state.isTerminal -> {
+                    disableScheduleLocked(record.profileId, record.jobId)
+                    store.delete(record.jobId)
+                }
+                record.state == JobState.PAUSED || record.state == JobState.FAILED -> disableScheduleLocked(record.profileId, record.jobId)
+                record.state == JobState.QUEUED -> {
+                    val payload = schedule?.let { loadPayloadLocked(record, it) }
+                    if (schedule == null || payload == null) failMalformedLocked(record)
+                    else if (payload.mode == AgentJobMode.UI_HANDOFF && payload.streamId == null &&
+                        System.currentTimeMillis() - payload.createdAt >= UI_HANDOFF_TIMEOUT_MS) {
+                        finishLocked(record, JobState.FAILED, "UI handoff identity unavailable")
+                    } else if (!schedule.enabled || (schedule.nextRunAt == ALARM_MAX && payload.streamId != null)) {
+                        enableScheduleLocked(record.profileId, record.jobId, System.currentTimeMillis())
+                    }
+                }
+            }
+        }
+        // File publication precedes SQLite commit. Sweep process-death orphans too.
+        store.references().forEach { ref ->
+            val record = jobLedger.payloadOwner(ref)
+            if (record == null || (record.state.isTerminal &&
+                jobLedger.scheduleForJob(record.profileId, record.jobId)?.enabled != true)) store.delete(ref)
+        }
+    }
+
+    private fun failMalformedLocked(record: JobRecord) {
+        finishLocked(record, JobState.FAILED, "storage payload missing or malformed")
+        payloadStore?.delete(record.jobId)
+    }
+
+    private fun advanceCompletedLocked(current: JobRecord, schedule: JobSchedule, payload: AgentJobPayload) {
+        val interval = schedule.intervalMs ?: return
+        val nextJobId = UUID.nameUUIDFromBytes("${schedule.scheduleId}:${current.jobId}".toByteArray(Charsets.UTF_8)).toString()
+        payloadStore!!.save(nextJobId, payload.copy(
+            mode = AgentJobMode.NATIVE,
+            streamId = null,
+            runId = null,
+            mirrorToken = null,
+            executionGeneration = null,
+            pendingAction = null,
+            admissionPending = false,
+            createdAt = System.currentTimeMillis(),
+        ))
+        val next = ledger!!.advanceScheduleWithJob(profileId = current.profileId, scheduleId = schedule.scheduleId,
+            expectedUpdatedAt = schedule.updatedAt, expectedJobId = current.jobId, nextJobId = nextJobId,
+            sessionId = payload.sessionId, notificationId = "agent:$nextJobId", payloadRef = nextJobId,
+            nextRunAt = maxOf(current.updatedAt + interval, System.currentTimeMillis()))
+        if (next != null) {
+            payloadStore!!.delete(current.jobId)
+            publishJobLocked(next.job)
+            runCatching { scheduleAlarm(next.schedule) }
+        }
+        // Failed transaction retains success + enabled schedule. Retry the same successor.
+    }
+
+    private fun execute(schedule: JobSchedule, initial: JobRecord, payload: AgentJobPayload,
+        generation: Long, owner: String, snapshot: HermesRuntime.Snapshot) {
+        val jobLedger = ledger ?: return
+        val client = AgentJobClient {
+            check(isGenerationActive(generation)) { "worker generation expired" }
+            snapshot
+        }
+        var current = initial
+        var boundPayload = payload
+        var identity = payload.runIdentity()
+        var admissionMarked = payload.admissionPending
+        try {
+            if (payload.mode == AgentJobMode.UI_HANDOFF) {
+                val deadline = System.currentTimeMillis() + UI_HANDOFF_TIMEOUT_MS
+                while (System.currentTimeMillis() < deadline) {
+                    val binding = synchronized(lock) {
+                        if (!isGenerationActive(generation)) return
+                        val latest = jobLedger.get(initial.profileId, initial.jobId) ?: return
+                        if (latest.state != JobState.QUEUED || latest.updatedAt != initial.updatedAt) return
+                        loadPayloadLocked(latest, schedule)
+                    } ?: throw IllegalStateException("storage payload malformed")
+                    val expected = binding.runIdentity()
+                    if (expected != null) {
+                        val status = runCatching { client.streamStatus(binding.sessionId, expected) }.getOrNull()
+                        if (status != null && (status.active || status.terminal)) {
+                            identity = status.identity
+                            boundPayload = binding.withIdentity(identity)
+                            break
+                        }
+                    } else {
+                        val recovered = recoverUiHandoffIdentity(client, binding)
+                        if (recovered != null) {
+                            boundPayload = recovered.first
+                            identity = recovered.second
+                            break
+                        }
+                    }
+                    Thread.sleep(1_000L)
+                }
+                if (identity == null) {
+                    markRecovery(generation, current, "UI handoff identity unavailable")
+                    return
+                }
+            }
+            current = synchronized(lock) {
+                if (!isGenerationActive(generation)) return
+                if (current.jobId in controlJobs) return
+                jobLedger.transition(current.profileId, current.jobId, JobState.QUEUED, current.updatedAt,
+                    JobState.RUNNING, workerId = owner)?.also { publishJobLocked(it) } ?: return
+            }
+            if (payload.mode == AgentJobMode.NATIVE && payload.admissionPending && identity == null) {
+                val session = client.sessionStatus(payload.sessionId)
+                val recoveredStream = session.streamId ?: session.journalStreamId
+                if (recoveredStream != null) {
+                    val recoveredGoal = session.pendingGoalContinuationId ?:
+                        session.composerDraftGoalContinuationId.takeIf { session.composerDraftText == payload.prompt }
+                    val promptMatches = session.pendingUserMessage == payload.prompt &&
+                        recoveredGoal == payload.goalContinuationId
+                    if (!promptMatches) {
+                        markRecovery(generation, current, "active session stream does not match this Agent admission")
+                        return
+                    }
+                    val recoveredIdentity = AgentJobClient.RunIdentity(
+                        streamId = recoveredStream,
+                        runId = session.journalRunId,
+                        mirrorToken = session.journalMirrorToken,
+                        executionGeneration = session.journalExecutionGeneration,
+                    )
+                    val recovered = runCatching {
+                        client.streamStatus(payload.sessionId, recoveredIdentity)
+                    }.getOrNull()
+                    if (recovered == null || (!recovered.active && !recovered.terminal)) {
+                        markRecovery(generation, current, "previous Agent admission is not conclusively terminal")
+                        return
+                    }
+                    identity = recovered.identity
+                    boundPayload = persistIdentity(current, schedule, boundPayload, identity) ?: return
+                } else {
+                    markRecovery(
+                        generation,
+                        current,
+                        if (session.journalTerminal) {
+                            "terminal Agent admission identity unavailable; refusing duplicate start"
+                        } else {
+                            "Agent admission outcome unavailable"
+                        },
+                    )
+                    return
+                }
+            }
+            if (boundPayload.pendingAction == "cancel" && identity == null) {
+                markRecovery(generation, current, "cancel requested before exact stream identity was recovered")
+                return
+            }
+            if (payload.mode == AgentJobMode.NATIVE && identity == null) {
+                boundPayload = synchronized(lock) {
+                    val latest = jobLedger.get(current.profileId, current.jobId) ?: return@synchronized boundPayload
+                    if (latest.state != JobState.RUNNING || latest.updatedAt != current.updatedAt) return@synchronized boundPayload
+                    admissionMarked = true
+                    boundPayload.copy(admissionPending = true).also {
+                        payloadStore?.save(schedule.payloadRef, it)
+                    }
+                }
+                val admitted = client.start(boundPayload)
+                    ?: throw IllegalStateException("Agent submission identity unavailable")
+                identity = admitted
+                boundPayload = persistIdentity(current, schedule, boundPayload, identity) ?: return
+            } else if (identity != null) {
+                boundPayload = persistIdentity(current, schedule, boundPayload, identity) ?: return
+            }
+            val runIdentity = identity ?: throw IllegalStateException("Agent stream identity unavailable")
+            var lastHeartbeat = System.currentTimeMillis()
+            while (isGenerationActive(generation)) {
+                val action = synchronized(lock) {
+                    if (!isGenerationActive(generation)) return
+                    actions.remove(current.jobId)
+                } ?: when (boundPayload.pendingAction) {
+                    "cancel" -> JobAction.CANCEL
+                    "pause" -> JobAction.PAUSE
+                    else -> null
+                }
+                if (action != null) {
+                    val cancellation = client.cancel(runIdentity)
+                    if (cancellation == AgentJobClient.CancelResult.CONFIRMED ||
+                        cancellation == AgentJobClient.CancelResult.NOT_ACTIVE) {
+                        finish(generation, current,
+                            if (action == JobAction.CANCEL) JobState.CANCELLED else JobState.PAUSED,
+                            "worker paused", schedule, boundPayload, honorActions = false)
+                        return
+                    }
+                    val settled = runCatching {
+                        terminalOutcome(client.streamStatus(boundPayload.sessionId, runIdentity))
+                    }.getOrNull()
+                    if (settled != null) {
+                        finish(generation, current, settled,
+                            if (settled == JobState.FAILED) "Agent execution failed" else null,
+                            schedule, boundPayload, honorActions = false)
+                    } else {
+                        markRecovery(generation, current, "cancel delivery uncertain; journal recovery required")
+                    }
+                    return
+                }
+                val status = client.streamStatus(boundPayload.sessionId, runIdentity)
+                if (!isGenerationActive(generation)) return
+                val outcome = terminalOutcome(status)
+                if (outcome != null) {
+                    finish(generation, current, outcome, if (outcome == JobState.FAILED) "Agent execution failed" else null,
+                        schedule, boundPayload, honorActions = false)
+                    return
+                }
+                val now = System.currentTimeMillis()
+                if (!status.active && now - lastHeartbeat >= UI_HANDOFF_TIMEOUT_MS) {
+                    markRecovery(generation, current, "Agent outcome unavailable; journal recovery required")
+                    return
+                }
+                if (now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+                    current = synchronized(lock) {
+                        if (!isGenerationActive(generation)) return
+                        jobLedger.heartbeat(current.profileId, current.jobId, current.updatedAt, owner, now)
+                            ?.also { activeHeartbeatAt = it.heartbeatAt } ?: return
+                    }
+                    lastHeartbeat = now
+                }
+                Thread.sleep(1_000L)
+            }
+        } catch (_: Throwable) {
+            if (identity != null || admissionMarked) {
+                markRecovery(generation, current, "Agent execution delivery uncertain; journal recovery required")
+            } else {
+                finish(generation, current, JobState.FAILED, "Agent execution unavailable", honorActions = false)
+            }
+        }
+    }
+
+    private fun recoverUiHandoffIdentity(
+        client: AgentJobClient,
+        binding: AgentJobPayload,
+    ): Pair<AgentJobPayload, AgentJobClient.RunIdentity>? {
+        val session = runCatching { client.sessionStatus(binding.sessionId) }.getOrNull() ?: return null
+        val recoveredStream = session.streamId ?: session.journalStreamId ?: return null
+        val recoveredGoal = session.pendingGoalContinuationId ?:
+            session.composerDraftGoalContinuationId.takeIf { session.composerDraftText == binding.prompt }
+        val continuationMatches = recoveredGoal == binding.goalContinuationId
+        val promptMatches = session.pendingUserMessage == binding.prompt &&
+            continuationMatches
+        // A terminal journal without the authoritative prompt/draft proof is
+        // not enough to bind a UI handoff: it may belong to a later turn.
+        // Leave the durable row recoverable instead of adopting the wrong run.
+        if (!promptMatches) return null
+        val recovered = runCatching {
+            client.streamStatus(
+                binding.sessionId,
+                AgentJobClient.RunIdentity(
+                    streamId = recoveredStream,
+                    runId = session.journalRunId,
+                    mirrorToken = session.journalMirrorToken,
+                    executionGeneration = session.journalExecutionGeneration,
+                ),
+            )
+        }.getOrNull() ?: return null
+        if (!recovered.active && !recovered.terminal) return null
+        val identity = recovered.identity
+        return binding.withIdentity(identity) to identity
+    }
+
+    private fun AgentJobPayload.runIdentity(): AgentJobClient.RunIdentity? =
+        streamId?.takeIf { it.isNotBlank() }?.let {
+            AgentJobClient.RunIdentity(it, runId, mirrorToken, executionGeneration)
+        }
+
+    private fun AgentJobPayload.withIdentity(identity: AgentJobClient.RunIdentity): AgentJobPayload = copy(
+        streamId = identity.streamId,
+        runId = identity.runId ?: runId,
+        mirrorToken = identity.mirrorToken ?: mirrorToken,
+        executionGeneration = identity.executionGeneration ?: executionGeneration,
+        admissionPending = false,
+    )
+
+    private fun persistIdentity(
+        current: JobRecord,
+        schedule: JobSchedule,
+        payload: AgentJobPayload,
+        identity: AgentJobClient.RunIdentity,
+    ): AgentJobPayload? = synchronized(lock) {
+        val latest = ledger?.get(current.profileId, current.jobId) ?: return@synchronized null
+        if (latest.state != JobState.RUNNING || latest.updatedAt != current.updatedAt) return@synchronized null
+        val updated = payload.withIdentity(identity)
+        payloadStore?.save(schedule.payloadRef, updated)
+        updated
+    }
+
+    private fun markRecovery(generation: Long, current: JobRecord, error: String) = synchronized(lock) {
+        if (!isGenerationActive(generation)) return@synchronized
+        ledger?.markRecoveryNeeded(current.profileId, current.jobId, current.state, current.updatedAt, error)
+            ?.also { publishJobLocked(it) }
+    }
+
+    private fun terminalOutcome(status: AgentJobClient.StreamStatus): JobState? {
+        if (!status.terminal) return null
+        return when (status.terminalState) {
+            "completed" -> JobState.SUCCEEDED
+            "interrupted-by-user" -> JobState.CANCELLED
+            "errored" -> JobState.FAILED
+            "interrupted-by-crash" -> JobState.FAILED
+            "tool_limit_reached" -> JobState.FAILED
+            else -> null
+        }
+    }
+
+    private fun isGenerationActive(generation: Long): Boolean = synchronized(lock) {
+        workerGeneration == generation && executor?.isShutdown == false && workerId.isNotBlank()
+    }
+
+    private fun finish(generation: Long, current: JobRecord, next: JobState, error: String?,
+        schedule: JobSchedule? = null, payload: AgentJobPayload? = null,
+        honorActions: Boolean = true) = synchronized(lock) {
+        if (!isGenerationActive(generation)) return@synchronized
+        val action = actions.remove(current.jobId)
+        val target = if (!honorActions) next else when (action) {
+            JobAction.CANCEL -> JobState.CANCELLED
+            JobAction.PAUSE -> JobState.PAUSED
+            null -> next
+        }
+        val finished = finishLocked(current, target, error) ?: return@synchronized
+        if (target == JobState.SUCCEEDED && schedule?.intervalMs != null && payload != null) {
+            runCatching { advanceCompletedLocked(finished, schedule, payload) }
+        }
+    }
+
+    private fun finishLocked(current: JobRecord, next: JobState, error: String?): JobRecord? {
+        val finished = ledger?.transition(current.profileId, current.jobId, current.state, current.updatedAt, next, error = error) ?: return null
+        val periodic = next == JobState.SUCCEEDED && ledger?.scheduleForJob(current.profileId, current.jobId)?.intervalMs != null
+        if (!periodic) disableScheduleLocked(current.profileId, current.jobId)
+        if (finished.state.isTerminal && !periodic) payloadStore?.delete(current.jobId)
+        publishJobLocked(finished)
+        return finished
+    }
+
+    private fun alarmIntent(context: Context, jobId: String, profileId: String): Intent =
+        Intent(context, AgentJobAlarmReceiver::class.java).setAction(AgentJobAlarmReceiver.ACTION)
+            .setData(Uri.parse("hermes://agent-job/${Uri.encode(profileId)}/${Uri.encode(jobId)}"))
+            .putExtra(AgentJobAlarmReceiver.EXTRA_JOB_ID, jobId)
+            .putExtra(AgentJobAlarmReceiver.EXTRA_PROFILE, profileId)
+
+    private fun scheduleAlarm(schedule: JobSchedule) {
+        val context = appContext ?: return
+        if (!schedule.enabled || schedule.nextRunAt == ALARM_MAX || schedule.nextRunAt <= System.currentTimeMillis()) return
+        val pending = PendingIntent.getBroadcast(context, 0, alarmIntent(context, schedule.jobId, schedule.profileId),
+            PendingIntent.FLAG_UPDATE_CURRENT or pendingFlags())
+        val manager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, schedule.nextRunAt, pending)
+    }
+
+    private fun cancelAlarm(jobId: String, profileId: String) {
+        val context = appContext ?: return
+        val pending = PendingIntent.getBroadcast(context, 0, alarmIntent(context, jobId, profileId),
+            PendingIntent.FLAG_NO_CREATE or pendingFlags()) ?: return
+        (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(pending)
+        pending.cancel()
+    }
+
+    private fun wakeService() {
+        appContext?.let { context -> runCatching { HermesService.send(context, HermesService.ACTION_RUN_JOBS) } }
+    }
+
+    private fun publishJobLocked(record: JobRecord) {
+        appContext?.let { context -> runCatching { AgentJobNotification.show(context, record) } }
+        runCatching { publishAgentSummary() }
+    }
+
+    private fun publishAgentSummary() {
+        val active = ledger?.recoveryJobs(AGENT_PROFILE)?.count { !it.state.isTerminal } ?: 0
+        HermesRuntime.update { it.copy(agentJobs = active) }
+    }
+
+    fun jobsJson(profileId: String = AGENT_PROFILE): String = synchronized(lock) {
+        val jobs = JSONArray()
+        ledger?.list(profileId, 200)?.forEach { jobs.put(jobJson(it, ledger?.scheduleForJob(profileId, it.jobId))) }
+        JSONObject().put("profile", profileId).put("jobs", jobs).toString()
+    }
+
+    fun jobDiagnosticsJson(): String = synchronized(lock) {
+        val context = appContext ?: return@synchronized JSONObject().put("initialized", false).toString()
+        val records = ledger?.recoveryJobs(AGENT_PROFILE).orEmpty()
+        val schedules = records.mapNotNull { ledger?.scheduleForJob(AGENT_PROFILE, it.jobId) }
+        val active = activeJobId?.let { ledger?.get(AGENT_PROFILE, it) }
+        JSONObject().apply {
             put("initialized", true)
-            put("workerAlive", executor != null && !executor!!.isShutdown)
+            put("workerAlive", executor?.isShutdown == false)
             put("workerId", workerId)
             put("activeJobId", activeJobId ?: JSONObject.NULL)
             put("heartbeatAt", activeHeartbeatAt ?: JSONObject.NULL)
-            put("appVisible", runtime.appVisible)
+            put("appVisible", HermesRuntime.snapshot.appVisible)
             put("runtimePhase", runtime.phase.name.lowercase())
-            put("runtimeJobId", runtime.runtimeJobId)
-            put("runtimeJobState", runtime.runtimeJobState)
-            put("nextRunAt", nextRun ?: JSONObject.NULL)
-            put("dueSchedules", schedules.size)
+            put("runtimeJobId", HermesRuntime.snapshot.runtimeJobId)
+            put("runtimeJobState", HermesRuntime.snapshot.runtimeJobState)
+            put("nextRunAt", schedules.filter { it.enabled && it.nextRunAt != ALARM_MAX }.minOfOrNull { it.nextRunAt } ?: JSONObject.NULL)
+            put("dueSchedules", schedules.count { it.enabled && it.nextRunAt <= System.currentTimeMillis() })
             put("lastRecoveryAt", lastRecoveryAt)
             put("activeJobState", active?.state?.value ?: JSONObject.NULL)
             put("activeJobWorkerId", active?.workerId ?: JSONObject.NULL)
             put("notification", AgentJobNotification.channelDiagnostics(context))
         }.toString()
-    }
-
-    private fun createJob(
-        profileId: String,
-        sessionId: String,
-        prompt: String,
-        mode: AgentJobMode,
-        nextRunAt: Long,
-        intervalMs: Long?,
-    ): String {
-        require(sessionId.isNotBlank()) { "sessionId must not be blank" }
-        require(prompt.isNotBlank()) { "prompt must not be blank" }
-        initialize(appContext ?: error("AgentJobCoordinator is not initialized"))
-        val context = appContext!!
-        val jobLedger = ledger!!
-        val jobId = UUID.randomUUID().toString()
-        val notificationId = "agent:$jobId"
-        val payload = AgentJobPayload(profileId, sessionId, prompt, mode, System.currentTimeMillis())
-        payloadStore!!.save(jobId, payload)
-        try {
-            val record = jobLedger.create(
-                profileId = profileId,
-                jobId = jobId,
-                sessionId = sessionId,
-                notificationId = notificationId,
-            )
-            val schedule = jobLedger.createSchedule(
-                profileId = profileId,
-                jobId = jobId,
-                payloadRef = jobId,
-                nextRunAt = nextRunAt,
-                intervalMs = intervalMs,
-            )
-            AgentJobNotification.show(context, record)
-            if (nextRunAt != ALARM_MAX) {
-                scheduleAlarm(schedule)
-                if (nextRunAt <= System.currentTimeMillis()) wakeService()
-            }
-            publishAgentSummary()
-            return jobId
-        } catch (error: Throwable) {
-            payloadStore!!.delete(jobId)
-            throw error
-        }
-    }
-
-    private fun startWorker(context: Context) {
-        initialize(context)
-        synchronized(lock) {
-            if (executor != null && !executor!!.isShutdown) return
-            workerId = "agent-worker-${UUID.randomUUID()}"
-            executor = Executors.newSingleThreadScheduledExecutor { runnable ->
-                Thread(runnable, "hermes-agent-worker").apply { isDaemon = true }
-            }
-            executor!!.scheduleWithFixedDelay({
-                try {
-                    tick()
-                } catch (_: Throwable) {
-                }
-            }, 0L, TICK_INTERVAL_MS, TimeUnit.MILLISECONDS)
-        }
-    }
-
-    private fun tick() {
-        if (runtime.phase != HermesRuntime.Phase.RUNNING || executing.get()) return
-        val jobLedger = ledger ?: return
-        val schedules = jobLedger.dueSchedules(limit = 20)
-        for (schedule in schedules) {
-            val record = jobLedger.get(schedule.profileId, schedule.jobId) ?: continue
-            if (record.state != JobState.QUEUED) {
-                if (record.state.isTerminal || record.state == JobState.PAUSED || record.state == JobState.FAILED) {
-                    jobLedger.setScheduleDue(schedule.profileId, schedule.scheduleId, schedule.updatedAt, ALARM_MAX, enabled = false)
-                }
-                continue
-            }
-            val payload = payloadStore?.load(schedule.payloadRef)
-            if (payload == null) {
-                val failed = jobLedger.transition(
-                    profileId = record.profileId,
-                    jobId = record.jobId,
-                    expected = JobState.QUEUED,
-                    expectedUpdatedAt = record.updatedAt,
-                    next = JobState.FAILED,
-                    error = "storage payload missing",
-                )
-                failed?.let { AgentJobNotification.show(appContext!!, it) }
-                publishAgentSummary()
-                continue
-            }
-            if (!executing.compareAndSet(false, true)) return
-            executor?.execute {
-                try {
-                    execute(schedule, record, payload)
-                } finally {
-                    executing.set(false)
-                    activeJobId = null
-                    activeHeartbeatAt = null
-                }
-            }
-            return
-        }
-    }
-
-    private fun execute(schedule: JobSchedule, initial: JobRecord, payload: AgentJobPayload) {
-        val context = appContext ?: return
-        val jobLedger = ledger ?: return
-        activeJobId = initial.jobId
-        var current = initial
-        var streamId: String? = null
-        try {
-            if (payload.mode == AgentJobMode.UI_HANDOFF) {
-                val deadline = System.currentTimeMillis() + UI_HANDOFF_TIMEOUT_MS
-                while (System.currentTimeMillis() < deadline) {
-                    if (actions[current.jobId] == JobAction.CANCEL) return finishCancelled(current, streamId, payload)
-                    val status = AgentJobClient { runtime }.sessionStatus(payload.sessionId)
-                    if (status.running) {
-                        streamId = status.streamId
-                        break
-                    }
-                    Thread.sleep(1_000L)
-                }
-                if (streamId == null && !runCatching {
-                        AgentJobClient { runtime }.sessionStatus(payload.sessionId).running
-                    }.getOrDefault(false)) {
-                    return finishFailedQueued(current, "Agent 任务未在 UI handoff 窗口内启动")
-                }
-                current = jobLedger.transition(
-                    profileId = current.profileId,
-                    jobId = current.jobId,
-                    expected = JobState.QUEUED,
-                    expectedUpdatedAt = current.updatedAt,
-                    next = JobState.RUNNING,
-                    workerId = workerId,
-                ) ?: return
-                AgentJobNotification.show(context, current)
-                publishAgentSummary()
-            } else {
-                current = jobLedger.transition(
-                    profileId = current.profileId,
-                    jobId = current.jobId,
-                    expected = JobState.QUEUED,
-                    expectedUpdatedAt = current.updatedAt,
-                    next = JobState.RUNNING,
-                    workerId = workerId,
-                ) ?: return
-                AgentJobNotification.show(context, current)
-                publishAgentSummary()
-                streamId = AgentJobClient { runtime }.start(payload)
-            }
-            var lastHeartbeat = System.currentTimeMillis()
-            while (true) {
-                val action = actions.remove(current.jobId)
-                if (action == JobAction.CANCEL) return finishCancelled(current, streamId, payload)
-                if (action == JobAction.PAUSE) return finishPaused(current, streamId, payload)
-                if (runtime.phase != HermesRuntime.Phase.RUNNING) return finishPaused(current, streamId, payload)
-                val status = AgentJobClient { runtime }.sessionStatus(payload.sessionId)
-                if (!status.running) return finishSucceeded(current, schedule, payload)
-                if (status.streamId != null) streamId = status.streamId
-                val now = System.currentTimeMillis()
-                if (now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
-                    current = jobLedger.heartbeat(current.profileId, current.jobId, current.updatedAt, workerId, now)
-                        ?: return
-                    activeHeartbeatAt = current.heartbeatAt
-                    lastHeartbeat = now
-                }
-                Thread.sleep(1_000L)
-            }
-        } catch (error: Throwable) {
-            if (runtime.phase != HermesRuntime.Phase.RUNNING) finishPaused(current, streamId, payload)
-            else finishFailed(current, error.message ?: error.javaClass.simpleName)
-        }
-    }
-
-    private fun finishSucceeded(current: JobRecord, schedule: JobSchedule, payload: AgentJobPayload): JobRecord? {
-        val jobLedger = ledger ?: return null
-        if (actions.remove(current.jobId) == JobAction.CANCEL) {
-            return finishCancelled(current, null, payload)
-        }
-        val succeeded = jobLedger.transition(
-            profileId = current.profileId,
-            jobId = current.jobId,
-            expected = JobState.RUNNING,
-            expectedUpdatedAt = current.updatedAt,
-            next = JobState.SUCCEEDED,
-            workerId = workerId,
-        ) ?: return null
-        AgentJobNotification.show(appContext!!, succeeded)
-        publishAgentSummary()
-        val interval = schedule.intervalMs
-        if (interval != null) {
-            val nextJobId = UUID.randomUUID().toString()
-            payloadStore!!.save(nextJobId, payload.copy(createdAt = System.currentTimeMillis()))
-            val next = jobLedger.create(
-                profileId = current.profileId,
-                jobId = nextJobId,
-                sessionId = payload.sessionId,
-                notificationId = "agent:$nextJobId",
-            )
-            val nextSchedule = jobLedger.advanceSchedule(
-                profileId = schedule.profileId,
-                scheduleId = schedule.scheduleId,
-                expectedUpdatedAt = schedule.updatedAt,
-                expectedJobId = schedule.jobId,
-                nextJobId = nextJobId,
-                nextRunAt = System.currentTimeMillis() + interval,
-                enabled = true,
-            )
-            if (nextSchedule != null) {
-                AgentJobNotification.show(appContext!!, next)
-                publishAgentSummary()
-                scheduleAlarm(nextSchedule)
-            }
-        } else {
-            jobLedger.setScheduleDue(schedule.profileId, schedule.scheduleId, schedule.updatedAt, ALARM_MAX, enabled = false)
-        }
-        return succeeded
-    }
-
-    private fun finishPaused(current: JobRecord, streamId: String?, payload: AgentJobPayload): JobRecord? {
-        runCatching { AgentJobClient { runtime }.cancel(streamId) }
-        val paused = ledger?.transition(
-            profileId = current.profileId,
-            jobId = current.jobId,
-            expected = current.state,
-            expectedUpdatedAt = current.updatedAt,
-            next = JobState.PAUSED,
-            error = "worker paused or runtime unavailable",
-            workerId = workerId,
-        ) ?: return null
-        AgentJobNotification.show(appContext!!, paused)
-        publishAgentSummary()
-        ledger?.scheduleForJob(current.profileId, current.jobId)?.let {
-            ledger?.setScheduleDue(current.profileId, it.scheduleId, it.updatedAt, ALARM_MAX, enabled = false)
-        }
-        return paused
-    }
-
-    private fun finishCancelled(current: JobRecord, streamId: String?, payload: AgentJobPayload): JobRecord? {
-        runCatching { AgentJobClient { runtime }.cancel(streamId) }
-        val cancelled = ledger?.transition(
-            profileId = current.profileId,
-            jobId = current.jobId,
-            expected = current.state,
-            expectedUpdatedAt = current.updatedAt,
-            next = JobState.CANCELLED,
-            workerId = workerId,
-        ) ?: return null
-        AgentJobNotification.show(appContext!!, cancelled)
-        publishAgentSummary()
-        ledger?.scheduleForJob(current.profileId, current.jobId)?.let {
-            ledger?.setScheduleDue(current.profileId, it.scheduleId, it.updatedAt, ALARM_MAX, enabled = false)
-        }
-        return cancelled
-    }
-
-    private fun finishFailed(current: JobRecord, message: String): JobRecord? {
-        if (current.state == JobState.QUEUED) return finishFailedQueued(current, message)
-        val failed = ledger?.transition(
-            profileId = current.profileId,
-            jobId = current.jobId,
-            expected = current.state,
-            expectedUpdatedAt = current.updatedAt,
-            next = JobState.FAILED,
-            error = message,
-            workerId = workerId,
-        ) ?: return null
-        AgentJobNotification.show(appContext!!, failed)
-        publishAgentSummary()
-        ledger?.scheduleForJob(current.profileId, current.jobId)?.let {
-            ledger?.setScheduleDue(current.profileId, it.scheduleId, it.updatedAt, ALARM_MAX, enabled = false)
-        }
-        return failed
-    }
-
-    private fun finishFailedQueued(current: JobRecord, message: String): JobRecord? {
-        val schedule = ledger?.scheduleForJob(current.profileId, current.jobId)
-        val failed = ledger?.transition(
-            profileId = current.profileId,
-            jobId = current.jobId,
-            expected = JobState.QUEUED,
-            expectedUpdatedAt = current.updatedAt,
-            next = JobState.FAILED,
-            error = message,
-        ) ?: return null
-        schedule?.let {
-            ledger?.setScheduleDue(current.profileId, it.scheduleId, it.updatedAt, ALARM_MAX, enabled = false)
-        }
-        AgentJobNotification.show(appContext!!, failed)
-        publishAgentSummary()
-        return failed
-    }
-
-    private fun scheduleAlarm(schedule: JobSchedule) {
-        val context = appContext ?: return
-        if (!schedule.enabled || schedule.nextRunAt == ALARM_MAX) return
-        if (schedule.nextRunAt <= System.currentTimeMillis()) return
-        val manager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(context, AgentJobAlarmReceiver::class.java)
-            .setAction(AgentJobAlarmReceiver.ACTION)
-            .putExtra(AgentJobAlarmReceiver.EXTRA_JOB_ID, schedule.jobId)
-            .putExtra(AgentJobAlarmReceiver.EXTRA_PROFILE, schedule.profileId)
-        val pending = PendingIntent.getBroadcast(
-            context,
-            alarmRequestCode(schedule.jobId),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or pendingFlags(),
-        )
-        val at = maxOf(System.currentTimeMillis(), schedule.nextRunAt)
-        if (Build.VERSION.SDK_INT >= 23) manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
-        else manager.set(AlarmManager.RTC_WAKEUP, at, pending)
-    }
-
-    private fun cancelAlarm(jobId: String) {
-        val context = appContext ?: return
-        val intent = Intent(context, AgentJobAlarmReceiver::class.java).setAction(AgentJobAlarmReceiver.ACTION)
-        val pending = PendingIntent.getBroadcast(
-            context,
-            alarmRequestCode(jobId),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or pendingFlags(),
-        )
-        (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(pending)
-    }
-
-    private fun rescheduleAlarms() {
-        val now = System.currentTimeMillis()
-        ledger?.list(AGENT_PROFILE, 200)?.forEach { record ->
-            ledger?.scheduleForJob(AGENT_PROFILE, record.jobId)?.let { schedule ->
-                if (!schedule.enabled || schedule.nextRunAt <= now) return@let
-                scheduleAlarm(schedule)
-            }
-        }
-    }
-
-    private fun wakeService() {
-        val context = appContext ?: return
-        HermesService.send(context, HermesService.ACTION_RUN_JOBS)
     }
 
     private fun jobJson(record: JobRecord, schedule: JobSchedule?): JSONObject = JSONObject().apply {
@@ -618,18 +936,6 @@ object AgentJobCoordinator {
         put("scheduleEnabled", schedule?.enabled ?: false)
     }
 
-    private fun updatedJob(record: JobRecord, notificationId: String?): JobRecord =
-        record.copy(notificationId = notificationId)
-
-    private fun publishAgentSummary() {
-        val jobLedger = ledger ?: return
-        val active = jobLedger.list(AGENT_PROFILE, 200).count { !it.state.isTerminal }
-        HermesRuntime.update { it.copy(agentJobs = active) }
-    }
-
-    private fun alarmRequestCode(jobId: String): Int = 2_000_000 + (jobId.hashCode() and 0x7fffffff) % 100_000
-
     private fun pendingFlags(): Int = if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
-
     private enum class JobAction { PAUSE, CANCEL }
 }

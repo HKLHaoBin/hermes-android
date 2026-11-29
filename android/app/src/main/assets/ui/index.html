@@ -6,12 +6,6 @@
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#ffffff">
   <title>Hermes</title>
-  <script>
-    try {
-      document.documentElement.dataset.theme = localStorage.getItem('hermes.android.theme') || 'sage';
-      localStorage.setItem('hermes-locale', 'zh');
-    } catch (e) {}
-  </script>
   <link rel="stylesheet" href="app.css">
   <link rel="stylesheet" href="model_setup.css">
 </head>
@@ -93,7 +87,6 @@
   <div id="drawer" class="drawer" hidden><div class="drawer-panel"><div class="drawer-head"><strong>会话</strong><button type="button" id="btn-drawer-new" class="pill">新对话</button></div><div id="session-list"></div></div><div class="drawer-scrim" data-close></div></div>
 </div>
 <script src="md.js"></script>
-<script src="console-i18n.js"></script>
 <script src="app.js"></script>
 <script src="model_setup.js"></script>
 </body>

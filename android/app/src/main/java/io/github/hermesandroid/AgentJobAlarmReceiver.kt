@@ -6,9 +6,10 @@ import android.content.Intent
 
 class AgentJobAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        val jobId = intent?.getStringExtra(EXTRA_JOB_ID).orEmpty()
+        val signal = intent ?: return
+        val jobId = signal.getStringExtra(EXTRA_JOB_ID).orEmpty()
         if (jobId.isBlank()) return
-        val profileId = intent.getStringExtra(EXTRA_PROFILE) ?: AgentJobCoordinator.AGENT_PROFILE
+        val profileId = signal.getStringExtra(EXTRA_PROFILE) ?: AgentJobCoordinator.AGENT_PROFILE
         AgentJobCoordinator.onAlarm(context.applicationContext, jobId, profileId)
     }
 

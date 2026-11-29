@@ -36,7 +36,8 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
                 session_id TEXT,
                 notification_id TEXT,
                 worker_id TEXT,
-                heartbeat_at INTEGER
+                heartbeat_at INTEGER,
+                recovery_needed INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -53,6 +54,12 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 2) {
             db.execSQL("ALTER TABLE jobs ADD COLUMN worker_id TEXT")
             db.execSQL("ALTER TABLE jobs ADD COLUMN heartbeat_at INTEGER")
+            createScheduleTable(db)
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE jobs ADD COLUMN recovery_needed INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 4) {
             createScheduleTable(db)
         }
     }
@@ -102,9 +109,100 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    /** Create job metadata and its schedule in one SQLite transaction. */
+    @Synchronized
+    fun createWithSchedule(
+        profileId: String,
+        jobId: String = UUID.randomUUID().toString(),
+        now: Long = System.currentTimeMillis(),
+        sessionId: String? = null,
+        notificationId: String? = null,
+        payloadRef: String,
+        nextRunAt: Long,
+        intervalMs: Long? = null,
+        scheduleId: String = UUID.randomUUID().toString(),
+    ): ScheduledJob {
+        require(profileId.isNotBlank()) { "profileId must not be blank" }
+        require(jobId.isNotBlank()) { "jobId must not be blank" }
+        require(payloadRef.isNotBlank()) { "payloadRef must not be blank" }
+        require(nextRunAt >= 0) { "nextRunAt must not be negative" }
+        require(intervalMs == null || intervalMs >= MIN_INTERVAL_MS) { "intervalMs is too short" }
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val record = findById(db, jobId)?.also {
+                check(it.profileId == profileId) { "jobId belongs to another profile" }
+            } ?: run {
+                val values = ContentValues().apply {
+                    put("job_id", jobId)
+                    put("profile_id", profileId)
+                    put("state", JobState.QUEUED.value)
+                    put("created_at", now)
+                    put("updated_at", now)
+                    put("retry_count", 0)
+                    putNull("runtime_id")
+                    putNullable("session_id", sessionId)
+                    putNullable("notification_id", notificationId)
+                }
+                val inserted = db.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                if (inserted == -1L) {
+                    val raced = findById(db, jobId)
+                    check(raced != null && raced.profileId == profileId) { "jobId belongs to another profile" }
+                    raced
+                } else {
+                    find(db, profileId, jobId)!!
+                }
+            }
+            val existingSchedule = findScheduleForJob(db, profileId, jobId)
+            if (existingSchedule != null) {
+                check(existingSchedule.payloadRef == payloadRef) { "job already owns another payload" }
+                db.setTransactionSuccessful()
+                return ScheduledJob(record, existingSchedule)
+            }
+            val schedule = findSchedule(db, profileId, scheduleId)?.also {
+                check(it.jobId == jobId && it.payloadRef == payloadRef) {
+                    "scheduleId belongs to another job"
+                }
+            } ?: run {
+                val values = ContentValues().apply {
+                    put("schedule_id", scheduleId)
+                    put("profile_id", profileId)
+                    put("job_id", jobId)
+                    put("payload_ref", payloadRef)
+                    put("next_run_at", nextRunAt)
+                    putNullableLong("interval_ms", intervalMs)
+                    put("enabled", 1)
+                    put("created_at", now)
+                    put("updated_at", now)
+                }
+                val inserted = db.insertWithOnConflict(
+                    SCHEDULE_TABLE,
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_IGNORE,
+                )
+                if (inserted == -1L) {
+                    val raced = findScheduleForJob(db, profileId, jobId)
+                    check(raced != null && raced.payloadRef == payloadRef) { "job schedule conflict" }
+                    raced
+                } else {
+                    findSchedule(db, profileId, scheduleId)!!
+                }
+            }
+            db.setTransactionSuccessful()
+            return ScheduledJob(record, schedule)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     @Synchronized
     fun get(profileId: String, jobId: String): JobRecord? =
         find(readableDatabase, profileId, jobId)
+
+    /** Metadata-only ownership lookup for cleaning app-private orphan payloads. */
+    @Synchronized
+    fun payloadOwner(jobId: String): JobRecord? = findById(readableDatabase, jobId)
 
     @Synchronized
     fun list(profileId: String, limit: Int = DEFAULT_LIMIT): List<JobRecord> {
@@ -118,12 +216,42 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
             arrayOf(profileId),
             null,
             null,
-            "updated_at DESC",
+            "updated_at DESC, created_at DESC, job_id DESC",
             safeLimit.toString(),
         ).use { cursor ->
             while (cursor.moveToNext()) result += cursor.toJobRecord()
         }
         return result
+    }
+
+    /** Recovery must not use the UI's newest-200 display window. */
+    @Synchronized
+    fun recoveryJobs(profileId: String): List<JobRecord> {
+        val result = ArrayList<JobRecord>()
+        readableDatabase.query(
+            TABLE, COLUMNS, "profile_id = ?", arrayOf(profileId), null, null, "updated_at ASC, job_id ASC",
+        ).use { cursor ->
+            while (cursor.moveToNext()) result += cursor.toJobRecord()
+        }
+        return result
+    }
+
+    /** Requeue and enable the original schedule in one transaction, or neither. */
+    @Synchronized
+    fun resumeWithSchedule(profileId: String, jobId: String, now: Long = System.currentTimeMillis()): ScheduledJob? {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val schedule = scheduleForJob(profileId, jobId) ?: return null
+            val resumed = resume(profileId, jobId, now) ?: return null
+            val updated = if (resumed.state == JobState.QUEUED) {
+                setScheduleDue(profileId, schedule.scheduleId, schedule.updatedAt, now) ?: return null
+            } else schedule
+            db.setTransactionSuccessful()
+            return ScheduledJob(resumed, updated)
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /**
@@ -157,9 +285,11 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
             if (next == JobState.RUNNING) {
                 putNullable("worker_id", workerId)
                 put("heartbeat_at", effectiveNow)
+                put("recovery_needed", 0)
             } else {
                 putNull("worker_id")
-                put("heartbeat_at", effectiveNow)
+                putNullableLong("heartbeat_at", current.heartbeatAt)
+                if (next.isTerminal) put("recovery_needed", 0)
             }
             if (next.isTerminal) {
                 require(current.startedAt == null || effectiveNow >= current.startedAt) { "finished_at precedes started_at" }
@@ -266,7 +396,8 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
                 putNull("finished_at")
                 put("last_error", "重试次数已达上限")
                 putNull("worker_id")
-                put("heartbeat_at", effectiveNow)
+                putNullableLong("heartbeat_at", current.heartbeatAt)
+                put("recovery_needed", 0)
             }
             val db = writableDatabase
             db.beginTransaction()
@@ -289,10 +420,11 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
             put("state", JobState.QUEUED.value)
             put("updated_at", effectiveNow)
             putNull("finished_at")
-            put("last_error", null as String?)
+            putNull("last_error")
             put("retry_count", current.retryCount + 1)
             putNull("worker_id")
-            put("heartbeat_at", effectiveNow)
+            putNullableLong("heartbeat_at", current.heartbeatAt)
+            put("recovery_needed", 0)
         }
         val db = writableDatabase
         db.beginTransaction()
@@ -324,16 +456,19 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         db.beginTransaction()
         try {
             var changed = 0
+            var logicalNow = now
             for (job in running) {
                 if (job.jobId in liveJobIds) continue
-                val effectiveNow = maxOf(now, job.updatedAt + 1)
+                val effectiveNow = maxOf(logicalNow, job.updatedAt + 1)
+                logicalNow = effectiveNow + 1
                 val values = ContentValues().apply {
                     put("state", JobState.PAUSED.value)
                     put("updated_at", effectiveNow)
                     put("last_error", "Android 进程恢复后未找到活动任务")
                     putNull("finished_at")
                     putNull("worker_id")
-                    put("heartbeat_at", effectiveNow)
+                    putNullableLong("heartbeat_at", job.heartbeatAt)
+                    put("recovery_needed", 1)
                 }
                 changed += db.update(
                     TABLE,
@@ -347,6 +482,69 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+    }
+
+    /** Mark an in-flight operation as recoverable without publishing a false failure. */
+    @Synchronized
+    fun markRecoveryNeeded(
+        profileId: String,
+        jobId: String,
+        expected: JobState,
+        expectedUpdatedAt: Long,
+        error: String,
+        now: Long = System.currentTimeMillis(),
+    ): JobRecord? {
+        val current = findVersion(profileId, jobId, expected, expectedUpdatedAt) ?: return null
+        val effectiveNow = maxOf(now, current.updatedAt + 1)
+        val values = ContentValues().apply {
+            put("updated_at", effectiveNow)
+            putNullable("last_error", safeError(error))
+            put("recovery_needed", 1)
+            putNull("worker_id")
+        }
+        val changed = writableDatabase.update(
+            TABLE,
+            values,
+            "profile_id = ? AND job_id = ? AND state = ? AND updated_at = ?",
+            arrayOf(profileId, jobId, expected.value, expectedUpdatedAt.toString()),
+        )
+        return if (changed == 1) findVersion(profileId, jobId, expected, effectiveNow) else null
+    }
+
+    /** Requeue a recovery-marked row only after its previous worker is gone. */
+    @Synchronized
+    fun requeueRecovery(
+        profileId: String,
+        jobId: String,
+        expected: JobState,
+        expectedUpdatedAt: Long,
+        now: Long = System.currentTimeMillis(),
+    ): JobRecord? {
+        val current = findVersion(profileId, jobId, expected, expectedUpdatedAt) ?: return null
+        if (!current.recoveryNeeded) return current
+        val effectiveNow = maxOf(now, current.updatedAt + 1)
+        val exhausted = current.retryCount >= MAX_RETRIES
+        val nextState = if (exhausted) JobState.FAILED else JobState.QUEUED
+        val values = ContentValues().apply {
+            put("state", nextState.value)
+            put("updated_at", effectiveNow)
+            put("recovery_needed", 0)
+            putNull("worker_id")
+            putNull("finished_at")
+            if (exhausted) {
+                put("last_error", "重试次数已达上限")
+            } else {
+                put("retry_count", current.retryCount + 1)
+                putNull("last_error")
+            }
+        }
+        val changed = writableDatabase.update(
+            TABLE,
+            values,
+            "profile_id = ? AND job_id = ? AND state = ? AND updated_at = ? AND recovery_needed = 1",
+            arrayOf(profileId, jobId, expected.value, expectedUpdatedAt.toString()),
+        )
+        return if (changed == 1) findVersion(profileId, jobId, nextState, effectiveNow) else null
     }
 
     @Synchronized
@@ -466,6 +664,72 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    /** Create the next periodic job and advance its schedule atomically. */
+    @Synchronized
+    fun advanceScheduleWithJob(
+        profileId: String,
+        scheduleId: String,
+        expectedUpdatedAt: Long,
+        expectedJobId: String,
+        nextJobId: String,
+        sessionId: String?,
+        notificationId: String?,
+        payloadRef: String,
+        nextRunAt: Long,
+        enabled: Boolean = true,
+        now: Long = System.currentTimeMillis(),
+    ): ScheduledJob? {
+        require(nextJobId.isNotBlank()) { "nextJobId must not be blank" }
+        require(payloadRef.isNotBlank()) { "payloadRef must not be blank" }
+        require(nextRunAt >= 0) { "nextRunAt must not be negative" }
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val currentSchedule = findSchedule(db, profileId, scheduleId) ?: return null
+            if (currentSchedule.jobId != expectedJobId || currentSchedule.updatedAt != expectedUpdatedAt) return null
+            val next = findById(db, nextJobId)?.also {
+                check(it.profileId == profileId) { "next job belongs to another profile" }
+                check(it.state == JobState.QUEUED) { "next job is not queued" }
+                check(it.sessionId == sessionId && it.notificationId == notificationId) {
+                    "next job metadata does not match the schedule"
+                }
+            } ?: run {
+                val values = ContentValues().apply {
+                    put("job_id", nextJobId)
+                    put("profile_id", profileId)
+                    put("state", JobState.QUEUED.value)
+                    put("created_at", now)
+                    put("updated_at", now)
+                    put("retry_count", 0)
+                    putNull("runtime_id")
+                    putNullable("session_id", sessionId)
+                    putNullable("notification_id", notificationId)
+                }
+                db.insertOrThrow(TABLE, null, values)
+                find(db, profileId, nextJobId)!!
+            }
+            val values = ContentValues().apply {
+                put("job_id", nextJobId)
+                put("payload_ref", payloadRef)
+                put("next_run_at", nextRunAt)
+                put("enabled", if (enabled) 1 else 0)
+                put("updated_at", maxOf(now, expectedUpdatedAt + 1))
+            }
+            val changed = db.update(
+                SCHEDULE_TABLE,
+                values,
+                "schedule_id = ? AND profile_id = ? AND job_id = ? AND updated_at = ?",
+                arrayOf(scheduleId, profileId, expectedJobId, expectedUpdatedAt.toString()),
+            )
+            if (changed != 1) return null
+            val schedule = findSchedule(db, profileId, scheduleId) ?: return null
+            db.setTransactionSuccessful()
+            return ScheduledJob(next, schedule)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     @Synchronized
     fun setScheduleDue(
         profileId: String,
@@ -508,7 +772,7 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
             arrayOf(profileId, state.value),
             null,
             null,
-            "updated_at DESC",
+            "updated_at DESC, created_at DESC, job_id DESC",
             null,
         ).use { cursor ->
             while (cursor.moveToNext()) result += cursor.toJobRecord()
@@ -564,6 +828,18 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
             "1",
         ).use { cursor -> if (cursor.moveToFirst()) cursor.toJobSchedule() else null }
 
+    private fun findScheduleForJob(db: SQLiteDatabase, profileId: String, jobId: String): JobSchedule? =
+        db.query(
+            SCHEDULE_TABLE,
+            SCHEDULE_COLUMNS,
+            "profile_id = ? AND job_id = ?",
+            arrayOf(profileId, jobId),
+            null,
+            null,
+            "updated_at DESC",
+            "1",
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.toJobSchedule() else null }
+
     private fun android.database.Cursor.toJobRecord(): JobRecord = JobRecord(
         jobId = getString(getColumnIndexOrThrow("job_id")),
         profileId = getString(getColumnIndexOrThrow("profile_id")),
@@ -579,6 +855,7 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         notificationId = getNullableString("notification_id"),
         workerId = getNullableString("worker_id"),
         heartbeatAt = getNullableLong("heartbeat_at"),
+        recoveryNeeded = getInt(getColumnIndexOrThrow("recovery_needed")) != 0,
     )
 
     private fun android.database.Cursor.toJobSchedule(): JobSchedule = JobSchedule(
@@ -630,7 +907,7 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DATABASE_NAME = "hermes_jobs.db"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 4
         private const val TABLE = "jobs"
         private const val SCHEDULE_TABLE = "job_schedules"
         private const val DEFAULT_LIMIT = 50
@@ -640,7 +917,7 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         private val COLUMNS = arrayOf(
             "job_id", "profile_id", "state", "created_at", "updated_at", "started_at",
             "finished_at", "retry_count", "last_error", "runtime_id", "session_id",
-            "notification_id", "worker_id", "heartbeat_at",
+            "notification_id", "worker_id", "heartbeat_at", "recovery_needed",
         )
         private val SCHEDULE_COLUMNS = arrayOf(
             "schedule_id", "profile_id", "job_id", "payload_ref", "next_run_at", "interval_ms",
@@ -666,6 +943,26 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS schedules_due ON job_schedules(enabled, next_run_at)")
             db.execSQL("CREATE INDEX IF NOT EXISTS schedules_profile_job ON job_schedules(profile_id, job_id)")
+            db.execSQL(
+                """
+                DELETE FROM job_schedules
+                WHERE rowid IN (
+                    SELECT doomed.rowid
+                    FROM job_schedules doomed
+                    JOIN job_schedules keeper
+                      ON keeper.profile_id = doomed.profile_id
+                     AND keeper.job_id = doomed.job_id
+                     AND (
+                         keeper.updated_at > doomed.updated_at
+                         OR (keeper.updated_at = doomed.updated_at AND keeper.schedule_id > doomed.schedule_id)
+                     )
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                "CREATE UNIQUE INDEX IF NOT EXISTS schedules_profile_job_unique " +
+                    "ON job_schedules(profile_id, job_id)",
+            )
         }
 
         fun canTransition(old: JobState, next: JobState): Boolean = next in when (old) {
@@ -708,6 +1005,7 @@ data class JobRecord(
     val notificationId: String?,
     val workerId: String?,
     val heartbeatAt: Long?,
+    val recoveryNeeded: Boolean = false,
 )
 
 data class JobSchedule(
@@ -720,4 +1018,9 @@ data class JobSchedule(
     val enabled: Boolean,
     val createdAt: Long,
     val updatedAt: Long,
+)
+
+data class ScheduledJob(
+    val job: JobRecord,
+    val schedule: JobSchedule,
 )

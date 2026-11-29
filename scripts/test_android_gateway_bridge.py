@@ -1,0 +1,1508 @@
+"""Integration checks for the Android REST/SSE-to-WebSocket adapter."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import threading
+import types
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import urlparse
+
+from android_gateway_bridge import (
+    BridgeHttpError,
+    _GatewayBridge,
+    _STREAM_CURSORS,
+    _STREAM_OWNERS,
+    _STREAM_EPOCHS,
+    _STREAM_OPERATION_LOCKS,
+    _prompt_identity,
+    _session_projection,
+    _stream_operation_lock,
+    install,
+)
+
+
+class FakeHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _write_json(self, status, value):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/":
+            body = b'<script>window.__HERMES_CONFIG__={csrfToken:"csrf-test"};</script>'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/providers":
+            self._write_json(200, {"providers": [{"name": "test"}]})
+        elif path == "/api/sessions":
+            self._write_json(200, {"sessions": []})
+        elif path == "/api/session":
+            self._write_json(200, {"session": {
+                "session_id": "socket-sid", "active_stream_id": "socket-stream", "messages": [],
+            }})
+        elif path in {"/api/approval/pending", "/api/clarify/pending"}:
+            self._write_json(200, {"pending": []})
+        elif path == "/api/chat/stream":
+            getattr(self.server, "stream_headers").append(dict(self.headers))
+            cursor = self.headers.get("Last-Event-ID")
+            body = (b'' if cursor == "socket-stream:1" else b'id: socket-stream:1\nevent: token\ndata: {"text":"one"}\n\n')
+            body += b'id: socket-stream:2\nevent: done\ndata: {"text":"one"}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self._write_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        body = json.loads(raw or b"{}") if "application/json" in self.headers.get("Content-Type", "") else {}
+        if path == "/api/session/new":
+            setattr(self.server, "new_session_body", body)
+            self._write_json(200, {"session": {"session_id": "sid-1", "messages": [], "model": "test"}})
+        elif path == "/api/upload":
+            self._write_json(200, {"filename": "a.txt", "path": "a.txt", "mime": "text/plain", "size": 5})
+        else:
+            self._write_json(404, {"error": "not found", "body": body})
+
+    def log_message(self, format: str, *args):
+        pass
+
+    def handle_error(self, request, client_address):
+        # The bridge intentionally closes long-lived SSE sockets during WebSocket
+        # teardown; the fixture should not turn that expected reset into noise.
+        pass
+
+
+class AndroidGatewayBridgeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        def check_auth_or_close(handler, parsed):
+            # Deterministic session-store boundary, not a real signed auth cookie.
+            if handler.headers.get("Cookie") == "hermes_session=[REDACTED]":
+                return True
+            handler._write_json(401, {"error": "Authentication required"})
+            return False
+
+        module = types.SimpleNamespace(Handler=FakeHandler, check_auth_or_close=check_auth_or_close,
+                                       reset_trusted_auth_request_state=lambda handler: None)
+        install(module)
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeHandler)
+        setattr(cls.server, "stream_headers", [])
+        setattr(cls.server, "new_session_body", None)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=2)
+
+    @staticmethod
+    def _read_exact(sock, n):
+        chunks = []
+        while sum(map(len, chunks)) < n:
+            chunk = sock.recv(n - sum(map(len, chunks)))
+            if not chunk:
+                raise ConnectionError("closed")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    @classmethod
+    def _read_frame(cls, sock):
+        first, second = cls._read_exact(sock, 2)
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", cls._read_exact(sock, 2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", cls._read_exact(sock, 8))[0]
+        data = cls._read_exact(sock, length)
+        return first & 0x0F, data
+
+    @staticmethod
+    def _masked_frame(payload, fin=True, opcode=1):
+        mask = b"test"
+        data = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+        length = len(data)
+        first = (0x80 if fin else 0) | opcode
+        if length < 126:
+            header = bytes((first, 0x80 | length))
+        else:
+            header = bytes((first, 0x80 | 126)) + struct.pack(">H", length)
+        return header + mask + data
+
+    def _connect(self):
+        sock = socket.create_connection(("127.0.0.1", int(self.server.server_port)), timeout=5)
+        key = base64.b64encode(b"android-bridge-test").decode()
+        request = (
+            f"GET /api/ws HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: http://hermes.localhost:19123\r\nCookie: hermes_session=[REDACTED]\r\n\r\n"
+        ).encode()
+        sock.sendall(request)
+        response = b""
+        while b"\r\n\r\n" not in response:
+            response += sock.recv(1)
+        self.assertIn(b"101 Switching Protocols", response)
+        opcode, payload = self._read_frame(sock)
+        self.assertEqual(opcode, 1)
+        self.assertEqual(json.loads(payload)["params"]["type"], "gateway.ready")
+        return sock
+
+    def test_install_rejects_a_server_without_its_real_authentication_guard(self):
+        class UnguardedHandler:
+            def do_GET(self):
+                pass
+
+        with self.assertRaisesRegex(RuntimeError, "authentication guard"):
+            install(types.SimpleNamespace(Handler=UnguardedHandler))
+
+    def test_socket_upgrade_rejects_missing_invalid_cookie_and_cross_origin(self):
+        for origin, cookie, status in (
+            ("http://hermes.localhost:19123", None, 401),
+            ("http://hermes.localhost:19123", "hermes_session=invalid-fixture", 401),
+            ("http://other.invalid", "hermes_session=[REDACTED]", 403),
+            (None, "hermes_session=[REDACTED]", 403),
+        ):
+            with self.subTest(origin=origin, has_cookie=cookie is not None):
+                with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as sock:
+                    headers = [
+                        "GET /api/ws HTTP/1.1", "Host: 127.0.0.1", "Connection: Upgrade",
+                        "Upgrade: websocket", "Sec-WebSocket-Version: 13",
+                        "Sec-WebSocket-Key: YW5kcm9pZC1nYXRlLXRlc3Q=",
+                    ]
+                    if origin is not None:
+                        headers.append("Origin: " + origin)
+                    if cookie is not None:
+                        headers.append("Cookie: " + cookie)
+                    sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+                    response = b""
+                    while b"\r\n\r\n" not in response:
+                        byte = sock.recv(1)
+                        self.assertTrue(byte, "response closed before headers")
+                        response += byte
+                    self.assertIn(f" {status} ".encode(), response.split(b"\r\n", 1)[0])
+                    self.assertNotIn(b"101 Switching Protocols", response)
+                    length = next(int(row.split(b":", 1)[1]) for row in response.split(b"\r\n")
+                                  if row.lower().startswith(b"content-length:"))
+                    self._read_exact(sock, length)
+                    sock.shutdown(socket.SHUT_WR)
+
+    def test_ping_and_session_create(self):
+        sock = self._connect()
+        try:
+            for request in (
+                {"jsonrpc": "2.0", "id": "p1", "method": "gateway.ping", "params": {}},
+                {"jsonrpc": "2.0", "id": "s1", "method": "session.create", "params": {
+                    "prev_session_id": "prev-sid", "workspace": "D:/workspace",
+                    "workspace_inherited_from_prev_session": True, "profile": "default",
+                }},
+                {"jsonrpc": "2.0", "id": "u1", "method": "file.attach", "params": {
+                    "session_id": "sid-1", "name": "a.txt", "data_url": "data:text/plain;base64,SGVsbG8="}},
+            ):
+                payload = json.dumps(request).encode()
+                if request["id"] == "p1":
+                    midpoint = len(payload) // 2
+                    sock.sendall(self._masked_frame(payload[:midpoint], fin=False, opcode=1))
+                    sock.sendall(self._masked_frame(payload[midpoint:], fin=True, opcode=0))
+                else:
+                    sock.sendall(self._masked_frame(payload))
+                while True:
+                    opcode, payload = self._read_frame(sock)
+                    frame = json.loads(payload)
+                    if frame.get("id") == request["id"]:
+                        break
+                self.assertNotIn("error", frame)
+                if request["id"] == "s1":
+                    self.assertEqual(frame["result"]["session_id"], "sid-1")
+                    new_session_body = getattr(self.server, "new_session_body", None)
+                    assert isinstance(new_session_body, dict)
+                    self.assertEqual(new_session_body["prev_session_id"], "prev-sid")
+                    self.assertEqual(new_session_body["workspace"], "D:/workspace")
+                    self.assertTrue(new_session_body["workspace_inherited_from_prev_session"])
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    def test_session_projection_and_draft_save_preserve_continuation_state(self):
+        projected = _session_projection({"session": {
+            "session_id": "sid-draft",
+            "continuation_session_id": "sid-next",
+            "composer_draft": {
+                "text": "continue the goal",
+                "goal_continuation_id": "goal-1",
+            },
+        }})
+        self.assertEqual(projected["continuation_session_id"], "sid-next")
+        hidden = _session_projection({"session": {
+            "session_id": "sid-hidden",
+            "runtime_journal_snapshot": {"continuation_session_id": "sid-next-hidden"},
+        }})
+        self.assertEqual(hidden["continuation_session_id"], "sid-next-hidden")
+        self.assertEqual(projected["composer_draft"]["text"], "continue the goal")
+        self.assertEqual(projected["composer_draft"]["goal_continuation_id"], "goal-1")
+
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"ok": True})
+        bridge._response = Mock()
+        bridge._dispatch({"id": "draft-1", "method": "session.draft.save", "params": {
+            "session_id": "sid-draft", "text": "continue the goal",
+            "goal_continuation_id": "goal-1", "files": [],
+        }})
+        bridge._request.assert_called_once_with("POST", "/api/session/draft", {
+            "session_id": "sid-draft", "text": "continue the goal",
+            "goal_continuation_id": "goal-1", "files": [],
+        })
+
+        bridge._request.reset_mock()
+        bridge._dispatch({"id": "draft-2", "method": "session.draft.save", "params": {
+            "session_id": "sid-draft", "text": "ordinary", "goal_continuation_id": "", "files": [],
+        }})
+        bridge._request.assert_called_once_with("POST", "/api/session/draft", {
+            "session_id": "sid-draft", "text": "ordinary",
+            "goal_continuation_id": "", "files": [],
+        })
+
+    def test_socket_sse_delivery_and_ack_checkpoint_survive_bridge_takeover(self):
+        first = self._connect()
+        second = None
+        self.addCleanup(_STREAM_CURSORS.pop, "socket-stream", None)
+        self.addCleanup(_STREAM_EPOCHS.pop, "socket-stream", None)
+        try:
+            first.sendall(self._masked_frame(json.dumps({"id": "resume-1", "method": "session.resume", "params": {"session_id": "socket-sid"}}).encode()))
+            frames = [json.loads(self._read_frame(first)[1]) for _ in range(3)]
+            self.assertEqual(frames[0]["id"], "resume-1")
+            token, done = frames[1:]
+            self.assertEqual(token["params"]["type"], "message.delta")
+            self.assertEqual(done["params"]["type"], "message.complete")
+            self.assertNotIn("socket-stream", _STREAM_CURSORS)
+            first.sendall(self._masked_frame(json.dumps({"id": "barrier", "method": "gateway.ping"}).encode()))
+            while True:
+                barrier = json.loads(self._read_frame(first)[1])
+                if barrier.get("id") == "barrier":
+                    break
+            second = self._connect()
+            second.sendall(self._masked_frame(json.dumps({"id": "resume-2", "method": "session.resume", "params": {
+                "session_id": "socket-sid", "stream_id": "socket-stream", "after_event_id": "socket-stream:1",
+            }}).encode()))
+            self.assertEqual(json.loads(self._read_frame(second)[1])["id"], "resume-2")
+            replay = json.loads(self._read_frame(second)[1])
+            self.assertEqual(replay["stream"]["event_id"], "socket-stream:2")
+            self.assertNotEqual(replay["stream"]["subscription_id"], token["stream"]["subscription_id"])
+            self.assertEqual(getattr(self.server, "stream_headers")[-1].get("Last-Event-ID"), "socket-stream:1")
+        finally:
+            first.close()
+            if second is not None:
+                second.close()
+
+    def test_prompt_recovery_deduplicates_and_uses_unique_ids(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        pending = {
+            "session_id": "sid-1",
+            "approval_id": "approval-1",
+            "run_id": "run-1",
+            "command": "echo hi",
+        }
+
+        def request(method, path, body=None):
+            if path.startswith("/api/approval/pending"):
+                return {"pending": [pending]}
+            if path.startswith("/api/clarify/pending"):
+                return {"pending": []}
+            raise AssertionError((method, path, body))
+
+        bridge._request = request
+        bridge._resume_pending_questions("sid-1", stream_id="stream-1")
+        bridge._dispatch_sse("approval", json.dumps(pending), "sid-1", "stream-1")
+        bridge._dispatch_sse(
+            "approval",
+            json.dumps({**pending, "approval_id": "approval-2"}),
+            "sid-1",
+            "stream-1",
+        )
+
+        prompts = [frame for frame in sent if frame.get("method") == "approval"]
+        self.assertEqual(len(prompts), 2)
+        self.assertNotEqual(prompts[0]["id"], prompts[1]["id"])
+        self.assertTrue(all(frame["id"].startswith("android-prompt-") for frame in prompts))
+
+    def test_prompt_identity_includes_every_server_run_owner_component(self):
+        base = {
+            "session_id": "sid-1",
+            "approval_id": "approval-1",
+            "run_id": "run-1",
+            "mirror_token": "mirror-1",
+            "execution_generation": "generation-1",
+            "stream_id": "stream-1",
+        }
+        for key, value in (
+            ("run_id", "run-2"),
+            ("mirror_token", "mirror-2"),
+            ("execution_generation", "generation-2"),
+            ("stream_id", "stream-2"),
+        ):
+            changed = {**base, key: value}
+            self.assertNotEqual(_prompt_identity("approval", base), _prompt_identity("approval", changed), key)
+
+    def test_unsupported_credential_prompts_are_rejected_before_ui_rendering(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        handled = bridge._dispatch_sse(
+            "vault.code",
+            json.dumps({"session_id": "sid-1", "prompt": "code", "run_id": "run-1"}),
+            "sid-1", "stream-1",
+        )
+        self.assertFalse(handled)
+        error = next(event[2] for event in events if event[0] == "prompt.error")
+        self.assertTrue(error["unsupported"])
+        self.assertFalse(error["retryable"])
+
+    def test_pending_prompt_is_reemitted_after_returning_to_a_session(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        pending = {"session_id": "sid-a", "approval_id": "approval-a", "run_id": "run-a"}
+        bridge._request = Mock(side_effect=lambda method, path, body=None: {
+            "pending": [pending] if path.startswith("/api/approval/pending") else [],
+        })
+        bridge._resume_pending_questions("sid-a")
+        bridge._resume_pending_questions("sid-a")
+        prompts = [frame for frame in sent if frame.get("method") == "approval"]
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[0]["id"], prompts[1]["id"])
+        self.assertEqual(len(bridge.server_requests), 1)
+
+    def test_pending_prompt_reemit_carries_active_stream_id(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        pending = {"session_id": "sid-a", "approval_id": "approval-a", "run_id": "run-a"}
+        bridge._request = Mock(side_effect=lambda method, path, body=None: {
+            "pending": [pending] if path.startswith("/api/approval/pending") else [],
+        })
+        bridge._resume_pending_questions("sid-a", stream_id="stream-a")
+        prompt = next(frame for frame in sent if frame.get("method") == "approval")
+        self.assertEqual(prompt["params"]["stream_id"], "stream-a")
+
+    def test_recovered_prompt_remains_disabled_until_delivery_is_reconciled(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        pending = {"session_id": "sid-a", "approval_id": "approval-a", "run_id": "run-a"}
+        bridge._request = Mock(return_value={"pending": [pending]})
+        bridge._resume_pending_questions("sid-a")
+        prompt = next(frame for frame in sent if frame.get("method") == "approval")
+        self.assertTrue(prompt["params"].get("_gateway_inflight"))
+        self.assertEqual(prompt["params"]["run_id"], "run-a")
+        self.assertIsNone(prompt["params"]["mirror_token"])
+
+    def test_forced_prompt_reemit_preserves_inflight_correlation(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        payload = {"session_id": "sid-1", "approval_id": "approval-1", "description": "first"}
+        request_id = bridge._register_prompt("approval", payload)
+        assert request_id is not None
+        bridge.server_request_inflight.add(request_id)
+        replacement = {**payload, "description": "second"}
+        self.assertEqual(bridge._register_prompt("approval", replacement, force=True), request_id)
+        self.assertEqual(bridge.server_requests[request_id][1]["description"], "first")
+
+    def test_missing_pending_prompt_resolves_the_old_ui_card(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        request_id = bridge._register_prompt(
+            "approval", {"session_id": "sid-a", "approval_id": "approval-a"}
+        )
+        bridge._request = Mock(return_value={"pending": []})
+        bridge._resume_pending_kind("sid-a", "approval", "/api/approval/pending", 0)
+        self.assertNotIn(request_id, bridge.server_requests)
+        self.assertEqual(events[-1][0], "prompt.resolved")
+        self.assertEqual(events[-1][2]["request_id"], request_id)
+
+    def test_empty_pending_snapshot_cannot_retire_a_prompt_arriving_during_its_get(self):
+        for kind, id_key in (("approval", "approval_id"), ("clarify", "clarify_id")):
+            with self.subTest(kind=kind):
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"}))
+                sent = []
+                bridge._send = lambda frame: sent.append(frame)
+                old_id = bridge._register_prompt(kind, {"session_id": "sid-a", id_key: "old"})
+                live = {"session_id": "sid-a", id_key: "new", "execution_generation": 2}
+                def request(method, path, body=None):
+                    bridge._emit_prompt(kind, live, stream_id="live-stream")
+                    return {"pending": [], "pending_count": 0} if kind == "approval" else {"pending": None}
+                bridge._request = request
+                bridge._resume_pending_kind("sid-a", kind, "/api/" + kind + "/pending", 0)
+                live_id = next(frame["id"] for frame in sent if frame.get("method") == kind)
+                self.assertIn(live_id, bridge.server_requests)
+                self.assertNotIn(old_id, bridge.server_requests)
+                resolved = [frame["params"]["payload"]["request_id"] for frame in sent
+                            if frame.get("params", {}).get("type") == "prompt.resolved"]
+                self.assertEqual(resolved, [old_id])
+
+    def test_pending_api_head_and_count_do_not_resolve_prompts_still_queued(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        old_id = bridge._register_prompt(
+            "approval", {"session_id": "sid-a", "approval_id": "approval-old"}
+        )
+        bridge._request = Mock(return_value={
+            "pending": {"session_id": "sid-a", "approval_id": "approval-head"},
+            "pending_count": 2,
+        })
+        setattr(bridge, "_send", lambda frame: None)
+        bridge._resume_pending_kind("sid-a", "approval", "/api/approval/pending", 0)
+        self.assertIn(old_id, bridge.server_requests)
+        self.assertFalse(any(event[0] == "prompt.resolved" for event in events))
+
+    def test_clarify_head_recovery_retires_known_earlier_prompt_before_reemitting_head(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        sent = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        setattr(bridge, "_send", sent.append)
+        first = {"session_id": "sid-a", "clarify_id": "clarify-first"}
+        head = {"session_id": "sid-a", "clarify_id": "clarify-head"}
+        first_id = bridge._register_prompt("clarify", first)
+        head_id = bridge._register_prompt("clarify", head)
+        assert first_id is not None
+        assert head_id is not None
+        bridge._request = Mock(return_value={"pending": head})
+        bridge._resume_pending_kind(
+            "sid-a", "clarify", "/api/clarify/pending", 0, [first_id, head_id]
+        )
+        self.assertNotIn(first_id, bridge.server_requests)
+        self.assertIn(head_id, bridge.server_requests)
+        self.assertTrue(any(
+            event[0] == "prompt.resolved" and event[2]["request_id"] == first_id
+            for event in events
+        ))
+        prompts = [frame for frame in sent if frame.get("method") == "clarify"]
+        self.assertEqual([frame["id"] for frame in prompts], [head_id])
+
+    def test_new_bridge_can_resolve_known_old_prompt_when_server_returns_empty(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        bridge._request = Mock(return_value={"pending": None, "pending_count": 0})
+        known_id = "android-prompt-known-old"
+        bridge._resume_pending_questions("sid-a", [{"id": known_id, "kind": "approval"}])
+        self.assertEqual(events[-1][0], "prompt.resolved")
+        self.assertEqual(events[-1][2]["request_id"], known_id)
+
+    def test_clarify_batch_answers_are_forwarded_and_resolved(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        payload = {
+            "session_id": "sid-1", "clarify_id": "clarify-1", "run_id": "run-1",
+            "mirror_token": "mirror-1", "stream_id": "stream-1", "execution_generation": "generation-1",
+        }
+        request_id = bridge._register_prompt("clarify", payload)
+        calls = []
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": "stream-1"}}
+            if path.startswith("/api/clarify/pending?"):
+                return {"pending": {
+                    "session_id": "sid-1", "clarify_id": "clarify-1", "run_id": "run-1",
+                    "mirror_token": "mirror-1", "stream_id": "stream-1", "execution_generation": "generation-1",
+                }}
+            return {"ok": True}
+
+        bridge._request = request
+
+        bridge._handle_server_response({
+            "id": request_id,
+            "result": {
+                "answers": {"q1": "first", "q2": ["second", "third"]},
+                "outcome": "submitted",
+            },
+        })
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][1], "/api/session?session_id=sid-1&messages=0")
+        self.assertEqual(calls[1][1], "/api/clarify/pending?session_id=sid-1")
+        self.assertEqual(calls[2][1], "/api/clarify/respond")
+        response = json.loads(calls[2][2]["response"])
+        self.assertEqual(response["answers"], {"q1": "first", "q2": ["second", "third"]})
+        self.assertEqual(calls[2][2]["answer"], calls[2][2]["response"])
+        self.assertEqual(calls[2][2]["run_id"], "run-1")
+        self.assertEqual(calls[2][2]["mirror_token"], "mirror-1")
+        self.assertEqual(calls[2][2]["stream_id"], "stream-1")
+        self.assertEqual(calls[2][2]["execution_generation"], "generation-1")
+        self.assertNotIn(request_id, bridge.server_requests)
+        self.assertEqual(events[-1][0], "prompt.resolved")
+
+    def test_clarify_response_is_rejected_when_the_session_owner_stream_changed(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        payload = {
+            "session_id": "sid-1", "clarify_id": "clarify-1", "run_id": "run-old",
+            "mirror_token": "mirror-old", "stream_id": "stream-old", "execution_generation": "generation-old",
+        }
+        request_id = bridge._register_prompt("clarify", payload)
+        calls = []
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": "stream-new"}}
+            raise AssertionError((method, path, body))
+        bridge._request = request
+        bridge._handle_server_response({"id": request_id, "result": {"answer": "old"}})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(events[-1][0], "prompt.error")
+        self.assertFalse(events[-1][2]["retryable"])
+        self.assertNotIn(request_id, bridge.server_requests)
+
+    def test_clarify_response_is_rejected_when_the_same_stream_republishes_a_new_owner(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        payload = {
+            "session_id": "sid-1", "clarify_id": "clarify-1", "run_id": "run-old",
+            "mirror_token": "mirror-old", "stream_id": "stream-same", "execution_generation": 1,
+        }
+        request_id = bridge._register_prompt("clarify", payload)
+        calls = []
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": "stream-same"}}
+            if path.startswith("/api/clarify/pending?"):
+                return {"pending": {
+                    "session_id": "sid-1", "clarify_id": "clarify-1", "run_id": "run-new",
+                    "mirror_token": "mirror-new", "stream_id": "stream-same", "execution_generation": 2,
+                }}
+            raise AssertionError((method, path, body))
+        bridge._request = request
+        bridge._handle_server_response({"id": request_id, "result": {"answer": "old"}})
+        self.assertEqual([path for _, path, _ in calls], [
+            "/api/session?session_id=sid-1&messages=0",
+            "/api/clarify/pending?session_id=sid-1",
+        ])
+        self.assertEqual(events[-1][0], "prompt.error")
+        self.assertFalse(events[-1][2]["retryable"])
+        self.assertTrue(events[-1][2]["stale_owner"])
+        self.assertNotIn(request_id, bridge.server_requests)
+
+    def test_failed_prompt_response_stays_retryable(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        request_id = bridge._register_prompt(
+            "approval", {"session_id": "sid-1", "approval_id": "approval-1"}
+        )
+        bridge._request = Mock(side_effect=BridgeHttpError(502, "backend unavailable"))
+
+        bridge._handle_server_response({"id": request_id, "result": {"choice": "once"}})
+
+        self.assertIn(request_id, bridge.server_requests)
+        self.assertEqual(events[-1][0], "prompt.error")
+        self.assertTrue(events[-1][2]["retryable"])
+
+        bridge._request = Mock(return_value={"ok": True})
+        bridge._handle_server_response({"id": request_id, "result": {"choice": "once"}})
+        self.assertNotIn(request_id, bridge.server_requests)
+        self.assertEqual(events[-1][0], "prompt.resolved")
+
+    def test_session_list_preserves_pinned_display_fields(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        bridge._request = lambda method, path, body=None: {
+            "sessions": [{
+                "id": "sid-1",
+                "display_title": "Pinned title",
+                "last_message_at": "2026-11-26T12:00:00Z",
+                "last_message": "Pinned preview",
+                "created_at": "2026-11-25T12:00:00Z",
+            }]
+        }
+
+        bridge._dispatch({"id": "list-1", "method": "session.list", "params": {}})
+
+        row = sent[-1]["result"]["sessions"][0]
+        self.assertEqual(row["title"], "Pinned title")
+        self.assertEqual(row["display_title"], "Pinned title")
+        self.assertEqual(row["preview"], "Pinned preview")
+        self.assertEqual(row["last_message_at"], "2026-11-26T12:00:00Z")
+        self.assertEqual(row["last_active"], "2026-11-26T12:00:00Z")
+
+    def test_prompt_id_is_stable_across_bridge_reconnects(self):
+        payload = {"session_id": "sid-1", "clarify_id": "clarify-1"}
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        first = _GatewayBridge(handler)
+        second = _GatewayBridge(handler)
+        self.assertEqual(first._register_prompt("clarify", payload), second._register_prompt("clarify", payload))
+
+    def test_prompt_identity_fences_reused_id_by_execution_generation(self):
+        first = {"session_id": "sid-1", "approval_id": "approval-1", "run_id": "run-1", "execution_generation": 1}
+        second = {**first, "execution_generation": 2}
+        self.assertNotEqual(_prompt_identity("approval", first), _prompt_identity("approval", second))
+
+    def test_recovery_event_promotes_stream_id_to_top_level(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        frames = []
+        setattr(bridge, "_send", lambda frame: frames.append(frame))
+        bridge._event("session.recovery", "sid-1", {"stream_id": "stream-a"})
+        self.assertEqual(frames[-1]["params"]["stream_id"], "stream-a")
+
+    def test_interrupt_never_retargets_a_new_turn_after_the_captured_stream_finishes(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"}))
+        lookups = iter(["stream-a", "stream-b", "stream-b", "stream-b"])
+        cancelled = []
+        frames = []
+        def request(method, path, body=None):
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": next(lookups)}}
+            cancelled.append(path)
+            return {"cancelled": True}
+        bridge._request = request
+        bridge._send = lambda frame: frames.append(frame)
+        bridge._dispatch({"id": "stop-a", "method": "session.interrupt",
+                          "params": {"session_id": "sid", "stream_id": "stream-a"}})
+        self.assertEqual(cancelled, [])
+        self.assertEqual(frames[-1]["result"]["stream_id"], "stream-a")
+        self.assertEqual(frames[-1]["result"]["status"], "no_active_stream")
+
+    def test_interrupt_returns_uncertainty_for_cancel_false_and_no_stream(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[{"session": {}}, {
+            "session": {"active_stream_id": "stream-a"},
+        }, {
+            "session": {"active_stream_id": "stream-a"},
+        }, {"ok": True, "cancelled": False}])
+        no_stream = bridge._interrupt("sid-empty")
+        assert isinstance(no_stream, dict)
+        self.assertEqual(no_stream["status"], "no_active_stream")
+        uncertain = bridge._interrupt("sid-active", "stream-a")
+        assert isinstance(uncertain, dict)
+        self.assertTrue(uncertain["delivery_uncertain"])
+        self.assertEqual(uncertain["stream_id"], "stream-a")
+        lookup_lost = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        lookup_lost._request = Mock(side_effect=OSError("session lookup lost"))
+        self.assertTrue(lookup_lost._interrupt("sid-lost")["delivery_uncertain"])
+
+    def test_early_prompt_response_is_queued_until_recovery_registers_prompt(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        payload = {"session_id": "sid-1", "approval_id": "queued"}
+        request_id = "android-prompt-" + _prompt_identity("approval", payload)
+        response = {"id": request_id, "result": {"choice": "once"}}
+        _GatewayBridge._handle_server_response(bridge, response)
+        self.assertIn(request_id, bridge.early_server_responses)
+        consumed = threading.Event()
+        recovered = []
+
+        def handle(frame):
+            recovered.append(frame)
+            consumed.set()
+
+        setattr(bridge, "_handle_server_response", handle)
+        request_id = bridge._register_prompt("approval", payload)
+        self.assertIsNotNone(request_id)
+        request_id = str(request_id)
+        consumed.wait(timeout=1)
+        self.assertEqual(recovered, [response])
+        self.assertNotIn(request_id, bridge.early_server_responses)
+
+    def test_recovery_control_event_requests_transcript_recovery(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        bridge._dispatch_sse(
+            "apperror",
+            json.dumps({"type": "interrupted", "recovery_control": True, "message": "gap"}),
+            "sid-1",
+            "stream-1",
+        )
+        self.assertEqual(events[-1][0], "session.recovery")
+        self.assertNotIn("stream-1", bridge.stream_terminal)
+
+    def test_non_image_upload_produces_agent_reference_text(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        bridge._multipart_request = Mock(return_value={"path": "/workspace/note.md", "size": 4})
+        result = bridge._upload_attachment({
+            "session_id": "sid-1",
+            "filename": "note.md",
+            "mime": "text/markdown",
+            "content_base64": "bm90ZQ==",
+        })
+        self.assertEqual(result["ref_text"], "附件路径：/workspace/note.md")
+
+    def test_active_turn_is_steered_after_start_returns_conflict(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            BridgeHttpError(409, "session already has an active stream", {
+                "error": "session already has an active stream", "active_stream_id": "stream-1",
+            }),
+            {"accepted": True, "stream_id": "stream-1"},
+        ])
+        result = bridge._submit({"session_id": "sid-1", "text": "继续", "goal_continuation_id": "goal-1"})
+        self.assertEqual(result, {"status": "steered", "stream_id": "stream-1"})
+        self.assertEqual(bridge._request.call_args_list[2].args[1], "/api/chat/steer")
+        self.assertEqual(bridge._request.call_args_list[2].args[2]["goal_continuation_id"], "goal-1")
+
+    def test_session_create_and_close_own_the_persistent_session_stream(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-new", "messages": [], "message_count": 0}},
+            {"ok": True},
+        ])
+        bridge._response = Mock()
+        bridge._start_session_stream = Mock()
+        bridge._stop_session_stream = Mock()
+        bridge._dispatch({"id": "create", "method": "session.create", "params": {}})
+        bridge._dispatch({"id": "close", "method": "session.close", "params": {"session_id": "sid-new"}})
+        bridge._start_session_stream.assert_called_once_with("sid-new", known_count=0)
+        bridge._stop_session_stream.assert_called_once_with("sid-new")
+
+    def test_submit_preserves_explicit_empty_goal_continuation_for_ordinary_turns(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bodies = []
+        def request(method, path, body=None):
+            bodies.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"session_id": "sid-1", "model": "test"}}
+            return {"stream_id": "stream-empty"}
+        bridge._request = request
+        bridge._start_stream = Mock()
+        result = bridge._submit({"session_id": "sid-1", "text": "ordinary", "goal_continuation_id": ""})
+        self.assertEqual(result["status"], "streaming")
+        start = next(body for method, path, body in bodies if path == "/api/chat/start")
+        self.assertEqual(start["goal_continuation_id"], "")
+
+    def test_session_projection_prefers_server_visible_message_count(self):
+        result = _session_projection({"session": {
+            "session_id": "sid-1", "messages": [{"role": "tool"}, {"role": "assistant"}],
+            "message_count": 2, "visible_message_count": 1,
+        }})
+        self.assertEqual(result["message_count"], 1)
+
+    def test_session_projection_keeps_terminal_journal_stream_identity(self):
+        result = _session_projection({"session": {
+            "session_id": "sid-1", "messages": [],
+            "runtime_journal": {"run_id": "run-terminal", "terminal": True},
+        }})
+        self.assertEqual(result["runtime_journal"]["stream_id"], "run-terminal")
+
+    def test_initial_admission_transport_loss_reattaches_or_preserves_uncertainty(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            OSError("response socket closed after POST"),
+            {"session": {"session_id": "sid-1", "active_stream_id": "stream-1"}},
+        ])
+        bridge._start_stream = Mock()
+        result = bridge._submit({"session_id": "sid-1", "text": "possibly admitted"})
+        self.assertEqual(result["status"], "streaming")
+        self.assertTrue(result["delivery_uncertain"])
+        bridge._start_stream.assert_called_once_with("sid-1", "stream-1", reset=True)
+
+        bridge = _GatewayBridge(handler)
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            OSError("response socket closed before admission was known"),
+            {"session": {"session_id": "sid-1", "messages": []}},
+        ])
+        with self.assertRaises(BridgeHttpError) as raised:
+            bridge._submit({"session_id": "sid-1", "text": "retain me"})
+        self.assertTrue(raised.exception.data["delivery_uncertain"])
+        self.assertEqual(raised.exception.data["session_id"], "sid-1")
+
+    def test_done_event_projects_nested_assistant_message(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        bridge._dispatch_sse(
+            "done",
+            json.dumps({"session": {"messages": [{"role": "assistant", "content": "nested answer"}]}}),
+            "sid-1",
+            "stream-1",
+        )
+        self.assertEqual(events[-1][2]["text"], "nested answer")
+
+    def test_done_event_waits_for_stream_end_before_subscription_termination(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, payload)
+        )
+        self.assertFalse(bridge._dispatch_sse("done", '{"text":"done"}', "sid-1", "stream-1"))
+        self.assertNotIn("stream_end", events[-1][1])
+        self.assertNotIn("stream-1", bridge.stream_terminal)
+        self.assertTrue(bridge._dispatch_sse("stream_end", '{"status":"complete"}', "sid-1", "stream-1"))
+        self.assertEqual(events[-1][1]["stream_end"], True)
+
+    def test_pending_steer_and_goal_continue_events_are_forwarded(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        self.assertFalse(bridge._dispatch_sse(
+            "pending_steer_leftover", '{"text":"finish the correction"}', "sid-1", "stream-1"
+        ))
+        self.assertFalse(bridge._dispatch_sse(
+            "goal_continue", '{"continuation_prompt":"continue","continuation_id":"goal-1"}', "sid-1", "stream-1"
+        ))
+        self.assertEqual([event[0] for event in events], ["pending_steer_leftover", "goal_continue"])
+        self.assertEqual(events[0][2]["text"], "finish the correction")
+        self.assertEqual(events[1][2]["continuation_id"], "goal-1")
+
+    def test_lifecycle_sse_events_are_forwarded_without_loss(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        payloads = {
+            "compressed": {
+                "old_session_id": "sid-1", "new_session_id": "sid-next",
+                "continuation_session_id": "sid-next", "message": "Compression finished",
+            },
+            "compressing": {"message": "Compressing context"},
+            "context_status": {"prefill": {"status": "loaded", "label": "session recall"}},
+            "runtime_model": {"model": "hermes-test", "provider": "test-provider"},
+            "state_saved": {"kind": "memory", "action": "saved"},
+            "server_turn_started": {"stream_id": "stream-1"},
+            "session-updated": {"message_count": 3},
+            "bg_task_complete": {"stream_id": "stream-1", "status": "succeeded"},
+        }
+        for event_name, payload in payloads.items():
+            with self.subTest(event_name=event_name):
+                self.assertFalse(bridge._dispatch_sse(
+                    event_name, json.dumps(payload), "sid-1", "stream-1"
+                ))
+        self.assertEqual([event[0] for event in events], list(payloads))
+        self.assertEqual(events[0][2]["new_session_id"], "sid-next")
+        self.assertEqual(events[0][1], "sid-1")
+
+    def test_cold_resume_uses_server_snapshot_cursor_for_active_stream(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {
+            "session_id": "sid-1", "active_stream_id": "stream-1",
+            "messages": [{"role": "assistant", "content": "already saved"}],
+            "runtime_journal_snapshot": {"stream_id": "stream-1", "last_event_id": "stream-1:9"},
+        }})
+        bridge._response = Mock()
+        bridge._start_stream = Mock()
+        bridge._start_session_stream = Mock()
+        bridge._resume_pending_questions = Mock()
+        bridge._dispatch({"id": "resume", "method": "session.resume", "params": {"session_id": "sid-1"}})
+        token = _STREAM_EPOCHS["stream-1"]
+        self.assertEqual(_STREAM_CURSORS["stream-1"], "stream-1:9")
+        bridge._start_stream.assert_called_once_with("sid-1", "stream-1", token=token, fresh=False)
+        bridge._start_session_stream.assert_called_once_with("sid-1", known_count=1)
+        _STREAM_CURSORS.pop("stream-1", None)
+        _STREAM_EPOCHS.pop("stream-1", None)
+        _STREAM_OWNERS.pop("stream-1", None)
+
+    def test_resume_recovers_pending_prompt_without_active_stream(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        bridge._request = Mock(return_value={"session": {"session_id": "sid-1", "messages": []}})
+        bridge._response = Mock()
+        bridge._start_stream = Mock()
+        bridge._start_session_stream = Mock()
+        bridge._resume_pending_questions = Mock()
+        bridge._dispatch({"id": "resume-1", "method": "session.resume", "params": {"session_id": "sid-1"}})
+        bridge._resume_pending_questions.assert_called_once_with("sid-1", None, None)
+        bridge._start_stream.assert_not_called()
+        bridge._start_session_stream.assert_called_once_with("sid-1", known_count=0)
+
+    def test_persistent_session_events_forward_server_turn_updates_and_background_completion(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        for event_name, payload in (
+            ("server_turn_started", {"stream_id": "stream-a", "recovered": True}),
+            ("session-updated", {"message_count": 4}),
+            ("bg_task_complete", {"stream_id": "stream-a", "status": "succeeded"}),
+        ):
+            bridge._dispatch_session_sse(event_name, json.dumps(payload), "sid-a")
+        self.assertEqual([row[0] for row in events], [
+            "server_turn_started", "session-updated", "bg_task_complete",
+        ])
+        self.assertTrue(all(row[1] == "sid-a" for row in events))
+
+    def test_terminal_prompt_error_dismisses_stale_prompt(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        request_id = bridge._register_prompt(
+            "clarify", {"session_id": "sid-1", "clarify_id": "clarify-1"}
+        )
+        bridge._request = Mock(side_effect=BridgeHttpError(409, "expired"))
+        bridge._handle_server_response({"id": request_id, "result": {"answer": "old"}})
+        self.assertNotIn(request_id, bridge.server_requests)
+        self.assertFalse(events[-1][2]["retryable"])
+
+    def test_pending_prompt_recovery_retries_after_transient_failure(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        calls = {"approval": 0}
+        pending = {"session_id": "sid-1", "approval_id": "approval-1"}
+
+        def request(method, path, body=None):
+            if path.startswith("/api/approval/pending"):
+                calls["approval"] += 1
+                if calls["approval"] == 1:
+                    raise BridgeHttpError(503, "temporary")
+                return {"pending": [pending]}
+            if path.startswith("/api/clarify/pending"):
+                return {"pending": []}
+            raise AssertionError((method, path, body))
+
+        class ImmediateTimer:
+            def __init__(self, _delay, callback, args=()):
+                self.callback = callback
+                self.args = args
+                self.daemon = False
+
+            def start(self):
+                self.callback(*self.args)
+
+        bridge._request = request
+        with patch("android_gateway_bridge.threading.Timer", ImmediateTimer):
+            bridge._resume_pending_questions("sid-1")
+        self.assertEqual(calls["approval"], 2)
+        self.assertEqual(len([frame for frame in sent if frame.get("method") == "approval"]), 1)
+
+    def test_pending_prompt_recovery_exhaustion_keeps_delivery_uncertain_and_retryable(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        request_id = bridge._register_prompt(
+            "approval", {"session_id": "sid-1", "approval_id": "approval-1"}
+        )
+        bridge._request = Mock(side_effect=BridgeHttpError(503, "unavailable"))
+        bridge._resume_pending_kind("sid-1", "approval", "/api/approval/pending", 3)
+        error = next(event[2] for event in events if event[0] == "prompt.error")
+        self.assertEqual(error["request_id"], request_id)
+        self.assertTrue(error["delivery_uncertain"])
+        self.assertTrue(error["retryable"])
+        self.assertIn(request_id, bridge.server_requests)
+
+    def test_recovery_control_stops_subscription_without_cancelling_run(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        _STREAM_CURSORS["recovery-stream"] = "recovery-stream:1"
+        body = b'event: apperror\ndata: {"type":"interrupted","recovery_control":true}\n\n'
+        frames = []
+        setattr(bridge, "_send", lambda frame: frames.append(frame))
+        bridge._request = Mock(return_value={"ok": True})
+        connection = Mock()
+        connection.getresponse.side_effect = lambda: types.SimpleNamespace(
+            status=200, readline=io.BytesIO(body).readline,
+        )
+        with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=connection), \
+                patch("android_gateway_bridge.time.sleep"):
+            bridge._stream_worker("sid-1", "recovery-stream")
+        self.assertEqual(connection.request.call_count, 1)
+        self.assertEqual([frame["params"]["type"] for frame in frames], ["session.recovery"])
+        bridge._request.assert_not_called()
+        self.assertNotIn("recovery-stream", _STREAM_CURSORS)
+
+    def test_failed_websocket_delivery_does_not_advance_cursor(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        _STREAM_CURSORS["unacked-stream"] = "unacked-stream:1"
+        response = types.SimpleNamespace(status=200, readline=io.BytesIO(
+            b'id: unacked-stream:2\nevent: token\ndata: {"text":"not delivered"}\n\n',
+        ).readline)
+        connection = Mock()
+        connection.getresponse.return_value = response
+        def failed_send(frame):
+            bridge.closed.set()
+            raise OSError("simulated half-open write")
+        bridge._send = failed_send
+        with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=connection):
+            bridge._stream_worker("sid-1", "unacked-stream")
+        self.assertNotEqual(_STREAM_CURSORS.pop("unacked-stream", None), "unacked-stream:2")
+
+
+    def test_send_treats_closed_buffer_value_error_as_disconnect(self):
+        class ClosedBuffer:
+            def write(self, _payload):
+                return None
+
+            def flush(self):
+                raise ValueError("I/O operation on closed file")
+
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "[REDACTED]"},
+            wfile=ClosedBuffer(),
+        ))
+        with self.assertRaises(ValueError):
+            bridge._send({"jsonrpc": "2.0", "method": "event"})
+        self.assertTrue(bridge.closed.is_set())
+
+    def test_stream_worker_stops_cleanly_when_reconnect_notice_flush_closes(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        response = types.SimpleNamespace(status=200, readline=lambda: b"")
+        connection = Mock()
+        connection.getresponse.return_value = response
+        bridge._event = Mock(side_effect=ValueError("I/O operation on closed file"))
+        with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=connection), \
+                patch("android_gateway_bridge.time.sleep"):
+            bridge._stream_worker("sid-1", "closed-notice-stream")
+        self.assertNotIn("closed-notice-stream", bridge.stream_ids)
+
+
+    def test_ack_can_arrive_during_delivery_after_pending_registration(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        token = bridge._claim_stream("ack-race-stream")
+        self.addCleanup(_STREAM_OWNERS.pop, "ack-race-stream", None)
+        self.addCleanup(_STREAM_EPOCHS.pop, "ack-race-stream", None)
+        self.addCleanup(_STREAM_CURSORS.pop, "ack-race-stream", None)
+        frames = []
+
+        def send(frame):
+            frames.append(frame)
+            if frame.get("params", {}).get("type") == "message.delta":
+                bridge._ack_stream({
+                    "stream_id": "ack-race-stream",
+                    "subscription_id": token,
+                    "event_id": "ack-race-stream:1",
+                })
+
+        setattr(bridge, "_send", send)
+        bridge._deliver_sse(
+            "token", '{"text":"race"}', "sid-1", "ack-race-stream", token, "ack-race-stream:1",
+        )
+        self.assertEqual(_STREAM_CURSORS.get("ack-race-stream"), "ack-race-stream:1")
+
+    def test_stream_operation_lock_registry_releases_after_last_user(self):
+        with _stream_operation_lock("lock-lifecycle"):
+            self.assertIn("lock-lifecycle", _STREAM_OPERATION_LOCKS)
+        self.assertNotIn("lock-lifecycle", _STREAM_OPERATION_LOCKS)
+
+    def test_cancel_failure_emits_recovery_not_false_terminal_completion(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        response = types.SimpleNamespace(status=200, readline=lambda: b"")
+        connection = Mock()
+        connection.getresponse.return_value = response
+        bridge._request = Mock(side_effect=OSError("cancel unavailable"))
+        with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=connection), \
+                patch("android_gateway_bridge.time.sleep"):
+            bridge._stream_worker("sid-1", "uncertain-stream")
+        self.assertEqual(events[-1][0], "session.recovery")
+        self.assertTrue(events[-1][2]["delivery_uncertain"])
+        self.assertFalse(any(event[0] == "message.complete" for event in events))
+
+    def test_cancel_false_response_emits_recovery_not_false_terminal_completion(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        response = types.SimpleNamespace(status=200, readline=lambda: b"")
+        connection = Mock()
+        connection.getresponse.return_value = response
+        bridge._request = Mock(return_value={"ok": True, "cancelled": False})
+        with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=connection), \
+                patch("android_gateway_bridge.time.sleep"):
+            bridge._stream_worker("sid-1", "cancel-false-stream")
+        self.assertEqual(events[-1][0], "session.recovery")
+        self.assertTrue(events[-1][2]["delivery_uncertain"])
+        self.assertFalse(any(event[0] == "message.complete" for event in events))
+
+    def test_confirmed_cancel_emits_an_explicit_terminal_completion(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        response = types.SimpleNamespace(status=200, readline=lambda: b"")
+        connection = Mock()
+        connection.getresponse.return_value = response
+        bridge._request = Mock(return_value={"ok": True, "cancelled": True})
+        with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=connection), \
+                patch("android_gateway_bridge.time.sleep"):
+            bridge._stream_worker("sid-1", "cancelled-stream")
+        self.assertEqual(events[-1][0], "message.complete")
+        self.assertTrue(events[-1][2]["cancelled"])
+        self.assertTrue(events[-1][2]["terminal"])
+        self.assertTrue(events[-1][2]["stream_end"])
+        self.assertEqual(events[-1][2]["status"], "interrupted")
+
+    def test_non_active_conflicts_preserve_server_payload_and_never_steer(self):
+        for payload in (
+            {"error": "session rotated", "code": "session_rotated", "continuation_session_id": "next-sid"},
+            {"error": "stale runtime", "code": "agent_runtime_stale", "retryable": True},
+            {"error": "compression exhausted", "type": "compression_recovery_required"},
+        ):
+            with self.subTest(payload=payload):
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+                ))
+                bridge._csrf_token = Mock(return_value="csrf")
+                replies = [
+                    types.SimpleNamespace(status=200, read=lambda: b'{"session":{"session_id":"sid-1"}}'),
+                    types.SimpleNamespace(status=409, read=lambda: json.dumps(payload).encode()),
+                ]
+                connection = Mock()
+                connection.getresponse.side_effect = lambda: replies.pop(0) if len(replies) > 1 else replies[0]
+                with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=connection):
+                    with self.assertRaises(BridgeHttpError) as raised:
+                        bridge._submit({"session_id": "sid-1", "text": "keep draft"})
+                self.assertEqual(raised.exception.data, payload)
+                self.assertEqual(connection.request.call_count, 2)
+                frames = []
+                setattr(bridge, "_send", frames.append)
+                bridge._response("submit-1", error=raised.exception)
+                self.assertEqual(frames[-1]["error"]["data"], payload)
+
+    def test_uncertain_steer_reports_delivery_and_active_stream_without_retry(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        conflict = BridgeHttpError(409, "session already has an active stream")
+        conflict.data = {"error": str(conflict), "active_stream_id": "stream-1"}
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1"}}, conflict,
+            {"accepted": False, "fallback": "gateway_steer_uncertain", "stream_id": "stream-1"},
+        ])
+        with self.assertRaises(BridgeHttpError) as raised:
+            bridge._submit({"session_id": "sid-1", "text": "only once"})
+        self.assertEqual(raised.exception.data["active_stream_id"], "stream-1")
+        self.assertTrue(raised.exception.data["delivery_uncertain"])
+        self.assertEqual(bridge._request.call_count, 3)
+
+    def test_cursor_advances_only_for_a_delivered_current_owner_ack(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        token = bridge._claim_stream("ack-stream", reset=True)
+        self.addCleanup(_STREAM_OWNERS.pop, "ack-stream", None)
+        self.addCleanup(_STREAM_EPOCHS.pop, "ack-stream", None)
+        self.addCleanup(_STREAM_CURSORS.pop, "ack-stream", None)
+        bridge._deliver_sse("token", '{"text":"one"}', "sid-1", "ack-stream", token, "ack-stream:1")
+        self.assertNotIn("ack-stream", _STREAM_CURSORS)
+        bridge._ack_stream({"stream_id": "ack-stream", "subscription_id": "foreign", "event_id": "ack-stream:1"})
+        bridge._ack_stream({"stream_id": "ack-stream", "subscription_id": token, "event_id": "ack-stream:999"})
+        self.assertNotIn("ack-stream", _STREAM_CURSORS)
+        bridge._dispatch({"method": "stream.ack", "params": {
+            "stream_id": "ack-stream", "subscription_id": token, "event_id": "ack-stream:1",
+        }})
+        self.assertEqual(_STREAM_CURSORS["ack-stream"], "ack-stream:1")
+
+    def test_takeover_fences_old_delivery_ack_cancel_and_cleanup(self):
+        for reuse_bridge in (False, True):
+            with self.subTest(reuse_bridge=reuse_bridge):
+                old = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+                ))
+                new = old if reuse_bridge else _GatewayBridge(old.handler)
+                old._event = Mock()
+                new._event = Mock()
+                old._request = Mock()
+                first_token = old._claim_stream("takeover-stream", reset=True)
+                old._deliver_sse("token", '{"text":"unacked"}', "sid-1", "takeover-stream", first_token, "takeover-stream:1")
+                second_token = new._claim_stream("takeover-stream")
+                new._event.reset_mock()
+                self.assertTrue(old._deliver_sse("done", '{}', "sid-1", "takeover-stream", first_token, "takeover-stream:2"))
+                old._ack_stream({"stream_id": "takeover-stream", "subscription_id": first_token, "event_id": "takeover-stream:1"})
+                self.assertNotIn("takeover-stream", _STREAM_CURSORS)
+                old._stream_worker("sid-1", "takeover-stream", first_token)
+                self.assertEqual(_STREAM_OWNERS["takeover-stream"], (new, second_token))
+                self.assertIn("takeover-stream", new.stream_ids)
+                old._request.assert_not_called()
+                new._event.assert_not_called()
+                new._deliver_sse("token", '{"text":"replayed"}', "sid-1", "takeover-stream", second_token, "takeover-stream:1")
+                new._ack_stream({"stream_id": "takeover-stream", "subscription_id": second_token, "event_id": "takeover-stream:1"})
+                self.assertEqual(_STREAM_CURSORS["takeover-stream"], "takeover-stream:1")
+                _STREAM_OWNERS.pop("takeover-stream", None)
+                _STREAM_EPOCHS.pop("takeover-stream", None)
+                _STREAM_CURSORS.pop("takeover-stream", None)
+
+    def test_recovery_resumes_from_new_snapshot_not_unreplayable_cursor(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {
+            "session_id": "sid-1", "active_stream_id": "stream-1", "messages": [],
+            "runtime_journal_snapshot": {"stream_id": "stream-1", "last_event_id": "stream-1:50", "last_assistant_text": "saved"},
+        }})
+        bridge._response = Mock()
+        bridge._start_stream = Mock()
+        bridge._resume_pending_questions = Mock()
+        bridge._dispatch({"id": "resume", "method": "session.resume", "params": {
+            "session_id": "sid-1", "stream_id": "stream-1", "after_event_id": "stream-1:1", "recover_stream_id": "stream-1",
+        }})
+        token = _STREAM_EPOCHS["stream-1"]
+        bridge._start_stream.assert_called_once_with("sid-1", "stream-1", token=token, fresh=False)
+        self.assertEqual(_STREAM_CURSORS["stream-1"], "stream-1:50")
+        _STREAM_CURSORS.pop("stream-1", None)
+        _STREAM_EPOCHS.pop("stream-1", None)
+        _STREAM_OWNERS.pop("stream-1", None)
+
+    def test_gateway_queue_fallback_is_not_a_confirmed_delivery(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        conflict = BridgeHttpError(409, "busy", {
+            "error": "session already has an active stream", "active_stream_id": "stream-1",
+        })
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1"}}, conflict,
+            {"accepted": False, "fallback": "gateway_steer_queued", "stream_id": "stream-1"},
+        ])
+        with self.assertRaises(BridgeHttpError) as raised:
+            bridge._submit({"session_id": "sid-1", "text": "not yet queued"})
+        self.assertEqual(raised.exception.data["fallback"], "gateway_steer_queued")
+        self.assertFalse(raised.exception.data["delivery_uncertain"])
+
+    def test_resume_retires_previous_worker_before_publishing_snapshot(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        first = bridge._claim_stream("resume-order-stream")
+        bridge._request = Mock(return_value={"session": {
+            "session_id": "sid-1", "active_stream_id": "resume-order-stream", "messages": [],
+        }})
+        bridge._start_stream = Mock()
+        bridge._resume_pending_questions = Mock()
+        def response(request_id, result=None, error=None):
+            self.assertFalse(bridge._owns_stream("resume-order-stream", first))
+        bridge._response = response
+        bridge._dispatch({"id": "r", "method": "session.resume", "params": {"session_id": "sid-1"}})
+        bridge._start_stream.assert_called_once()
+        _STREAM_OWNERS.pop("resume-order-stream", None)
+        _STREAM_EPOCHS.pop("resume-order-stream", None)
+
+    def test_sse_worker_has_close_timeout_cursor_and_reconnect_guards(self):
+        source = Path(__file__).resolve().parents[1] / "scripts" / "android_gateway_bridge.py"
+        text = source.read_text(encoding="utf-8")
+        self.assertIn("max_reconnects = 3", text)
+        self.assertIn("socket.timeout", text)
+        self.assertIn("settimeout(15.0)", text)
+        self.assertIn("/api/chat/cancel?stream_id=", text)
+        self.assertIn('"cancelled": True', text)
+        self.assertIn("self.handler.connection.settimeout(30.0)", text)
+        self.assertIn("delivery_uncertain", text)
+        self.assertIn('"type": "transport_uncertain"', text)
+        self.assertIn('"session.recovery"', text)
+        self.assertIn('stream_headers["Last-Event-ID"]', text)
+        self.assertIn("_STREAM_CURSORS", text)
+        self.assertIn("with _stream_operation_lock(stream_id):", text)
+        self.assertIn("cancel_result.get(\"cancelled\") is True", text)
+        self.assertNotIn("with _STREAM_CURSOR_LOCK:\n                            if not self._owns_stream(stream_id, token):\n                                return\n                            cancel_result = self._request", text)
+
+    def test_ui_keeps_prompt_cards_until_bridge_resolution(self):
+        ui_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "android",
+            "app",
+            "src",
+            "main",
+            "assets",
+            "ui",
+            "app.js",
+        )
+        source = Path(ui_path).read_text(encoding="utf-8")
+        self.assertNotIn("/api/ws?token=", source)
+        self.assertIn("case 'prompt.resolved':", source)
+        self.assertIn("case 'prompt.error':", source)
+        self.assertIn("card.dataset.submitting = '';", source)
+        self.assertIn("case 'session.recovery':", source)
+        self.assertIn("recoverSessionFromStream", source)
+        self.assertIn("path: dashboardReportedPath || pendingConsolePath || null", source)
+        self.assertIn("/api/settings", source)
+        self.assertIn("method: 'POST'", source)
+        self.assertNotIn("/api/dashboard/themes", source)
+        self.assertNotIn("/api/dashboard/theme", source)
+        main_activity = Path(__file__).resolve().parents[1] / "android/app/src/main/java/io/github/hermesandroid/MainActivity.kt"
+        activity_source = main_activity.read_text(encoding="utf-8")
+        self.assertIn("sharedTextLock", activity_source)
+        self.assertGreaterEqual(activity_source.count("synchronized(sharedTextLock)"), 3)
+        start = source.index("function finishAsk")
+        end = source.index("const APPROVAL_LABELS", start)
+        self.assertNotIn("asks.delete(req.id)", source[start:end])
+
+
+if __name__ == "__main__":
+    unittest.main()

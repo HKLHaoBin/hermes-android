@@ -20,10 +20,41 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         val model: String? = null,
         val modelProvider: String? = null,
         val profile: String? = null,
+        val journalStreamId: String? = null,
+        val journalRunId: String? = null,
+        val journalMirrorToken: String? = null,
+        val journalExecutionGeneration: String? = null,
+        val journalTerminal: Boolean = false,
+        val journalTerminalState: String? = null,
+        val pendingUserMessage: String? = null,
+        val pendingGoalContinuationId: String? = null,
+        val composerDraftText: String? = null,
+        val composerDraftGoalContinuationId: String? = null,
     )
 
-    fun start(payload: AgentJobPayload): String? {
+    data class RunIdentity(
+        val streamId: String,
+        val runId: String? = null,
+        val mirrorToken: String? = null,
+        val executionGeneration: String? = null,
+    ) {
+        val ownerTuple: List<String?> get() = listOf(runId, mirrorToken, streamId, executionGeneration)
+        val hasCompleteOwnerTuple: Boolean
+            get() = runId != null && mirrorToken != null && executionGeneration != null && streamId.isNotBlank()
+    }
+
+    data class StreamStatus(
+        val active: Boolean,
+        val terminal: Boolean,
+        val terminalState: String?,
+        val identity: RunIdentity,
+    )
+
+    enum class CancelResult { CONFIRMED, NOT_ACTIVE, DELIVERY_UNCERTAIN }
+
+    fun start(payload: AgentJobPayload): RunIdentity? {
         val session = sessionStatus(payload.sessionId)
+        check(!session.running) { "Agent session already running" }
         val body = JSONObject().apply {
             put("session_id", payload.sessionId)
             put("message", payload.prompt)
@@ -31,24 +62,46 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
             put("model", session.model ?: JSONObject.NULL)
             put("model_provider", session.modelProvider ?: JSONObject.NULL)
             put("profile", session.profile ?: payload.profileId)
-            put("goal_continuation_id", "")
+            put("goal_continuation_id", payload.goalContinuationId ?: "")
         }
         val result = request("POST", "/api/chat/start", body, csrf = true)
         val nested = result.optJSONObject("stream")
-        return result.optString("stream_id")
-            .ifBlank { result.optString("id") }
-            .ifBlank { nested?.optString("id").orEmpty() }
-            .ifBlank { null }
+        val streamId = result.nonBlank("stream_id") ?: result.nonBlank("id") ?: nested?.nonBlank("id")
+            ?: return null
+        val responseIdentity = RunIdentity(
+            streamId = streamId,
+            runId = result.nonBlank("run_id") ?: result.nonBlank("runId"),
+            mirrorToken = result.nonBlank("mirror_token") ?: result.nonBlank("mirrorToken"),
+            executionGeneration = result.nonBlank("execution_generation") ?: result.nonBlank("generation"),
+        )
+        val status = runCatching { streamStatus(payload.sessionId, responseIdentity) }.getOrNull()
+        return status?.identity ?: responseIdentity
     }
 
     fun sessionStatus(sessionId: String): SessionStatus {
         val encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name())
         val result = request("GET", "/api/session?session_id=$encoded&messages=0")
         val session = result.optJSONObject("session") ?: result
-        val streamId = session.optString("active_stream_id")
-            .ifBlank { session.optString("active_stream") }
-            .ifBlank { session.optString("stream_id") }
-            .ifBlank { null }
+        val streamId = session.nonBlank("active_stream_id") ?: session.nonBlank("active_stream") ?: session.nonBlank("stream_id")
+        val journal = session.optJSONObject("runtime_journal")
+        val snapshot = session.optJSONObject("runtime_journal_snapshot")
+        val journalStreamId = snapshot?.nonBlank("stream_id") ?: journal?.nonBlank("stream_id")
+            ?: journal?.nonBlank("run_id")
+        val journalRunId = snapshot?.nonBlank("run_id") ?: journal?.nonBlank("run_id")
+        val journalMirrorToken = snapshot?.nonBlank("mirror_token") ?: journal?.nonBlank("mirror_token")
+        val journalExecutionGeneration = snapshot?.nonBlank("execution_generation")
+            ?: snapshot?.nonBlank("generation") ?: journal?.nonBlank("execution_generation")
+            ?: journal?.nonBlank("generation")
+        val pending = session.opt("pending_user_message")
+        val pendingUserMessage = when (pending) {
+            is JSONObject -> pending.nonBlank("text") ?: pending.nonBlank("message")
+            is String -> pending.takeIf { it.isNotBlank() }
+            else -> null
+        }
+        val pendingGoalContinuationId = (pending as? JSONObject)?.nonBlank("goal_continuation_id")
+        val draft = session.optJSONObject("composer_draft")
+        val composerDraftText = draft?.nonBlank("text")
+        val composerDraftGoalContinuationId = draft?.nonBlank("goal_continuation_id")
         val running = if (session.has("running")) {
             session.optBoolean("running", false)
         } else {
@@ -57,18 +110,78 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         return SessionStatus(
             running = running,
             streamId = streamId,
-            workspace = session.optString("workspace").ifBlank { null },
-            model = session.optString("model").ifBlank { null },
-            modelProvider = session.optString("model_provider").ifBlank { session.optString("provider").ifBlank { null } },
-            profile = session.optString("profile").ifBlank { null },
+            workspace = session.nonBlank("workspace"),
+            model = session.nonBlank("model"),
+            modelProvider = session.nonBlank("model_provider") ?: session.nonBlank("provider"),
+            profile = session.nonBlank("profile"),
+            journalStreamId = journalStreamId,
+            journalRunId = journalRunId,
+            journalMirrorToken = journalMirrorToken,
+            journalExecutionGeneration = journalExecutionGeneration,
+            journalTerminal = snapshot?.optBoolean("terminal", false) == true || journal?.optBoolean("terminal", false) == true,
+            journalTerminalState = snapshot?.nonBlank("terminal_state") ?: journal?.nonBlank("terminal_state"),
+            pendingUserMessage = pendingUserMessage,
+            pendingGoalContinuationId = pendingGoalContinuationId,
+            composerDraftText = composerDraftText,
+            composerDraftGoalContinuationId = composerDraftGoalContinuationId,
         )
     }
 
-    fun cancel(streamId: String?) {
-        if (streamId.isNullOrBlank()) return
-        val encoded = URLEncoder.encode(streamId, StandardCharsets.UTF_8.name())
-        request("GET", "/api/chat/cancel?stream_id=$encoded")
+    /** Read only this admitted run's journal; session idleness is not an outcome. */
+    fun streamStatus(sessionId: String, streamId: String?): StreamStatus =
+        streamStatus(sessionId, RunIdentity(requireNotNull(streamId) { "Agent stream identity unavailable" }))
+
+    fun streamStatus(sessionId: String, expected: RunIdentity): StreamStatus {
+        require(expected.streamId.isNotBlank()) { "Agent stream identity unavailable" }
+        val encoded = URLEncoder.encode(expected.streamId, StandardCharsets.UTF_8.name())
+        val result = request("GET", "/api/chat/stream/status?stream_id=$encoded")
+        check(result.nonBlank("stream_id") == expected.streamId) { "Agent stream identity changed" }
+        val journal = result.optJSONObject("journal")
+        val observedRunId = journal?.nonBlank("run_id") ?: result.nonBlank("run_id")
+        val observedMirrorToken = journal?.nonBlank("mirror_token") ?: result.nonBlank("mirror_token")
+        val observedExecutionGeneration = journal?.nonBlank("execution_generation")
+            ?: result.nonBlank("execution_generation") ?: result.nonBlank("generation")
+        if (expected.runId != null) check(observedRunId == expected.runId) {
+            "Agent journal run identity changed"
+        }
+        if (expected.mirrorToken != null) check(observedMirrorToken == expected.mirrorToken) {
+            "Agent journal mirror identity changed"
+        }
+        if (expected.executionGeneration != null) check(observedExecutionGeneration == expected.executionGeneration) {
+            "Agent execution generation changed"
+        }
+        val identity = RunIdentity(
+            streamId = result.nonBlank("stream_id") ?: expected.streamId,
+            runId = observedRunId ?: expected.runId,
+            mirrorToken = observedMirrorToken ?: expected.mirrorToken,
+            executionGeneration = observedExecutionGeneration ?: expected.executionGeneration,
+        )
+        if (journal != null) {
+            check(journal.nonBlank("session_id") == sessionId) {
+                "Agent journal identity changed"
+            }
+        }
+        return StreamStatus(result.optBoolean("active", false),
+            journal?.optBoolean("terminal", false) == true, journal?.nonBlank("terminal_state"), identity)
     }
+
+    fun cancel(identity: RunIdentity?): CancelResult {
+        if (identity == null || identity.streamId.isBlank()) return CancelResult.DELIVERY_UNCERTAIN
+        val encoded = URLEncoder.encode(identity.streamId, StandardCharsets.UTF_8.name())
+        return try {
+            val result = request("GET", "/api/chat/cancel?stream_id=$encoded")
+            when {
+                result.optBoolean("cancelled", false) -> CancelResult.CONFIRMED
+                result.optBoolean("no_active_stream", false) || result.optString("status") == "no_active_stream" -> CancelResult.NOT_ACTIVE
+                else -> CancelResult.DELIVERY_UNCERTAIN
+            }
+        } catch (_: Throwable) {
+            CancelResult.DELIVERY_UNCERTAIN
+        }
+    }
+
+    private fun JSONObject.nonBlank(key: String): String? =
+        (opt(key) as? String)?.takeIf { it.isNotBlank() && it != "null" }
 
     private fun request(method: String, path: String, body: JSONObject? = null, csrf: Boolean = false): JSONObject {
         val snapshot = runtime()

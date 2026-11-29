@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import java.io.File
 import java.io.FileOutputStream
@@ -18,6 +20,7 @@ import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import android.util.Base64
 import kotlin.concurrent.thread
 
@@ -32,6 +35,14 @@ class HermesService : Service() {
     @Volatile private var process: java.lang.Process? = null
     @Volatile private var pid: Int = 0
     @Volatile private var stopping = false
+    @Volatile private var teardownInProgress = false
+    @Volatile private var restartPending = false
+    @Volatile private var lifecycleGeneration = 0L
+    private var latestStartId = 0
+    @Volatile private var destroyed = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val processLock = Any()
+    private var serviceGeneration = 0L
     private var wakeLock: PowerManager.WakeLock? = null
     private val crashTimes = java.util.concurrent.CopyOnWriteArrayList<Long>()
     private val runtimeJobs by lazy { RuntimeJobLedger(applicationContext) }
@@ -40,45 +51,67 @@ class HermesService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, notification())
-        when (intent?.action) {
-            ACTION_START, ACTION_RUN_JOBS -> launch()
-            ACTION_RESUME_JOB -> {
-                intent.getStringExtra(EXTRA_JOB_ID)?.let { AgentJobCoordinator.resumeJob(it) }
-                launch()
-            }
-            ACTION_PAUSE_JOB -> {
-                intent.getStringExtra(EXTRA_JOB_ID)?.let { AgentJobCoordinator.pauseJob(it) }
-                launch()
-            }
-            ACTION_CANCEL_JOB -> {
-                intent.getStringExtra(EXTRA_JOB_ID)?.let { AgentJobCoordinator.cancelJob(it) }
-                launch()
-            }
-            ACTION_STOP -> {
-                thread(name = "hermes-stop") {
-                    stopRuntime()
-                    stopForegroundCompat()
-                    stopSelf()
-                }
-                return START_NOT_STICKY
-            }
-            ACTION_RESTART -> thread(name = "hermes-restart") {
-                stopRuntime()
-                worker?.join()
-                crashTimes.clear()
-                launch()
-            }
-            else -> launch()
+        val action = intent?.action ?: ACTION_START
+        val jobId = intent?.getStringExtra(EXTRA_JOB_ID)
+        val runtimeCommand = action == ACTION_START || action == ACTION_STOP || action == ACTION_RESTART
+        val generation = synchronized(this) {
+            latestStartId = startId
+            if (runtimeCommand) lifecycleGeneration += 1L
+            if (action == ACTION_STOP || action == ACTION_RESTART) stopping = true
+            if (action == ACTION_START && restartPending) stopping = true
+            lifecycleGeneration
         }
-        return START_STICKY
+        lifecycleCommands.execute {
+            if (destroyed || !isCurrentProcessGeneration()) return@execute
+            // Job controls remain ordered even if a later runtime command supersedes launch.
+            when (action) {
+                ACTION_RESUME_JOB -> jobId?.let { AgentJobCoordinator.resumeJob(it) }
+                ACTION_PAUSE_JOB -> jobId?.let { AgentJobCoordinator.pauseJob(it) }
+                ACTION_CANCEL_JOB -> jobId?.let { AgentJobCoordinator.cancelJob(it) }
+            }
+            if (generation != lifecycleGeneration) return@execute
+            when (action) {
+                ACTION_STOP -> requestTeardown(false, startId, generation)
+                ACTION_RESTART -> requestTeardown(true, startId, generation)
+                else -> {
+                    // An alarm/control can arrive after STOP but cannot revoke it.
+                    if (!runtimeCommand && stopping) {
+                        finishStop(startId, generation)
+                        return@execute
+                    }
+                    // A newer START owns a pending STOP's cleanup; never clear stopping
+                    // while an older worker can still install or launch a process.
+                    if (stopping) stopRuntime()
+                    synchronized(this) {
+                        if (!destroyed && generation == lifecycleGeneration) {
+                            stopping = false
+                            launch()
+                        }
+                    }
+                }
+            }
+        }
+        return if (action == ACTION_STOP) START_NOT_STICKY else START_STICKY
     }
 
     override fun onDestroy() {
+        synchronized(this) {
+            destroyed = true
+            lifecycleGeneration += 1L
+            stopping = true
+        }
         HermesRuntime.removeListener(notifier)
-        AgentJobCoordinator.onServiceDestroyed()
-        runtimeJobs.cancel()
-        thread(name = "hermes-destroy") { stopRuntime() }
-        releaseWakeLock()
+        lifecycleCommands.execute {
+            if (isCurrentProcessGeneration()) {
+                stopRuntime()
+                runCatching { AgentJobCoordinator.onServiceDestroyed() }
+                synchronized(PROCESS_LIFECYCLE_LOCK) {
+                    ACTIVE_PROCESS_LIFECYCLE = 0L
+                    if (activeService === this) activeService = null
+                }
+            }
+            releaseWakeLock()
+        }
         super.onDestroy()
     }
 
@@ -87,24 +120,80 @@ class HermesService : Service() {
     override fun onCreate() {
         super.onCreate()
         AgentJobCoordinator.initialize(this)
-        AgentJobCoordinator.recoverAfterProcessDeath(this)
-        runtimeJobs.recover()
+        lifecycleCommands.execute {
+            if (destroyed) return@execute
+            // Ownership extends through asynchronous destruction. Drain a predecessor
+            // even when its onDestroy callback has not been delivered yet.
+            activeService?.takeIf { it !== this }?.let { previous ->
+                previous.stopping = true
+                previous.stopRuntime()
+                runCatching { AgentJobCoordinator.onServiceDestroyed() }
+                previous.releaseWakeLock()
+            }
+            synchronized(PROCESS_LIFECYCLE_LOCK) {
+                serviceGeneration = ++PROCESS_LIFECYCLE_COUNTER
+                ACTIVE_PROCESS_LIFECYCLE = serviceGeneration
+                activeService = this
+            }
+            ProcUtil.sweep(PayloadInstaller(this).root.absolutePath)
+            runCatching { AgentJobCoordinator.recoverAfterProcessDeath(this) }
+            runCatching { runtimeJobs.recover() }
+        }
         HermesRuntime.addListener(notifier)
     }
 
     @Synchronized
     private fun launch() {
+        if (destroyed || teardownInProgress || !isCurrentProcessGeneration()) return
         if (worker?.isAlive == true) return
         stopping = false
+        restartPending = false
         worker = thread(name = "hermes-runtime") { runRuntime() }
     }
 
+    /** Called only by the process-wide serial command executor, never the main thread. */
+    private fun requestTeardown(restart: Boolean, startId: Int, generation: Long) {
+        if (destroyed || generation != lifecycleGeneration || !isCurrentProcessGeneration()) return
+        teardownInProgress = true
+        try {
+            stopRuntime()
+
+        } finally {
+            teardownInProgress = false
+        }
+        if (restart) {
+            synchronized(this) {
+                if (!destroyed && generation == lifecycleGeneration) {
+                    crashTimes.clear()
+                    stopping = false
+                    launch()
+                }
+            }
+        } else finishStop(startId, generation)
+    }
+
+    private fun finishStop(startId: Int, generation: Long) {
+        mainHandler.post {
+            synchronized(this) {
+                if (!destroyed && stopping && !teardownInProgress && worker?.isAlive != true &&
+                    generation == lifecycleGeneration && isCurrentProcessGeneration()) {
+                    if (stopSelfResult(maxOf(startId, latestStartId))) stopForegroundCompat()
+                }
+            }
+        }
+    }
+
     private fun runRuntime() {
+        if (!isWorkerActive()) return
         val installer = PayloadInstaller(this)
         var readyFile: File? = null
-        val createdRuntimeJob = runtimeJobs.begin()
-        publishRuntimeJob(createdRuntimeJob)
         try {
+            val createdRuntimeJob = runtimeJobs.begin()
+            if (!isWorkerActive()) {
+                runCatching { runtimeJobs.cancel() }
+                return
+            }
+            publishRuntimeJob(createdRuntimeJob)
             if (!installer.hasPayload()) {
                 runtimeJobs.cancel()
                 publishRuntimeJob(runtimeJobs.current())
@@ -113,6 +202,7 @@ class HermesService : Service() {
             }
             val manifest = installer.manifest()
             val payloadId = manifest.getString("payload_id")
+            if (!isWorkerActive()) return
             runtimeJobs.attachRuntimeId(payloadId)?.let(::publishRuntimeJob)
             HermesRuntime.update { it.copy(payloadId = payloadId, exitCode = null) }
 
@@ -126,10 +216,15 @@ class HermesService : Service() {
                     fail("存储空间不足：需要约 ${need / 1_000_000} MB，当前可用 ${free / 1_000_000} MB")
                     return
                 }
+                if (!isWorkerActive()) return
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.INSTALLING, progress = 0f, message = "首次运行，正在解压运行环境…") }
-                installer.install(manifest) { p, label ->
-                    HermesRuntime.update { it.copy(progress = p, message = label) }
-                }
+                installer.install(
+                    manifest = manifest,
+                    progress = { p, label ->
+                        if (isWorkerActive()) HermesRuntime.update { it.copy(progress = p, message = label) }
+                    },
+                    shouldContinue = { isWorkerActive() },
+                )
                 log("运行环境已安装：$payloadId")
             }
             if (stopping) {
@@ -145,6 +240,7 @@ class HermesService : Service() {
             }
             val port = choosePort(Prefs.port(this))
             val token = newToken()
+            if (!isWorkerActive()) return
             HermesRuntime.update {
                 it.copy(phase = HermesRuntime.Phase.STARTING, progress = -1f, port = port, token = token, webCookie = "",
                     message = "正在启动 Hermes…", startedAt = System.currentTimeMillis())
@@ -165,19 +261,30 @@ class HermesService : Service() {
             env["HERMES_WEBUI_PORT"] = port.toString()
             env["HERMES_WEBUI_AGENT_DIR"] = env.getValue("HERMES_PYTHON_SRC_ROOT")
             env["HERMES_WEBUI_PASSWORD"] = token
+            env["HERMES_ANDROID_WEBVIEW"] = "1"
+            env["HERMES_WEBUI_ALLOWED_ORIGINS"] = "http://${AssetServer.SHELL_HOST}:${AssetServer.SHELL_PORT}"
             env.remove("HERMES_DASHBOARD_SESSION_TOKEN")
             log("启动：Hermes WebUI，手机本地端口 $port")
-            val proc = pb.start()
-            process = proc
-            pid = ProcUtil.findChild(cmd[0]) ?: 0
-            HermesRuntime.update { it.copy(pid = pid) }
+            val proc = synchronized(processLock) {
+                if (!isWorkerActive()) return
+                pid = 0
+                pb.start().also { process = it }
+            }
+            val childPid = ProcUtil.findChild(cmd[0]) ?: 0
+            synchronized(processLock) {
+                if (process === proc && isWorkerActive()) pid = childPid
+            }
+            if (isCurrentProcessGeneration()) HermesRuntime.update { it.copy(pid = pid) }
             val pump = thread(name = "hermes-log") { pumpLog(proc) }
 
             if (waitHealthy(port, proc, ready)) {
                 val cookie = ready.readText()
                 ready.delete()
+                if (!isWorkerActive()) return
+                val admittedRuntimeJob = runtimeJobs.markRunning() ?: error("runtime ledger admission failed")
+                if (!isWorkerActive()) return
+                publishRuntimeJob(admittedRuntimeJob)
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.RUNNING, webCookie = cookie, message = "运行中") }
-                runtimeJobs.markRunning()?.let(::publishRuntimeJob)
                 AgentJobCoordinator.onRuntimeReady(HermesRuntime.snapshot)
                 log("Hermes 已就绪：http://127.0.0.1:$port")
             } else if (!stopping && proc.isAliveCompat()) {
@@ -185,12 +292,17 @@ class HermesService : Service() {
             }
             val code = proc.waitFor()
             pump.join(2000)
-            process = null
-            if (stopping) {
+            synchronized(processLock) {
+                if (process === proc) {
+                    process = null
+                    pid = 0
+                }
+            }
+            if (isCurrentProcessGeneration() && stopping) {
                 AgentJobCoordinator.onRuntimeUnavailable()
                 runtimeJobs.cancel()?.let(::publishRuntimeJob)
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", exitCode = code, pid = 0) }
-            } else {
+            } else if (isCurrentProcessGeneration()) {
                 val killed = code == 137 || code == 9
                 val hint = if (killed) "，可能被系统的后台限制结束" else ""
                 AgentJobCoordinator.onRuntimeUnavailable()
@@ -199,14 +311,20 @@ class HermesService : Service() {
                 crashTimes.removeIf { now - it > 10 * 60 * 1000L }
                 crashTimes.add(now)
                 if (crashTimes.size <= MAX_AUTO_RESTARTS) {
+                    restartPending = true
+                    val failedWorker = Thread.currentThread()
+                    val failedGeneration = lifecycleGeneration
                     log("Hermes 进程退出（代码 $code$hint），自动重启（${crashTimes.size}/$MAX_AUTO_RESTARTS）")
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STARTING, message = "正在自动重启…", exitCode = code, pid = 0) }
                     releaseWakeLock()
                     Thread.sleep(2000L * crashTimes.size)
-                    if (!stopping) {
-                        thread(name = "hermes-relaunch") {
-                            worker?.join()
-                            launch()
+                    if (isCurrentProcessGeneration() && !stopping) {
+                        lifecycleCommands.execute {
+                            failedWorker.join()
+                            synchronized(this) {
+                                if (isWorkerActive() && worker === failedWorker &&
+                                    lifecycleGeneration == failedGeneration) launch()
+                            }
                         }
                     }
                     return
@@ -214,24 +332,30 @@ class HermesService : Service() {
                 fail("Hermes 进程意外退出（代码 $code$hint），请查看日志", code)
             }
         } catch (t: Throwable) {
-            log("错误：${t}")
-            fail(t.message ?: t.toString())
+            if (isWorkerActive()) {
+                log("运行时启动失败：${t.javaClass.simpleName}")
+                fail(t.message ?: t.toString())
+            }
         } finally {
+            if (!isWorkerActive()) runCatching { runtimeJobs.cancel() }
             readyFile?.let { it.delete(); File(it.parentFile, "${it.nameWithoutExtension}.tmp").delete() }
             releaseWakeLock()
         }
     }
 
     private fun publishRuntimeJob(record: JobRecord?) {
-        if (record == null) return
+        if (record == null || !isCurrentProcessGeneration()) return
         HermesRuntime.update {
             it.copy(runtimeJobId = record.jobId, runtimeJobState = record.state.value)
         }
     }
 
     private fun fail(message: String, code: Int? = null) {
-        AgentJobCoordinator.onRuntimeUnavailable()
-        runtimeJobs.markFailed(message)?.let(::publishRuntimeJob)
+        if (!isCurrentProcessGeneration()) return
+        runCatching { AgentJobCoordinator.onRuntimeUnavailable() }
+        runCatching { terminateRuntimeProcess() }
+        runCatching { ProcUtil.sweep(PayloadInstaller(this).root.absolutePath) }
+        runCatching { runtimeJobs.markFailed(message)?.let(::publishRuntimeJob) }
         HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.ERROR, message = message, exitCode = code, pid = 0, progress = -1f) }
     }
 
@@ -276,23 +400,38 @@ class HermesService : Service() {
     }
 
     private fun stopRuntime() {
+        val ownsLifecycle = isCurrentProcessGeneration()
         stopping = true
-        AgentJobCoordinator.onRuntimeUnavailable()
-        runtimeJobs.cancel()?.let(::publishRuntimeJob)
-        val proc = process
-        if (proc != null || pid > 0) {
-            HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
-            val target = if (pid > 0) pid else 0
-            if (target > 0) ProcUtil.stopTree(target) else proc?.destroy()
-            try {
-                proc?.waitFor()
-            } catch (_: InterruptedException) {
+        if (ownsLifecycle) {
+            runCatching { AgentJobCoordinator.onRuntimeUnavailable() }
+        }
+        if (ownsLifecycle) HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
+        terminateRuntimeProcess()
+        worker?.join()
+        restartPending = false
+        ProcUtil.sweep(PayloadInstaller(this).root.absolutePath)
+        synchronized(processLock) {
+            process = null
+            pid = 0
+        }
+        if (ownsLifecycle) runCatching { runtimeJobs.cancelOutstanding()?.let(::publishRuntimeJob) }
+        if (ownsLifecycle) HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", pid = 0) }
+    }
+
+    /** Safe on the runtime worker itself: no self-join and no ledger dependency. */
+    private fun terminateRuntimeProcess() {
+        val (proc, target) = synchronized(processLock) { process to pid }
+        if (target > 0) ProcUtil.stopTree(target) else proc?.destroy()
+        try {
+            proc?.waitFor()
+        } catch (_: InterruptedException) {
+        }
+        synchronized(processLock) {
+            if (process === proc) {
+                process = null
+                pid = 0
             }
         }
-        worker?.join(5000)
-        process = null
-        pid = 0
-        HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", pid = 0) }
     }
 
     private fun choosePort(preferred: Int): Int {
@@ -387,6 +526,7 @@ class HermesService : Service() {
     private var lastNotified = ""
 
     private fun updateNotification() {
+        if (destroyed || !isCurrentProcessGeneration()) return
         val s = HermesRuntime.snapshot
         val key = "${s.phase}|${(s.progress * 50).toInt()}|${s.message}"
         if (key == lastNotified) return
@@ -406,6 +546,12 @@ class HermesService : Service() {
 
     private fun pendingFlags(): Int = if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
 
+    private fun isCurrentProcessGeneration(): Boolean = synchronized(PROCESS_LIFECYCLE_LOCK) {
+        serviceGeneration != 0L && ACTIVE_PROCESS_LIFECYCLE == serviceGeneration
+    }
+
+    private fun isWorkerActive(): Boolean = !stopping && !destroyed && isCurrentProcessGeneration()
+
     companion object {
         const val ACTION_START = "io.github.hermesandroid.START"
         const val ACTION_STOP = "io.github.hermesandroid.STOP"
@@ -418,6 +564,29 @@ class HermesService : Service() {
         private const val RUNTIME_PROFILE = "android-runtime"
         private const val NOTIFICATION_ID = 42
         private const val MAX_AUTO_RESTARTS = 3
+        private val PROCESS_LIFECYCLE_LOCK = Any()
+        private val lifecycleCommands = Executors.newSingleThreadExecutor()
+        @Volatile private var activeService: HermesService? = null
+        private var PROCESS_LIFECYCLE_COUNTER = 0L
+        @Volatile private var ACTIVE_PROCESS_LIFECYCLE = 0L
+
+        fun recoverPersistedRuntimeJobs(context: Context) {
+            val app = context.applicationContext
+            lifecycleCommands.execute {
+                if (activeService != null) return@execute
+                ProcUtil.sweep(PayloadInstaller(app).root.absolutePath)
+                runCatching {
+                    val jobs = RuntimeJobLedger(app)
+                    jobs.recover()
+                    val record = jobs.latest()
+                    HermesRuntime.update {
+                        it.copy(phase = HermesRuntime.Phase.STOPPED, message = "运行时未运行", pid = 0,
+                            runtimeJobId = record?.jobId ?: "", runtimeJobState = record?.state?.value ?: "")
+                    }
+                }
+                runCatching { AgentJobCoordinator.restoreAfterProcessStart(app) }
+            }
+        }
 
         fun send(context: Context, action: String) {
             val intent = Intent(context, HermesService::class.java).setAction(action)

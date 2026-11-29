@@ -23,6 +23,14 @@ class AgentJobPayloadStore(context: Context) {
             put("sessionId", payload.sessionId)
             put("prompt", payload.prompt)
             put("mode", payload.mode.value)
+            put("streamId", payload.streamId ?: JSONObject.NULL)
+            put("runId", payload.runId ?: JSONObject.NULL)
+            put("mirrorToken", payload.mirrorToken ?: JSONObject.NULL)
+            put("executionGeneration", payload.executionGeneration ?: JSONObject.NULL)
+            put("goalContinuationId", payload.goalContinuationId ?: JSONObject.NULL)
+            put("operationToken", payload.operationToken ?: JSONObject.NULL)
+            put("pendingAction", payload.pendingAction ?: JSONObject.NULL)
+            put("admissionPending", payload.admissionPending)
             put("createdAt", payload.createdAt)
         }.toString()
         FileOutputStream(temporary).use { output ->
@@ -41,15 +49,42 @@ class AgentJobPayloadStore(context: Context) {
             profileId = json.getString("profileId"),
             sessionId = json.getString("sessionId"),
             prompt = json.getString("prompt"),
-            mode = AgentJobMode.fromValue(json.optString("mode", AgentJobMode.NATIVE.value)),
+            mode = AgentJobMode.fromValue(json.getString("mode")),
+            streamId = json.optString("streamId").takeUnless { it.isBlank() || it == "null" },
+            runId = json.optString("runId").takeUnless { it.isBlank() || it == "null" },
+            mirrorToken = json.optString("mirrorToken").takeUnless { it.isBlank() || it == "null" },
+            executionGeneration = json.optString("executionGeneration").takeUnless { it.isBlank() || it == "null" },
+            goalContinuationId = json.optString("goalContinuationId").takeUnless { it.isBlank() || it == "null" },
+            operationToken = json.optString("operationToken").takeUnless { it.isBlank() || it == "null" },
+            pendingAction = json.optString("pendingAction").takeUnless { it.isBlank() || it == "null" },
+            admissionPending = json.optBoolean("admissionPending", false),
             createdAt = json.optLong("createdAt", 0L),
-        )
+        ).also {
+            require(it.profileId.isNotBlank() && it.sessionId.isNotBlank() && it.prompt.isNotBlank()) {
+                "malformed Agent payload"
+            }
+        }
     }
 
     fun exists(payloadRef: String): Boolean {
         requireValidRef(payloadRef)
         return file(payloadRef).isFile
     }
+
+    fun delete(payloadRef: String): Boolean {
+        requireValidRef(payloadRef)
+        val target = file(payloadRef)
+        File(root, ".${target.name}.tmp").delete()
+        return !target.exists() || target.delete()
+    }
+
+    fun references(): List<String> = root.listFiles().orEmpty().mapNotNull { entry ->
+        val name = if (entry.name.startsWith(".") && entry.name.endsWith(".json.tmp")) {
+            entry.name.removePrefix(".").removeSuffix(".tmp")
+        } else entry.name
+        val ref = name.removeSuffix(".json")
+        ref.takeIf { entry.isFile && name.endsWith(".json") && REF_PATTERN.matcher(ref).matches() }
+    }.distinct()
 
     private fun file(payloadRef: String): File = File(root, "$payloadRef.json")
 
@@ -79,4 +114,12 @@ data class AgentJobPayload(
     val prompt: String,
     val mode: AgentJobMode,
     val createdAt: Long,
+    val streamId: String? = null,
+    val runId: String? = null,
+    val mirrorToken: String? = null,
+    val executionGeneration: String? = null,
+    val goalContinuationId: String? = null,
+    val operationToken: String? = null,
+    val pendingAction: String? = null,
+    val admissionPending: Boolean = false,
 )

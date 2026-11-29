@@ -1,0 +1,414 @@
+"""Source/SQLite regressions for the twelve PR #15 scheduler findings.
+
+These tests inspect production Kotlin and exercise its actual DDL/CAS predicates
+with Python SQLite. They do not compile or execute Kotlin/Android, and the SQLite
+fixtures are not device/process-death evidence.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import unittest
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+JAVA = "android/app/src/main/java/io/github/hermesandroid/"
+
+
+def source(name: str) -> str:
+    relative = JAVA + name + ".kt"
+    ref = os.environ.get("ISSUE10_BASELINE_REF")
+    if ref:
+        return subprocess.check_output(
+            ["git", "-C", str(ROOT), "show", f"{ref}:{relative}"], text=True,
+        ).replace("\r\n", "\n")
+    return (ROOT / relative).read_text(encoding="utf-8")
+
+
+def operation(text: str, name: str) -> str:
+    """Bound to a class-level operation; a missing boundary is a test error."""
+    match = re.search(r"^    (?:private )?fun " + re.escape(name) + r"\(", text, re.M)
+    if match is None:
+        raise AssertionError(f"missing production operation: {name}")
+    following = re.search(r"^    (?:@Synchronized|(?:private )?fun |companion object)", text[match.end():], re.M)
+    if following is None:
+        raise AssertionError(f"missing end of production operation: {name}")
+    return text[match.start():match.end() + following.start()]
+
+
+LEDGER = source("JobLedger")
+COORDINATOR = source("AgentJobCoordinator")
+PAYLOAD = source("AgentJobPayloadStore")
+SERVICE = source("HermesService")
+ACTIVITY = source("MainActivity")
+ASSETS = source("AssetServer")
+CLIENT = source("AgentJobClient")
+RUNTIME_LEDGER = source("RuntimeJobLedger")
+
+
+class Issue10RecoveryRegressionTests(unittest.TestCase):
+    def test_payload_delete_is_declared_validated_and_idempotent(self):
+        delete = operation(PAYLOAD, "delete")
+        self.assertIn("requireValidRef(payloadRef)", delete)
+        self.assertIn("!target.exists() || target.delete()", delete)
+        self.assertIn('.tmp', delete)
+        self.assertIn("payloadStore?.delete", COORDINATOR)
+
+    def test_create_is_one_transaction_and_payload_survives_post_commit_side_effects(self):
+        create = operation(LEDGER, "createWithSchedule")
+        begin = create.index("db.beginTransaction()")
+        job = create.index("insertWithOnConflict(TABLE")
+        schedule = create.index("insertWithOnConflict(\n                    SCHEDULE_TABLE")
+        commit = create.rindex("db.setTransactionSuccessful()")
+        self.assertLess(begin, job)
+        self.assertLess(job, schedule)
+        self.assertLess(schedule, commit)
+        self.assertIn("finally {\n            db.endTransaction()", create)
+        publish = operation(COORDINATOR, "createJob")
+        self.assertIn("jobLedger.createWithSchedule", publish)
+        self.assertLess(publish.index("throw error"), publish.index("publishJobLocked(created.job)"))
+
+    def test_recovery_is_not_the_newest_200_ui_window(self):
+        recovery = operation(LEDGER, "recoveryJobs")
+        self.assertNotIn("safeLimit", recovery)
+        self.assertNotIn("MAX_LIMIT", recovery)
+        reconcile = operation(COORDINATOR, "reconcileSchedules")
+        self.assertIn("jobLedger.recoveryJobs(AGENT_PROFILE)", reconcile)
+        self.assertIn("loadPayloadLocked(record, it)", reconcile)
+        self.assertNotIn("jobLedger.list(", reconcile)
+        self.assertIn("store.references()", reconcile)
+        self.assertIn("jobLedger.payloadOwner(ref)", reconcile)
+        restore = operation(COORDINATOR, "restoreAfterProcessStart")
+        self.assertIn("AgentJobNotification.show(context, record)", restore)
+        self.assertIn("publishAgentSummary()", restore)
+        self.assertIn("runCatching {\n            ledger?.recoveryJobs(AGENT_PROFILE)", restore)
+        self.assertIn("runCatching {\n            if (wakeIfDue", restore)
+        self.assertIn('put("recovery_needed", 1)', LEDGER)
+        self.assertIn("record.recoveryNeeded", reconcile)
+        self.assertIn("requeueRecovery", reconcile)
+
+    def test_periodic_recovery_precedes_terminal_disable_and_uses_atomic_successor(self):
+        recovery = operation(COORDINATOR, "reconcileSchedules")
+        periodic = recovery.index("record.state == JobState.SUCCEEDED")
+        terminal = recovery.index("record.state.isTerminal")
+        self.assertLess(periodic, terminal)
+        self.assertIn("advanceCompletedLocked(record, schedule, payload)", recovery)
+        advance = operation(COORDINATOR, "advanceCompletedLocked")
+        self.assertIn("UUID.nameUUIDFromBytes", advance)
+        self.assertIn("ledger!!.advanceScheduleWithJob", advance)
+        self.assertLess(advance.index("if (next != null)"), advance.index("payloadStore!!.delete(current.jobId)"))
+        transaction = operation(LEDGER, "advanceScheduleWithJob")
+        self.assertLess(transaction.index("db.beginTransaction()"), transaction.index("db.insertOrThrow(TABLE"))
+        self.assertIn("if (changed != 1) return null", transaction)
+        self.assertLess(transaction.index("if (changed != 1)"), transaction.index("db.setTransactionSuccessful()"))
+
+    def test_resume_schedule_and_retry_are_one_transaction(self):
+        resume = operation(LEDGER, "resumeWithSchedule")
+        self.assertLess(resume.index("db.beginTransaction()"), resume.index("resume(profileId, jobId, now)"))
+        self.assertLess(resume.index("setScheduleDue("), resume.index("db.setTransactionSuccessful()"))
+        self.assertIn("db.endTransaction()", resume)
+        public = operation(COORDINATOR, "resumeJob")
+        self.assertIn("mode = AgentJobMode.NATIVE,", public)
+        self.assertIn("streamId = null", public)
+        self.assertIn("jobLedger.resumeWithSchedule", public)
+
+    def test_stream_binding_never_adopts_the_latest_unrelated_stream(self):
+        execute = operation(COORDINATOR, "execute")
+        self.assertIn("client.streamStatus(binding.sessionId, expected)", execute)
+        self.assertIn("status.active || status.terminal", execute)
+        self.assertIn("client.streamStatus(boundPayload.sessionId, runIdentity)", execute)
+        self.assertNotIn("latest unrelated", execute)
+        self.assertIn("persistIdentity", execute)
+
+        self.assertIn("client.cancel(runIdentity)", execute)
+        self.assertIn("CancelResult.CONFIRMED", execute)
+        self.assertIn("CancelResult.NOT_ACTIVE", execute)
+        self.assertIn("pendingAction", execute)
+        self.assertIn("pendingAction = \"cancel\"", COORDINATOR)
+        self.assertIn("cancel delivery uncertain; journal recovery required", execute)
+        self.assertIn('"Agent execution unavailable", honorActions = false', execute)
+        self.assertIn('check(!session.running)', operation(CLIENT, "start"))
+        self.assertIn('put("goal_continuation_id", payload.goalContinuationId ?: "")', operation(CLIENT, "start"))
+        self.assertIn('optBoolean("cancelled", false)', CLIENT)
+
+    def test_bound_handoff_can_claim_an_already_terminal_exact_stream(self):
+        execute = operation(COORDINATOR, "execute")
+        binding = execute[execute.index("val expected = binding.runIdentity()"):execute.index("if (identity == null)")]
+        self.assertIn("client.streamStatus(binding.sessionId, expected)", binding)
+        self.assertIn("status.active || status.terminal", binding)
+        self.assertNotIn("sessionStatus", binding)
+        self.assertNotIn("status.running", binding)
+
+    def test_agent_outcome_comes_from_the_bound_journal_not_session_idleness(self):
+        for value in ('/api/chat/stream/status?stream_id=', 'result.nonBlank("stream_id") == expected.streamId',
+                      'observedRunId = journal?.nonBlank("run_id")', 'journal.nonBlank("session_id") == sessionId',
+                      'journal?.optBoolean("terminal", false)', 'journal?.nonBlank("terminal_state")',
+                      'Agent journal run identity changed'):
+            self.assertIn(value, CLIENT)
+        execute = operation(COORDINATOR, "execute")
+        self.assertNotIn("if (!status.running)", execute)
+        self.assertIn("terminalOutcome(status)", execute)
+        self.assertIn("Agent outcome unavailable", execute)
+        terminal = operation(COORDINATOR, "terminalOutcome")
+        self.assertIn("if (!status.terminal) return null", terminal)
+        for state, target in (("completed", "SUCCEEDED"), ("interrupted-by-user", "CANCELLED"),
+                              ("errored", "FAILED"), ("interrupted-by-crash", "FAILED"),
+                              ("tool_limit_reached", "FAILED")):
+            self.assertRegex(terminal, '"' + state + r'"\s*-> JobState\.' + target)
+
+    def test_bound_queued_controls_cancel_the_exact_stream_off_the_shared_mutation_gate(self):
+        for name in ("cancelJob", "pauseJob"):
+            self.assertIn("requestQueuedBoundActionLocked(current, JobAction.", operation(COORDINATOR, name))
+        control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
+        self.assertIn("record.state != JobState.QUEUED", control)
+        self.assertIn("payload.runIdentity()", control)
+        self.assertIn("val snapshot = runtime", control)
+        self.assertIn("val generation = workerGeneration", control)
+        self.assertIn("Thread({", control)
+        self.assertLess(control.index("client.cancel(expectedIdentity)"), control.index("synchronized(lock)"))
+        self.assertIn("isGenerationActive(generation)", control)
+        self.assertIn("controlJobs.remove(record.jobId)", control)
+        self.assertIn("controlJobs.clear()", operation(COORDINATOR, "invalidateWorkerLocked"))
+        self.assertIn("if (record.jobId in controlJobs) continue", operation(COORDINATOR, "tick"))
+
+    def test_known_completed_bound_control_takes_a_legal_running_completion_edge(self):
+        control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
+        settled = control[control.index("else if (settled != null)"):]
+        self.assertIn("if (settled == JobState.SUCCEEDED)", settled)
+        self.assertIn("JobState.QUEUED, latest.updatedAt, JobState.RUNNING", settled)
+        self.assertIn("workerId =", settled)
+        self.assertIn("CancelResult.NOT_ACTIVE", control)
+        self.assertLess(settled.index("JobState.RUNNING"), settled.index("finish(generation, completion, settled"))
+
+    def test_alarm_receiver_guards_nullable_intent_before_reading_extras(self):
+        receiver = source("AgentJobAlarmReceiver")
+        self.assertIn("val signal = intent ?: return", receiver)
+        self.assertNotIn("intent.getStringExtra", receiver)
+        self.assertIn("signal.getStringExtra(EXTRA_JOB_ID)", receiver)
+        self.assertIn("signal.getStringExtra(EXTRA_PROFILE)", receiver)
+
+    def test_generation_gate_covers_mutations_and_clears_pending_actions(self):
+        invalidation = operation(COORDINATOR, "invalidateWorkerLocked")
+        for token in ("workerGeneration += 1L", "shutdownNow()", "actions.clear()", "activeJobId = null"):
+            self.assertIn(token, invalidation)
+        for name in ("onRuntimeUnavailable", "tick", "finish"):
+            self.assertIn("synchronized(lock)", operation(COORDINATOR, name))
+        execute = operation(COORDINATOR, "execute")
+        self.assertIn("val client = AgentJobClient {", execute)
+        self.assertIn("snapshot\n        }", execute)
+        self.assertNotIn("AgentJobClient { runtime }", execute)
+        self.assertIn("workerGeneration == generation && activeJobId == record.jobId", operation(COORDINATOR, "tick"))
+
+    def test_uncertain_admission_requires_prompt_match_and_runtime_recovery_cancels_queued_rows(self):
+        execute = operation(COORDINATOR, "execute")
+        self.assertIn("pendingUserMessage == payload.prompt", execute)
+        self.assertIn("active session stream does not match this Agent admission", execute)
+        self.assertIn("recoverUiHandoffIdentity(client, binding)", execute)
+        handoff = operation(COORDINATOR, "recoverUiHandoffIdentity")
+        self.assertIn("promptMatches", handoff)
+        self.assertIn("session.composerDraftGoalContinuationId", handoff)
+        self.assertIn("continuationMatches", handoff)
+
+        self.assertIn("pendingGoalContinuationId", CLIENT)
+        self.assertIn("composerDraftGoalContinuationId", CLIENT)
+        self.assertIn("journalMirrorToken", CLIENT)
+        self.assertIn("journalExecutionGeneration", CLIENT)
+        self.assertIn("runtime_journal", CLIENT)
+        self.assertIn('journal?.nonBlank("stream_id")', CLIENT)
+        self.assertIn('journal?.nonBlank("run_id")', CLIENT)
+        self.assertIn("hasCompleteOwnerTuple", CLIENT)
+        self.assertIn("observedMirrorToken", CLIENT)
+        stream_start = CLIENT.index("fun streamStatus(sessionId: String, expected: RunIdentity)")
+        stream_end = CLIENT.index("    fun cancel(", stream_start)
+        stream_status = CLIENT[stream_start:stream_end]
+        self.assertIn('expected.mirrorToken', stream_status)
+        self.assertIn('observedMirrorToken == expected.mirrorToken', stream_status)
+        self.assertIn("fun recover(", RUNTIME_LEDGER)
+        recover = operation(RUNTIME_LEDGER, "recover")
+        self.assertIn("JobState.QUEUED", recover)
+        self.assertIn("JobState.CANCELLED", recover)
+
+    def test_resume_clears_durable_recovery_marker(self):
+        resume = operation(LEDGER, "resume")
+        self.assertIn('put("recovery_needed", 0)', resume)
+
+    def test_service_commands_and_destroy_share_process_wide_serialization(self):
+        self.assertIn("private val lifecycleCommands = Executors.newSingleThreadExecutor()", SERVICE)
+        start = SERVICE[SERVICE.index("override fun onStartCommand"):SERVICE.index("private val notifier:")]
+        self.assertIn("lifecycleCommands.execute", start)
+        self.assertIn("if (generation != lifecycleGeneration) return@execute", start)
+        self.assertIn("if (stopping) stopRuntime()", start)
+        destroy = start[start.index("override fun onDestroy"):]
+        self.assertLess(destroy.index("lifecycleCommands.execute"), destroy.index("stopRuntime()"))
+        self.assertLess(destroy.index("isCurrentProcessGeneration()"), destroy.index("onServiceDestroyed()"))
+        create = SERVICE[SERVICE.index("override fun onCreate"):SERVICE.index("private fun launch")]
+        self.assertLess(create.index("previous.stopRuntime()"), create.index("ACTIVE_PROCESS_LIFECYCLE = serviceGeneration"))
+        stop = operation(SERVICE, "stopRuntime")
+        self.assertIn("worker?.join()", stop)
+        self.assertNotIn("join(5000)", stop)
+        self.assertLess(stop.index("worker?.join()"), stop.index("ProcUtil.sweep"))
+        self.assertIn("finishStop(startId, generation)", operation(SERVICE, "requestTeardown"))
+
+    def test_passive_job_wake_cannot_supersede_an_explicit_stop_or_restart(self):
+        start = SERVICE[SERVICE.index("override fun onStartCommand"):SERVICE.index("override fun onDestroy")]
+        self.assertIn("val runtimeCommand = action == ACTION_START || action == ACTION_STOP || action == ACTION_RESTART", start)
+        self.assertIn("if (runtimeCommand) lifecycleGeneration += 1L", start)
+        self.assertIn("if (!runtimeCommand && stopping)", start)
+        self.assertLess(start.index("if (!runtimeCommand && stopping)"), start.index("if (stopping) stopRuntime()"))
+        self.assertIn("latestStartId = startId", start)
+        finish = operation(SERVICE, "finishStop")
+        self.assertIn("generation == lifecycleGeneration", finish)
+        self.assertIn("!teardownInProgress", finish)
+        self.assertIn("worker?.isAlive != true", finish)
+        self.assertIn("stopSelfResult(maxOf(startId, latestStartId))", finish)
+
+    def test_process_teardown_cancels_persisted_runtime_rows_even_without_a_current_job(self):
+        cancel = operation(RUNTIME_LEDGER, "cancelOutstanding")
+        self.assertIn("ledger.recoveryJobs(PROFILE)", cancel)
+        self.assertIn("if (record.state.isTerminal) continue", cancel)
+        self.assertIn("expectedUpdatedAt = record.updatedAt", cancel)
+        self.assertIn("next = JobState.CANCELLED", cancel)
+        self.assertNotIn("current ?: return", cancel)
+        stop = operation(SERVICE, "stopRuntime")
+        self.assertLess(stop.index("ProcUtil.sweep"), stop.index("runtimeJobs.cancelOutstanding()"))
+        self.assertIn("runCatching { runtimeJobs.cancelOutstanding()", stop)
+
+    def test_activity_recovery_entry_point_exists_and_skips_live_service_ownership(self):
+        self.assertIn("HermesService.recoverPersistedRuntimeJobs(this)", ACTIVITY)
+        self.assertIn("fun recoverPersistedRuntimeJobs(context: Context)", SERVICE)
+        recovery = SERVICE[SERVICE.index("fun recoverPersistedRuntimeJobs(context: Context)"):]
+        self.assertIn("lifecycleCommands.execute", recovery)
+        self.assertIn("if (activeService != null) return@execute", recovery)
+        self.assertLess(recovery.index("ProcUtil.sweep"), recovery.index("jobs.recover()"))
+        self.assertIn("jobs.latest()", recovery)
+        self.assertIn("runtimeJobState = record?.state?.value", recovery)
+        self.assertIn("activeService = null", SERVICE)
+
+    def test_manual_start_takes_over_a_crash_delay_instead_of_dropping_start(self):
+        start = SERVICE[SERVICE.index("override fun onStartCommand"):SERVICE.index("override fun onDestroy")]
+        self.assertIn("action == ACTION_START && restartPending", start)
+        self.assertIn("restartPending = true", SERVICE)
+        self.assertLess(SERVICE.index("restartPending = true"), SERVICE.index("val failedGeneration = lifecycleGeneration"))
+        launch = operation(SERVICE, "launch")
+        self.assertIn("restartPending = false", launch)
+        stop = operation(SERVICE, "stopRuntime")
+        self.assertLess(stop.index("worker?.join()"), stop.index("restartPending = false"))
+
+    def test_runtime_admission_failure_cleans_the_child_without_relying_on_the_ledger(self):
+        run = operation(SERVICE, "runRuntime")
+        self.assertIn('runtimeJobs.markRunning() ?: error("runtime ledger admission failed")', run)
+        self.assertLess(run.index('runtimeJobs.markRunning() ?: error'), run.index('phase = HermesRuntime.Phase.RUNNING'))
+        failure = operation(SERVICE, "fail")
+        self.assertIn("runCatching { terminateRuntimeProcess() }", failure)
+        self.assertIn("runCatching { ProcUtil.sweep", failure)
+        self.assertIn("runCatching { runtimeJobs.markFailed", failure)
+        self.assertLess(failure.index("terminateRuntimeProcess()"), failure.index("runtimeJobs.markFailed"))
+        self.assertLess(failure.index("runtimeJobs.markFailed"), failure.index("phase = HermesRuntime.Phase.ERROR"))
+
+    def test_malformed_payload_fails_and_disables_instead_of_remains_due(self):
+        failure = operation(COORDINATOR, "failMalformedLocked")
+        self.assertIn("JobState.FAILED", failure)
+        self.assertIn("payloadStore?.delete(record.jobId)", failure)
+        self.assertIn("disableScheduleLocked", operation(COORDINATOR, "finishLocked"))
+        self.assertIn('AgentJobMode.fromValue(json.getString("mode"))', PAYLOAD)
+        self.assertIn('?: error("unknown Agent job mode:', PAYLOAD)
+        self.assertIn("schedule.payloadRef != record.jobId", operation(COORDINATOR, "loadPayloadLocked"))
+
+    def test_last_actual_heartbeat_survives_non_running_recovery(self):
+        transition = operation(LEDGER, "transition")
+        branch = transition[transition.index('} else {\n                putNull("worker_id")'):]
+        self.assertIn('putNullableLong("heartbeat_at", current.heartbeatAt)', branch)
+        self.assertNotIn('put("heartbeat_at", effectiveNow)', branch)
+        for name in ("resume", "markStale"):
+            value = operation(LEDGER, name)
+            self.assertNotIn('put("heartbeat_at", effectiveNow)', value)
+            self.assertRegex(value, r'putNullableLong\("heartbeat_at", (?:current|job)\.heartbeatAt\)')
+
+    def test_alarm_creation_and_cancellation_share_full_identity(self):
+        identity = operation(COORDINATOR, "alarmIntent")
+        self.assertIn('setData(Uri.parse("hermes://agent-job/${Uri.encode(profileId)}/${Uri.encode(jobId)}"))', identity)
+        self.assertIn("alarmIntent(context, schedule.jobId, schedule.profileId)", operation(COORDINATOR, "scheduleAlarm"))
+        self.assertIn("alarmIntent(context, jobId, profileId)", operation(COORDINATOR, "cancelAlarm"))
+        self.assertNotIn("% 100_000", COORDINATOR)
+
+    def test_privileged_bridge_and_metadata_need_shell_authority(self):
+        self.assertIn("WebViewCompat.addWebMessageListener", ACTIVITY)
+        self.assertIn("WebViewCompat.removeWebMessageListener", ACTIVITY)
+        self.assertIn("if (!isMainFrame || sourceOrigin.toString()", ACTIVITY)
+        self.assertIn('if (id.isBlank() || nonce != bridgeNonce) return', ACTIVITY)
+        self.assertIn("AssetServer.handle(this@MainActivity, request.url, loadedShellPort, request.requestHeaders)", ACTIVITY)
+        self.assertIn("if (!request.isForMainFrame && isShellOrigin(url)) return true", ACTIVITY)
+        self.assertIn("if (request.isForMainFrame && !isTrustedShellUrl(url.toString()))", ACTIVITY)
+        self.assertIn('if (!shellReferer(requestHeaders)) return forbidden()', ASSETS)
+        self.assertIn('if (profile != AgentJobCoordinator.AGENT_PROFILE) forbidden()', ASSETS)
+        self.assertIn("frame-ancestors 'none'", ASSETS)
+        self.assertIn('"Referrer-Policy" to "same-origin"', ASSETS)
+        self.assertIn('"Content-Security-Policy"', ASSETS)
+        self.assertNotIn('addJavascriptInterface', ACTIVITY)
+        ui = (ROOT / "android/app/src/main/assets/ui/app.js").read_text(encoding="utf-8")
+        self.assertNotIn("/api/ws?token=", ui)
+        self.assertIn("new URLSearchParams(location.search).get('bridge')", ui)
+        self.assertIn("ws://hermes.localhost:' + status.port + '/api/ws", ui)
+        self.assertIn("X-Hermes-Session-Token", ui)
+        origin_match = re.search(r'val origin = "http://\$\{AssetServer\.SHELL_HOST\}:\$\{AssetServer\.SHELL_PORT\}/"', ACTIVITY)
+        prefix_match = re.search(r'const val PREFIX = "([^\"]+)"', ASSETS)
+        assert origin_match is not None and prefix_match is not None
+        shell = "http://hermes.localhost:19123" + prefix_match.group(1) + "?bridge=test"
+        self.assertEqual(urlsplit(shell).path, "/__android/")
+
+
+class Issue10SQLiteTransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.execute("PRAGMA foreign_keys = ON")
+        for table in ("jobs", "job_schedules"):
+            pattern = r"CREATE TABLE (?:IF NOT EXISTS )?" + table + r"\s*\([\s\S]*?\n\s*\)"
+            match = re.search(pattern, LEDGER)
+            self.assertIsNotNone(match, f"missing canonical DDL: {table}")
+            assert match is not None
+            self.db.execute(match.group(0))
+
+    def insert_job(self, job_id):
+        self.db.execute("INSERT INTO jobs(job_id, profile_id, state, created_at, updated_at) VALUES(?, 'default', 'queued', 1, 1)", (job_id,))
+
+    def test_schedule_insert_fault_rolls_back_job_in_the_shared_schema(self):
+        self.db.execute("CREATE TRIGGER fail_schedule BEFORE INSERT ON job_schedules BEGIN SELECT RAISE(ABORT, 'injected schedule failure'); END")
+        self.db.commit()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "injected schedule failure"):
+            with self.db:
+                self.insert_job("created")
+                self.db.execute("INSERT INTO job_schedules VALUES('schedule', 'default', 'created', 'created', 10, NULL, 1, 1, 1)")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+
+    def test_periodic_cas_failure_rolls_back_successor_without_advancing_schedule(self):
+        self.insert_job("finished")
+        self.db.execute("UPDATE jobs SET state='succeeded', finished_at=2 WHERE job_id='finished'")
+        self.db.execute("INSERT INTO job_schedules VALUES('schedule', 'default', 'finished', 'finished', 10, 60000, 1, 1, 2)")
+        self.db.commit()
+        advance = operation(LEDGER, "advanceScheduleWithJob")
+        predicate = re.search(r'"(schedule_id = \? AND profile_id = \? AND job_id = \? AND updated_at = \?)"', advance)
+        self.assertIsNotNone(predicate)
+        assert predicate is not None
+        with self.assertRaisesRegex(RuntimeError, "CAS miss"):
+            with self.db:
+                self.insert_job("successor")
+                changed = self.db.execute("UPDATE job_schedules SET job_id=?, payload_ref=?, updated_at=3 WHERE " + predicate.group(1),
+                    ("successor", "successor", "schedule", "default", "finished", "stale-revision")).rowcount
+                if changed != 1:
+                    raise RuntimeError("CAS miss")
+        self.assertIsNone(self.db.execute("SELECT job_id FROM jobs WHERE job_id='successor'").fetchone())
+        self.assertEqual(self.db.execute("SELECT job_id, payload_ref FROM job_schedules").fetchone(), ("finished", "finished"))
+        # Positive control with the exact same production predicate and schema.
+        with self.db:
+            self.insert_job("successor")
+            self.assertEqual(self.db.execute("UPDATE job_schedules SET job_id=?, payload_ref=?, updated_at=3 WHERE " + predicate.group(1),
+                ("successor", "successor", "schedule", "default", "finished", 2)).rowcount, 1)
+        self.assertEqual(self.db.execute("SELECT job_id, payload_ref FROM job_schedules").fetchone(), ("successor", "successor"))
+
+
+if __name__ == "__main__":
+    unittest.main()

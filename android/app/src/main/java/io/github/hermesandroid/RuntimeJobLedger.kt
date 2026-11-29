@@ -7,7 +7,21 @@ class RuntimeJobLedger(context: Context) {
     private val ledger = JobLedger(context.applicationContext)
     private var current: JobRecord? = null
 
-    fun recover(): Int = ledger.markStale(PROFILE, emptySet())
+    fun recover(now: Long = System.currentTimeMillis()): Int {
+        var changed = ledger.markStale(PROFILE, emptySet(), now)
+        for (record in ledger.recoveryJobs(PROFILE)) {
+            if (record.state !in setOf(JobState.QUEUED, JobState.PAUSED, JobState.RUNNING)) continue
+            if (ledger.transition(
+                    profileId = PROFILE,
+                    jobId = record.jobId,
+                    expected = record.state,
+                    expectedUpdatedAt = record.updatedAt,
+                    next = JobState.CANCELLED,
+                    now = now,
+                ) != null) changed += 1
+        }
+        return changed
+    }
 
     fun begin(now: Long = System.currentTimeMillis()): JobRecord {
         val record = ledger.create(profileId = PROFILE, now = now)
@@ -70,7 +84,28 @@ class RuntimeJobLedger(context: Context) {
         return updated
     }
 
+    /** Teardown owns no live runtime; sweep persisted rows after joining the worker. */
+    fun cancelOutstanding(now: Long = System.currentTimeMillis()): JobRecord? {
+        var latest: JobRecord? = null
+        for (record in ledger.recoveryJobs(PROFILE)) {
+            if (record.state.isTerminal) continue
+            val updated = ledger.transition(
+                profileId = PROFILE,
+                jobId = record.jobId,
+                expected = record.state,
+                expectedUpdatedAt = record.updatedAt,
+                next = JobState.CANCELLED,
+                now = now,
+            ) ?: continue
+            if (current?.jobId == updated.jobId) current = updated
+            latest = updated
+        }
+        return latest ?: current
+    }
+
     fun current(): JobRecord? = current
+
+    fun latest(): JobRecord? = ledger.list(PROFILE, limit = 1).firstOrNull()
 
     companion object {
         const val PROFILE = "android-runtime"

@@ -26,9 +26,11 @@ class IntegrationPrepTests(unittest.TestCase):
 
     def test_job_ledger_is_the_only_persistent_job_store(self):
         self.assertEqual(LEDGER.count("class JobLedger("), 1)
-        self.assertIn("private const val DATABASE_VERSION = 2", LEDGER)
+        self.assertIn("private const val DATABASE_VERSION = 4", LEDGER)
         self.assertIn("worker_id TEXT", LEDGER)
         self.assertIn("heartbeat_at INTEGER", LEDGER)
+        self.assertIn("recovery_needed INTEGER", LEDGER)
+        self.assertIn("fun markRecoveryNeeded(", LEDGER)
         self.assertIn("CREATE TABLE IF NOT EXISTS job_schedules", LEDGER)
         self.assertIn("JobLedger", COORDINATOR)
         self.assertIn("RuntimeJobLedger", SERVICE)
