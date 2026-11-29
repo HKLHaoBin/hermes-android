@@ -52,8 +52,8 @@ class ReviewedSourceTests(unittest.TestCase):
         failure = service[service.index("} catch (t: Throwable)"):]
         self.assertLess(failure.index("stopOwnedProcess(attemptedRoot, generation)"), failure.index("installer.rollback("))
         self.assertIn("installer.rollback(::quiescePayload)", failure)
-        self.assertIn("return runRuntime(generation)", failure)
-        self.assertIn("if (isGenerationCurrent(generation) && restored != null && restoredManifest != null)", failure)
+        self.assertIn("return runRuntime(generation, processCommandGeneration)", failure)
+        self.assertIn("if (isGenerationCurrent(generation) && isProcessCommandCurrent(processCommandGeneration) &&", failure)
         cleanup = method(self.service, "stopOwnedProcess")
         self.assertLess(cleanup.index("quiescePayload("), cleanup.index("proc?.waitFor()"))
         self.assertLess(cleanup.index("proc?.waitFor()"), cleanup.index("process = null"))

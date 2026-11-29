@@ -22,6 +22,8 @@ class SecurityRepairContracts(unittest.TestCase):
     def setUpClass(cls):
         cls.service = (JAVA / "HermesService.kt").read_text(encoding="utf-8")
         cls.installer = (JAVA / "PayloadInstaller.kt").read_text(encoding="utf-8")
+        cls.procutil = (JAVA / "ProcUtil.kt").read_text(encoding="utf-8")
+        cls.runtime_env = (JAVA / "RuntimeEnv.kt").read_text(encoding="utf-8")
         cls.workflow = (ROOT / ".github/workflows/build-apk.yml").read_text(encoding="utf-8")
         cls.kotlin_build = (ROOT / "android/build.gradle.kts").read_text(encoding="utf-8")
 
@@ -56,6 +58,8 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("else if (worker?.isAlive != true)", start)
         self.assertIn("requestTeardownLocked(startId, restart = false)", start)
         self.assertIn("requestTeardownLocked(startId, restart = true)", start)
+        self.assertIn("processWideTeardownRequested", self.service)
+        self.assertIn("processWideCommandGeneration", self.service)
         teardown = method(self.service, "teardownLoop")
         self.assertIn("var generationMatched = false", teardown)
         self.assertNotIn("if (generation != activeTeardownGeneration) continue", teardown)
@@ -64,8 +68,10 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("stopSelfResult(teardownStartId)", teardown)
         stop = method(self.service, "stopRuntime")
         self.assertIn("generation: Long", stop)
-        self.assertIn("if (generation != activeTeardownGeneration) return", stop)
-        self.assertLess(stop.index("if (generation != activeTeardownGeneration) return"), stop.index("ProcUtil.stopTree"))
+        self.assertIn("processWideTeardownFence.lock()", stop)
+        self.assertIn("quiescePayload(cleanupRoot)", stop)
+        self.assertIn("releaseProcessWideTeardown(teardownEpoch)", stop)
+        self.assertLess(stop.index("ownerIsCurrentLocked(owner)"), stop.index("ProcUtil.stopTree"))
         self.assertNotIn("stopSelf()", self.service)
         self.assertIn("worker?.join()", stop)
         self.assertIn("ProcessOwner", self.service)
@@ -79,6 +85,44 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("worker === failedWorker", auto)
         self.assertNotIn("pendingStart = true", auto)
         self.assertIn('id("org.jetbrains.kotlin.android") version "2.0.21"', self.kotlin_build)
+
+    def test_process_owner_pid_and_each_kill_phase_are_identity_fenced(self):
+        self.assertNotIn("findChild(", self.service)
+        self.assertIn("findOwnedChild(ownerToken)", self.service)
+        self.assertIn("startTime", self.service)
+        self.assertIn("ownerToken", self.service)
+        self.assertIn("ProcUtil.isCurrent(", self.service)
+        self.assertIn("expectedStartTime = owner.startTime", self.service)
+        self.assertIn("ownerToken = owner.ownerToken", self.service)
+        self.assertIn("rootPath = owner.root", self.service)
+        self.assertIn("expectedStartTime: Long?", self.procutil)
+        self.assertIn("while (still(root)", self.procutil)
+        self.assertIn("for (child in tree) if (still(child))", self.procutil)
+        self.assertIn("isCurrent(p.pid, p.startTime, rootPath = rootPath)", self.procutil)
+
+    def test_teardown_fence_blocks_replacement_until_root_sweep_finishes(self):
+        self.assertIn("private val processWideTeardownFence = ReentrantLock(true)", self.service)
+        self.assertIn("markProcessWideTeardownRequested()", self.service)
+        self.assertIn("finishRuntimeWorker()", self.service)
+        stop = method(self.service, "stopRuntime")
+        self.assertLess(stop.index("worker?.join()"), stop.index("quiescePayload(cleanupRoot)"))
+        self.assertLess(stop.index("quiescePayload(cleanupRoot)"), stop.index("phase = HermesRuntime.Phase.STOPPED"))
+        self.assertIn("payload-stop-failed", self.service)
+
+    def test_manifest_matches_all_links_and_requires_existing_regular_launcher(self):
+        validate = method(self.installer, "validateManifestEntries")
+        target = method(self.installer, "validateSymlinkTarget")
+        self.assertIn("val actualSymlinkPaths = actualSymlinkPaths(slot)", validate)
+        self.assertIn("if (actualSymlinkPaths != symlinkPaths) return false", validate)
+        self.assertIn("if (launcher in symlinkPaths) return false", validate)
+        self.assertIn("isRegularNonSymlinkFile(launcherFile)", validate)
+        self.assertIn("targetFile.exists()", target)
+        self.assertIn("OsConstants.S_ISREG(targetMode)", target)
+        self.assertIn("OsConstants.S_ISLNK(targetMode)", target)
+        self.assertIn("private fun isRegularNonSymlinkFile", self.installer)
+        self.assertIn("requireSlotEntrypoint(root, pythonRelative, executable = true)", self.runtime_env)
+        self.assertIn("requireSlotEntrypoint(root, \"webui/android_webui.py\", executable = false)", self.runtime_env)
+        self.assertIn("runtime entrypoint escapes slot", self.runtime_env)
 
     def test_workflow_keeps_contract_command_continuation_intact(self):
         continuation = "scripts.test_issue7_smoke_contract " + "\\" + "\n" + "            scripts.test_issue7_parent_gate"

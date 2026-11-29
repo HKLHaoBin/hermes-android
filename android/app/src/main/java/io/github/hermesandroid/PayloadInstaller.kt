@@ -126,6 +126,8 @@ class PayloadInstaller(private val context: Context) {
         manifest.optJSONArray("symlinks")?.let { links ->
             for (i in 0 until links.length()) symlinkPaths += links.getJSONArray(i).getString(0)
         }
+        val actualSymlinkPaths = actualSymlinkPaths(slot)
+        if (actualSymlinkPaths != symlinkPaths) return false
         val launcherObject = manifest.getJSONObject("launcher")
         val launcher = launcherObject.getString("python")
         val placeholders = manifest.getJSONObject("placeholders")
@@ -145,21 +147,18 @@ class PayloadInstaller(private val context: Context) {
             val value = manifest.optString(key).takeIf { it.isNotBlank() && it != "null" } ?: continue
             if (!validateDeclaredPath(slot, value, symlinkPaths)) return false
         }
-        val executablePaths = mutableSetOf<String>()
-        manifest.optJSONArray("executables")?.let { paths ->
-            for (i in 0 until paths.length()) executablePaths += paths.getString(i)
-        }
         for (key in arrayOf("rewrite", "executables")) {
             val paths = manifest.optJSONArray(key) ?: continue
             for (i in 0 until paths.length()) {
                 val relative = paths.getString(i)
                 val file = safeChild(slot, relative)
-                if (!FileTools.exists(file) || FileTools.isSymlink(file)) return false
+                if (!isRegularNonSymlinkFile(file)) return false
                 if (key == "executables" && !hasExecuteBit(file)) return false
             }
         }
-        val launcherFile = if (launcher in symlinkPaths) safeLink(slot, launcher) else safeChild(slot, launcher)
-        if (launcher !in executablePaths && !hasExecuteBit(launcherFile)) return false
+        if (launcher in symlinkPaths) return false
+        val launcherFile = safeChild(slot, launcher)
+        if (!isRegularNonSymlinkFile(launcherFile) || !hasExecuteBit(launcherFile)) return false
         val links = manifest.optJSONArray("symlinks") ?: return true
         for (i in 0 until links.length()) {
             val pair = links.getJSONArray(i)
@@ -170,6 +169,30 @@ class PayloadInstaller(private val context: Context) {
             if (Os.readlink(link.absolutePath) != expected) return false
         }
         return true
+    }
+
+    private fun actualSymlinkPaths(root: File): Set<String> {
+        val links = mutableSetOf<String>()
+        collectSymlinkPaths(root, "", links)
+        return links
+    }
+
+    private fun collectSymlinkPaths(current: File, relative: String, out: MutableSet<String>) {
+        val mode = Os.lstat(current.absolutePath).st_mode
+        if (OsConstants.S_ISLNK(mode)) {
+            out += relative
+            return
+        }
+        if (OsConstants.S_ISDIR(mode)) {
+            val children = current.listFiles() ?: throw IOException("无法读取 payload slot")
+            for (child in children.sortedBy { it.name }) {
+                if (relative.isEmpty() && child.name in METADATA_FILES) continue
+                val childRelative = if (relative.isEmpty()) child.name else "$relative/${child.name}"
+                collectSymlinkPaths(child, childRelative, out)
+            }
+            return
+        }
+        if (!OsConstants.S_ISREG(mode)) throw IOException("payload slot 包含不支持的文件类型")
     }
 
     private fun validateDeclaredPath(root: File, relative: String, symlinkPaths: Set<String>): Boolean {
@@ -189,11 +212,26 @@ class PayloadInstaller(private val context: Context) {
         false
     }
 
+    private fun isRegularNonSymlinkFile(file: File): Boolean = try {
+        val mode = Os.lstat(file.absolutePath).st_mode
+        OsConstants.S_ISREG(mode) && !OsConstants.S_ISLNK(mode) && file.isFile
+    } catch (_: Throwable) {
+        false
+    }
+
     private fun validateSymlinkTarget(root: File, linkRelative: String, target: String): Boolean {
-        if (target in ALLOWED_SYSTEM_SYMLINK_TARGETS) return true
         val link = safeLink(root, linkRelative)
         val parent = link.parentFile ?: return false
         val targetFile = if (target.startsWith('/')) File(target) else File(parent, target)
+        if (!targetFile.exists()) return false
+        val targetMode = try {
+            Os.lstat(targetFile.absolutePath).st_mode
+        } catch (_: Throwable) {
+            return false
+        }
+        if (!OsConstants.S_ISREG(targetMode) && !OsConstants.S_ISDIR(targetMode) &&
+            !OsConstants.S_ISLNK(targetMode)) return false
+        if (target in ALLOWED_SYSTEM_SYMLINK_TARGETS) return true
         val rootCanonical = root.canonicalFile
         val targetCanonical = targetFile.canonicalFile
         val rootPath = rootCanonical.path.trimEnd(File.separatorChar) + File.separator

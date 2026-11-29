@@ -9,7 +9,7 @@ import java.io.File
 /** Minimal /proc helpers to find and stop Hermes processes (the runtime and its children). */
 object ProcUtil {
 
-    data class Proc(val pid: Int, val ppid: Int, val cmdline: String)
+    data class Proc(val pid: Int, val ppid: Int, val cmdline: String, val startTime: Long)
 
     fun list(): List<Proc> {
         val me = Process.myPid()
@@ -24,14 +24,15 @@ object ProcUtil {
                 continue
             }
             // The comm field may contain spaces/parens; ppid is the 2nd field after the last ')'.
-            val tail = stat.substringAfterLast(')').trim().split(' ')
+            val tail = stat.substringAfterLast(')').trim().split(Regex("\\s+"))
             val ppid = tail.getOrNull(1)?.toIntOrNull() ?: continue
+            val startTime = tail.getOrNull(19)?.toLongOrNull() ?: continue
             val cmd = try {
                 File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).replace('\u0000', ' ').trim()
             } catch (_: Exception) {
                 ""
             }
-            result.add(Proc(pid, ppid, cmd))
+            result.add(Proc(pid, ppid, cmd, startTime))
         }
         return result
     }
@@ -50,17 +51,46 @@ object ProcUtil {
         return out
     }
 
-    /**
-     * The direct child of this app process running [exe]. Retries briefly: right after
-     * fork the child's cmdline is still empty, and under ARM translation it is prefixed
-     * by the translator, so match with contains().
-     */
-    fun findChild(exe: String): Int? {
+    /** Find the direct child carrying the unique owner token assigned at launch. */
+    fun findOwnedChild(ownerToken: String): Proc? {
         repeat(30) {
-            list().firstOrNull { it.ppid == Process.myPid() && it.cmdline.contains(exe) }?.let { return it.pid }
+            list().firstOrNull {
+                it.ppid == Process.myPid() && matches(it, ownerToken = ownerToken)
+            }?.let { return it }
             Thread.sleep(100)
         }
         return null
+    }
+
+    fun isCurrent(
+        pid: Int,
+        expectedStartTime: Long,
+        ownerToken: String? = null,
+        rootPath: String? = null,
+    ): Boolean = list().firstOrNull { it.pid == pid }?.let {
+        matches(it, expectedStartTime, ownerToken, rootPath)
+    } == true
+
+    private fun matches(
+        proc: Proc,
+        expectedStartTime: Long? = null,
+        ownerToken: String? = null,
+        rootPath: String? = null,
+    ): Boolean {
+        if (expectedStartTime != null && proc.startTime != expectedStartTime) return false
+        if (rootPath != null && !proc.cmdline.contains(rootPath)) return false
+        if (ownerToken != null && readOwnerToken(proc.pid) != ownerToken) return false
+        return true
+    }
+
+    private fun readOwnerToken(pid: Int): String? = try {
+        val prefix = "$OWNER_ENV="
+        File("/proc/$pid/environ").readBytes().toString(Charsets.UTF_8)
+            .split('\u0000')
+            .firstOrNull { it.startsWith(prefix) }
+            ?.removePrefix(prefix)
+    } catch (_: Exception) {
+        null
     }
 
     fun alive(pid: Int): Boolean = pid > 0 && File("/proc/$pid").exists()
@@ -77,25 +107,44 @@ object ProcUtil {
      * Stop [pid] and everything it spawned: SIGTERM first so Hermes can shut down
      * cleanly, SIGKILL whatever is still around after [graceMs].
      */
-    fun stopTree(pid: Int, graceMs: Long = 8000) {
+    fun stopTree(
+        pid: Int,
+        graceMs: Long = 8000,
+        expectedStartTime: Long? = null,
+        ownerToken: String? = null,
+        rootPath: String? = null,
+    ) {
         if (pid <= 0) return
-        val tree = descendants(pid)
-        signal(pid, OsConstants.SIGTERM)
+        val snapshot = list()
+        val root = snapshot.firstOrNull { it.pid == pid } ?: return
+        if (!matches(root, expectedStartTime ?: root.startTime, ownerToken, rootPath)) return
+        val tree = descendants(pid, snapshot)
+            .mapNotNull { child -> snapshot.firstOrNull { it.pid == child } }
+            .asReversed()
+        fun still(proc: Proc): Boolean = isCurrent(
+            proc.pid,
+            proc.startTime,
+            ownerToken,
+            rootPath.takeIf { proc.pid == root.pid },
+        )
+        if (still(root)) signal(pid, OsConstants.SIGTERM)
         val deadline = System.currentTimeMillis() + graceMs
-        while (alive(pid) && System.currentTimeMillis() < deadline) Thread.sleep(100)
-        for (child in tree) signal(child, OsConstants.SIGKILL)
-        signal(pid, OsConstants.SIGKILL)
+        while (still(root) && System.currentTimeMillis() < deadline) Thread.sleep(100)
+        for (child in tree) if (still(child)) signal(child.pid, OsConstants.SIGKILL)
+        if (still(root)) signal(pid, OsConstants.SIGKILL)
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
     fun sweep(rootPath: String): Int {
         var killed = 0
         for (p in list()) {
-            if (p.cmdline.contains(rootPath)) {
+            if (matches(p, p.startTime, rootPath = rootPath) && isCurrent(p.pid, p.startTime, rootPath = rootPath)) {
                 signal(p.pid, OsConstants.SIGKILL)
                 killed++
             }
         }
         return killed
     }
+
+    const val OWNER_ENV = "HERMES_ANDROID_PROCESS_OWNER"
 }

@@ -1,8 +1,11 @@
 package io.github.hermesandroid
 
 import android.content.Context
+import android.system.Os
+import android.system.OsConstants
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
 /** Builds the environment and command line that start `hermes dashboard` on-device. */
 object RuntimeEnv {
@@ -70,8 +73,34 @@ object RuntimeEnv {
 
     /** Same bootstrap the upstream `bin/hermes` launcher runs, minus the shell wrapper. */
     fun command(root: File, manifest: JSONObject, port: Int): List<String> {
-        val python = root.absolutePath + "/" + manifest.getJSONObject("launcher").getString("python")
-        return listOf(python, "-P", File(root, "webui/android_webui.py").absolutePath)
+        val pythonRelative = manifest.getJSONObject("launcher").getString("python")
+        val python = requireSlotEntrypoint(root, pythonRelative, executable = true)
+        val webui = requireSlotEntrypoint(root, "webui/android_webui.py", executable = false)
+        return listOf(python.absolutePath, "-P", webui.absolutePath)
+    }
+
+    private fun requireSlotEntrypoint(root: File, relative: String, executable: Boolean): File {
+        if (relative.isBlank() || relative.startsWith('/') || relative.contains('\\') ||
+            relative.split('/').any { it == ".." }) throw IOException("unsafe runtime entrypoint")
+        if (FileTools.isSymlink(root)) throw IOException("runtime root is symlink")
+        val file = File(root, relative)
+        var cursor: File? = file.parentFile
+        while (cursor != null && cursor != root) {
+            if (FileTools.isSymlink(cursor)) throw IOException("runtime entrypoint traverses symlink")
+            cursor = cursor.parentFile
+        }
+        val rootCanonical = root.canonicalFile
+        val fileCanonical = file.canonicalFile
+        val rootPath = rootCanonical.path.trimEnd(File.separatorChar) + File.separator
+        if (fileCanonical.path != rootCanonical.path && !fileCanonical.path.startsWith(rootPath)) {
+            throw IOException("runtime entrypoint escapes slot")
+        }
+        val mode = try { Os.lstat(file.absolutePath).st_mode } catch (error: Throwable) {
+            throw IOException("runtime entrypoint missing", error)
+        }
+        if (!OsConstants.S_ISREG(mode) || OsConstants.S_ISLNK(mode) ||
+            (executable && (mode and 0x49) == 0)) throw IOException("runtime entrypoint is not executable regular file")
+        return file
     }
 
     /**
