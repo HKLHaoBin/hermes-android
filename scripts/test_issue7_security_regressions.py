@@ -106,12 +106,11 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("isCurrent(p.pid, p.startTime, rootPath = rootPath)", self.procutil)
 
     def test_invalid_delayed_handoff_cannot_remove_newer_foreground_state(self):
-        start = method(self.service, "onStartCommand")
-        self.assertIn("handoffEntryGeneration", start)
-        self.assertIn("stopForegroundForRejectedHandoffIfCurrent", start)
+        start = self.service[self.service.index("override fun onStartCommand") : self.service.index("override fun onDestroy")]
         rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"):]
         rejected_body = rejected.split("return START_NOT_STICKY", 1)[0]
-        self.assertLess(rejected_body.index("stopSelfResult(startId)"), rejected_body.index("stopForegroundCompat()"))
+        self.assertNotIn("startForeground", rejected_body)
+        self.assertLess(start.index("acceptTeardownHandoff(intent)"), start.index("startForeground(NOTIFICATION_ID, notification())"))
         self.assertIn("processWideStartHandoffClaimedByThisService()", self.service)
         self.assertNotIn("processWideStartHandoffClaimed()", self.service)
 
@@ -126,7 +125,8 @@ class SecurityRepairContracts(unittest.TestCase):
 
     def test_teardown_failure_preserves_newer_start_with_generation_cas(self):
         self.assertIn("commandGeneration: Long", self.service)
-        self.assertIn("hasNewerQueuedStart", self.service)
+        self.assertIn("capturePendingStart", self.service)
+        self.assertIn("consumePendingStart", self.service)
         self.assertIn("compareAndSet", self.service)
         self.assertIn("preservePendingStart", self.service)
         teardown = method(self.service, "teardownLoop")
@@ -177,9 +177,10 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("TeardownLease", self.service)
         self.assertIn("attachToTeardownLocked", self.service)
         self.assertIn("awaitTeardownHandoff", self.service)
-        self.assertIn("stopForegroundCompat()", method(self.service, "onStartCommand"))
         self.assertIn("if (!restart && stopSelfWhenDone) attachToTeardownLocked", self.service)
         self.assertIn("claimAutoRestart", self.service)
+        self.assertIn("processWideTeardownFailed", self.service)
+        self.assertIn("scheduleFailedTeardownRetry", self.service)
         teardown = method(self.service, "teardownLoop")
         self.assertIn("teardownInProgress = false", teardown)
         self.assertIn("return teardownLease.result.get() == true", self.service)

@@ -550,6 +550,12 @@ class PayloadInstaller(private val context: Context) {
                 deleteLegacyMarkerOrRecord(id)
                 return
             }
+            if (stateActive != id && validateSlot(destination, migratedManifest)) {
+                // The migration was durably materialized, but a later payload
+                // became active before the marker deletion was retried.
+                deleteLegacyMarkerOrRecord(id)
+                return
+            }
             throw IOException("旧运行环境迁移与现有 active slot 冲突")
         }
         ensureCanonicalInside(filesDir, legacyRoot)

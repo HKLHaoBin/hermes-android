@@ -146,6 +146,53 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn('state.optStringOrNull("previous_good")', prune)
         self.assertIn("FileTools.exists(child)", prune)
 
+    def test_failed_teardown_keeps_the_process_gate_until_cleanup_is_proven(self):
+        release = method(self.service, "releaseProcessWideTeardown")
+        self.assertIn("processWideTeardownFailed", self.service)
+        self.assertIn("if (!success)", release)
+        failure = release[release.index("if (!success)"):release.index("} else {", release.index("if (!success)"))]
+        self.assertIn("processWideTeardownRequested.set(true)", failure)
+        self.assertNotIn("processWideTeardownOwner = null", failure)
+        self.assertIn("scheduleFailedTeardownRetry", self.service)
+        stop_owned = method(self.service, "stopOwnedProcess")
+        self.assertIn("retainFailedTeardownForRetry(generation)", stop_owned)
+
+    def test_teardown_followers_cannot_clear_a_newer_lease(self):
+        await_handoff = method(self.service, "awaitTeardownHandoff")
+        self.assertIn("isCurrentTeardownLease", self.service)
+        self.assertLess(await_handoff.index("isCurrentTeardownLease"), await_handoff.index("teardownInProgress = false"))
+        self.assertIn("activeTeardownLeaseEpoch", self.service)
+        self.assertIn("activeTeardownLeaseCommandGeneration", self.service)
+
+    def test_marker_retry_can_finish_after_a_different_active_slot_wins(self):
+        finish = method(self.installer, "finishLegacyMigration")
+        different_active = finish[finish.index("if (stateActive != null)"):]
+        different = different_active.index("if (stateActive != id")
+        self.assertIn("validateSlot(destination, migratedManifest)", different_active[different:])
+        self.assertIn("deleteLegacyMarkerOrRecord(id)", different_active[different:])
+
+    def test_pending_start_preservation_revalidates_the_process_generation(self):
+        preserve = method(self.service, "preservePendingStart")
+        self.assertIn("capturePendingStart", self.service)
+        self.assertIn("expectedCommandGeneration", preserve)
+        self.assertIn("consumePendingStart", self.service)
+        self.assertIn("processWideCommandGeneration", self.service)
+
+    def test_running_publication_holds_a_command_publication_fence(self):
+        publish = method(self.service, "publishRunningIfCurrent")
+        record = method(self.service, "recordProcessCommand")
+        self.assertIn("processWidePublicationLock", self.service)
+        self.assertIn("synchronized(processWidePublicationLock)", publish)
+        self.assertIn("synchronized(processWidePublicationLock)", record)
+        self.assertLess(publish.index("synchronized(processWidePublicationLock)"), publish.index("installer.markHealthy"))
+
+    def test_synthetic_handoff_is_validated_before_foreground_admission(self):
+        start = self.service[self.service.index("override fun onStartCommand") : self.service.index("override fun onDestroy")]
+        self.assertLess(
+            start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"),
+            start.index("startForeground(NOTIFICATION_ID, notification())"),
+        )
+
     def test_method_extraction_is_bounded_and_newline_independent(self):
         fixture = '    private fun a() { wanted() }\n\n    fun b() { forbidden() }\n'
         for text in (fixture, fixture.replace('\n', '\r\n')):
