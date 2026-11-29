@@ -2,10 +2,10 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import time
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -38,7 +38,7 @@ for path, expected in [('/', b'Hermes'), ('/api/sessions', b'sessions')]:
             page = body.decode()
 print('SMOKE_OK')
 
-assert re.search(r'<div class="composer-left">(?:(?!</div>).)*<button[^>]*id="androidComposerTerminal"[^>]*onclick="cmdTerminal\(\)"', page, re.S), 'Terminal entry missing from composer toolbar'
+assert re.search(r'<div class="composer-left">(?:(?!</div>).)*<button[^>]*id="androidComposerTerminal"[^>]*onclick="cmdTerminal\(\)"', page, re.DOTALL), 'Terminal entry missing from composer toolbar'
 
 assets = re.findall(r'(static/vendor/android-terminal/[^"\s]+)', page)
 assert len(assets) == 4, 'Expected four local terminal assets'
@@ -76,7 +76,14 @@ try:
     req = Request(root + f'/api/terminal/output?session_id={session}', headers={'Cookie': cookie})
     with opener.open(req, timeout=40) as response:
         assert response.headers.get_content_type() == 'text/event-stream'
-        post('terminal/input', params | {'data': 'hermes --version; printf "ANDROID_TERM_%s\\n" "$?"\r'})
+        terminal_commands = {
+            'bash': 'bash', 'git': 'git', 'curl': 'curl', 'wget': 'wget',
+            'tar': 'tar', 'unzip': 'unzip', 'coreutils': 'ls', 'findutils': 'find',
+            'python': 'python', 'nodejs': 'node', 'npm': 'npm',
+            'ripgrep': 'rg', 'ffmpeg': 'ffmpeg', 'uv': 'uv',
+        }
+        probe = '; '.join(f'printf "{name}="; command -v {command}' for name, command in terminal_commands.items())
+        post('terminal/input', params | {'data': f'hermes --version; {probe}; printf "ANDROID_TERM_%s\\n" "$?"\r'})
         received = ''
         for _ in range(150):
             line = response.readline().decode()
@@ -84,9 +91,11 @@ try:
                 break
             if line.startswith('data: '):
                 received += json.loads(line[6:]).get('text', '')
-                if re.search(r'^ANDROID_TERM_0\r?$', received, re.M):
+                if re.search(r'^ANDROID_TERM_0\r?$', received, re.MULTILINE):
                     break
-        assert re.search(r'^ANDROID_TERM_0\r?$', received, re.M), repr(received[-1200:])
+        assert 'ANDROID_TERM_0' in received, repr(received[-1200:])
+        for name in terminal_commands:
+            assert f'{name}=' in received and '/tools/entries/' in received, (name, received[-2400:])
 finally:
     post('terminal/close', params)
 print('TERMINAL_OK')
@@ -169,7 +178,9 @@ assert image['verified'] is True and image['is_image'] is True and image['mime']
 assert Path(image['path']).read_bytes() == png
 runtime = Path(sys.argv[2])
 sys.path.insert(0, str(runtime / 'webui'))
-from api.streaming import _build_native_multimodal_message
+_build_native_multimodal_message = __import__(
+    'api.streaming', fromlist=['_build_native_multimodal_message']
+)._build_native_multimodal_message
 parts = _build_native_multimodal_message('', 'Describe the imported image', [image], str(Path(image['path']).parent))
 assert isinstance(parts, list), 'Imported image was reduced to a text-only path'
 urls = [p['image_url']['url'] for p in parts if p.get('type') == 'image_url']

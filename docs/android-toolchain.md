@@ -45,6 +45,7 @@ Android integration
 - `/__android/status.json` now contains `capabilitySchemaVersion`, the existing capability IDs, and a `toolchain` inventory object.
 - `/__android/toolchain.json` returns the same machine-readable inventory without the runtime status envelope.
 - `RuntimeEnv.kt` prepends active package PATH/library exports to the sealed base payload and retains explicit `/system/bin`, `/system/xbin`, and `/vendor/bin` fallbacks. Active entry containment uses API-24-compatible canonical `File` paths.
+- Each new WebUI terminal child refreshes those exports from the current installed state before applying the terminal allowlist, so installs and updates are visible without restarting the service.
 - The CI smoke launcher installs and validates all Issue #5 default roots, then refreshes the same exports from installed `state.json`/`facts.json` instead of trusting the payload manifest's static paths; command resolution must point into `filesDir/tools/entries`.
 - The relocator stages the manager script and catalog into the payload manifest as `toolchain_script` and `toolchain_catalog`.
 

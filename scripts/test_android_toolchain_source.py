@@ -18,6 +18,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         cls.terminal_stage = (ROOT / "scripts/stage_android_terminal.py").read_text(encoding="utf-8")
         cls.smoke_env = (ROOT / "scripts/smoke_env.py").read_text(encoding="utf-8")
         cls.smoke = (ROOT / "scripts/smoke.sh").read_text(encoding="utf-8")
+        cls.smoke_webui = (ROOT / "scripts/smoke_webui.py").read_text(encoding="utf-8")
         cls.workflow = (ROOT / ".github/workflows/build-apk.yml").read_text(encoding="utf-8")
         cls.catalog = json.loads(
             (ROOT / "android/app/src/main/assets/toolchain/catalog.json").read_text(encoding="utf-8")
@@ -90,10 +91,14 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_ROOT", self.runtime_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_CATALOG", self.runtime_env)
         self.assertIn('"LD_LIBRARY_PATH"', self.runtime_env)
+        self.assertIn("HERMES_ANDROID_TOOLCHAIN_BASE_PATH", self.runtime_env)
+        self.assertIn("HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH", self.runtime_env)
 
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
         for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT"):
             self.assertIn(f'"{key}"', self.terminal_stage)
+        self.assertIn("_toolchain_script", self.terminal_stage)
+        self.assertIn('"env"', self.terminal_stage)
 
     def test_package_relocation_rewrites_runtime_paths(self):
         manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
@@ -117,6 +122,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("emptyState", manager)
         self.assertIn("stateFile.exists()", manager)
         self.assertIn('state.optString("catalog_id")', manager)
+        self.assertIn("validSelections", manager)
         self.assertIn("canonicalPath", manager)
         self.assertIn("File.separator", manager)
         self.assertNotIn("toPath()", manager)
@@ -147,6 +153,14 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("env --shell", self.smoke_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_PATH", self.smoke_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_LD_LIBRARY_PATH", self.smoke_env)
+
+    def test_smoke_webui_uses_real_terminal_api_for_tool_resolution(self):
+        self.assertIn("/api/terminal/output", self.smoke_webui)
+        self.assertIn("terminal/input", self.smoke_webui)
+        self.assertIn("command -v", self.smoke_webui)
+        self.assertIn("/tools/entries/", self.smoke_webui)
+        for command in ("bash", "python", "node", "npm", "rg", "ffmpeg", "uv"):
+            self.assertIn(f"'{command}'", self.smoke_webui)
 
     def test_workflow_preserves_job_ledger_and_adds_toolchain_contracts(self):
         self.assertIn("scripts/test_job_ledger_contract.py", self.workflow)

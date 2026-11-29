@@ -31,12 +31,14 @@ object RuntimeEnv {
         val site = "$r/" + launcher.getString("site")
         val toolchainPath = ToolchainManager.pathEntries(context, "path")
         val toolchainLd = ToolchainManager.pathEntries(context, "ld_library_path")
+        val basePath = dirs("path") + listOf("/system/bin", "/system/xbin", "/vendor/bin")
+        val baseLd = dirs("ld_library_path")
         val env = linkedMapOf(
             "HOME" to home.absolutePath,
             "HERMES_HOME" to hermesHome(context).absolutePath,
             "PREFIX" to prefix,
             "TMPDIR" to tmp.absolutePath,
-            "PATH" to (toolchainPath + dirs("path") + listOf("/system/bin", "/system/xbin", "/vendor/bin")).joinToString(":"),
+            "PATH" to (toolchainPath + basePath).joinToString(":"),
             "SHELL" to "/system/bin/sh",
             "TERM" to "xterm-256color",
             "COLORTERM" to "truecolor",
@@ -51,6 +53,8 @@ object RuntimeEnv {
             "HERMES_PYTHON_SRC_ROOT" to repo,
             "HERMES_RUNTIME_DIR" to "$r/tools",
             "HERMES_ANDROID_TOOLCHAIN_ROOT" to ToolchainManager.root(context).absolutePath,
+            "HERMES_ANDROID_TOOLCHAIN_BASE_PATH" to basePath.joinToString(":"),
+            "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH" to baseLd.joinToString(":"),
             "HERMES_DASHBOARD_SESSION_TOKEN" to token,
             "HERMES_ANDROID_APP" to BuildConfig.VERSION_NAME,
             // Android keeps its CA store in OpenSSL hashed-directory format.
@@ -60,7 +64,7 @@ object RuntimeEnv {
         // LD_LIBRARY_PATH (what upstream's launcher does); on x86 devices running the
         // payload through ARM translation it would leak into the x86 translator itself.
         if (android.os.Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a") {
-            env["LD_LIBRARY_PATH"] = (toolchainLd + dirs("ld_library_path")).joinToString(":")
+            env["LD_LIBRARY_PATH"] = (toolchainLd + baseLd).joinToString(":")
         }
         manifest.optString("node").takeIf { it.isNotEmpty() && it != "null" }?.let { env["HERMES_NODE"] = "$r/$it" }
         manifest.optString("web_dist").takeIf { it.isNotEmpty() && it != "null" }?.let { env["HERMES_WEB_DIST"] = "$r/$it" }

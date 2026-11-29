@@ -402,6 +402,19 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertEqual(result["active"]["libfoo"]["version"], "1.0.0")
         self.assertEqual(result["active"]["tool"]["version"], "1.0.0")
 
+    def test_install_closure_resamples_free_space_for_each_package(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        usage = type("Usage", (), {"free": 100_000_000})()
+        with patch("android_toolchain.shutil.disk_usage", return_value=usage) as sampled:
+            store.install_closure(["tool"], self.host(), {"libfoo": lib, "tool": tool})
+        self.assertGreaterEqual(sampled.call_count, 3)
+
     def test_inventory_marks_old_active_version_and_install_closure_refreshes_it(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -688,10 +701,16 @@ class AndroidToolchainTests(unittest.TestCase):
         entry = self.root / "entry"
         (entry / "bin").mkdir(parents=True)
         (entry / "lib").mkdir()
+        (entry / "lib/python3.14").mkdir(parents=True)
         script = entry / "bin/npm"
         script.write_bytes(b"#!/data/data/com.termux/files/usr/bin/env node\nconsole.log(1)\n")
+        subprocess_source = entry / "lib/python3.14/subprocess.py"
+        subprocess_source.write_bytes(b'SHELL = "/data/data/com.termux/files/usr/bin/sh"\n')
         elf = entry / "bin/node"
         elf.write_bytes(b"\x7fELF" + b"/data/data/com.termux/files/usr/lib\0" + b"payload")
+        nested_elf = entry / "lib/python3.14/lib-dynload/_ssl.so"
+        nested_elf.parent.mkdir(parents=True)
+        nested_elf.write_bytes(b"\x7fELF" + b"/data/data/com.termux/files/usr/lib\0" + b"payload")
         symlink = entry / "bin/env-link"
         try:
             symlink.symlink_to("/data/data/com.termux/files/usr/bin/env")
@@ -699,9 +718,11 @@ class AndroidToolchainTests(unittest.TestCase):
             self.skipTest(f"symlink test unavailable: {exc}")
         store._relocate_entry(entry)
         self.assertTrue(script.read_bytes().startswith(b"#!/system/bin/env node\n"))
+        self.assertEqual(subprocess_source.read_bytes(), b'SHELL = "sh"\n')
         relocated_elf = elf.read_bytes()
         self.assertNotIn(b"/data/data/com.termux/files/usr/lib", relocated_elf)
         self.assertIn(b"$ORIGIN/../lib", relocated_elf)
+        self.assertIn(b"$ORIGIN/../..", nested_elf.read_bytes())
         self.assertEqual(os.readlink(symlink), "/system/bin/env")
 
     def test_tar_symlink_must_resolve_inside_staging_root(self):

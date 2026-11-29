@@ -307,7 +307,23 @@ object ToolchainManager {
         state.optInt("schema_version", 0) == SCHEMA_VERSION &&
             state.optString("catalog_id") == catalog.optString("catalog_id") &&
             state.optJSONObject("active") != null &&
-            state.optJSONObject("previous") != null
+            state.optJSONObject("previous") != null &&
+            validSelections(state.getJSONObject("active"), catalog) &&
+            validSelections(state.getJSONObject("previous"), catalog)
+
+    private fun validSelections(selection: JSONObject, catalog: JSONObject): Boolean {
+        val records = catalog.optJSONArray("packages") ?: return false
+        val keys = selection.keys()
+        while (keys.hasNext()) {
+            val name = keys.next()
+            val selected = selection.optJSONObject(name) ?: return false
+            if (findPackageRecord(records, name) == null ||
+                selected.optString("version").isBlank() ||
+                selected.optString("entry").isBlank()
+            ) return false
+        }
+        return true
+    }
 
     private fun joinJson(values: JSONArray): String = buildList {
         for (i in 0 until values.length()) add(values.optString(i))

@@ -37,6 +37,9 @@ TARGET_ABI = "arm64-v8a"
 TARGET_LIBC = "bionic"
 TARGET_MIN_SDK = 24
 TERMUX_PREFIX = "/data/data/com.termux/files/usr"
+RUNTIME_TEXT_SUFFIXES = {
+    ".bash", ".cjs", ".cfg", ".ini", ".js", ".json", ".lua", ".mjs", ".py", ".rb", ".sh", ".toml",
+}
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX40 = re.compile(r"^[0-9A-Fa-f]{40}$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+._-]*$")
@@ -943,11 +946,13 @@ class ToolchainStore:
         path.symlink_to(new_target)
         return True
 
-    def _relocate_elf_runpath(self, path: Path) -> bool:
+    def _relocate_elf_runpath(self, path: Path, root: Path) -> bool:
         data = path.read_bytes()
         if not data.startswith(b"\x7fELF"):
             return False
-        replacement = b"$ORIGIN" if path.parent.name in {"lib", "lib64"} else b"$ORIGIN/../lib"
+        library_root = root / ("lib64" if (root / "lib64").is_dir() and not (root / "lib").is_dir() else "lib")
+        relative = os.path.relpath(library_root, path.parent).replace(os.sep, "/")
+        replacement = b"$ORIGIN" if relative == "." else f"$ORIGIN/{relative}".encode()
         changed = False
         for old in (
             f"{TERMUX_PREFIX}/lib64".encode(),
@@ -962,6 +967,26 @@ class ToolchainStore:
             path.write_bytes(data)
         return changed
 
+    def _relocate_runtime_literals(self, path: Path, root: Path) -> bool:
+        relative = path.relative_to(root)
+        if path.suffix.lower() not in RUNTIME_TEXT_SUFFIXES:
+            return False
+        if not ({"bin", "lib", "libexec"} & set(relative.parts)) and "node_modules" not in relative.parts:
+            return False
+        data = path.read_bytes()
+        if b"\0" in data[:8192] or TERMUX_PREFIX.encode() not in data:
+            return False
+        replacements = {
+            f"{TERMUX_PREFIX}/bin/sh".encode(): b"sh",
+            f"{TERMUX_PREFIX}/bin/env".encode(): b"env",
+        }
+        for old, new in replacements.items():
+            data = data.replace(old, new)
+        if TERMUX_PREFIX.encode() in data:
+            raise TransactionError(f"unrelocated Termux runtime literal: {relative}")
+        path.write_bytes(data)
+        return True
+
     def _relocate_entry(self, entry: Path) -> None:
         """Make extracted Termux scripts, links, and ELF loaders app-private."""
         for dirpath, dirnames, filenames in os.walk(entry, followlinks=False):
@@ -973,7 +998,8 @@ class ToolchainStore:
                     continue
                 if path.is_file():
                     self._relocate_shebang(path)
-                    self._relocate_elf_runpath(path)
+                    self._relocate_elf_runpath(path, entry)
+                    self._relocate_runtime_literals(path, entry)
 
     def _validate_entry(self, spec: PackageSpec, entry: Path) -> None:
         for relative in spec.entrypoints:
@@ -1084,6 +1110,13 @@ class ToolchainStore:
     def update(self, name: str, archive: Path | None, host: HostFacts) -> dict[str, Any]:
         return self.install(name, archive, host)
 
+    def _sample_host_free_bytes(self, host: HostFacts) -> HostFacts:
+        try:
+            free_bytes = shutil.disk_usage(_writable_probe(self.root)).free
+        except OSError:
+            return host
+        return HostFacts(host.abi, host.api, host.libc, host.root, free_bytes, host.exec_probe)
+
     def install_closure(
         self,
         names: Iterable[str],
@@ -1112,14 +1145,14 @@ class ToolchainStore:
             raise TransactionError("at least one package is required")
         for package_name in requested:
             visit(package_name)
-        result = self.inventory(host)
+        result = self.inventory(self._sample_host_free_bytes(host))
         for package_name in order:
             active = self._state()["active"].get(package_name)
             valid, _ = self._selection_status(package_name, active)
             if valid:
                 continue
             archive = archives.get(package_name) if archives else None
-            result = self.install(package_name, archive, host)
+            result = self.install(package_name, archive, self._sample_host_free_bytes(host))
         return result
 
     def environment(self, host: HostFacts) -> dict[str, list[str]]:
