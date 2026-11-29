@@ -121,17 +121,48 @@ object ToolchainManager {
         }
     }
 
-    fun pathEntries(context: Context, field: String): List<String> {
-        val catalogFile = ensureCatalog(context) ?: return emptyList()
+    data class EnvironmentSnapshot(
+        val pathEntries: List<String>,
+        val ldLibraryPathEntries: List<String>,
+    ) {
+        fun entries(field: String): List<String> = when (field) {
+            "path" -> pathEntries
+            "ld_library_path" -> ldLibraryPathEntries
+            else -> emptyList()
+        }
+    }
+
+    /**
+     * Read the authoritative state once and derive both exports from that same
+     * immutable JSON object. The Python store publishes state.json by atomic
+     * replacement, so this object is the environment generation boundary.
+     */
+    fun environmentSnapshot(context: Context): EnvironmentSnapshot {
+        val catalogFile = ensureCatalog(context) ?: return EnvironmentSnapshot(emptyList(), emptyList())
         val catalog = try {
             JSONObject(catalogFile.readText(Charsets.UTF_8))
         } catch (_: Exception) {
-            return emptyList()
+            return EnvironmentSnapshot(emptyList(), emptyList())
         }
         val stateFile = File(root(context), "state.json")
-        if (!stateFile.exists()) return emptyList()
-        val state = readState(stateFile) ?: return emptyList()
-        if (!validState(context, state, catalog)) return emptyList()
+        if (!stateFile.exists()) return EnvironmentSnapshot(emptyList(), emptyList())
+        val state = readState(stateFile) ?: return EnvironmentSnapshot(emptyList(), emptyList())
+        if (!validState(context, state, catalog)) return EnvironmentSnapshot(emptyList(), emptyList())
+        return EnvironmentSnapshot(
+            pathEntriesFromState(context, catalog, state, "path"),
+            pathEntriesFromState(context, catalog, state, "ld_library_path"),
+        )
+    }
+
+    fun pathEntries(context: Context, field: String): List<String> =
+        environmentSnapshot(context).entries(field)
+
+    private fun pathEntriesFromState(
+        context: Context,
+        catalog: JSONObject,
+        state: JSONObject,
+        field: String,
+    ): List<String> {
         val active = state.getJSONObject("active")
         val records = catalog.optJSONArray("packages") ?: return emptyList()
         val output = ArrayList<String>()

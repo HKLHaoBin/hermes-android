@@ -47,13 +47,13 @@ class AndroidToolchainTests(unittest.TestCase):
         return path, hashlib.sha256(data).hexdigest(), len(data)
 
     @staticmethod
-    def elf_with_runpath(runpath: bytes) -> bytes:
+    def elf_with_runpath(runpath: bytes, extra: bytes = b"") -> bytes:
         phoff = 64
         phentsize = 56
         phnum = 2
         dynamic_offset = 0x100
         string_offset = 0x200
-        strings = b"\0" + runpath + b"\0libfoo.so\0"
+        strings = b"\0" + runpath + b"\0libfoo.so\0" + extra + b"\0"
         dynamic = b"".join([
             struct.pack("<qQ", 5, string_offset),
             struct.pack("<qQ", 10, len(strings)),
@@ -835,14 +835,6 @@ class AndroidToolchainTests(unittest.TestCase):
         nested_elf = entry / "lib/python3.14/lib-dynload/_ssl.so"
         nested_elf.parent.mkdir(parents=True)
         nested_elf.write_bytes(self.elf_with_runpath(b"/data/data/com.termux/files/usr/lib"))
-        binary_literals = entry / "bin/runtime-literals"
-        binary_literals.write_bytes(
-            b"\x7fELF\0"
-            b"/data/data/com.termux/files/usr/bin/sh\0"
-            b"/data/data/com.termux/files/usr/share/ffmpeg\0"
-            b"/data/data/com.termux/files/usr/etc/profile\0"
-            b"/data/data/com.termux/files/usr/libexec\0"
-        )
         raw_elf_data = entry / "bin/raw-elf-data"
         raw_elf_data.write_bytes(b"\x7fELF\0compiler-data:/data/data/com.termux/files/usr/lib\0")
         symlink = entry / "bin/env-link"
@@ -863,7 +855,6 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertNotIn(b"/data/data/com.termux/files/usr/lib", relocated_elf)
         self.assertIn(b"$ORIGIN/../lib", relocated_elf)
         self.assertIn(b"$ORIGIN/../..", nested_elf.read_bytes())
-        self.assertNotIn(TERMUX_PREFIX.encode(), binary_literals.read_bytes())
         self.assertIn(TERMUX_PREFIX.encode(), raw_elf_data.read_bytes())
         self.assertEqual(os.readlink(symlink), "/system/bin/env")
 
@@ -894,6 +885,129 @@ class AndroidToolchainTests(unittest.TestCase):
             self.assertNotIn(TERMUX_PREFIX, metadata.read_text(encoding="utf-8"), name)
             for relative in spec.entrypoints:
                 self.assertTrue((entry / relative).read_text(encoding="utf-8").startswith("#!/system/bin/env sh\n"), name)
+
+    def test_termux_tools_pkg_relocation_accepts_closing_parenthesis_boundary(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        catalog = Catalog.load(catalog_path)
+        store = ToolchainStore(self.root / "tools", catalog)
+        spec = catalog.package("termux-tools")
+        entry = self.root / "entries" / "termux-tools" / spec.version
+        package = entry / "bin/pkg"
+        package.parent.mkdir(parents=True)
+        package.write_text(
+            "install-prefix:/data/data/com.termux/files/usr)\n",
+            encoding="utf-8",
+        )
+
+        store._relocate_entry(entry, spec)
+
+        self.assertEqual(
+            package.read_text(encoding="utf-8"),
+            f"install-prefix:{entry.as_posix()})\n",
+        )
+
+    def test_binary_relocation_keeps_package_resources_out_of_system_and_ignores_raw_strings(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        catalog = Catalog.load(catalog_path)
+        store = ToolchainStore(self.root / "tools", catalog)
+        prefix = TERMUX_PREFIX.encode()
+        fixtures = {
+            "gawk": (b".:" + prefix + b"/share/awk", b".:entries/gawk/share/awk"),
+            "ncurses": (prefix + b"/share/terminfo", b"entries/ncurses/share/terminfo"),
+            "openssl": (prefix + b"/etc/tls", b"entries/openssl/etc/tls"),
+            "openssl-modules": (prefix + b"/lib/ossl-modules", b"entries/openssl/lib/ossl-modules"),
+        }
+        for name, (literal, expected) in fixtures.items():
+            binary = self.root / f"{name}.elf"
+            binary.write_bytes(
+                b"\x7fELF\0"
+                + prefix + b"/bin/sh\0"
+                + b"compiler-data:" + prefix + b"/lib\0"
+                + literal + b"\0"
+            )
+            package_name = "openssl" if name == "openssl-modules" else name
+            store._relocate_binary_runtime_literals(
+                binary,
+                Path("entries") / package_name,
+                catalog.package(package_name),
+            )
+            data = binary.read_bytes()
+            self.assertIn(b"/system/bin/sh\0", data)
+            self.assertIn(b"compiler-data:" + prefix + b"/lib\0", data)
+            self.assertIn(expected + b"\0", data)
+            self.assertNotIn(literal + b"\0", data)
+            self.assertNotIn(b"/system" + literal.split(prefix, 1)[-1] + b"\0", data)
+
+    def test_binary_app_private_resource_relocation_fails_closed_when_target_is_longer(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        catalog = Catalog.load(catalog_path)
+        store = ToolchainStore(self.root / "tools", catalog)
+        prefix = TERMUX_PREFIX.encode()
+        fixtures = {
+            "gawk": ("gawk", b".:" + prefix + b"/share/awk", b"/share/awk", True),
+            "ncurses": ("ncurses", prefix + b"/share/terminfo", b"/share/terminfo", False),
+            "openssl-config": ("openssl", prefix + b"/etc/tls", b"/etc/tls", False),
+            "openssl-modules": ("openssl", prefix + b"/lib/ossl-modules", b"/lib/ossl-modules", False),
+        }
+        for name, (package_name, literal, suffix, path_list) in fixtures.items():
+            with self.subTest(name=name):
+                runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / package_name / "version"
+                target = (b".:" if path_list else b"") + runtime_root.as_posix().encode() + suffix
+                self.assertGreater(len(target), len(literal))
+                binary = self.root / f"{name}-long.elf"
+                original = b"\x7fELF\0" + literal + b"\0"
+                binary.write_bytes(original)
+
+                with self.assertRaisesRegex(TransactionError, "binary runtime literal replacement is too long"):
+                    store._relocate_binary_runtime_literals(
+                        binary,
+                        runtime_root,
+                        catalog.package(package_name),
+                    )
+                self.assertEqual(binary.read_bytes(), original)
+
+    def test_install_rejects_long_binary_resource_before_activation(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        tool = self.root / "tool-long-resource.zip"
+        prefix = TERMUX_PREFIX.encode()
+        with zipfile.ZipFile(tool, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("bin/tool", b"\x7fELF\0" + prefix + b"/share/gawk/awk\0")
+        tool_data = tool.read_bytes()
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (hashlib.sha256(tool_data).hexdigest(), len(tool_data)),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib, self.host())
+        state_path = self.root / "tools" / "state.json"
+        before = json.loads(state_path.read_text(encoding="utf-8"))["active"]
+
+        with self.assertRaisesRegex(TransactionError, "binary runtime literal replacement is too long"):
+            store.install("tool", tool, self.host())
+
+        after = json.loads(state_path.read_text(encoding="utf-8"))["active"]
+        self.assertEqual(after, before)
+        self.assertFalse((self.root / "tools" / "entries" / "tool").exists())
+
+    def test_elf_runpath_parser_ignores_unreferenced_string_table_paths(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        catalog = Catalog.load(catalog_path)
+        store = ToolchainStore(self.root / "tools", catalog)
+        path = self.root / "node"
+        prefix = TERMUX_PREFIX.encode()
+        path.write_bytes(
+            self.elf_with_runpath(
+                prefix + b"/lib",
+                extra=prefix + b"/share/gawk",
+            )
+        )
+
+        self.assertTrue(store._relocate_elf_runpath(path, self.root))
+
+        data = path.read_bytes()
+        self.assertIn(b"$ORIGIN/lib", data)
+        self.assertIn(prefix + b"/share/gawk", data)
+        self.assertNotIn(b"/system/share/gawk", data)
 
     def test_tar_symlink_must_resolve_inside_staging_root(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")

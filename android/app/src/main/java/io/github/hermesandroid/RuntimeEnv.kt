@@ -29,8 +29,9 @@ object RuntimeEnv {
         val python = "$r/" + launcher.getString("python")
         val repo = "$r/" + launcher.getString("repo")
         val site = "$r/" + launcher.getString("site")
-        val toolchainPath = ToolchainManager.pathEntries(context, "path")
-        val toolchainLd = ToolchainManager.pathEntries(context, "ld_library_path")
+        val toolchain = ToolchainManager.environmentSnapshot(context)
+        val toolchainPath = toolchain.pathEntries
+        val toolchainLd = toolchain.ldLibraryPathEntries
         val basePath = dirs("path") + listOf("/system/bin", "/system/xbin", "/vendor/bin")
         val baseLd = dirs("ld_library_path")
         val env = linkedMapOf(

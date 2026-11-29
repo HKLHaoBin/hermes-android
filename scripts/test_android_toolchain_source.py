@@ -87,12 +87,33 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("HermesRuntime.statusJson(context, includeToken = true)", self.asset_server)
 
     def test_runtime_environment_consumes_active_tool_exports(self):
-        self.assertIn("ToolchainManager.pathEntries", self.runtime_env)
+        self.assertIn("ToolchainManager.environmentSnapshot", self.runtime_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_ROOT", self.runtime_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_CATALOG", self.runtime_env)
         self.assertIn('"LD_LIBRARY_PATH"', self.runtime_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_BASE_PATH", self.runtime_env)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH", self.runtime_env)
+
+    def test_runtime_environment_uses_one_atomic_toolchain_snapshot(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        self.assertIn("data class EnvironmentSnapshot", manager)
+        self.assertIn("fun environmentSnapshot(context: Context)", manager)
+        self.assertIn("private fun pathEntriesFromState", manager)
+        self.assertIn("val state = readState(stateFile)", manager)
+
+        start = self.runtime_env.index("    fun environment(")
+        end = self.runtime_env.index("    /** Same bootstrap", start)
+        environment = self.runtime_env[start:end]
+        self.assertIn("ToolchainManager.environmentSnapshot(context)", environment)
+        self.assertNotIn("ToolchainManager.pathEntries(context", environment)
+        self.assertEqual(environment.count("environmentSnapshot(context)"), 1)
+
+        snapshot_start = manager.index("    fun environmentSnapshot(context: Context)")
+        snapshot_end = manager.index("    fun pathEntries(", snapshot_start)
+        snapshot = manager[snapshot_start:snapshot_end]
+        self.assertEqual(snapshot.count("readState(stateFile)"), 1)
+        self.assertIn('pathEntriesFromState(context, catalog, state, "path")', snapshot)
+        self.assertIn('pathEntriesFromState(context, catalog, state, "ld_library_path")', snapshot)
 
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
         for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT"):

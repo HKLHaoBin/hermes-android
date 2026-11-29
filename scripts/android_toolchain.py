@@ -39,6 +39,13 @@ TARGET_LIBC = "bionic"
 TARGET_MIN_SDK = 24
 TERMUX_PREFIX = "/data/data/com.termux/files/usr"
 NON_RUNTIME_SHARE_DIRS = {"doc", "info", "licenses", "man"}
+_BINARY_SYSTEM_RUNTIME_LITERALS = {
+    b"/bin/sh": b"/system/bin/sh",
+    b"/bin/env": b"/system/bin/env",
+    b"/dev/null": b"/dev/null",
+}
+_TERMUX_LITERAL_START = r"(?:(?<![A-Za-z0-9_.+/-])|(?<=-L))"
+_TERMUX_LITERAL_END = r"(?![A-Za-z0-9_.+-])"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX40 = re.compile(r"^[0-9A-Fa-f]{40}$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+._-]*$")
@@ -1128,35 +1135,91 @@ class ToolchainStore:
         return changed
 
     @staticmethod
-    def _binary_runtime_replacement(segment: bytes, runtime_root: Path) -> bytes | None:
-        prefix = TERMUX_PREFIX.encode()
-        marker = segment.find(prefix)
-        if marker < 0:
-            return None
-        suffix = segment[marker + len(prefix):]
-        if suffix == b"/bin/sh" or suffix == b"/bin/bash" or suffix == b"/bin/login":
-            target = b"/system/bin/sh"
-        elif suffix == b"/bin/env":
-            target = b"/system/bin/env"
-        elif suffix.startswith(b"/bin"):
-            target = b"/system" + suffix
-        elif suffix == b"/dev/null":
-            target = b"/dev/null"
-        elif suffix.startswith(b"/tmp"):
-            target = suffix
-        elif suffix.startswith((b"/etc/", b"/share/", b"/libexec")):
-            target = b"/system" + suffix
-        elif suffix == b"":
-            target = b"/system"
-        else:
-            return None
-        candidate = segment[:marker] + target
-        if len(candidate) <= len(segment):
-            return candidate
-        package_candidate = segment[:marker] + runtime_root.as_posix().encode() + suffix
-        return package_candidate if len(package_candidate) <= len(segment) else None
+    def _binary_path_list(segment: bytes) -> bool:
+        """Return whether a NUL-delimited string is an unambiguous path list."""
+        components = segment.split(b":")
+        return len(components) > 1 and all(
+            component in {b"", b".", b".."} or component.startswith(b"/")
+            for component in components
+        )
 
-    def _relocate_binary_runtime_literals(self, path: Path, runtime_root: Path) -> bool:
+    @staticmethod
+    def _binary_runtime_replacement(
+        segment: bytes,
+        runtime_root: Path,
+        spec: PackageSpec | None = None,
+    ) -> bytes | None:
+        """Relocate one declared NUL-delimited runtime literal.
+
+        ELF string tables contain arbitrary diagnostics, compiler paths, and
+        package metadata. Only an exact Termux-prefixed path or an unambiguous
+        colon-separated path list is eligible here; DT_RPATH/DT_RUNPATH are
+        handled separately by the dynamic-table parser. System paths are an
+        explicit allowlist. Other paths must belong to the package's declared
+        runtime roots and are never redirected to /system.
+
+        A NUL-delimited literal is fixed-width. App-private replacements that
+        do not fit are an installation error, not a truncation or a silent
+        no-op: the caller is still in disposable staging and can fail closed.
+        """
+        prefix = TERMUX_PREFIX.encode()
+
+        def replacement_for(component: bytes) -> bytes | None:
+            if not component.startswith(prefix):
+                return None
+            suffix = component[len(prefix):]
+            if suffix in _BINARY_SYSTEM_RUNTIME_LITERALS:
+                return _BINARY_SYSTEM_RUNTIME_LITERALS[suffix]
+            if suffix == b"/tmp" or suffix.startswith(b"/tmp/"):
+                return suffix
+            if suffix == b"":
+                return runtime_root.as_posix().encode()
+            if spec is None:
+                return None
+            try:
+                relative_text = suffix.decode("utf-8").lstrip("/")
+            except UnicodeDecodeError:
+                return None
+            relative = PurePosixPath(relative_text)
+            if (
+                not relative.parts
+                or relative.is_absolute()
+                or ".." in relative.parts
+                or not ToolchainStore._is_runtime_path(relative, spec)
+            ):
+                return None
+            return runtime_root.as_posix().encode() + b"/" + relative.as_posix().encode()
+
+        if ToolchainStore._binary_path_list(segment):
+            components = segment.split(b":")
+            relocated: list[bytes] = []
+            changed = False
+            for component in components:
+                replacement = replacement_for(component)
+                if replacement is None:
+                    relocated.append(component)
+                else:
+                    relocated.append(replacement)
+                    changed = True
+            if not changed:
+                return None
+            candidate = b":".join(relocated)
+        else:
+            replacement = replacement_for(segment)
+            if replacement is None:
+                return None
+            candidate = replacement
+
+        if len(candidate) > len(segment):
+            raise TransactionError("binary runtime literal replacement is too long")
+        return candidate
+
+    def _relocate_binary_runtime_literals(
+        self,
+        path: Path,
+        runtime_root: Path,
+        spec: PackageSpec | None = None,
+    ) -> bool:
         data = bytearray(path.read_bytes())
         if not data.startswith(b"\x7fELF") or b"\0" not in data or TERMUX_PREFIX.encode() not in data:
             return False
@@ -1167,7 +1230,7 @@ class ToolchainStore:
             if end < 0:
                 break
             segment = bytes(data[start:end])
-            replacement = self._binary_runtime_replacement(segment, runtime_root)
+            replacement = self._binary_runtime_replacement(segment, runtime_root, spec)
             if replacement is not None and replacement != segment:
                 data[start:end] = replacement + (b"\0" * (len(segment) - len(replacement)))
                 changed = True
@@ -1206,22 +1269,24 @@ class ToolchainStore:
         if TERMUX_PREFIX not in text and escaped_prefix not in text:
             return False
         replacement_root = runtime_root.as_posix()
-        suffix_boundary = r"(?![A-Za-z0-9_.+-])"
-        text = re.sub(
-            re.escape(f"{TERMUX_PREFIX}/bin/sh") + suffix_boundary,
-            "/system/bin/sh",
-            text,
-        )
-        text = re.sub(
-            re.escape(f"{TERMUX_PREFIX}/bin/env") + suffix_boundary,
-            "/system/bin/env",
-            text,
-        )
-        text = text.replace(escaped_prefix + r"\/bin\/sh", r"\/system\/bin\/sh")
-        text = text.replace(escaped_prefix + r"\/bin\/env", r"\/system\/bin\/env")
-        text = re.sub(re.escape(TERMUX_PREFIX) + r"(?=$|[/\"'\s:])", replacement_root, text)
+        def replace_literal(source: str, target: str) -> None:
+            nonlocal text
+            pattern = _TERMUX_LITERAL_START + re.escape(source) + _TERMUX_LITERAL_END
+            text = re.sub(pattern, lambda _: target, text)
+
         escaped_root = replacement_root.replace("/", r"\/")
-        text = text.replace(escaped_prefix, escaped_root)
+        replace_literal(
+            escaped_prefix + r"\/bin\/sh",
+            r"\/system\/bin\/sh",
+        )
+        replace_literal(
+            escaped_prefix + r"\/bin\/env",
+            r"\/system\/bin\/env",
+        )
+        replace_literal(escaped_prefix, escaped_root)
+        replace_literal(f"{TERMUX_PREFIX}/bin/sh", "/system/bin/sh")
+        replace_literal(f"{TERMUX_PREFIX}/bin/env", "/system/bin/env")
+        replace_literal(TERMUX_PREFIX, replacement_root)
         if TERMUX_PREFIX in text or escaped_prefix in text:
             raise TransactionError(f"unrelocated Termux runtime literal: {relative}")
         path.write_bytes(text.encode("utf-8"))
@@ -1253,7 +1318,7 @@ class ToolchainStore:
                 if path.is_file():
                     self._relocate_shebang(path)
                     self._relocate_elf_runpath(path, entry)
-                    self._relocate_binary_runtime_literals(path, runtime_root)
+                    self._relocate_binary_runtime_literals(path, runtime_root, spec)
                     self._relocate_runtime_literals(path, entry, spec, runtime_root)
 
     def _validate_entry(self, spec: PackageSpec, entry: Path) -> None:
