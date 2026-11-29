@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 
 from fetch_termux_catalog import (
     CatalogBuildError,
+    _verify_bytes,
     build_catalog,
     dependency_names,
     parse_packages,
@@ -90,6 +92,30 @@ class TermuxCatalogTests(unittest.TestCase):
         bad = dict(self.lock["repository"], packages_index_sha256="0" * 64)
         with self.assertRaisesRegex(CatalogBuildError, "Packages"):
             validate_source_lock(self.lock, bad | {"signature_verified": True})
+
+    def test_source_mismatch_diagnostic_reports_locked_and_observed_values(self):
+        with self.assertRaises(CatalogBuildError) as raised:
+            _verify_bytes(
+                "InRelease",
+                b"live-bytes",
+                "a" * 64,
+                len(b"live-bytes"),
+                "https://example.invalid/InRelease",
+            )
+        self.assertIn("locked=aaaaaaaa", str(raised.exception))
+        self.assertIn("observed=", str(raised.exception))
+        self.assertIn("https://example.invalid/InRelease", str(raised.exception))
+
+    def test_unavailable_live_snapshot_is_documented_and_lock_remains_fail_closed(self):
+        root = Path(__file__).resolve().parents[1]
+        blocker = (root / "docs/termux-catalog-blocker.md").read_text(encoding="utf-8")
+        lock = json.loads((root / "toolchain/termux-catalog.lock.json").read_text(encoding="utf-8"))
+        self.assertIn("fail-closed", blocker)
+        self.assertIn("HTTP 404", blocker)
+        self.assertIn("libffi_3.8.1_aarch64.deb", blocker)
+        self.assertIn("game-music-emu_0.6.5_aarch64.deb", blocker)
+        self.assertEqual(lock["repository"]["inrelease_sha256"], "d8493ce8d4d7212718dbbfffecd9069561397a9f804245fdecd2f75961df5198")
+        self.assertEqual(lock["repository"]["packages_index_sha256"], "b4aaef0793c95ceec55c043495e4f4fcf25a8aaa86ddd2cef6a8bf8eaba70c42")
 
     def test_build_catalog_records_signature_source_and_exact_artifacts(self):
         source = self.lock["repository"] | {

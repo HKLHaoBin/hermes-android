@@ -18,6 +18,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,8 @@ def _fetch(url: str) -> bytes:
         try:
             with urllib.request.urlopen(request, timeout=300) as response:
                 return response.read()
+        except urllib.error.HTTPError as exc:
+            raise CatalogBuildError(f"download failed: {url}: HTTP {exc.code} {exc.reason}") from exc
         except OSError as exc:
             last = exc
             if attempt < 2:
@@ -52,11 +55,23 @@ def _fetch(url: str) -> bytes:
     raise CatalogBuildError(f"download failed: {url}: {last}") from last
 
 
-def _verify_bytes(label: str, data: bytes, expected_sha256: str, expected_size: int | None = None) -> None:
+def _verify_bytes(
+    label: str,
+    data: bytes,
+    expected_sha256: str,
+    expected_size: int | None = None,
+    url: str | None = None,
+) -> None:
+    source = f" ({url})" if url else ""
     if expected_size is not None and len(data) != expected_size:
-        raise CatalogBuildError(f"{label} size mismatch")
-    if _sha256_bytes(data) != expected_sha256:
-        raise CatalogBuildError(f"{label} SHA-256 mismatch")
+        raise CatalogBuildError(
+            f"{label} size mismatch{source}: locked={expected_size}, observed={len(data)}"
+        )
+    observed_sha256 = _sha256_bytes(data)
+    if observed_sha256 != expected_sha256:
+        raise CatalogBuildError(
+            f"{label} SHA-256 mismatch{source}: locked={expected_sha256}, observed={observed_sha256}"
+        )
 
 
 def parse_packages(text: str) -> dict[str, dict[str, str]]:
@@ -134,9 +149,15 @@ def validate_source_lock(lock: dict[str, Any], observed: dict[str, Any]) -> None
     if observed.get("key_fingerprint", repository.get("key_fingerprint")).upper() != str(repository.get("key_fingerprint", "")).upper():
         raise CatalogBuildError("Termux signing key fingerprint mismatch")
     if observed.get("inrelease_sha256") != repository.get("inrelease_sha256"):
-        raise CatalogBuildError("InRelease SHA-256 differs from lock")
+        raise CatalogBuildError(
+            "InRelease SHA-256 differs from lock: "
+            f"locked={repository.get('inrelease_sha256')}, observed={observed.get('inrelease_sha256')}"
+        )
     if observed.get("packages_index_sha256") != repository.get("packages_index_sha256"):
-        raise CatalogBuildError("Packages index SHA-256 differs from lock")
+        raise CatalogBuildError(
+            "Packages index SHA-256 differs from lock: "
+            f"locked={repository.get('packages_index_sha256')}, observed={observed.get('packages_index_sha256')}"
+        )
     for key in ("inrelease_sha256", "packages_index_sha256"):
         if not isinstance(repository.get(key), str) or not _HEX64.fullmatch(repository[key]):
             raise CatalogBuildError(f"invalid locked {key}")
@@ -305,11 +326,15 @@ def verify_source(lock: dict[str, Any], work: Path, gpgv: str = "gpgv", gpg: str
     inrelease = _fetch(repository["inrelease_url"])
     packages_gz = _fetch(repository["packages_index_url"])
     keyring_deb = _fetch(repository["keyring_artifact"]["url"])
-    _verify_bytes("InRelease", inrelease, repository["inrelease_sha256"], repository["inrelease_size"])
-    _verify_bytes("Packages.gz", packages_gz, repository["packages_index_sha256"], repository["packages_index_size"])
-    _verify_bytes("Termux keyring", keyring_deb, repository["keyring_artifact"]["sha256"], repository["keyring_artifact"]["size"])
-    if _parse_release_packages_hash(inrelease) != repository["packages_index_sha256"]:
-        raise CatalogBuildError("InRelease Packages.gz hash differs from lock")
+    _verify_bytes("InRelease", inrelease, repository["inrelease_sha256"], repository["inrelease_size"], repository["inrelease_url"])
+    _verify_bytes("Packages.gz", packages_gz, repository["packages_index_sha256"], repository["packages_index_size"], repository["packages_index_url"])
+    _verify_bytes("Termux keyring", keyring_deb, repository["keyring_artifact"]["sha256"], repository["keyring_artifact"]["size"], repository["keyring_artifact"]["url"])
+    signed_packages_hash = _parse_release_packages_hash(inrelease)
+    if signed_packages_hash != repository["packages_index_sha256"]:
+        raise CatalogBuildError(
+            "InRelease Packages.gz hash differs from lock: "
+            f"locked={repository['packages_index_sha256']}, signed={signed_packages_hash}"
+        )
     keyring = _extract_termux_keyring(keyring_deb, work)
     fingerprint = subprocess.run(
         [gpg, "--batch", "--with-colons", "--show-keys", _gpg_path(keyring)],
@@ -326,7 +351,9 @@ def verify_source(lock: dict[str, Any], work: Path, gpgv: str = "gpgv", gpg: str
         "signature_verified": True,
         "key_fingerprint": repository["key_fingerprint"],
         "inrelease_sha256": _sha256_bytes(inrelease),
+        "inrelease_size": len(inrelease),
         "packages_index_sha256": _sha256_bytes(packages_gz),
+        "packages_index_size": len(packages_gz),
     }
     validate_source_lock(lock, observed)
     return inrelease, gzip.decompress(packages_gz), observed
