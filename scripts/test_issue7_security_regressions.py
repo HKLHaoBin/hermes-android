@@ -60,6 +60,9 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("requestTeardownLocked(startId, restart = true)", start)
         self.assertIn("processWideTeardownRequested", self.service)
         self.assertIn("processWideCommandGeneration", self.service)
+        self.assertIn("processWideCommandLock", self.service)
+        self.assertIn("processWideTeardownOwner", self.service)
+        self.assertIn("CountDownLatch", self.service)
         teardown = method(self.service, "teardownLoop")
         self.assertIn("var generationMatched = false", teardown)
         self.assertNotIn("if (generation != activeTeardownGeneration) continue", teardown)
@@ -70,7 +73,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("generation: Long", stop)
         self.assertIn("processWideTeardownFence.lock()", stop)
         self.assertIn("quiescePayload(cleanupRoot)", stop)
-        self.assertIn("releaseProcessWideTeardown(teardownEpoch)", stop)
+        self.assertIn("releaseProcessWideTeardown(teardownLease.epoch, success)", stop)
         self.assertLess(stop.index("ownerIsCurrentLocked(owner)"), stop.index("ProcUtil.stopTree"))
         self.assertNotIn("stopSelf()", self.service)
         self.assertIn("worker?.join()", stop)
@@ -96,8 +99,8 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("ownerToken = owner.ownerToken", self.service)
         self.assertIn("rootPath = owner.root", self.service)
         self.assertIn("expectedStartTime: Long?", self.procutil)
-        self.assertIn("while (still(root)", self.procutil)
-        self.assertIn("for (child in tree) if (still(child))", self.procutil)
+        self.assertIn("while (permit() && still(root)", self.procutil)
+        self.assertIn("for (child in tree) if (permit() && still(child))", self.procutil)
         self.assertIn("isCurrent(p.pid, p.startTime, rootPath = rootPath)", self.procutil)
 
     def test_teardown_fence_blocks_replacement_until_root_sweep_finishes(self):
@@ -109,6 +112,16 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertLess(stop.index("quiescePayload(cleanupRoot)"), stop.index("phase = HermesRuntime.Phase.STOPPED"))
         self.assertIn("payload-stop-failed", self.service)
 
+    def test_teardown_handoff_is_atomic_and_failed_cleanup_can_be_retried(self):
+        self.assertIn("TeardownLease", self.service)
+        self.assertIn("attachToTeardownLocked", self.service)
+        self.assertIn("awaitTeardownHandoff", self.service)
+        self.assertIn("stopForegroundCompat()", method(self.service, "onStartCommand"))
+        self.assertIn("claimAutoRestart", self.service)
+        teardown = method(self.service, "teardownLoop")
+        self.assertIn("teardownInProgress = false", teardown)
+        self.assertIn("return teardownLease.result.get() == true", self.service)
+
     def test_manifest_matches_all_links_and_requires_existing_regular_launcher(self):
         validate = method(self.installer, "validateManifestEntries")
         target = method(self.installer, "validateSymlinkTarget")
@@ -117,12 +130,22 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("if (launcher in symlinkPaths) return false", validate)
         self.assertIn("isRegularNonSymlinkFile(launcherFile)", validate)
         self.assertIn("targetFile.exists()", target)
+        self.assertIn("logicalRoot: File = root", target)
         self.assertIn("OsConstants.S_ISREG(targetMode)", target)
         self.assertIn("OsConstants.S_ISLNK(targetMode)", target)
         self.assertIn("private fun isRegularNonSymlinkFile", self.installer)
         self.assertIn("requireSlotEntrypoint(root, pythonRelative, executable = true)", self.runtime_env)
         self.assertIn("requireSlotEntrypoint(root, \"webui/android_webui.py\", executable = false)", self.runtime_env)
         self.assertIn("runtime entrypoint escapes slot", self.runtime_env)
+
+    def test_extraction_validates_internal_links_in_staging_and_metadata_is_regular(self):
+        install = method(self.installer, "install")
+        self.assertIn("validateSymlinkTarget(staging, pair.getString(0), target, candidate)", install)
+        self.assertIn("if (!validateSlot(candidate, manifest))", install)
+        self.assertIn("child.name == INTEGRITY_FILE", self.installer)
+        self.assertIn("payload metadata is not a regular file", self.installer)
+        self.assertIn("payload path traverses special file", self.installer)
+        self.assertIn("拒绝写入特殊 state metadata", self.installer)
 
     def test_workflow_keeps_contract_command_continuation_intact(self):
         continuation = "scripts.test_issue7_smoke_contract " + "\\" + "\n" + "            scripts.test_issue7_parent_gate"

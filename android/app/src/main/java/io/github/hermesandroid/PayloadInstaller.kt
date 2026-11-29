@@ -219,10 +219,27 @@ class PayloadInstaller(private val context: Context) {
         false
     }
 
-    private fun validateSymlinkTarget(root: File, linkRelative: String, target: String): Boolean {
-        val link = safeLink(root, linkRelative)
-        val parent = link.parentFile ?: return false
-        val targetFile = if (target.startsWith('/')) File(target) else File(parent, target)
+    private fun validateSymlinkTarget(
+        root: File,
+        linkRelative: String,
+        target: String,
+        logicalRoot: File = root,
+    ): Boolean {
+        safeLink(root, linkRelative)
+        val logicalLink = safeLink(logicalRoot, linkRelative)
+        val logicalParent = logicalLink.parentFile ?: return false
+        val logicalTarget = if (target.startsWith('/')) File(target) else File(logicalParent, target)
+        val logicalRootCanonical = logicalRoot.canonicalFile
+        val logicalTargetCanonical = logicalTarget.canonicalFile
+        val logicalRootPath = logicalRootCanonical.path.trimEnd(File.separatorChar) + File.separator
+        val inside = logicalTargetCanonical.path == logicalRootCanonical.path ||
+            logicalTargetCanonical.path.startsWith(logicalRootPath)
+        val targetFile = if (target in ALLOWED_SYSTEM_SYMLINK_TARGETS || !inside) {
+            logicalTarget
+        } else {
+            val relative = logicalTargetCanonical.path.removePrefix(logicalRootPath)
+            if (relative.isEmpty()) root else safeLink(root, relative)
+        }
         if (!targetFile.exists()) return false
         val targetMode = try {
             Os.lstat(targetFile.absolutePath).st_mode
@@ -232,10 +249,7 @@ class PayloadInstaller(private val context: Context) {
         if (!OsConstants.S_ISREG(targetMode) && !OsConstants.S_ISDIR(targetMode) &&
             !OsConstants.S_ISLNK(targetMode)) return false
         if (target in ALLOWED_SYSTEM_SYMLINK_TARGETS) return true
-        val rootCanonical = root.canonicalFile
-        val targetCanonical = targetFile.canonicalFile
-        val rootPath = rootCanonical.path.trimEnd(File.separatorChar) + File.separator
-        return targetCanonical.path == rootCanonical.path || targetCanonical.path.startsWith(rootPath)
+        return inside
     }
 
     private fun slotContentDigest(root: File): String {
@@ -273,7 +287,7 @@ class PayloadInstaller(private val context: Context) {
             out += ContentEntry(relative, 'D', current, mode = mode)
             val children = current.listFiles() ?: throw IOException("无法读取 payload slot")
             for (child in children.sortedBy { it.name }) {
-                if (relative.isEmpty() && child.name in METADATA_FILES) continue
+                if (relative.isEmpty() && child.name == INTEGRITY_FILE) continue
                 val childRelative = if (relative.isEmpty()) child.name else "$relative/${child.name}"
                 collectContentEntries(root, child, childRelative, out)
             }
@@ -319,6 +333,12 @@ class PayloadInstaller(private val context: Context) {
             throw IOException("payload path escapes slot")
         }
         if (FileTools.isSymlink(child)) throw IOException("payload metadata path is symlink")
+        if (FileTools.exists(child)) {
+            val mode = Os.lstat(child.absolutePath).st_mode
+            if (!OsConstants.S_ISREG(mode) && !OsConstants.S_ISDIR(mode)) {
+                throw IOException("payload path is a special file")
+            }
+        }
         return child
     }
 
@@ -336,7 +356,11 @@ class PayloadInstaller(private val context: Context) {
         val rootAbsolute = root.absoluteFile
         var cursor: File? = start.absoluteFile
         while (cursor != null) {
-            if (FileTools.isSymlink(cursor!!)) throw IOException("payload path traverses symlink")
+            if (FileTools.exists(cursor!!)) {
+                val mode = Os.lstat(cursor.absolutePath).st_mode
+                if (OsConstants.S_ISLNK(mode)) throw IOException("payload path traverses symlink")
+                if (!OsConstants.S_ISDIR(mode)) throw IOException("payload path traverses special file")
+            }
             if (cursor == rootAbsolute) return
             cursor = cursor.parentFile
         }
@@ -355,18 +379,23 @@ class PayloadInstaller(private val context: Context) {
     private fun readNoFollowText(root: File, relative: String): String? {
         val file = safeChild(root, relative)
         if (!FileTools.exists(file)) return null
+        if (!isRegularNonSymlinkFile(file)) throw IOException("payload metadata is not a regular file")
         return file.readText(Charsets.UTF_8)
     }
 
     private fun readNoFollowBytes(root: File, relative: String): ByteArray? {
         val file = safeChild(root, relative)
         if (!FileTools.exists(file)) return null
+        if (!isRegularNonSymlinkFile(file)) throw IOException("payload metadata is not a regular file")
         return file.readBytes()
     }
 
     private fun writeAtomicNoFollow(root: File, relative: String, content: String) {
         val file = safeChild(root, relative)
         if (FileTools.isSymlink(file)) throw IOException("refusing to replace symlink metadata")
+        if (FileTools.exists(file) && !isRegularNonSymlinkFile(file)) {
+            throw IOException("refusing to replace special metadata")
+        }
         val parent = file.parentFile ?: throw IOException("metadata path has no parent")
         parent.mkdirs()
         val existingMode = if (FileTools.exists(file)) Os.lstat(file.absolutePath).st_mode and MODE_MASK else null
@@ -726,7 +755,7 @@ class PayloadInstaller(private val context: Context) {
                 val pair = links.getJSONArray(i)
                 val link = safeLink(staging, pair.getString(0))
                 val target = resolve(pair.getString(1))
-                if (!validateSymlinkTarget(candidate, pair.getString(0), target)) {
+                if (!validateSymlinkTarget(staging, pair.getString(0), target, candidate)) {
                     throw IOException("symlink target escapes payload destination")
                 }
                 link.parentFile?.mkdirs()
@@ -752,7 +781,7 @@ class PayloadInstaller(private val context: Context) {
             }
 
             val launcher = safeChild(staging, manifest.getJSONObject("launcher").getString("python"))
-            if (!FileTools.exists(launcher)) throw IOException("candidate launcher missing")
+            if (!isRegularNonSymlinkFile(launcher) || !hasExecuteBit(launcher)) throw IOException("candidate launcher missing or invalid")
             writeAtomicNoFollow(staging, ID_FILE, payloadId)
             writeAtomicNoFollow(staging, MANIFEST_FILE, manifest.toString())
             writeAtomicNoFollow(
@@ -920,8 +949,10 @@ class PayloadInstaller(private val context: Context) {
             put("reused_previous_good", reusedPreviousGood)
         }
         val temp = File(filesDir, "hermes-agent.active.json.tmp")
-        if (FileTools.isSymlink(stateFile) || FileTools.isSymlink(stateBackup) || FileTools.isSymlink(temp)) {
-            throw IOException("拒绝写入 symlink state metadata")
+        for (file in listOf(stateFile, stateBackup, temp)) {
+            if (FileTools.exists(file) && !isRegularNonSymlinkFile(file)) {
+                throw IOException("拒绝写入特殊 state metadata")
+            }
         }
         FileOutputStream(temp).use { output ->
             output.write(value.toString().toByteArray(Charsets.UTF_8))
@@ -937,7 +968,9 @@ class PayloadInstaller(private val context: Context) {
             }
         }
         prior?.let { writeAtomicNoFollow(filesDir, stateBackup.name, it.toString()) }
-        if (FileTools.isSymlink(stateFile)) throw IOException("state path became symlink")
+        if (FileTools.exists(stateFile) && !isRegularNonSymlinkFile(stateFile)) {
+            throw IOException("state path became special file")
+        }
         if (!temp.renameTo(stateFile)) throw IOException("无法原子写入运行环境状态")
     }
 

@@ -113,11 +113,12 @@ object ProcUtil {
         expectedStartTime: Long? = null,
         ownerToken: String? = null,
         rootPath: String? = null,
+        permit: () -> Boolean = { true },
     ) {
-        if (pid <= 0) return
+        if (pid <= 0 || !permit()) return
         val snapshot = list()
         val root = snapshot.firstOrNull { it.pid == pid } ?: return
-        if (!matches(root, expectedStartTime ?: root.startTime, ownerToken, rootPath)) return
+        if (!permit() || !matches(root, expectedStartTime ?: root.startTime, ownerToken, rootPath)) return
         val tree = descendants(pid, snapshot)
             .mapNotNull { child -> snapshot.firstOrNull { it.pid == child } }
             .asReversed()
@@ -127,18 +128,19 @@ object ProcUtil {
             ownerToken,
             rootPath.takeIf { proc.pid == root.pid },
         )
-        if (still(root)) signal(pid, OsConstants.SIGTERM)
+        if (permit() && still(root)) signal(pid, OsConstants.SIGTERM)
         val deadline = System.currentTimeMillis() + graceMs
-        while (still(root) && System.currentTimeMillis() < deadline) Thread.sleep(100)
-        for (child in tree) if (still(child)) signal(child.pid, OsConstants.SIGKILL)
-        if (still(root)) signal(pid, OsConstants.SIGKILL)
+        while (permit() && still(root) && System.currentTimeMillis() < deadline) Thread.sleep(100)
+        for (child in tree) if (permit() && still(child)) signal(child.pid, OsConstants.SIGKILL)
+        if (permit() && still(root)) signal(pid, OsConstants.SIGKILL)
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
-    fun sweep(rootPath: String): Int {
+    fun sweep(rootPath: String, permit: () -> Boolean = { true }): Int {
         var killed = 0
         for (p in list()) {
-            if (matches(p, p.startTime, rootPath = rootPath) && isCurrent(p.pid, p.startTime, rootPath = rootPath)) {
+            if (permit() && matches(p, p.startTime, rootPath = rootPath) &&
+                isCurrent(p.pid, p.startTime, rootPath = rootPath)) {
                 signal(p.pid, OsConstants.SIGKILL)
                 killed++
             }

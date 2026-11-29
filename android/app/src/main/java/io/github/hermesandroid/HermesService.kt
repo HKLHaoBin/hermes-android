@@ -23,6 +23,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.ReentrantLock
 import android.util.Base64
 import kotlin.concurrent.thread
@@ -43,8 +44,15 @@ class HermesService : Service() {
         val ownerToken: String,
         val generation: Long,
     )
+    private data class TeardownLease(
+        val epoch: Long,
+        val owner: Boolean,
+        val completion: CountDownLatch,
+        val result: AtomicReference<Boolean?>,
+    )
 
     private val lifecycleLock = Any()
+    private val serviceOwnerToken = Any()
     private var worker: Thread? = null
     @Volatile private var process: java.lang.Process? = null
     @Volatile private var processOwner: ProcessOwner? = null
@@ -73,7 +81,13 @@ class HermesService : Service() {
             else -> Command.START
         }
         recordProcessCommand(command)
-        if ((processWideTeardownRequested.get() || processWideTeardownFence.isLocked) &&
+        val processWideHandoff = if ((processWideTeardownRequested.get() || processWideTeardownFence.isLocked) &&
+            command != Command.START && !processWideTeardownFence.isHeldByCurrentThread) {
+            markProcessWideTeardownRequested()
+        } else {
+            null
+        }
+        if (processWideHandoff != null || ((processWideTeardownRequested.get() || processWideTeardownFence.isLocked) &&
             !processWideTeardownFence.isHeldByCurrentThread) {
             synchronized(lifecycleLock) {
                 clearAutoRestartLocked()
@@ -98,7 +112,20 @@ class HermesService : Service() {
                     }
                 }
             }
-            if (command == Command.START || command == Command.RESTART) queueProcessWideStart()
+            if (processWideHandoff?.owner == true) {
+                synchronized(lifecycleLock) {
+                    requestTeardownLocked(startId, restart = command == Command.RESTART,
+                        stopSelfWhenDone = command == Command.STOP)
+                }
+            } else if (processWideHandoff != null) {
+                if (command == Command.RESTART) queueProcessWideStart()
+                synchronized(lifecycleLock) {
+                    attachToTeardownLocked(processWideHandoff, startId, command == Command.STOP)
+                }
+                if (command == Command.STOP) stopForegroundCompat()
+            } else if (command == Command.START || command == Command.RESTART) {
+                queueProcessWideStart()
+            }
             return if (action == ACTION_STOP) START_NOT_STICKY else START_STICKY
         }
         synchronized(lifecycleLock) {
@@ -179,17 +206,60 @@ class HermesService : Service() {
 
     private fun requestTeardownLocked(startId: Int, restart: Boolean, stopSelfWhenDone: Boolean = true) {
         clearAutoRestartLocked()
-        markProcessWideTeardownRequested()
+        val lease = markProcessWideTeardownRequested()
         activeTeardownGeneration = commandGeneration
         teardownStartId = startId
         pendingRestart = restart
         pendingStart = restart
         stopping = true
+        if (!lease.owner) {
+            if (restart) queueProcessWideStart()
+            attachToTeardownLocked(lease, startId, stopSelfWhenDone)
+            return
+        }
         if (teardownInProgress) return
         teardownInProgress = true
         thread(name = if (restart) "hermes-restart" else "hermes-stop") {
             teardownLoop(stopSelfWhenDone)
         }
+    }
+
+    private fun attachToTeardownLocked(lease: TeardownLease, startId: Int, stopSelfWhenDone: Boolean) {
+        if (teardownInProgress) return
+        teardownInProgress = true
+        thread(name = "hermes-teardown-follower") {
+            awaitTeardownHandoff(lease, startId, stopSelfWhenDone)
+        }
+    }
+
+    private fun awaitTeardownHandoff(lease: TeardownLease, startId: Int, stopSelfWhenDone: Boolean) {
+        var interrupted = false
+        while (true) {
+            try {
+                lease.completion.await()
+                break
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        val success = lease.result.get() == true
+        synchronized(lifecycleLock) {
+            teardownInProgress = false
+            if (!success) {
+                stopping = true
+                pendingStart = false
+                pendingRestart = false
+            } else {
+                stopping = false
+            }
+        }
+        if (success) {
+            if (stopSelfWhenDone) {
+                stopForegroundCompat()
+                stopSelfResult(startId)
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     private fun clearAutoRestartLocked() {
@@ -198,38 +268,81 @@ class HermesService : Service() {
     }
 
     private fun recordProcessCommand(command: Command): Long {
-        val generation = processWideCommandGeneration.incrementAndGet()
-        processWideLastCommand.set(command)
-        if (command == Command.STOP || command == Command.DESTROY) processWidePendingStart.set(false)
-        return generation
+        synchronized(processWideCommandLock) {
+            val generation = processWideCommandGeneration.incrementAndGet()
+            processWideLastCommand.set(command)
+            if (command == Command.STOP || command == Command.DESTROY) processWidePendingStart.set(false)
+            return generation
+        }
     }
 
-    private fun markProcessWideTeardownRequested(): Long {
-        processWideTeardownRequested.set(true)
-        return processWideTeardownEpoch.incrementAndGet()
+    private fun claimAutoRestart(expectedGeneration: Long): Long? = synchronized(processWideCommandLock) {
+        if (processWideCommandGeneration.get() != expectedGeneration ||
+            (processWideLastCommand.get() != Command.START &&
+                processWideLastCommand.get() != Command.AUTO_RESTART) ||
+            processWideTeardownOwner != null) {
+            null
+        } else {
+            val next = processWideCommandGeneration.incrementAndGet()
+            processWideLastCommand.set(Command.AUTO_RESTART)
+            next
+        }
     }
 
-    private fun currentProcessCommandGeneration(): Long = processWideCommandGeneration.get()
+    private fun markProcessWideTeardownRequested(): TeardownLease {
+        synchronized(processWideCommandLock) {
+            if (processWideTeardownOwner == null) {
+                processWideTeardownOwner = serviceOwnerToken
+                processWideTeardownCompletion = CountDownLatch(1)
+                processWideTeardownResult = AtomicReference<Boolean?>(null)
+                processWideTeardownRequested.set(true)
+                processWideTeardownEpoch.incrementAndGet()
+            }
+            return TeardownLease(
+                processWideTeardownEpoch.get(),
+                processWideTeardownOwner === serviceOwnerToken,
+                processWideTeardownCompletion ?: CountDownLatch(0),
+                processWideTeardownResult ?: AtomicReference<Boolean?>(null),
+            )
+        }
+    }
 
-    private fun isProcessCommandCurrent(generation: Long): Boolean =
-        currentProcessCommandGeneration() == generation &&
+    private fun currentProcessCommandGeneration(): Long = synchronized(processWideCommandLock) {
+        processWideCommandGeneration.get()
+    }
+
+    private fun isProcessCommandCurrent(generation: Long): Boolean = synchronized(processWideCommandLock) {
+        processWideCommandGeneration.get() == generation &&
             processWideLastCommand.get() != Command.STOP &&
             processWideLastCommand.get() != Command.DESTROY
-
-    private fun queueProcessWideStart() {
-        processWidePendingStart.set(true)
     }
 
-    private fun releaseProcessWideTeardown(epoch: Long) {
-        if (processWideTeardownEpoch.get() == epoch) processWideTeardownRequested.set(false)
-        processWideTeardownFence.unlock()
-        if (processWideTeardownEpoch.get() == epoch) {
-            val command = processWideLastCommand.get()
-            if (processWidePendingStart.getAndSet(false) &&
-                command != Command.STOP && command != Command.DESTROY) {
-                send(this, ACTION_START)
+    private fun queueProcessWideStart() {
+        synchronized(processWideCommandLock) {
+            if (processWideLastCommand.get() != Command.STOP && processWideLastCommand.get() != Command.DESTROY) {
+                processWidePendingStart.set(true)
             }
         }
+    }
+
+    private fun releaseProcessWideTeardown(epoch: Long, success: Boolean) {
+        var shouldStart = false
+        processWideTeardownFence.unlock()
+        synchronized(processWideCommandLock) {
+            if (processWideTeardownEpoch.get() == epoch && processWideTeardownOwner === serviceOwnerToken) {
+                processWideTeardownResult?.set(success)
+                processWideTeardownOwner = null
+                processWideTeardownRequested.set(false)
+                processWideTeardownCompletion?.countDown()
+                if (success && processWidePendingStart.get() &&
+                    processWideLastCommand.get() != Command.STOP &&
+                    processWideLastCommand.get() != Command.DESTROY) {
+                    processWidePendingStart.set(false)
+                    shouldStart = true
+                }
+            }
+        }
+        if (shouldStart) send(this, ACTION_START)
     }
 
     private fun isGenerationCurrent(generation: Long): Boolean = synchronized(lifecycleLock) {
@@ -247,7 +360,7 @@ class HermesService : Service() {
                 generation = activeTeardownGeneration
             }
             try {
-                stopRuntime(generation)
+                if (!stopRuntime(generation)) continue
             } catch (cleanupFailure: Throwable) {
                 log("停止清理未完成：$cleanupFailure")
                 fail("运行环境停止清理未完成，请查看日志", updateError = "payload-stop-failed")
@@ -255,7 +368,7 @@ class HermesService : Service() {
                     pendingStart = false
                     pendingRestart = false
                     stopping = true
-                    teardownInProgress = true
+                    teardownInProgress = false
                 }
                 return
             }
@@ -322,11 +435,13 @@ class HermesService : Service() {
                     (latestCommand == Command.START || latestCommand == Command.AUTO_RESTART) &&
                     !stopping && !teardownInProgress
                 if (ownsFailure) {
-                    clearAutoRestartLocked()
-                    recordProcessCommand(Command.AUTO_RESTART)
-                    commandGeneration += 1L
-                    latestCommand = Command.AUTO_RESTART
-                    launchLocked()
+                    val claimedGeneration = claimAutoRestart(processCommandGeneration)
+                    if (claimedGeneration != null) {
+                        clearAutoRestartLocked()
+                        commandGeneration += 1L
+                        latestCommand = Command.AUTO_RESTART
+                        launchLocked()
+                    }
                 }
             }
         }
@@ -540,7 +655,7 @@ class HermesService : Service() {
                     pendingStart = false
                     pendingRestart = false
                     stopping = true
-                    teardownInProgress = true
+                    teardownInProgress = false
                 }
                 fail("运行环境清理或回滚未完成，请查看日志", updateError = "payload-recovery-failed")
                 return
@@ -609,9 +724,14 @@ class HermesService : Service() {
             skipForTeardown = stopping && teardownInProgress
         }
         if (skipForTeardown) return
-        val teardownEpoch = markProcessWideTeardownRequested()
+        val teardownLease = markProcessWideTeardownRequested()
+        if (!teardownLease.owner) {
+            awaitTeardownHandoff(teardownLease, 0, stopSelfWhenDone = false)
+            return
+        }
         processWideTeardownFence.lock()
         var interrupted = Thread.interrupted()
+        var success = false
         try {
             val proc: java.lang.Process?
             val owner: ProcessOwner?
@@ -656,8 +776,9 @@ class HermesService : Service() {
                 }
             }
             if (pid == target) pid = 0
+            success = true
         } finally {
-            releaseProcessWideTeardown(teardownEpoch)
+            releaseProcessWideTeardown(teardownLease.epoch, success)
             if (interrupted) Thread.currentThread().interrupt()
         }
     }
@@ -673,14 +794,25 @@ class HermesService : Service() {
     }
 
     /** Includes orphaned candidates after app death; failure prevents slot mutation. */
-    private fun quiescePayload(root: String) {
+    private fun quiescePayload(root: String) = quiescePayload(root) { true }
+
+    private fun quiescePayload(root: String, permit: () -> Boolean) {
         val owners = ProcUtil.list().filter { it.cmdline.contains(root) }
         owners.forEach {
-            ProcUtil.stopTree(it.pid, graceMs = 0, expectedStartTime = it.startTime, rootPath = root)
+            if (!permit()) return
+            ProcUtil.stopTree(
+                it.pid,
+                graceMs = 0,
+                expectedStartTime = it.startTime,
+                rootPath = root,
+                permit = permit,
+            )
         }
-        ProcUtil.sweep(root)
+        if (!permit()) return
+        ProcUtil.sweep(root, permit)
         val deadline = android.os.SystemClock.elapsedRealtime() + 5000L
         while (ProcUtil.list().any { it.cmdline.contains(root) }) {
+            if (!permit()) return
             if (android.os.SystemClock.elapsedRealtime() >= deadline) throw IOException("payload process cleanup timed out")
             Thread.sleep(50)
         }
@@ -734,14 +866,26 @@ class HermesService : Service() {
         }
     }
 
-    private fun stopRuntime(generation: Long) {
-        val teardownEpoch = markProcessWideTeardownRequested()
+    private fun teardownGenerationOwns(generation: Long): Boolean {
+        val local = synchronized(lifecycleLock) { generation == activeTeardownGeneration }
+        val owner = synchronized(processWideCommandLock) { processWideTeardownOwner === serviceOwnerToken }
+        return local && owner
+    }
+
+    private fun stopRuntime(generation: Long): Boolean {
+        val teardownLease = markProcessWideTeardownRequested()
+        if (!teardownLease.owner) {
+            awaitTeardownHandoff(teardownLease, 0, stopSelfWhenDone = false)
+            return teardownLease.result.get() == true
+        }
         processWideTeardownFence.lock()
+        var success = false
         try {
             val proc: java.lang.Process?
             val owner: ProcessOwner?
             val target: Int
             synchronized(lifecycleLock) {
+                if (!teardownGenerationOwns(generation)) return false
                 stopping = true
                 proc = process
                 owner = processOwner
@@ -749,15 +893,19 @@ class HermesService : Service() {
                 if (proc != null || target > 0 || worker?.isAlive == true) {
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
                 }
-                if (owner != null && target > 0 && ownerIsCurrentLocked(owner) && proc?.isAliveCompat() == true) {
+                if (owner != null && target > 0 && ownerIsCurrentLocked(owner) && proc?.isAliveCompat() == true &&
+                    teardownGenerationOwns(generation)) {
                     ProcUtil.stopTree(
                         target,
                         expectedStartTime = owner.startTime,
                         ownerToken = owner.ownerToken,
                         rootPath = owner.root,
+                        permit = { teardownGenerationOwns(generation) },
                     )
-                } else {
+                } else if (teardownGenerationOwns(generation)) {
                     proc?.destroy()
+                } else {
+                    return false
                 }
             }
             try {
@@ -765,10 +913,13 @@ class HermesService : Service() {
             } catch (_: InterruptedException) {
             }
             worker?.join()
+            if (!teardownGenerationOwns(generation)) return false
             val cleanupRoot = owner?.root ?: runCatching { PayloadInstaller(this).root.absolutePath }.getOrNull()
             if (cleanupRoot == null) throw IOException("无法确定 payload root，拒绝发布 STOPPED")
-            quiescePayload(cleanupRoot)
+            quiescePayload(cleanupRoot) { teardownGenerationOwns(generation) }
+            if (!teardownGenerationOwns(generation)) return false
             synchronized(lifecycleLock) {
+                if (!teardownGenerationOwns(generation)) return false
                 process = null
                 processOwner = null
                 pid = 0
@@ -776,8 +927,10 @@ class HermesService : Service() {
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", pid = 0) }
                 }
             }
+            success = true
+            return true
         } finally {
-            releaseProcessWideTeardown(teardownEpoch)
+            releaseProcessWideTeardown(teardownLease.epoch, success)
         }
     }
 
@@ -901,6 +1054,10 @@ class HermesService : Service() {
         private val processWideCommandGeneration = AtomicLong(0L)
         private val processWideLastCommand = AtomicReference(Command.START)
         private val processWidePendingStart = AtomicBoolean(false)
+        private val processWideCommandLock = Any()
+        private var processWideTeardownOwner: Any? = null
+        private var processWideTeardownCompletion: CountDownLatch? = null
+        private var processWideTeardownResult: AtomicReference<Boolean?>? = null
         private const val NOTIFICATION_ID = 42
         private const val MAX_AUTO_RESTARTS = 3
 
