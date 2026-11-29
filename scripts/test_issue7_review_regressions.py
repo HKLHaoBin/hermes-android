@@ -51,7 +51,7 @@ class ReviewedSourceTests(unittest.TestCase):
         service = method(self.service, "runRuntime")
         failure = service[service.index("} catch (t: Throwable)"):]
         self.assertLess(failure.index("stopOwnedProcess(attemptedRoot, generation)"), failure.index("installer.rollback("))
-        self.assertIn("installer.rollback(::quiescePayload)", failure)
+        self.assertIn("installer.rollback(::quiescePayload,", failure)
         self.assertIn("return runRuntime(generation, processCommandGeneration)", failure)
         self.assertIn("if (isGenerationCurrent(generation) && isProcessCommandCurrent(processCommandGeneration) &&", failure)
         cleanup = method(self.service, "stopOwnedProcess")
@@ -61,8 +61,9 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertNotIn("installer.rollback", cleanup)
 
     def test_healthy_state_durable_before_running_publication(self):
+        publish = method(self.service, "publishRunningIfCurrent")
+        self.assertLess(publish.index("installer.markHealthy("), publish.index("phase = HermesRuntime.Phase.RUNNING"))
         service = method(self.service, "runRuntime")
-        self.assertLess(service.index("installer.markHealthy()"), service.index("phase = HermesRuntime.Phase.RUNNING"))
         self.assertIn('restoredManifest ?: org.json.JSONObject()', service)
 
     def test_legacy_migration_materializes_a_relocatable_fallback(self):
@@ -96,13 +97,13 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("class InstallCancelledException", self.installer)
         service = method(self.service, "runRuntime")
         self.assertIn("t is PayloadInstaller.InstallCancelledException", service)
-        self.assertIn("installer.rollback(::quiescePayload)", service)
+        self.assertIn("installer.rollback(::quiescePayload,", service)
         self.assertIn("rejectFailed = false", service)
         install_end = service.index("installer.install(")
         cancel_guard = service.index("if (!isGenerationCurrent(generation))", install_end)
         self.assertLess(install_end, cancel_guard)
         self.assertLess(service.index("installer.activationPending()", cancel_guard),
-                        service.index("installer.rollback(::quiescePayload)", cancel_guard))
+                        service.index("installer.rollback(::quiescePayload,", cancel_guard))
         stop = method(self.service, "stopRuntime")
         self.assertIn("worker?.join()", stop)
         self.assertNotIn("worker?.join(5000)", stop)
@@ -138,7 +139,8 @@ class ReviewedSourceTests(unittest.TestCase):
         service = method(self.service, "runRuntime")
         self.assertLess(service.index("installer.pruneStaleSlots(::quiescePayload)"), service.index("if (needsInstall"))
         healthy = method(self.installer, "markHealthy")
-        self.assertRegex(healthy, r"\n        }\n        pruneSlots\(\)")
+        self.assertIn("pruneSlots()", healthy)
+        self.assertIn("expectedPendingGeneration", healthy)
         prune = method(self.installer, "pruneSlots")
         self.assertIn('state.optStringOrNull("active")', prune)
         self.assertIn('state.optStringOrNull("previous_good")', prune)

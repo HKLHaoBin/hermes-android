@@ -105,6 +105,65 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("for (child in tree) if (permit() && still(child))", self.procutil)
         self.assertIn("isCurrent(p.pid, p.startTime, rootPath = rootPath)", self.procutil)
 
+    def test_invalid_delayed_handoff_cannot_remove_newer_foreground_state(self):
+        start = method(self.service, "onStartCommand")
+        self.assertIn("handoffEntryGeneration", start)
+        self.assertIn("stopForegroundForRejectedHandoffIfCurrent", start)
+        rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"):]
+        rejected_body = rejected.split("return START_NOT_STICKY", 1)[0]
+        self.assertLess(rejected_body.index("stopSelfResult(startId)"), rejected_body.index("stopForegroundCompat()"))
+        self.assertIn("processWideStartHandoffClaimedByThisService()", self.service)
+        self.assertNotIn("processWideStartHandoffClaimed()", self.service)
+
+    def test_stop_removes_foreground_only_after_stop_self_result(self):
+        teardown = method(self.service, "teardownLoop")
+        await_handoff = method(self.service, "awaitTeardownHandoff")
+        self.assertIn("if (stopSelfResult(teardownStartId))", teardown)
+        self.assertIn("if (stopSelfResult(startId))", await_handoff)
+        self.assertLess(teardown.index("stopSelfResult(teardownStartId)"), teardown.index("stopForegroundCompat()"))
+        self.assertLess(await_handoff.index("stopSelfResult(startId)"), await_handoff.index("stopForegroundCompat()"))
+        self.assertNotIn("if (command == Command.STOP) stopForegroundCompat()", method(self.service, "onStartCommand"))
+
+    def test_teardown_failure_preserves_newer_start_with_generation_cas(self):
+        self.assertIn("commandGeneration: Long", self.service)
+        self.assertIn("hasNewerQueuedStart", self.service)
+        self.assertIn("compareAndSet", self.service)
+        self.assertIn("preservePendingStart", self.service)
+        teardown = method(self.service, "teardownLoop")
+        await_handoff = method(self.service, "awaitTeardownHandoff")
+        self.assertIn("preservePendingStart", teardown)
+        self.assertIn("preservePendingStart", await_handoff)
+        self.assertNotIn("pendingStart = false\n                    pendingRestart = false\n                    stopping = true\n                    teardownInProgress = false", teardown)
+
+    def test_replacement_waits_for_old_worker_exit_and_cleanup(self):
+        self.assertIn("scheduleLaunchAfterWorkerExit", self.service)
+        self.assertIn("retiredWorker.join()", self.service)
+        self.assertIn("dispatchTeardownStartAfterWorkerExit", self.service)
+        finish = method(self.service, "finishRuntimeWorker")
+        self.assertNotIn("launchLocked()", finish)
+        release = method(self.service, "releaseProcessWideTeardown")
+        self.assertIn("dispatchTeardownStartAfterWorkerExit", release)
+
+    def test_running_cookie_publication_is_one_lifecycle_cas(self):
+        run = method(self.service, "runRuntime")
+        publish = method(self.service, "publishRunningIfCurrent")
+        self.assertIn("publishRunningIfCurrent", run)
+        self.assertIn("synchronized(lifecycleLock)", publish)
+        self.assertIn("isProcessCommandCurrent(processCommandGeneration)", publish)
+        self.assertIn("ownerIsCurrentLocked(owner)", publish)
+        self.assertLess(publish.index("installer.markHealthy"), publish.index("HermesRuntime.update"))
+        self.assertIn("expectedPendingGeneration", publish)
+
+    def test_cancellation_rollback_is_fenced_to_its_pending_generation(self):
+        rollback = method(self.installer, "rollback")
+        self.assertIn("expectedPendingGeneration: Long?", rollback)
+        self.assertIn("expectedPendingGeneration", rollback)
+        self.assertIn("expectedGeneration", self.installer)
+        self.assertIn("expectedPendingGeneration", self.service)
+        self.assertIn("InstallCancelledException", self.installer)
+        self.assertIn("expectedPendingGeneration = cancellation.expectedPendingGeneration", self.service)
+        self.assertIn("expectedPendingGeneration = expectedPendingGeneration", self.service)
+
     def test_teardown_fence_blocks_replacement_until_root_sweep_finishes(self):
         self.assertIn("private val processWideTeardownFence = ReentrantLock(true)", self.service)
         self.assertIn("markProcessWideTeardownRequested()", self.service)

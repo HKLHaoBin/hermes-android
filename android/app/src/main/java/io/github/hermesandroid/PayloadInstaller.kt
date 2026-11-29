@@ -35,6 +35,7 @@ class PayloadInstaller(private val context: Context) {
     private val stateBackup: File get() = File(filesDir, "hermes-agent.active.json.bak")
     private val legacyRoot: File get() = File(filesDir, "hermes-agent")
     private val legacyMarker: File get() = File(filesDir, "hermes-agent.legacy-migration.json")
+    private val activationStateLock = Any()
 
     fun hasPayload(): Boolean = try {
         context.assets.open(MANIFEST_ASSET).close()
@@ -659,9 +660,17 @@ class PayloadInstaller(private val context: Context) {
     }
 
     /** Quiescence must succeed before state changes or failed-slot deletion. */
-    fun rollback(beforeDiscard: (String) -> Unit, rejectFailed: Boolean = true): String? {
+    fun rollback(
+        beforeDiscard: (String) -> Unit,
+        rejectFailed: Boolean = true,
+        expectedPendingGeneration: Long? = null,
+    ): String? = synchronized(activationStateLock) {
         val state = readState()
-        if (!state.optBoolean("pending", false)) return activeSlotId()
+        if (!state.optBoolean("pending", false)) return@synchronized activeSlotId()
+        if (expectedPendingGeneration != null &&
+            state.optLong("generation", -1L) != expectedPendingGeneration) {
+            return@synchronized state.optStringOrNull("active")
+        }
         val previous = state.optStringOrNull("previous_good")
         val failed = state.optStringOrNull("active")
         val restored = previous?.takeIf { it != failed && validateSlot(slotDir(it), null) }
@@ -669,44 +678,58 @@ class PayloadInstaller(private val context: Context) {
             state.optBoolean("reused_previous_good", false) && it != restored && validateSlot(slotDir(it), null)
         }
         failed?.let { beforeDiscard(slotDir(it).absolutePath) }
-        writeState(
+        val committed = writeState(
             restored,
             retained,
             pending = false,
             generation = state.optLong("generation", 0L) + 1L,
             rejected = failed.takeIf { rejectFailed },
             reusedPreviousGood = false,
+            expectedGeneration = state.optLong("generation", 0L),
         )
+        if (!committed) return@synchronized readState().optStringOrNull("active")
         failed?.takeIf { it != restored && it != retained }?.let { FileTools.deleteTree(slotDir(it)) }
         pruneSlots()
-        return restored
+        restored
     }
 
     /** Mark the active candidate healthy while retaining previous-good for rollback. */
-    fun markHealthy() {
+    fun markHealthy(expectedPendingGeneration: Long? = null): Boolean = synchronized(activationStateLock) {
         val state = readState()
-        if (state.optBoolean("pending", false)) {
-            writeState(
-                state.optStringOrNull("active"),
-                state.optStringOrNull("previous_good"),
-                pending = false,
-                generation = state.optLong("generation", 0L),
-                rejected = null,
-                reusedPreviousGood = false,
-            )
+        if (!state.optBoolean("pending", false)) {
+            pruneSlots()
+            return@synchronized true
         }
+        if (expectedPendingGeneration == null ||
+            state.optLong("generation", -1L) != expectedPendingGeneration) {
+            return@synchronized false
+        }
+        val committed = writeState(
+            state.optStringOrNull("active"),
+            state.optStringOrNull("previous_good"),
+            pending = false,
+            generation = state.optLong("generation", 0L),
+            rejected = null,
+            reusedPreviousGood = false,
+            expectedGeneration = state.optLong("generation", 0L),
+        )
+        if (!committed) return@synchronized false
         pruneSlots()
+        true
     }
 
     /** Blocking; call from a worker thread. [progress] gets 0..1 and a short label. */
-    class InstallCancelledException : IOException("payload installation cancelled")
+    class InstallCancelledException(
+        val expectedPendingGeneration: Long? = null,
+        val expectedPendingPayloadId: String? = null,
+    ) : IOException("payload installation cancelled")
 
     fun install(
         manifest: JSONObject,
         progress: (Float, String) -> Unit,
         cancelled: () -> Boolean = { false },
         beforeDiscard: (String) -> Unit = {},
-    ) {
+    ): Long? {
         val payloadId = manifest.getString("payload_id")
         validateSlotId(payloadId)
         if (payloadId == rejectedPayloadId()) throw IOException("refusing rejected payload: $payloadId")
@@ -736,13 +759,13 @@ class PayloadInstaller(private val context: Context) {
         }
         if (current == payloadId && validateSlot(candidate, manifest)) {
             progress(1f, "运行环境已就绪")
-            return
+            return null
         }
         if (FileTools.exists(candidate) && previous == payloadId && current != payloadId) {
             checkCancelled(cancelled)
-            activateExisting(payloadId, current, manifest, cancelled, reusedPreviousGood = true)
+            val pendingGeneration = activateExisting(payloadId, current, manifest, cancelled, reusedPreviousGood = true)
             progress(1f, "运行环境已就绪")
-            return
+            return pendingGeneration
         }
         if (FileTools.exists(candidate) && current != payloadId) FileTools.deleteTree(candidate)
         val staging = File(slotsDir, ".staging-$payloadId-${UUID.randomUUID()}")
@@ -860,8 +883,9 @@ class PayloadInstaller(private val context: Context) {
                 FileTools.deleteTree(candidate)
                 throw IOException("candidate slot integrity validation failed")
             }
-            activateExisting(payloadId, current, manifest, cancelled)
+            val pendingGeneration = activateExisting(payloadId, current, manifest, cancelled)
             progress(1f, "运行环境已就绪")
+            return pendingGeneration
         } catch (t: Throwable) {
             FileTools.deleteTree(staging)
             throw t
@@ -910,32 +934,44 @@ class PayloadInstaller(private val context: Context) {
         manifest: JSONObject,
         cancelled: () -> Boolean = { false },
         reusedPreviousGood: Boolean = false,
-    ) {
+    ): Long {
         checkCancelled(cancelled)
         if (!validateSlot(slotDir(payloadId), manifest)) throw IOException("refusing to activate unverified candidate")
-        val state = readState()
-        val stateActive = state.optStringOrNull("active")
-        if (stateActive != current) throw IOException("active slot changed during activation")
-        if (stateActive != null && !validateSlot(slotDir(stateActive), null)) {
-            throw IOException("refusing to retain unverified active slot")
+        var pendingGeneration = -1L
+        synchronized(activationStateLock) {
+            val state = readState()
+            val stateActive = state.optStringOrNull("active")
+            if (stateActive != current) throw IOException("active slot changed during activation")
+            if (stateActive != null && !validateSlot(slotDir(stateActive), null)) {
+                throw IOException("refusing to retain unverified active slot")
+            }
+            val retained = state.optStringOrNull("previous_good")?.takeIf {
+                it != payloadId && validateSlot(slotDir(it), null)
+            }
+            val previous = stateActive?.takeIf { it != payloadId } ?: retained
+            val baseGeneration = state.optLong("generation", 0L)
+            pendingGeneration = baseGeneration + 1L
+            val committed = writeState(
+                payloadId,
+                previous,
+                pending = true,
+                generation = pendingGeneration,
+                rejected = null,
+                reusedPreviousGood = reusedPreviousGood,
+                expectedGeneration = baseGeneration,
+            )
+            if (!committed) throw IOException("active slot changed during activation")
         }
-        val retained = state.optStringOrNull("previous_good")?.takeIf {
-            it != payloadId && validateSlot(slotDir(it), null)
-        }
-        val previous = stateActive?.takeIf { it != payloadId } ?: retained
-        writeState(
-            payloadId,
-            previous,
-            pending = true,
-            generation = state.optLong("generation", 0L) + 1L,
-            rejected = null,
-            reusedPreviousGood = reusedPreviousGood,
-        )
-        checkCancelled(cancelled)
+        checkCancelled(cancelled, pendingGeneration, payloadId)
+        return pendingGeneration
     }
 
-    private fun checkCancelled(cancelled: () -> Boolean) {
-        if (cancelled()) throw InstallCancelledException()
+    private fun checkCancelled(
+        cancelled: () -> Boolean,
+        expectedPendingGeneration: Long? = null,
+        expectedPendingPayloadId: String? = null,
+    ) {
+        if (cancelled()) throw InstallCancelledException(expectedPendingGeneration, expectedPendingPayloadId)
     }
 
     private fun ensureSlotsRoot() {
@@ -991,7 +1027,11 @@ class PayloadInstaller(private val context: Context) {
         generation: Long,
         rejected: String? = null,
         reusedPreviousGood: Boolean = false,
-    ) {
+        expectedGeneration: Long? = null,
+    ): Boolean = synchronized(activationStateLock) {
+        if (expectedGeneration != null && readState().optLong("generation", -1L) != expectedGeneration) {
+            return@synchronized false
+        }
         active?.let(::validateSlotId)
         previousGood?.let(::validateSlotId)
         rejected?.let(::validateSlotId)
@@ -1029,6 +1069,7 @@ class PayloadInstaller(private val context: Context) {
             throw IOException("state path became special file")
         }
         if (!temp.renameTo(stateFile)) throw IOException("无法原子写入运行环境状态")
+        true
     }
 
     /** Keep only verified active/previous-good slots; remove failed/stale candidates. */
