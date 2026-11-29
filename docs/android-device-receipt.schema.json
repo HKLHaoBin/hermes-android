@@ -92,14 +92,14 @@
     },
     "known_precondition": {
       "type": "string", "minLength": 1,
-      "pattern": "^(?!.*[uU][nN][kK][nN][oO][wW][nN])(?!.*(?:^|[-_\\s])[aA][nN][yY](?:$|[-_\\s]))(?!.*(?:^|[-_\\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|[nN][oO][tT][-_ ]+[aA][vV][aA][iI][lL][aA][bB][lL][eE]|[oO][pP][eE][rR][aA][tT][oO][rR]-[sS][eE][tT]-[bB][eE][fF][oO][rR][eE]-[rR][uU][nN])(?:$|[-_\\s]))(?=\\S)(?=.*\\S$).+(?![\\s\\S])"
+      "pattern": "^(?!.*[uU][nN][kK][nN][oO][wW][nN])(?!.*(?:^|[^A-Za-z0-9])[aA][nN][yY](?:$|[^A-Za-z0-9]))(?!.*(?:^|[-_\\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|[nN][oO][tT][-_ ]+[aA][vV][aA][iI][lL][aA][bB][lL][eE]|[oO][pP][eE][rR][aA][tT][oO][rR]-[sS][eE][tT]-[bB][eE][fF][oO][rR][eE]-[rR][uU][nN])(?:$|[-_\\s]))(?=\\S)(?=.*\\S$).+(?![\\s\\S])"
     },
     "oem_policy_observation": {
       "type": "object",
       "additionalProperties": false,
       "required": ["source", "observed_at", "evidence"],
       "properties": {
-        "source": { "type": "string", "pattern": "^adb:oem-policy:(?![A-Za-z0-9_.-]*[uU][nN][kK][nN][oO][wW][nN])(?![A-Za-z0-9_.-]*[oO][pP][eE][rR][aA][tT][oO][rR])(?![A-Za-z0-9_.-]*[dD][eE][vV][iI][cC][eE](?:[^\\w]|_)*[iI][dD][lL][eE])[A-Za-z0-9_.-]+(?![\\s\\S])" },
+        "source": { "type": "string", "pattern": "^adb:oem-policy:(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))(?![oO][pP][eE][rR][aA][tT][oO][rR](?:$|[-_.]))(?![A-Za-z0-9_.-]*[dD][eE][vV][iI][cC][eE](?:[^\\w]|_)*[iI][dD][lL][eE])[A-Za-z0-9_.-]+(?![\\s\\S])" },
         "observed_at": { "$ref": "#/$defs/timestamp" },
         "evidence": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])" }
       },
@@ -186,7 +186,7 @@
         },
         "security_patch_level": { "$ref": "#/$defs/known_precondition" },
         "serial_sha256": { "$ref": "#/$defs/sha256" },
-        "serial_suffix": { "type": "string", "minLength": 1, "maxLength": 8, "pattern": "\\S" },
+        "serial_suffix": { "type": "string", "minLength": 1, "maxLength": 8, "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]{1,8}(?![\\s\\S])" },
         "serial_length": { "type": "integer", "minimum": 9, "maximum": 256 },
         "authorized": { "const": true },
         "authorization_ref": { "$ref": "#/$defs/known_precondition" },
@@ -281,7 +281,7 @@
           "additionalProperties": false,
           "required": ["repository", "workflow", "artifact_name", "run_id", "head_sha"],
           "properties": {
-            "repository": { "allOf": [{ "$ref": "#/$defs/known_precondition" }], "pattern": "^[^/\\s]+/[^/\\s]+(?![\\s\\S])" },
+            "repository": { "allOf": [{ "$ref": "#/$defs/known_precondition" }], "pattern": "^[^/\\s\\x00-\\x1f\\x7f]+/[^/\\s\\x00-\\x1f\\x7f]+(?![\\s\\S])" },
             "workflow": { "$ref": "#/$defs/known_precondition" },
             "artifact_name": { "$ref": "#/$defs/known_precondition" },
             "run_id": { "type": "string", "pattern": "^[0-9]+(?![\\s\\S])" },

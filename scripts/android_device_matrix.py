@@ -171,13 +171,15 @@ _FINGERPRINT = re.compile(
 )
 _MAX_SERIAL_LENGTH = 256
 _SERIAL_SCAN_CANDIDATE_MAX = 1024
+_SERIAL_SUFFIX_PATTERN = r"^[^\s\x00-\x1f\x7f-\x9f]{1,8}(?![\s\S])"
+_SERIAL_SUFFIX = re.compile(_SERIAL_SUFFIX_PATTERN)
 _DEVICE_IDLE_POLICY = re.compile(r"device(?:[^\w]|_)*idle", re.IGNORECASE)
-_REPOSITORY_PATTERN = r"^[^/\s]+/[^/\s]+(?![\s\S])"
+_REPOSITORY_PATTERN = r"^[^/\s\x00-\x1f\x7f]+/[^/\s\x00-\x1f\x7f]+(?![\s\S])"
 _REPOSITORY = re.compile(_REPOSITORY_PATTERN)
 _OEM_POLICY_SOURCE_PATTERN = (
     r"^adb:oem-policy:"
-    r"(?![A-Za-z0-9_.-]*[uU][nN][kK][nN][oO][wW][nN])"
-    r"(?![A-Za-z0-9_.-]*[oO][pP][eE][rR][aA][tT][oO][rR])"
+    r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"
+    r"(?![oO][pP][eE][rR][aA][tT][oO][rR](?:$|[-_.]))"
     r"(?![A-Za-z0-9_.-]*[dD][eE][vV][iI][cC][eE](?:[^\w]|_)*[iI][dD][lL][eE])"
     r"[A-Za-z0-9_.-]+(?![\s\S])"
 )
@@ -242,7 +244,7 @@ _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
     r"^(?!.*[uU][nN][kK][nN][oO][wW][nN])"
-    r"(?!.*(?:^|[-_\s])[aA][nN][yY](?:$|[-_\s]))"
+    r"(?!.*(?:^|[^A-Za-z0-9])[aA][nN][yY](?:$|[^A-Za-z0-9]))"
     r"(?!.*(?:^|[-_\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|"
     r"[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|"
     r"[nN][oO][tT][-_ ]+[aA][vV][aA][iI][lL][aA][bB][lL][eE]|"
@@ -1033,14 +1035,14 @@ def validate_device(device: Any) -> list[str]:
     if type(device.get("api_level")) is not int or device["api_level"] not in {33, 34, 35, 36}:
         errors.append("device.api_level must be one of 33, 34, 35, 36")
     _sha(device.get("serial_sha256"), "device.serial_sha256", errors)
-    _non_empty(device.get("serial_suffix"), "device.serial_suffix", errors)
+    serial_suffix = device.get("serial_suffix")
+    if not isinstance(serial_suffix, str) or not _SERIAL_SUFFIX.fullmatch(serial_suffix):
+        errors.append("device.serial_suffix must be 1 through 8 printable non-whitespace characters")
     if type(device.get("serial_length")) is not int or not 9 <= device["serial_length"] <= _MAX_SERIAL_LENGTH:
         errors.append(f"device.serial_length must be an integer from 9 through {_MAX_SERIAL_LENGTH}")
-    if isinstance(device.get("serial_suffix"), str):
-        if len(device["serial_suffix"]) > 8:
-            errors.append("device.serial_suffix must be at most 8 characters")
+    if isinstance(serial_suffix, str):
         serial_sha256 = device.get("serial_sha256")
-        if isinstance(serial_sha256, str) and _SHA256.fullmatch(serial_sha256) and _serial_digest_matches(device["serial_suffix"], serial_sha256, serial_length=device.get("serial_length")):
+        if isinstance(serial_sha256, str) and _SHA256.fullmatch(serial_sha256) and _serial_digest_matches(serial_suffix, serial_sha256, serial_length=device.get("serial_length")):
             errors.append("device.serial_suffix must not contain the complete raw device serial")
     if not isinstance(device.get("authorized"), bool) or not device.get("authorized"):
         errors.append("device.authorized must be true for a hardware receipt")
@@ -1443,9 +1445,9 @@ def _resolve_repository(
     if repository and (owner or repo):
         raise ValueError("pass either --repository or --owner/--repo, not both")
     if repository:
-        value = repository.strip()
+        value = repository
     elif owner and repo:
-        value = f"{owner.strip()}/{repo.strip()}"
+        value = f"{owner}/{repo}"
     else:
         raise ValueError("explicit repository provenance is required")
     if not _REPOSITORY.fullmatch(value):
@@ -1687,13 +1689,15 @@ def _battery_optimization(adb: str, serial: str, package: str) -> tuple[str, str
         raw = _run_adb(adb, serial, "shell", "dumpsys", "deviceidle")
     except BlockedError:
         return "unknown", "unknown: deviceidle query failed"
+    if not raw.strip():
+        return "unknown", "unknown: deviceidle response was empty"
     try:
         whitelist = _run_adb(adb, serial, "shell", "dumpsys", "deviceidle", "whitelist")
     except BlockedError:
         return "unknown", "unknown: authoritative deviceidle whitelist query failed"
+    if not whitelist.strip():
+        return "unknown", "unknown: authoritative deviceidle whitelist response was empty"
     lines = [line.strip() for line in whitelist.splitlines() if line.strip()]
-    if not lines:
-        return "optimized", "reported-by-deviceidle-whitelist-absent"
     package_name = r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+"
     entry_pattern = re.compile(rf"^(?:system-excidle|system|user),(?P<package>{package_name})(?:,[0-9]+)?$")
     package_line_pattern = re.compile(rf"^(?P<package>{package_name})$")
@@ -1713,6 +1717,8 @@ def _battery_optimization(adb: str, serial: str, package: str) -> tuple[str, str
             observed_packages.append(package_match.group("package"))
         else:
             return "unknown", "unknown: authoritative deviceidle whitelist response was malformed"
+    if not observed_packages:
+        return "unknown", "unknown: authoritative deviceidle whitelist response was ambiguous or contained headers only"
     if package in observed_packages:
         return "exempt", "reported-by-deviceidle-whitelist"
     return "optimized", "reported-by-deviceidle-whitelist-absent"
