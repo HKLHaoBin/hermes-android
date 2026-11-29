@@ -398,20 +398,44 @@ def _timestamp(value: Any, name: str, errors: list[str]) -> None:
         errors.append(f"{name} is not a valid timestamp")
 
 
-def _redaction_findings(value: Any, path: str = "$") -> list[str]:
+def _redaction_findings(
+    value: Any,
+    path: str = "$",
+    *,
+    serial_sha256: str | None = None,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+) -> list[str]:
     findings: list[str] = []
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = str(key)
             key_lower = key_text.lower()
+            child_path = _serial_path(path, key_text, serial_sha256, serial_suffix, serial_length)
             if key_lower.replace("-", "_").replace(".", "_") in {"serial", "raw_serial", "device_serial", "serial_number", "serialno", "ro_serialno", "ro_boot_serialno"}:
-                findings.append(f"redaction: {path}.{key_text}: raw serial is forbidden; store serial_sha256 and serial_suffix")
+                findings.append(f"redaction: {child_path}: raw serial is forbidden; store serial_sha256 and serial_suffix")
             elif key_lower not in _SAFE_REDACTION_KEYS and _SECRET_KEY.search(key_lower):
-                findings.append(f"redaction: {path}.{key_text}: secret-like field name is forbidden")
-            findings.extend(_redaction_findings(child, f"{path}.{key_text}"))
+                findings.append(f"redaction: {child_path}: secret-like field name is forbidden")
+            findings.extend(
+                _redaction_findings(
+                    child,
+                    child_path,
+                    serial_sha256=serial_sha256,
+                    serial_suffix=serial_suffix,
+                    serial_length=serial_length,
+                )
+            )
     elif isinstance(value, list):
         for index, child in enumerate(value):
-            findings.extend(_redaction_findings(child, f"{path}[{index}]"))
+            findings.extend(
+                _redaction_findings(
+                    child,
+                    f"{path}[{index}]",
+                    serial_sha256=serial_sha256,
+                    serial_suffix=serial_suffix,
+                    serial_length=serial_length,
+                )
+            )
     elif isinstance(value, str):
         if _SECRET_VALUE.search(value):
             findings.append(f"redaction: {path}: secret-like value is forbidden")
@@ -428,7 +452,13 @@ def _evidence_content_findings(
     serial_length: int | None = None,
 ) -> list[str]:
     text = data.decode("utf-8", errors="replace")
-    findings = _redaction_findings(text, path)
+    findings = _redaction_findings(
+        text,
+        path,
+        serial_sha256=serial_sha256,
+        serial_suffix=serial_suffix,
+        serial_length=serial_length,
+    )
     if serial_sha256 and _serial_digest_matches(text, serial_sha256, serial_suffix, serial_length):
         findings.append(f"redaction: {path}: unredacted device serial matches receipt identity")
     duplicate_keys: list[str] = []
@@ -445,8 +475,16 @@ def _evidence_content_findings(
         parsed = json.loads(text, object_pairs_hook=object_pairs)
     except json.JSONDecodeError:
         return findings
-    findings.extend(f"redaction: {path}: JSON contains duplicate key {key!r}" for key in duplicate_keys)
-    findings.extend(_redaction_findings(parsed, path))
+    findings.extend(f"redaction: {path}: JSON contains duplicate key" for _ in duplicate_keys)
+    findings.extend(
+        _redaction_findings(
+            parsed,
+            path,
+            serial_sha256=serial_sha256,
+            serial_suffix=serial_suffix,
+            serial_length=serial_length,
+        )
+    )
     if serial_sha256:
         findings.extend(_serial_value_findings(parsed, path, serial_sha256, serial_suffix, serial_length))
     return findings
@@ -466,9 +504,10 @@ def _serial_value_findings(
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = str(key)
+            child_path = _serial_path(path, key_text, serial_sha256, serial_suffix, serial_length)
             if _serial_digest_matches(key_text, serial_sha256, serial_suffix, serial_length):
-                findings.append(f"redaction: {path}.{key_text}: decoded JSON key contains the raw device serial represented by serial_sha256")
-            findings.extend(_serial_value_findings(child, f"{path}.{key}", serial_sha256, serial_suffix, serial_length))
+                findings.append(f"redaction: {child_path}: decoded JSON key contains the raw device serial represented by serial_sha256")
+            findings.extend(_serial_value_findings(child, child_path, serial_sha256, serial_suffix, serial_length))
     elif isinstance(value, list):
         for index, child in enumerate(value):
             findings.extend(_serial_value_findings(child, f"{path}[{index}]", serial_sha256, serial_suffix, serial_length))
@@ -483,29 +522,75 @@ def _serial_digest_matches(
     serial_suffix: str | None = None,
     serial_length: int | None = None,
 ) -> bool:
-    known_length = serial_length if type(serial_length) is int and 9 <= serial_length <= _MAX_SERIAL_LENGTH else None
+    declared_length = serial_length if type(serial_length) is int and 9 <= serial_length <= _MAX_SERIAL_LENGTH else None
 
     def matches(candidate: str) -> bool:
         if not 9 <= len(candidate) <= _SERIAL_SCAN_CANDIDATE_MAX:
             return False
         return hashlib.sha256(candidate.encode("utf-8")).hexdigest() == serial_sha256
 
-    def scan_token(token: str) -> bool:
-        if known_length is not None:
-            return any(
-                hashlib.sha256(token[start:start + known_length].encode("utf-8")).hexdigest() == serial_sha256
-                for start in range(len(token) - known_length + 1)
-            )
-        if matches(token):
-            return True
+    def scan_fixed_length(token: str, length: int) -> bool:
+        return any(
+            matches(token[start:start + length])
+            for start in range(len(token) - length + 1)
+        )
+
+    def scan_suffix_anchored(token: str, suffix: str, max_length: int) -> bool:
+        search_from = 0
+        while True:
+            suffix_start = token.find(suffix, search_from)
+            if suffix_start < 0:
+                return False
+            end = suffix_start + len(suffix)
+            for start in range(max(0, end - max_length), end - 8):
+                if matches(token[start:end]) and end - start <= max_length:
+                    return True
+            search_from = suffix_start + 1
+
+    def scan_all(token: str, max_length: int) -> bool:
         for start in range(len(token)):
-            for end in range(start + 9, min(len(token), start + _SERIAL_SCAN_CANDIDATE_MAX) + 1):
+            for end in range(start + 9, min(len(token), start + max_length) + 1):
                 if matches(token[start:end]):
                     return True
         return False
 
+    def scan_token(token: str) -> bool:
+        # serial_length is receipt metadata, not proof. Use it as a fast path,
+        # then derive candidate lengths from the observed digest if it misses.
+        if declared_length is not None and scan_fixed_length(token, declared_length):
+            return True
+        if matches(token):
+            return True
+        suffix = serial_suffix if isinstance(serial_suffix, str) and _SERIAL_SUFFIX.fullmatch(serial_suffix) else None
+        if suffix:
+            if scan_suffix_anchored(
+                token,
+                suffix,
+                _MAX_SERIAL_LENGTH if declared_length is not None else _SERIAL_SCAN_CANDIDATE_MAX,
+            ):
+                return True
+            if declared_length is not None:
+                return False
+        return scan_all(token, _MAX_SERIAL_LENGTH if declared_length is not None else _SERIAL_SCAN_CANDIDATE_MAX)
+
     tokens = [value] if not any(char.isspace() for char in value) else _SERIAL_TOKEN.findall(value)
     return any(scan_token(token) for token in tokens)
+
+
+def _serial_path(
+    path: str,
+    key: str,
+    serial_sha256: str | None,
+    serial_suffix: str | None,
+    serial_length: int | None,
+) -> str:
+    if (
+        isinstance(serial_sha256, str)
+        and _SHA256.fullmatch(serial_sha256)
+        and _serial_digest_matches(key, serial_sha256, serial_suffix, serial_length)
+    ):
+        return f"{path}.<redacted-serial>"
+    return f"{path}.{key}"
 
 
 def _receipt_serial_findings(receipt: Any) -> list[str]:
@@ -519,20 +604,7 @@ def _receipt_serial_findings(receipt: Any) -> list[str]:
         return []
     serial_suffix = device.get("serial_suffix") if isinstance(device.get("serial_suffix"), str) else None
     serial_length = device.get("serial_length") if type(device.get("serial_length")) is int else None
-    findings: list[str] = []
-
-    def visit(value: Any, path: str) -> None:
-        if isinstance(value, dict):
-            for key, child in value.items():
-                visit(child, f"{path}.{key}")
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                visit(child, f"{path}[{index}]")
-        elif isinstance(value, str) and _serial_digest_matches(value, serial_sha256, serial_suffix, serial_length):
-            findings.append(f"redaction: {path}: metadata contains the raw device serial represented by serial_sha256")
-
-    visit(receipt, "$")
-    return findings
+    return _serial_value_findings(receipt, "$", serial_sha256, serial_suffix, serial_length)
 
 
 def _relative_evidence_path(path: str) -> bool:
@@ -1209,7 +1281,20 @@ def validate_receipt(
     receipt_root: Path | None = None,
     check_evidence: bool = False,
 ) -> list[str]:
-    errors = _redaction_findings(receipt)
+    serial_sha256 = None
+    serial_suffix = None
+    serial_length = None
+    if isinstance(receipt, dict) and isinstance(receipt.get("device"), dict):
+        device = receipt["device"]
+        serial_sha256 = device.get("serial_sha256")
+        serial_suffix = device.get("serial_suffix")
+        serial_length = device.get("serial_length")
+    errors = _redaction_findings(
+        receipt,
+        serial_sha256=serial_sha256,
+        serial_suffix=serial_suffix,
+        serial_length=serial_length,
+    )
     errors.extend(_receipt_serial_findings(receipt))
     required = {
         "receipt_kind",
@@ -1532,6 +1617,8 @@ def _run_adb(adb: str, serial: str | None, *args: str) -> str:
         raise BlockedError(f"cannot execute ADB: {exc}") from exc
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip().splitlines()
+        if serial:
+            detail = [line.replace(serial, "<redacted-serial>") for line in detail]
         raise BlockedError(f"ADB command failed ({' '.join(args)}): {detail[-1] if detail else completed.returncode}")
     return completed.stdout
 
@@ -1837,10 +1924,10 @@ def capture_receipt(
             raise BlockedError("multiple authorized ADB devices are connected; pass --serial explicitly")
         serial = devices[0]["serial"]
     elif not any(device["serial"] == serial for device in devices):
-        raise BlockedError(f"requested serial is not an authorized online ADB device: {serial}")
+        raise BlockedError("requested serial is not an authorized online ADB device")
     assert serial is not None
     if _is_emulator_serial(serial):
-        raise BlockedError(f"ADB serial identifies an emulator/test endpoint: {serial}")
+        raise BlockedError("ADB serial identifies an emulator/test endpoint")
     if len(serial) <= 8:
         raise BlockedError("ADB serial is too short to store a non-identifying serial suffix")
     if len(serial) > _MAX_SERIAL_LENGTH:

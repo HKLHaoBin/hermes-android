@@ -472,6 +472,55 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt["device"]["device_id"] = "device-R58M1234567"
         self.assertTrue(any("serial" in error.lower() for error in matrix.validate_receipt(receipt)))
 
+    def test_serial_redaction_falls_back_when_declared_length_is_wrong(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        declared_length = len(raw_serial) + 1
+        receipt = receipt_fixture()
+        receipt["device"]["serial_sha256"] = serial_digest
+        receipt["device"]["serial_suffix"] = raw_serial[-4:]
+        receipt["device"]["serial_length"] = declared_length
+        receipt["device"]["device_id"] = f"device-{raw_serial}"
+        errors = matrix.validate_receipt(receipt)
+        self.assertTrue(any("serial" in error.lower() for error in errors), errors)
+
+        evidence = f'{{"note":"prefix-{raw_serial}-suffix"}}'.encode("ascii")
+        self.assertTrue(
+            matrix._evidence_content_findings(
+                evidence,
+                "evidence.bytes",
+                serial_digest,
+                raw_serial[-4:],
+                declared_length,
+            )
+        )
+
+    def test_raw_serial_diagnostics_never_echo_serial_in_json_key_or_capture_error(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        findings = matrix._evidence_content_findings(
+            json.dumps({raw_serial: "present"}).encode("utf-8"),
+            "evidence.bytes",
+            serial_digest,
+            raw_serial[-4:],
+            len(raw_serial) + 1,
+        )
+        self.assertTrue(findings)
+        self.assertNotIn(raw_serial, "\\n".join(findings))
+
+        with patch.object(matrix, "list_adb_devices", return_value=[{"serial": "other-device", "state": "device"}]), self.assertRaises(matrix.BlockedError) as raised:
+            matrix.capture_receipt(
+                artifact=artifact_fixture(),
+                output=Path(tempfile.mkdtemp()) / "receipt.json",
+                slot_id="A13-Google",
+                serial=raw_serial,
+                adb="adb",
+                operator_id="operator",
+                authorization_ref="auth-record",
+                backend_id="controlled",
+            )
+        self.assertNotIn(raw_serial, str(raised.exception))
+
     def test_load_json_rejects_duplicate_keys_in_receipt_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "duplicate.json"

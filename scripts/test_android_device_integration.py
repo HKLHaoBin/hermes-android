@@ -314,6 +314,25 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             with self.subTest(required=required):
                 self.assertIn(required, self.publish)
 
+    def test_publish_pins_checkout_and_verifies_selected_build_head(self):
+        resolve = self.publish.index("- name: Resolve selected build head")
+        checkout = self.publish.index("- uses: actions/checkout@v5")
+        verify = self.publish.index("- name: Verify build provenance and publish")
+        self.assertLess(resolve, checkout)
+        self.assertLess(checkout, verify)
+        for required in (
+            'run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")',
+            'sha=$(jq -er --arg repo "$GH_REPO"',
+            "printf 'head_sha=%s\\n' \"$sha\" >> \"$GITHUB_OUTPUT\"",
+            "ref: ${{ steps.resolve_build.outputs.head_sha }}",
+            "BUILD_HEAD_SHA: ${{ steps.resolve_build.outputs.head_sha }}",
+            '[[ "$(git rev-parse HEAD)" == "$BUILD_HEAD_SHA" ]]',
+            '[[ "$sha" == "$BUILD_HEAD_SHA" ]]',
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, self.publish)
+        self.assertNotIn("ref: main", self.publish)
+
     def test_publish_rebinds_every_manifest_component_to_downloaded_inputs(self):
         for required in (
             "scripts/verify_android_artifact_manifest.py",
