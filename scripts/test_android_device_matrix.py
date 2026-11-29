@@ -140,6 +140,7 @@ def receipt_fixture() -> dict:
             "security_patch_level": "2026-01-01",
             "serial_sha256": "1" * 64,
             "serial_suffix": "1234",
+            "serial_length": 12,
             "authorized": True,
             "authorization_ref": "unit-test-authorization",
             "is_emulator": False,
@@ -152,7 +153,12 @@ def receipt_fixture() -> dict:
             "display": {"width": 1080, "height": 2400, "density": 420},
             "screen_capability": {"kind": "phone", "minimum_dimension_dp": 411, "source": "adb:wm"},
             "input": {"ime": "com.google.android.inputmethod.latin", "talkback": False},
-            "battery": {"optimization": "optimized", "oem_policy": "reported-by-deviceidle"},
+            "battery": {
+                "optimization": "optimized",
+                "optimization_evidence": "reported-by-deviceidle-whitelist-absent",
+                "oem_policy": "authorized-oem-policy-observation",
+                "oem_policy_evidence": "authorized-oem-policy-source",
+            },
             "notification_permission": "default",
             "network": {"mode": "connected", "backend_id": "controlled-lab"},
         },
@@ -160,7 +166,7 @@ def receipt_fixture() -> dict:
         "preconditions": {
             "install_mode": precondition_fixture("install_mode", "installed", installed_apk_fixture()["package_path"]),
             "notification_permission": precondition_fixture("notification_permission", "default"),
-            "battery_optimization": precondition_fixture("battery_optimization", "optimized"),
+            "battery_optimization": precondition_fixture("battery_optimization", "optimized", "reported-by-deviceidle-whitelist-absent"),
             "network_mode": precondition_fixture("network_mode", "connected"),
             "screen_state": precondition_fixture("screen_state", "interactive", "mWakefulness=Awake"),
             "backend_id": precondition_fixture("backend_id", "controlled-lab"),
@@ -180,8 +186,17 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt = receipt_fixture()
         slot = next(item for item in matrix.REQUIRED_SLOTS if item["slot_id"] == slot_id)
         receipt["device"]["slot_id"] = slot_id
-        receipt["device"]["api_level"] = slot["api_level"] or 33
-        receipt["device"]["oem"] = "Google" if slot["oem"] == "any" else slot["oem"]
+        api_level = slot["api_level"] or 33
+        oem = "Google" if slot["oem"] == "any" else slot["oem"]
+        release = str(api_level - 20)
+        receipt["device"].update(
+            api_level=api_level,
+            oem=oem,
+            manufacturer=oem,
+            device_id=f"{oem}-test-device",
+            android_release=release,
+            build_fingerprint=f"{oem.lower()}/test/test:{release}/2026/1234567:user/release-keys",
+        )
         receipt["device"]["display"] = {"width": 1600, "height": 2560, "density": 320}
         receipt["device"]["screen_capability"] = {"kind": "large-screen", "minimum_dimension_dp": 800, "source": "adb:wm"}
         receipt["artifact"] = copy.deepcopy(artifact or artifact_fixture())
@@ -200,8 +215,10 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt["aggregate_status"] = "PASS"
         return receipt
 
-    def _materialize_pass_receipt(self, root, slot_id="A13-Google", artifact=None):
+    def _materialize_pass_receipt(self, root, slot_id="A13-Google", artifact=None, device_updates=None):
         receipt = self._pass_receipt(slot_id, artifact)
+        if device_updates:
+            receipt["device"].update(device_updates)
         root.mkdir(parents=True, exist_ok=True)
         for test in receipt["tests"]:
             evidence_path = root / f"{test['id']}.log"
@@ -218,6 +235,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         self.assertEqual(schema["properties"]["receipt_kind"]["const"], matrix.RECEIPT_KIND)
         self.assertNotIn("serial", schema["$defs"]["device"]["properties"])
+        self.assertIn("serial_length", schema["$defs"]["device"]["required"])
         self.assertIn("is_emulator", schema["$defs"]["device"]["required"])
         self.assertIn("transport", schema["$defs"]["device"]["required"])
         self.assertIn("artifact_name", schema["$defs"]["artifact"]["properties"]["build"]["required"])
@@ -375,6 +393,46 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertTrue(matrix._evidence_content_findings(b"Observed ABCD12345678 in a log.", "evidence", digest))
         self.assertEqual(matrix._evidence_content_findings(b'{"serial_sha256":"aabb","serial_suffix":"1234"}', "evidence"), [])
 
+        embedded_serial = "R58M1234567"
+        embedded_digest = hashlib.sha256(embedded_serial.encode("utf-8")).hexdigest()
+        for data in (
+            b"device-R58M1234567",
+            b"prefix-R58M1234567-suffix",
+            b'{"note":"prefix-R58M1234567-suffix"}',
+            b"device=-R58M1234567/",
+        ):
+            with self.subTest(embedded=data):
+                self.assertTrue(matrix._evidence_content_findings(data, "evidence", embedded_digest))
+        escaped = "prefix-" + "".join(f"\\u{ord(char):04x}" for char in embedded_serial) + "-suffix"
+        self.assertTrue(matrix._evidence_content_findings(("{\"note\":\"" + escaped + "\"}").encode("ascii"), "evidence", embedded_digest))
+        self.assertTrue(matrix._evidence_content_findings(("{\"" + escaped + "\":\"x\"}").encode("ascii"), "evidence", embedded_digest))
+        self.assertTrue(matrix._evidence_content_findings(("{\"note\":\"" + escaped + "\",\"note\":\"expected\"}").encode("ascii"), "evidence", embedded_digest))
+        long_serial = "R" + "9" * 64
+        long_digest = hashlib.sha256(long_serial.encode("utf-8")).hexdigest()
+        self.assertTrue(matrix._evidence_content_findings(f"prefix-{long_serial}-suffix".encode("ascii"), "evidence", long_digest))
+        very_long_serial = "R" + "8" * 256
+        very_long_digest = hashlib.sha256(very_long_serial.encode("utf-8")).hexdigest()
+        self.assertTrue(matrix._evidence_content_findings(f"prefix-{very_long_serial}-suffix".encode("ascii"), "evidence", very_long_digest))
+        dashed_serial = "R" * 150 + "-" + "S" * 150
+        dashed_digest = hashlib.sha256(dashed_serial.encode("utf-8")).hexdigest()
+        self.assertTrue(matrix._evidence_content_findings(f"prefix-{dashed_serial}-suffix".encode("ascii"), "evidence", dashed_digest))
+        long_dashed_serial = "R" * 300 + "-" + "S" * 300
+        long_dashed_digest = hashlib.sha256(long_dashed_serial.encode("utf-8")).hexdigest()
+        self.assertTrue(matrix._evidence_content_findings(f"prefix-{long_dashed_serial}-suffix".encode("ascii"), "evidence", long_dashed_digest))
+        receipt = receipt_fixture()
+        receipt["device"]["serial_sha256"] = embedded_digest
+        receipt["device"]["serial_suffix"] = embedded_serial[-4:]
+        receipt["device"]["serial_length"] = len(embedded_serial)
+        receipt["device"]["device_id"] = "device-R58M1234567"
+        self.assertTrue(any("serial" in error.lower() for error in matrix.validate_receipt(receipt)))
+
+    def test_load_json_rejects_duplicate_keys_in_receipt_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "duplicate.json"
+            path.write_text('{"device_id":"device-R58M1234567","device_id":"safe-device"}\n', encoding="utf-8")
+            with self.assertRaises(matrix.HarnessError):
+                matrix.load_json(path)
+
     def test_record_rejects_unbound_proof_without_overwriting_the_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -469,6 +527,93 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(result["status"], "PASS")
             self.assertTrue(result["eligible"])
 
+    def test_gate_rejects_manufacturer_oem_and_slot_identity_tuple_mismatches(self):
+        cases = {
+            "manufacturer": {"manufacturer": "Google"},
+            "release": {"android_release": "13"},
+            "fingerprint": {"build_fingerprint": "google/test/test:14/2026/1234567:user/release-keys"},
+        }
+        for case, device_updates in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipts = []
+                roots = []
+                for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                    slot_root = root / slot["slot_id"]
+                    updates = device_updates if slot["slot_id"] == "A14-Samsung" else None
+                    receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"], device_updates=updates))
+                    roots.append(slot_root)
+                result = matrix.evaluate_gate(receipts, matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH), receipt_roots=roots)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertFalse(result["eligible"])
+                self.assertTrue(any(case in reason or "identity" in reason for reason in result["reasons"]), result)
+
+    def test_identity_validation_rejects_malformed_fingerprint_and_deviceidle_oem_policy(self):
+        for fingerprint in (
+            "not-a-fingerprint",
+            "google/pixel/pixel8:13/2026/1234567",
+            "google/pixel/pixel8:13/2026/1234567::/release-keys",
+        ):
+            malformed = receipt_fixture()
+            malformed["device"]["build_fingerprint"] = fingerprint
+            self.assertTrue(any("fingerprint" in error for error in matrix.validate_receipt(malformed)))
+
+        deviceidle = receipt_fixture()
+        deviceidle["device"]["battery"]["oem_policy"] = "reported-by-deviceidle"
+        deviceidle["device"]["battery"]["oem_policy_evidence"] = "reported-by-deviceidle"
+        self.assertTrue(any("OEM policy" in error or "device-idle" in error for error in matrix.validate_receipt(deviceidle)))
+
+        unicode_deviceidle = receipt_fixture()
+        unicode_deviceidle["device"]["battery"]["oem_policy"] = "reported-by-device\u00a0idle"
+        unicode_deviceidle["device"]["battery"]["oem_policy_evidence"] = "reported-by-device\u00a0idle"
+        self.assertTrue(any("OEM policy" in error or "device-idle" in error for error in matrix.validate_receipt(unicode_deviceidle)))
+
+        unsupported_provenance = receipt_fixture()
+        unsupported_provenance["device"]["battery"]["optimization_evidence"] = "operator-asserted"
+        self.assertTrue(any("optimization provenance" in error for error in matrix.validate_receipt(unsupported_provenance)))
+
+        contradictory_optimization = receipt_fixture()
+        contradictory_optimization["device"]["battery"]["optimization_evidence"] = "reported-by-deviceidle"
+        self.assertTrue(any("whitelist absence" in error for error in matrix.validate_receipt(contradictory_optimization)))
+
+        malformed_optimization = receipt_fixture()
+        malformed_optimization["device"]["battery"]["optimization"] = []
+        self.assertTrue(matrix.validate_receipt(malformed_optimization))
+
+        mismatched_provenance = receipt_fixture()
+        mismatched_provenance["preconditions"]["battery_optimization"]["evidence"] = "reported-by-deviceidle"
+        self.assertTrue(any("optimization provenance" in error for error in matrix.validate_receipt(mismatched_provenance)))
+
+        false_manufacturer = receipt_fixture()
+        false_manufacturer["device"].update(
+            manufacturer="NotSamsung",
+            oem="Samsung",
+            api_level=34,
+            android_release="14",
+            build_fingerprint="samsung/test/device:14/2026/1234567:user/release-keys",
+        )
+        self.assertTrue(any("manufacturer/OEM" in error for error in matrix.validate_receipt(false_manufacturer)))
+
+        mismatched_dotted = receipt_fixture()
+        mismatched_dotted["device"]["android_release"] = "13.0.1"
+        mismatched_dotted["device"]["build_fingerprint"] = "google/pixel/pixel8:13.0.2/2026/1234567:user/release-keys"
+        self.assertTrue(any("release" in error or "fingerprint" in error for error in matrix.validate_receipt(mismatched_dotted)))
+
+    def test_identity_validation_compares_unknown_vendor_labels_case_insensitively(self):
+        receipt = receipt_fixture()
+        receipt["device"].update(
+            manufacturer="OnePlus",
+            oem="OnePlus",
+            build_fingerprint="oneplus/phone/device:13/2026/1234567:user/release-keys",
+        )
+        self.assertFalse(any("identity" in error or "fingerprint" in error for error in matrix.validate_receipt(receipt)), matrix.validate_receipt(receipt))
+
+    def test_identity_validation_accepts_compatible_dotted_release_components(self):
+        receipt = receipt_fixture()
+        receipt["device"]["android_release"] = "13.0.1"
+        receipt["device"]["build_fingerprint"] = "google/pixel/pixel8:13.0.1/2026/1234567:user/release-keys"
+        self.assertFalse(any("identity" in error or "fingerprint" in error for error in matrix.validate_receipt(receipt)), matrix.validate_receipt(receipt))
+
     def test_optional_failures_are_reported_without_blocking_required_release_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -560,6 +705,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         raw_serial = "raw-device-serial"
         receipt = receipt_fixture()
         receipt["device"]["serial_sha256"] = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        receipt["device"]["serial_suffix"] = raw_serial[-4:]
+        receipt["device"]["serial_length"] = len(raw_serial)
         receipt["device"]["device_id"] = raw_serial
         errors = matrix.validate_receipt(receipt)
         self.assertTrue(any("serial" in error.lower() for error in errors), errors)
@@ -568,6 +715,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt = receipt_fixture()
         receipt["device"]["serial_sha256"] = hashlib.sha256(short_serial.encode("utf-8")).hexdigest()
         receipt["device"]["serial_suffix"] = short_serial
+        receipt["device"]["serial_length"] = len(short_serial)
         errors = matrix.validate_receipt(receipt)
         self.assertTrue(any("serial" in error.lower() for error in errors), errors)
 
@@ -949,6 +1097,29 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(unknown, "unknown")
         self.assertIn("unknown", unknown_evidence)
 
+        def run_malformed_whitelist(_adb, _serial, *args):
+            if args == ("shell", "dumpsys", "deviceidle"):
+                return "DeviceIdleController state: active\n"
+            if args == ("shell", "dumpsys", "deviceidle", "whitelist"):
+                return "Unknown command: whitelist\n"
+            raise AssertionError(args)
+
+        with patch.object(matrix, "_run_adb", side_effect=run_malformed_whitelist):
+            malformed, malformed_evidence = matrix._battery_optimization("adb", "serial", package)
+        self.assertEqual(malformed, "unknown")
+        self.assertIn("malformed", malformed_evidence)
+
+        def run_aosp_whitelist(_adb, _serial, *args):
+            if args == ("shell", "dumpsys", "deviceidle"):
+                return "DeviceIdleController state: active\n"
+            if args == ("shell", "dumpsys", "deviceidle", "whitelist"):
+                return "system-excidle,com.example.other,1000\nuser,com.example.user,10001\n"
+            raise AssertionError(args)
+
+        with patch.object(matrix, "_run_adb", side_effect=run_aosp_whitelist):
+            aosp_optimized, _ = matrix._battery_optimization("adb", "serial", package)
+        self.assertEqual(aosp_optimized, "optimized")
+
         serial = "R58M1234567"
         props = "\n".join(
             [
@@ -989,7 +1160,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                      patch.object(matrix, "_parse_webview", return_value={"package": "com.test.webview", "version": "1.2.3", "provider": "com.test.webview"}), \
                      patch.object(matrix, "_installed_apk_metadata", return_value=installed_apk_fixture()), \
                      patch.object(matrix, "_notification_permission", return_value="default"), \
-                     patch.object(matrix, "_battery_optimization", return_value=(battery_value, f"reported-{battery_value}")), \
+                     patch.object(matrix, "_battery_optimization", return_value=(battery_value, "reported-by-deviceidle" if battery_value == "exempt" else "reported-by-deviceidle-whitelist-absent")), \
+                     patch.object(matrix, "_oem_policy", return_value=("authorized-oem-policy-observation", "authorized-oem-policy-source")), \
                      patch.object(matrix, "_network_mode", return_value="connected"), \
                      patch.object(matrix, "_screen_state", return_value=("interactive", "mWakefulness=Awake")):
                     receipt = matrix.capture_receipt(
@@ -1014,6 +1186,87 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                  patch.object(matrix, "_installed_apk_metadata", return_value=installed_apk_fixture()), \
                  patch.object(matrix, "_notification_permission", return_value="default"), \
                  patch.object(matrix, "_battery_optimization", return_value=("unknown", "unknown")), \
+                 patch.object(matrix, "_oem_policy", return_value=("authorized-oem-policy-observation", "authorized-oem-policy-source")), \
+                 patch.object(matrix, "_network_mode", return_value="connected"), \
+                 patch.object(matrix, "_screen_state", return_value=("interactive", "mWakefulness=Awake")):
+                with self.assertRaises(matrix.BlockedError):
+                    matrix.capture_receipt(
+                        artifact=artifact_fixture(),
+                        output=output,
+                        slot_id="A13-Google",
+                        serial=None,
+                        adb="adb",
+                        operator_id="operator",
+                        authorization_ref="auth-record",
+                        backend_id="controlled",
+                    )
+            self.assertFalse(output.exists())
+
+    def test_network_parser_uses_effective_default_network_and_fails_closed_on_ambiguity(self):
+        cases = (
+            ("Active default network: 100\nNetworkAgentInfo{netId=100 state=CONNECTED}\nNetworkAgentInfo{netId=101 state=DISCONNECTED}\n", "connected"),
+            ("Active default network: 100 state=CONNECTED\nNetworkAgentInfo{netId=100 state=DISCONNECTED}\n", "unknown"),
+            ("Active default network: 100 state=CONNECTED/DISCONNECTED\n", "unknown"),
+            ("Active default network: 100\nNetworkAgentInfo{netId=100 state=CONNECTED}\nNetworkAgentInfo{netId=100 state=DISCONNECTED}\n", "unknown"),
+            ("Active default network: 100\nNetworkAgentInfo{netId=100 state=DISCONNECTING/CONNECTED}\n", "unknown"),
+            ("mActiveDefaultNetwork=-1 state=CONNECTED\n", "unknown"),
+            ("Active default network: 100\nNetworkAgentInfo{netId=100 state=LINGERING/CONNECTED}\n", "unknown"),
+            ("Active default network: 100\nNetworkAgentInfo network{100} state: CONNECTED/CONNECTING\n", "unknown"),
+            ("Active default network: 100\nNetworkAgentInfo [WIFI () - 100] CONNECTED/CONNECTED\nNetworkAgentInfo [MOBILE () - 101] DISCONNECTED/DISCONNECTED\n", "connected"),
+            ("Active default network: 100\nNetworkAgentInfo network{100} state: CONNECTED\nNetworkAgentInfo network{101} state: DISCONNECTED\n", "connected"),
+            ("Active default network: 100\nNetworkAgentInfo{netId=100 state=DISCONNECTED}\nNetworkAgentInfo{netId=101 state=CONNECTED}\n", "disconnected"),
+            ("NetworkAgentInfo{netId=100 state=CONNECTED}\nNetworkAgentInfo{netId=101 state=DISCONNECTED}\n", "unknown"),
+            ("Active default network: 100\nActive default network: 101\nNetworkAgentInfo{netId=100 state=CONNECTED}\nNetworkAgentInfo{netId=101 state=DISCONNECTED}\n", "unknown"),
+            ("Active default network: 100\nNetworkAgentInfo{netId=100 state=CONNECTED}\nNetworkAgentInfo{netId=100 state=DISCONNECTED}\n", "unknown"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                with patch.object(matrix, "_run_adb", return_value=raw):
+                    self.assertEqual(matrix._network_mode("adb", "serial"), expected)
+
+    def test_oem_policy_is_separate_from_battery_provenance_and_unknown_blocks_capture(self):
+        self.assertEqual(matrix._oem_policy("adb", "serial", "io.github.hkhaobin.hermeswebui")[0], "unknown")
+        serial = "R58M1234567"
+        props = "\n".join(
+            [
+                "[ro.product.cpu.abilist]: [arm64-v8a,armeabi-v7a]",
+                "[ro.build.version.sdk]: [33]",
+                "[ro.product.manufacturer]: [Google]",
+                "[ro.product.model]: [Pixel 8]",
+                "[ro.build.version.release]: [13]",
+                "[ro.build.fingerprint]: [google/pixel/pixel8:13/2026/1234567:user/release-keys]",
+                "[ro.build.version.security_patch]: [2026-01-01]",
+                "[ro.build.display.id]: [AOSP-2026]",
+            ]
+        )
+
+        def run_capture(_adb, selected_serial, *args):
+            self.assertEqual(selected_serial, serial)
+            if args == ("shell", "getprop"):
+                return props
+            if args == ("shell", "wm", "size"):
+                return "Physical size: 1080x2400\n"
+            if args == ("shell", "wm", "density"):
+                return "Physical density: 420\n"
+            if args == ("shell", "cmd", "webviewupdate", "get-current-webview-package"):
+                return "com.test.webview 1.2.3\n"
+            if args == ("shell", "settings", "get", "secure", "enabled_accessibility_services"):
+                return "\n"
+            if args == ("shell", "settings", "get", "secure", "default_input_method"):
+                return "com.google.android.inputmethod.latin\n"
+            if args == ("shell", "settings", "get", "global", "airplane_mode_on"):
+                return "0\n"
+            raise AssertionError(args)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "unknown-oem-policy.json"
+            with patch.object(matrix, "list_adb_devices", return_value=[{"serial": serial, "state": "device"}]), \
+                 patch.object(matrix, "_run_adb", side_effect=run_capture), \
+                 patch.object(matrix, "_parse_webview", return_value={"package": "com.test.webview", "version": "1.2.3", "provider": "com.test.webview"}), \
+                 patch.object(matrix, "_installed_apk_metadata", return_value=installed_apk_fixture()), \
+                 patch.object(matrix, "_notification_permission", return_value="default"), \
+                 patch.object(matrix, "_battery_optimization", return_value=("optimized", "reported-by-deviceidle-whitelist-absent")), \
+                 patch.object(matrix, "_oem_policy", return_value=("unknown", "unknown: no authoritative OEM policy observation")), \
                  patch.object(matrix, "_network_mode", return_value="connected"), \
                  patch.object(matrix, "_screen_state", return_value=("interactive", "mWakefulness=Awake")):
                 with self.assertRaises(matrix.BlockedError):

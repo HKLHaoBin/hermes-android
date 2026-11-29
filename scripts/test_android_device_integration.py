@@ -359,6 +359,11 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
         self.assertIn("artifact-manifest.json", self.readme)
         self.assertIn("Actions artifact", self.readme)
 
+    def test_acceptance_document_has_no_literal_diff_markers_and_separates_oem_policy(self):
+        self.assertNotRegex(self.acceptance, r"(?m)^\s*\+-")
+        self.assertIn("authoritative OEM", self.acceptance)
+        self.assertIn("oem_policy", self.acceptance)
+
     def test_hardware_execution_remains_outside_build_and_publish_workflows(self):
         self.assertNotRegex(self.build, r"\b(?:adb|capture|record|gate)\b")
         self.assertNotRegex(self.publish, r"\b(?:adb|capture|record|gate)\b")

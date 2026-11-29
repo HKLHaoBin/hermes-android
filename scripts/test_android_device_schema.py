@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import unittest
 from pathlib import Path
 
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator, FormatChecker, validators
 
 import android_device_matrix as matrix
 import test_android_device_matrix as fixtures
@@ -20,6 +21,10 @@ from test_android_device_matrix import receipt_fixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
+_STRICT_TYPE_CHECKER = Draft202012Validator.TYPE_CHECKER.redefine(
+    "integer", lambda _checker, instance: type(instance) is int
+)
+StrictDraft202012Validator = validators.extend(Draft202012Validator, type_checker=_STRICT_TYPE_CHECKER)
 
 
 class ReceiptSchemaParityTests(unittest.TestCase):
@@ -27,7 +32,8 @@ class ReceiptSchemaParityTests(unittest.TestCase):
     def setUpClass(cls):
         cls.schema = json.loads((ROOT / "docs/android-device-receipt.schema.json").read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(cls.schema)
-        cls.validator = Draft202012Validator(cls.schema, format_checker=FormatChecker())
+        cls.assert_strict_integer_comment = cls.schema.get("$comment", "")
+        cls.validator = StrictDraft202012Validator(cls.schema, format_checker=FormatChecker())
 
     def assert_both(self, receipt, accepted):
         schema_errors = list(self.validator.iter_errors(receipt))
@@ -36,6 +42,7 @@ class ReceiptSchemaParityTests(unittest.TestCase):
         self.assertEqual(not runtime_errors, accepted, runtime_errors)
 
     def test_not_run_and_pass_metadata_are_accepted_by_both_paths(self):
+        self.assertIn("strict JSON integer semantics", self.assert_strict_integer_comment)
         self.assert_both(receipt_fixture(), True)
         self.assert_both(fixtures.AndroidDeviceMatrixTests()._pass_receipt(), True)
 
@@ -49,12 +56,15 @@ class ReceiptSchemaParityTests(unittest.TestCase):
                     record["value"] = value
                     if field == "screen_state":
                         record["evidence"] = "mWakefulness=Awake" if value == "interactive" else "mWakefulness=Asleep"
+                    elif field == "battery_optimization":
+                        record["evidence"] = "reported-by-deviceidle" if value == "exempt" else "reported-by-deviceidle-whitelist-absent"
                     elif field != "install_mode":
                         record["evidence"] = value
                     if field == "notification_permission":
                         receipt["device"]["notification_permission"] = value
                     elif field == "battery_optimization":
                         receipt["device"]["battery"]["optimization"] = value
+                        receipt["device"]["battery"]["optimization_evidence"] = record["evidence"]
                     elif field == "network_mode":
                         receipt["device"]["network"]["mode"] = value
                     self.assert_both(receipt, True)
@@ -136,6 +146,39 @@ class ReceiptSchemaParityTests(unittest.TestCase):
         self.assertEqual(self.schema["$defs"]["known_precondition"]["pattern"], matrix._KNOWN_IDENTITY_PATTERN)
         self.assertEqual(self.schema["$defs"]["installed_path"]["pattern"], matrix._INSTALLED_PATH.pattern)
         self.assertEqual(self.schema["$defs"]["evidence"]["properties"]["path"]["pattern"], matrix._EVIDENCE_PATH.pattern)
+
+    def test_schema_and_runtime_reject_whitespace_float_and_invalid_utc_calendar_values(self):
+        mutations = (
+            ("receipt_id", "   "),
+            ("device.serial_suffix", "\t\n"),
+            ("device.input.ime", "   "),
+            ("tests[0].reason", " \t"),
+            ("device.api_level", 33.0),
+            ("device.build_fingerprint", "not-a-fingerprint"),
+            ("device.build_fingerprint", "google/pixel/pixel8:13/2026/1234567::/release-keys"),
+            ("device.build_fingerprint", "google/pixel/pixel8:13/2026/1234567:user/none"),
+            ("device.battery.oem_policy", "reported-by-deviceidle"),
+            ("device.battery.optimization_evidence", "operator-asserted"),
+            ("schema_version", 1.0),
+            ("artifact.schema_version", 1.0),
+            ("artifact.build.run_id", "123\n"),
+            ("tests[0].evidence[0].path", " "),
+            ("tests[0].observed", "   "),
+            ("generated_at", "2026-02-29T00:00:00Z"),
+            ("generated_at", "2026-01-01T24:00:00Z"),
+        )
+        for path, value in mutations:
+            with self.subTest(path=path, value=value):
+                receipt = fixtures.AndroidDeviceMatrixTests()._pass_receipt() if path.startswith("tests[0].") else receipt_fixture()
+                target = receipt
+                parts = re.findall(r"[A-Za-z_]+|\d+", path)
+                for key in parts[:-1]:
+                    target = target[int(key)] if key.isdigit() else target[key]
+                target[parts[-1]] = value
+                self.assert_both(receipt, False)
+        leap = receipt_fixture()
+        leap["generated_at"] = "2028-02-29T00:00:00Z"
+        self.assert_both(leap, True)
 
     def test_per_test_expected_observed_and_evidence_kinds_match_runtime(self):
         branches = self.schema["$defs"]["test_contract"]["oneOf"]

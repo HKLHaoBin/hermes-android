@@ -159,7 +159,19 @@ DEFAULT_MATRIX_PATH = Path(__file__).resolve().parents[1] / "docs" / "android-de
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SHA1 = re.compile(r"^[0-9a-f]{40}$")
 _RUN_ID = re.compile(r"^[0-9]+$")
-_RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+_RFC3339 = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>0[1-9]|1[0-2])-(?P<day>0[1-9]|[12]\d|3[01])T"
+    r"(?P<hour>[01]\d|2[0-3]):(?P<minute>[0-5]\d):(?P<second>[0-5]\d)(?:\.\d+)?Z$"
+)
+_ANDROID_RELEASE_BY_API = {33: "13", 34: "14", 35: "15", 36: "16"}
+_FINGERPRINT = re.compile(
+    r"^(?P<brand>[^/:\s]+)/(?P<product>[^/:\s]+)/(?P<device>[^/:\s]+):"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)*)/(?P<build>[^/:\s]+)/(?P<incremental>[^/:\s]+):"
+    r"(?P<variant>[^/:\s]+)/(?P<tags>[^/:\s]+)$"
+)
+_MAX_SERIAL_LENGTH = 256
+_SERIAL_SUBSTRING_SCAN_MAX = 128
+_DEVICE_IDLE_POLICY = re.compile(r"device(?:[^\w]|_)*idle", re.IGNORECASE)
 _SECRET_KEY = re.compile(
     r"(?:^|_)(?:api[_-]?key|password|secret|token|cookie|authorization|"
     r"private[_-]?key|access[_-]?token|refresh[_-]?token)(?:_|$)",
@@ -208,6 +220,7 @@ _PRECONDITION_SOURCES = {
     "screen_state": "adb:power",
     "backend_id": "operator-authorization",
 }
+_BATTERY_OPTIMIZATION_EVIDENCE = re.compile(r"^reported-by-deviceidle(?:-whitelist(?:-absent)?)?$")
 _RAW_SERIAL_VALUE = re.compile(
     r"(?<![A-Za-z0-9_])(?:raw[_ .-]?)?(?:device[_ .-]?)?serial(?:[_ .-]?(?:number|no))?[\"']?\s*[:=]\s*[\"']?[^\"'\s,}]+"
     r"|\badb\s+-s\s+\S+|^\s*\S+\s+(?:device|unauthorized|offline)\s*$",
@@ -266,6 +279,17 @@ def _known_precondition(value: Any, name: str, errors: list[str]) -> None:
     _non_empty(value, name, errors)
     if isinstance(value, str) and not re.fullmatch(_KNOWN_PRECONDITION_PATTERN, value):
         errors.append(f"{name} must be known before a release PASS")
+
+
+def _oem_policy_value(value: Any, name: str, errors: list[str]) -> None:
+    _known_precondition(value, name, errors)
+    if isinstance(value, str) and _DEVICE_IDLE_POLICY.search(value):
+        errors.append(f"{name} must come from an authoritative OEM policy observation, not device-idle")
+
+
+def _battery_optimization_evidence(value: Any, name: str, errors: list[str]) -> None:
+    if not isinstance(value, str) or not _BATTERY_OPTIMIZATION_EVIDENCE.fullmatch(value):
+        errors.append(f"{name} must be the captured adb:deviceidle optimization provenance")
 
 
 def _parse_installed_package_path(text: str) -> str:
@@ -364,27 +388,90 @@ def _redaction_findings(value: Any, path: str = "$") -> list[str]:
     return findings
 
 
-def _evidence_content_findings(data: bytes, path: str, serial_sha256: str | None = None) -> list[str]:
+def _evidence_content_findings(
+    data: bytes,
+    path: str,
+    serial_sha256: str | None = None,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+) -> list[str]:
     text = data.decode("utf-8", errors="replace")
     findings = _redaction_findings(text, path)
-    if serial_sha256 and any(
-        hashlib.sha256(token.encode("utf-8")).hexdigest() == serial_sha256
-        for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9._:-]{3,127}", text)
-    ):
+    if serial_sha256 and _serial_digest_matches(text, serial_sha256, serial_suffix, serial_length):
         findings.append(f"redaction: {path}: unredacted device serial matches receipt identity")
+    duplicate_keys: list[str] = []
+
+    def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, child in pairs:
+            if key in result:
+                duplicate_keys.append(key)
+            result[key] = child
+        return result
+
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, object_pairs_hook=object_pairs)
     except json.JSONDecodeError:
         return findings
-    return findings + _redaction_findings(parsed, path)
+    findings.extend(f"redaction: {path}: JSON contains duplicate key {key!r}" for key in duplicate_keys)
+    findings.extend(_redaction_findings(parsed, path))
+    if serial_sha256:
+        findings.extend(_serial_value_findings(parsed, path, serial_sha256, serial_suffix, serial_length))
+    return findings
 
 
-_SERIAL_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{3,127}")
+_SERIAL_TOKEN = re.compile(r"\S+")
+_SERIAL_COMPONENT = re.compile(r"[A-Za-z0-9]+")
 
 
-def _serial_digest_matches(value: str, serial_sha256: str) -> bool:
-    candidates = (value, *_SERIAL_TOKEN.findall(value))
-    return any(hashlib.sha256(candidate.encode("utf-8")).hexdigest() == serial_sha256 for candidate in candidates)
+def _serial_value_findings(
+    value: Any,
+    path: str,
+    serial_sha256: str,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+) -> list[str]:
+    findings: list[str] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            key_text = str(key)
+            if _serial_digest_matches(key_text, serial_sha256, serial_suffix, serial_length):
+                findings.append(f"redaction: {path}.{key_text}: decoded JSON key contains the raw device serial represented by serial_sha256")
+            findings.extend(_serial_value_findings(child, f"{path}.{key}", serial_sha256, serial_suffix, serial_length))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            findings.extend(_serial_value_findings(child, f"{path}[{index}]", serial_sha256, serial_suffix, serial_length))
+    elif isinstance(value, str) and _serial_digest_matches(value, serial_sha256, serial_suffix, serial_length):
+        findings.append(f"redaction: {path}: decoded JSON value contains the raw device serial represented by serial_sha256")
+    return findings
+
+
+def _serial_digest_matches(
+    value: str,
+    serial_sha256: str,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+) -> bool:
+    def matches(candidate: str) -> bool:
+        return len(candidate) >= 9 and hashlib.sha256(candidate.encode("utf-8")).hexdigest() == serial_sha256
+
+    tokens = [value] if not any(char.isspace() for char in value) else _SERIAL_TOKEN.findall(value)
+    for token in tokens:
+        if matches(token):
+            return True
+        if len(token) > _SERIAL_SUBSTRING_SCAN_MAX:
+            return True
+        components = _SERIAL_COMPONENT.findall(token)
+        for component in components:
+            if matches(component):
+                return True
+        if _SHA256.fullmatch(token) or _SHA1.fullmatch(token):
+            continue
+        for start in range(len(token)):
+            for end in range(start + 9, len(token) + 1):
+                if matches(token[start:end]):
+                    return True
+    return False
 
 
 def _receipt_serial_findings(receipt: Any) -> list[str]:
@@ -396,6 +483,8 @@ def _receipt_serial_findings(receipt: Any) -> list[str]:
     serial_sha256 = device.get("serial_sha256")
     if not isinstance(serial_sha256, str) or not _SHA256.fullmatch(serial_sha256):
         return []
+    serial_suffix = device.get("serial_suffix") if isinstance(device.get("serial_suffix"), str) else None
+    serial_length = device.get("serial_length") if type(device.get("serial_length")) is int else None
     findings: list[str] = []
 
     def visit(value: Any, path: str) -> None:
@@ -405,7 +494,7 @@ def _receipt_serial_findings(receipt: Any) -> list[str]:
         elif isinstance(value, list):
             for index, child in enumerate(value):
                 visit(child, f"{path}[{index}]")
-        elif isinstance(value, str) and _serial_digest_matches(value, serial_sha256):
+        elif isinstance(value, str) and _serial_digest_matches(value, serial_sha256, serial_suffix, serial_length):
             findings.append(f"redaction: {path}: metadata contains the raw device serial represented by serial_sha256")
 
     visit(receipt, "$")
@@ -457,7 +546,9 @@ def _evidence_errors(
                 if sha256_file(evidence_path) != item.get("sha256"):
                     errors.append(f"{prefix}.sha256 does not match file: {item['path']}")
                 serial_sha256 = receipt.get("device", {}).get("serial_sha256") if receipt else None
-                errors.extend(_evidence_content_findings(data, f"{prefix}.bytes", serial_sha256))
+                serial_suffix = receipt.get("device", {}).get("serial_suffix") if receipt else None
+                serial_length = receipt.get("device", {}).get("serial_length") if receipt else None
+                errors.extend(_evidence_content_findings(data, f"{prefix}.bytes", serial_sha256, serial_suffix, serial_length))
                 if item.get("kind") == "json" and receipt is not None:
                     errors.extend(_structured_evidence_errors(data, f"{prefix}.bytes", item=item, test=test, receipt=receipt))
     if test.get("status") == "PASS" and not any(isinstance(item, dict) and item.get("kind") == "json" for item in evidence):
@@ -612,6 +703,8 @@ def _validate_precondition_record(value: Any, name: str, field: str, errors: lis
                   "mWakefulness=Dozing": "non-interactive", "mWakefulness=Dreaming": "interactive"}
         if not isinstance(value.get("evidence"), str) or states.get(value["evidence"]) != value.get("value"):
             errors.append(f"{name}.evidence must substantiate the observed screen state")
+    elif field == "battery_optimization":
+        _battery_optimization_evidence(value.get("evidence"), f"{name}.evidence", errors)
     elif value.get("evidence") != value.get("value"):
         errors.append(f"{name}.evidence must match the captured value")
     return True
@@ -874,6 +967,7 @@ def validate_device(device: Any) -> list[str]:
         "security_patch_level",
         "serial_sha256",
         "serial_suffix",
+        "serial_length",
         "authorized",
         "authorization_ref",
         "is_emulator",
@@ -908,11 +1002,13 @@ def validate_device(device: Any) -> list[str]:
         errors.append("device.api_level must be one of 33, 34, 35, 36")
     _sha(device.get("serial_sha256"), "device.serial_sha256", errors)
     _non_empty(device.get("serial_suffix"), "device.serial_suffix", errors)
+    if type(device.get("serial_length")) is not int or not 9 <= device["serial_length"] <= _MAX_SERIAL_LENGTH:
+        errors.append(f"device.serial_length must be an integer from 9 through {_MAX_SERIAL_LENGTH}")
     if isinstance(device.get("serial_suffix"), str):
         if len(device["serial_suffix"]) > 8:
             errors.append("device.serial_suffix must be at most 8 characters")
         serial_sha256 = device.get("serial_sha256")
-        if isinstance(serial_sha256, str) and _SHA256.fullmatch(serial_sha256) and _serial_digest_matches(device["serial_suffix"], serial_sha256):
+        if isinstance(serial_sha256, str) and _SHA256.fullmatch(serial_sha256) and _serial_digest_matches(device["serial_suffix"], serial_sha256, serial_length=device.get("serial_length")):
             errors.append("device.serial_suffix must not contain the complete raw device serial")
     if not isinstance(device.get("authorized"), bool) or not device.get("authorized"):
         errors.append("device.authorized must be true for a hardware receipt")
@@ -964,13 +1060,21 @@ def validate_device(device: Any) -> list[str]:
     if _object_shape(
         battery,
         "device.battery",
-        required={"optimization", "oem_policy"},
-        allowed={"optimization", "oem_policy"},
+        required={"optimization", "optimization_evidence", "oem_policy", "oem_policy_evidence"},
+        allowed={"optimization", "optimization_evidence", "oem_policy", "oem_policy_evidence"},
         errors=errors,
     ):
-        if battery.get("optimization") not in {"optimized", "exempt"}:
+        optimization = battery.get("optimization")
+        if not isinstance(optimization, str) or optimization not in {"optimized", "exempt"}:
             errors.append("device.battery.optimization must be optimized or exempt; unknown blocks release")
-        _known_precondition(battery.get("oem_policy"), "device.battery.oem_policy", errors)
+        optimization_evidence = battery.get("optimization_evidence")
+        _battery_optimization_evidence(optimization_evidence, "device.battery.optimization_evidence", errors)
+        if optimization == "optimized" and optimization_evidence != "reported-by-deviceidle-whitelist-absent":
+            errors.append("device.battery.optimization_evidence must prove an authoritative whitelist absence")
+        if optimization == "exempt" and optimization_evidence not in {"reported-by-deviceidle", "reported-by-deviceidle-whitelist"}:
+            errors.append("device.battery.optimization_evidence must prove an authoritative whitelist exemption")
+        _oem_policy_value(battery.get("oem_policy"), "device.battery.oem_policy", errors)
+        _oem_policy_value(battery.get("oem_policy_evidence"), "device.battery.oem_policy_evidence", errors)
     if device.get("notification_permission") not in {"allow", "deny", "default"}:
         errors.append("device.notification_permission has an invalid value")
     network = device.get("network")
@@ -984,6 +1088,7 @@ def validate_device(device: Any) -> list[str]:
         if network.get("mode") not in _PRECONDITION_ENUMS["network_mode"]:
             errors.append("device.network.mode must be connected, disconnected or airplane")
         _known_precondition(network.get("backend_id"), "device.network.backend_id", errors)
+    errors.extend(_device_identity_coherence_errors(device))
     return errors
 
 
@@ -1128,6 +1233,10 @@ def validate_receipt(
                 record = preconditions.get(field)
                 if isinstance(record, dict) and record.get("value") != captured_value:
                     errors.append(f"preconditions.{field}.value must match captured device metadata")
+            battery = device.get("battery")
+            battery_record = preconditions.get("battery_optimization")
+            if isinstance(battery, dict) and isinstance(battery_record, dict) and battery_record.get("evidence") != battery.get("optimization_evidence"):
+                errors.append("preconditions.battery_optimization.evidence must match captured device optimization provenance")
     redaction = receipt.get("redaction")
     if _object_shape(
         redaction,
@@ -1250,10 +1359,22 @@ def validate_matrix(matrix: Any) -> list[str]:
 
 
 def load_json(path: Path) -> dict[str, Any]:
+    duplicate_keys: list[str] = []
+
+    def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, child in pairs:
+            if key in result:
+                duplicate_keys.append(key)
+            result[key] = child
+        return result
+
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=object_pairs)
     except (OSError, json.JSONDecodeError) as exc:
         raise HarnessError(f"cannot read JSON {path}: {exc}") from exc
+    if duplicate_keys:
+        raise HarnessError(f"JSON contains duplicate keys in {path}: {sorted(set(duplicate_keys))}")
     if not isinstance(value, dict):
         raise HarnessError(f"JSON root must be an object: {path}")
     return value
@@ -1437,14 +1558,52 @@ def _parse_webview(text: str) -> dict[str, str]:
 
 
 def _normalize_oem(manufacturer: str) -> str:
-    lower = manufacturer.lower()
-    if "samsung" in lower:
+    lower = manufacturer.strip().lower()
+    if re.search(r"(?:^|[\s._-])samsung(?:$|[\s._-])", lower):
         return "Samsung"
-    if any(name in lower for name in ("xiaomi", "redmi", "poco")):
+    if any(re.search(rf"(?:^|[\s._-]){name}(?:$|[\s._-])", lower) for name in ("xiaomi", "redmi", "poco")):
         return "Xiaomi"
-    if "google" in lower:
+    if re.search(r"(?:^|[\s._-])google(?:$|[\s._-])", lower):
         return "Google"
     return manufacturer.strip() or "unknown"
+
+
+def _release_identity(value: str) -> tuple[int, ...]:
+    parts = tuple(int(part) for part in value.split("."))
+    while len(parts) > 1 and parts[-1] == 0:
+        parts = parts[:-1]
+    return parts
+
+
+def _device_identity_coherence_errors(device: Any) -> list[str]:
+    if not isinstance(device, dict):
+        return []
+    errors: list[str] = []
+    manufacturer = device.get("manufacturer")
+    oem = device.get("oem")
+    if isinstance(manufacturer, str) and isinstance(oem, str) and _normalize_oem(manufacturer).casefold() != oem.casefold():
+        errors.append("device manufacturer/OEM identity is incoherent")
+    api_level = device.get("api_level")
+    expected_release = _ANDROID_RELEASE_BY_API.get(api_level) if type(api_level) is int else None
+    release = device.get("android_release")
+    release_match = re.fullmatch(r"(\d+)(?:\.\d+)*", release) if isinstance(release, str) else None
+    if expected_release and (release_match is None or release_match.group(1) != expected_release):
+        errors.append("device android release does not match API-level identity")
+    fingerprint = device.get("build_fingerprint")
+    fingerprint_parts = _FINGERPRINT.fullmatch(fingerprint) if isinstance(fingerprint, str) else None
+    if fingerprint_parts is None:
+        errors.append("device build fingerprint is malformed")
+    else:
+        for field in ("brand", "product", "device", "build", "incremental", "variant", "tags"):
+            if not re.fullmatch(_KNOWN_IDENTITY_PATTERN, fingerprint_parts.group(field)):
+                errors.append(f"device build fingerprint {field} is an unknown placeholder")
+    fingerprint_release = fingerprint_parts.group("release") if fingerprint_parts is not None else None
+    if isinstance(release, str) and release_match and fingerprint_release and _release_identity(fingerprint_release) != _release_identity(release):
+        errors.append("device build fingerprint release does not match Android release identity")
+    fingerprint_vendor = fingerprint.split("/", 1)[0] if isinstance(fingerprint, str) and "/" in fingerprint else ""
+    if isinstance(oem, str) and fingerprint_vendor and _normalize_oem(fingerprint_vendor).casefold() != oem.casefold():
+        errors.append("device build fingerprint vendor does not match manufacturer/OEM identity")
+    return errors
 
 
 def _is_emulator_serial(serial: str) -> bool:
@@ -1490,16 +1649,36 @@ def _battery_optimization(adb: str, serial: str, package: str) -> tuple[str, str
         raw = _run_adb(adb, serial, "shell", "dumpsys", "deviceidle")
     except BlockedError:
         return "unknown", "unknown: deviceidle query failed"
-    package_pattern = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(package)}(?![A-Za-z0-9_.])")
+    package_pattern = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(package)}(?![A-Za-z0-9_.-])")
     if package_pattern.search(raw):
         return "exempt", "reported-by-deviceidle"
     try:
         whitelist = _run_adb(adb, serial, "shell", "dumpsys", "deviceidle", "whitelist")
     except BlockedError:
         return "unknown", "unknown: authoritative deviceidle whitelist query failed"
+    lines = [line.strip() for line in whitelist.splitlines() if line.strip()]
+    if not lines:
+        return "optimized", "reported-by-deviceidle-whitelist-absent"
+    entry_pattern = re.compile(r"^(?:system-excidle|system|user),[A-Za-z0-9_.-]+(?:,[0-9]+)?$")
+    header_pattern = re.compile(r"^whitelist(?:\s+(?:user apps|system apps|except idle))?\s*:$", re.IGNORECASE)
+    valid_entries = [line for line in lines if entry_pattern.fullmatch(line)]
+    header_with_package_lines = bool(lines) and header_pattern.fullmatch(lines[0]) and len(lines) > 1 and all(re.fullmatch(r"[A-Za-z0-9_.-]+", line) for line in lines[1:])
+    if (valid_entries and len(valid_entries) != len(lines)) or (not valid_entries and not header_with_package_lines):
+        return "unknown", "unknown: authoritative deviceidle whitelist response was malformed"
     if package_pattern.search(whitelist):
         return "exempt", "reported-by-deviceidle-whitelist"
     return "optimized", "reported-by-deviceidle-whitelist-absent"
+
+
+def _oem_policy(adb: str, serial: str, package: str) -> tuple[str, str]:
+    """Return only an authoritative OEM background-policy observation.
+
+    Android's generic device-idle service does not expose vendor autostart or
+    background-policy state.  Until a platform-specific authorized observer is
+    supplied, fail closed rather than relabeling device-idle evidence.
+    """
+    del adb, serial, package
+    return "unknown", "unknown: no authoritative OEM background policy observation"
 
 
 def _network_mode(adb: str, serial: str) -> str:
@@ -1507,11 +1686,50 @@ def _network_mode(adb: str, serial: str) -> str:
         raw = _run_adb(adb, serial, "shell", "dumpsys", "connectivity")
     except BlockedError:
         return "unknown"
-    upper = raw.upper()
-    if "DISCONNECTED" in upper:
-        return "disconnected"
-    if "CONNECTED" in upper:
-        return "connected"
+    active_ids: list[str] = []
+    states_by_id: dict[str, set[str]] = {}
+    direct_active_states: list[str] = []
+    active_pattern = re.compile(
+        r"(?:\b(?:active\s+default|default|active|current)\s+network\s*(?::|=)?\s*(-?\d+)|"
+        r"\b(?:mActiveDefaultNetwork|mDefaultNetwork|activeDefaultNetwork|defaultNetwork)\s*[=:]\s*(-?\d+))",
+        re.IGNORECASE,
+    )
+    state_pattern = re.compile(r"\b(CONNECTED|DISCONNECTED)\b", re.IGNORECASE)
+    ambiguous_state_pattern = re.compile(r"\b(CONNECTING|DISCONNECTING|LINGERING|SUSPENDED|BLOCKED|VALIDATING|CAPTIVE_PORTAL|UNKNOWN)\b", re.IGNORECASE)
+    id_pattern = re.compile(
+        r"(?:\b(?:netId|networkId)\s*[=:]\s*(\d+)|\bnetwork\{(\d+)\}|\[[^\]]*[- ](\d+)\s*\])",
+        re.IGNORECASE,
+    )
+    for line in raw.splitlines():
+        active_match = active_pattern.search(line)
+        if active_match:
+            active_ids.append(next(group for group in active_match.groups() if group is not None))
+        id_match = id_pattern.search(line)
+        state_matches = state_pattern.findall(line)
+        states = {state.lower() for state in state_matches}
+        if ambiguous_state_pattern.search(line) and (id_match or active_match or re.search(r"\b(?:active|default|current)\b|m(?:active|default)", line, re.IGNORECASE)):
+            states.add("unknown")
+        if not states:
+            continue
+        if id_match:
+            network_id = next(group for group in id_match.groups() if group is not None)
+            states_by_id.setdefault(network_id, set()).update(states)
+        elif re.search(r"\b(?:active|default|current)\b|m(?:active|default)", line, re.IGNORECASE):
+            direct_active_states.extend(states)
+    active_ids = list(dict.fromkeys(active_ids))
+    if any(int(network_id) < 0 for network_id in active_ids):
+        return "unknown"
+    if len(active_ids) == 1:
+        active_states = states_by_id.get(active_ids[0], set())
+        direct_states = set(direct_active_states)
+        if len(direct_states) > 1 or (active_states and direct_states and active_states != direct_states):
+            return "unknown"
+        if len(active_states) == 1:
+            return next(iter(active_states))
+        if not active_states and len(direct_active_states) == 1:
+            return direct_active_states[0]
+    if not active_ids and len(direct_active_states) == 1:
+        return direct_active_states[0]
     return "unknown"
 
 
@@ -1567,6 +1785,8 @@ def capture_receipt(
         raise BlockedError(f"ADB serial identifies an emulator/test endpoint: {serial}")
     if len(serial) <= 8:
         raise BlockedError("ADB serial is too short to store a non-identifying serial suffix")
+    if len(serial) > _MAX_SERIAL_LENGTH:
+        raise BlockedError("ADB serial is too long for bounded redaction scanning")
 
     props = _parse_getprop(_run_adb(adb, serial, "shell", "getprop"))
     qemu_values = [props.get(key, "").strip().lower() for key in ("ro.kernel.qemu", "ro.boot.qemu", "ro.boot.emulator")]
@@ -1612,10 +1832,16 @@ def capture_receipt(
     serial_digest = hashlib.sha256(serial.encode("utf-8")).hexdigest()
     enabled_services = _run_adb(adb, serial, "shell", "settings", "get", "secure", "enabled_accessibility_services")
     default_ime = _run_adb(adb, serial, "shell", "settings", "get", "secure", "default_input_method").strip() or "unknown"
-    battery_optimization, oem_policy = _battery_optimization(adb, serial, package)
+    battery_optimization, battery_optimization_evidence = _battery_optimization(adb, serial, package)
+    oem_policy, oem_policy_evidence = _oem_policy(adb, serial, package)
     notification_permission = _notification_permission(adb, serial, package)
     airplane = _run_adb(adb, serial, "shell", "settings", "get", "global", "airplane_mode_on").strip()
-    network_mode = "airplane" if airplane == "1" else _network_mode(adb, serial)
+    if airplane == "1":
+        network_mode = "airplane"
+    elif airplane == "0":
+        network_mode = _network_mode(adb, serial)
+    else:
+        network_mode = "unknown"
     screen_state, screen_evidence = _screen_state(adb, serial)
     screen_capability = _screen_capability(width, height, density)
     if slot_id == "Large-screen" and not _is_large_screen_capability(screen_capability):
@@ -1641,6 +1867,7 @@ def capture_receipt(
             "security_patch_level": props.get("ro.build.version.security_patch", "unknown"),
             "serial_sha256": serial_digest,
             "serial_suffix": serial[-4:] if len(serial) >= 4 else serial,
+            "serial_length": len(serial),
             "authorized": True,
             "authorization_ref": authorization_ref,
             "is_emulator": False,
@@ -1652,7 +1879,12 @@ def capture_receipt(
                 "ime": default_ime,
                 "talkback": "talkback" in enabled_services.lower(),
             },
-            "battery": {"optimization": battery_optimization, "oem_policy": oem_policy},
+            "battery": {
+                "optimization": battery_optimization,
+                "optimization_evidence": battery_optimization_evidence,
+                "oem_policy": oem_policy,
+                "oem_policy_evidence": oem_policy_evidence,
+            },
             "notification_permission": notification_permission,
             "network": {"mode": network_mode, "backend_id": backend_id},
         },
@@ -1660,7 +1892,7 @@ def capture_receipt(
         "preconditions": {
             "install_mode": _precondition_record("installed", "install_mode", installed_apk["package_path"]),
             "notification_permission": _precondition_record(notification_permission, "notification_permission"),
-            "battery_optimization": _precondition_record(battery_optimization, "battery_optimization"),
+            "battery_optimization": _precondition_record(battery_optimization, "battery_optimization", battery_optimization_evidence),
             "network_mode": _precondition_record(network_mode, "network_mode"),
             "screen_state": _precondition_record(screen_state, "screen_state", screen_evidence),
             "backend_id": _precondition_record(backend_id, "backend_id"),
@@ -1730,7 +1962,15 @@ def record_test(
         if not resolved.is_file():
             raise HarnessError(f"evidence does not exist: {path}")
         data = resolved.read_bytes()
-        evidence_redaction_errors.extend(_evidence_content_findings(data, str(resolved), receipt.get("device", {}).get("serial_sha256")))
+        evidence_redaction_errors.extend(
+            _evidence_content_findings(
+                data,
+                str(resolved),
+                receipt.get("device", {}).get("serial_sha256"),
+                receipt.get("device", {}).get("serial_suffix"),
+                receipt.get("device", {}).get("serial_length"),
+            )
+        )
         evidence.append({
             "path": relative.as_posix(),
             "sha256": hashlib.sha256(data).hexdigest(),

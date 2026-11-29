@@ -82,12 +82,13 @@ Device identity includes:
 
 - `slot_id`, internal `device_id`, manufacturer, model, OEM, OEM skin/build identifier;
 - `abi`, Android release, API level, build fingerprint and security patch level;
-- `serial_sha256` and a short `serial_suffix`; raw `serial` is forbidden;
+- `serial_sha256`, captured `serial_length`, and a short `serial_suffix`; raw `serial` is forbidden;
 - `authorized=true` and an operator-supplied `authorization_ref`;
 - `is_emulator=false` and a physical `transport` (`usb` or `tcpip`);
 - WebView package, exact version and provider;
 - display width/height/density, default IME, TalkBack state;
-+- known battery optimization/OEM policy, known notification permission and controlled backend ID. Unknown values block capture and release eligibility. Battery optimization uses the device-idle exemption list: a listed package is `exempt`; an authoritative successful query showing it absent is `optimized`; a failed query is `unknown`.
+- `battery.optimization` and `battery.optimization_evidence`, observed from the authoritative device-idle exemption query; a listed package is `exempt`, an authoritative successful query showing it absent is `optimized`, and a failed query is `unknown`;
+- `battery.oem_policy` and `battery.oem_policy_evidence`, observed through an authoritative OEM background/autostart policy source. `reported-by-deviceidle` is not OEM policy evidence; if no such source is available, OEM policy is `unknown` and capture/release eligibility remains blocked.
 
 Artifact identity includes:
 
@@ -178,6 +179,7 @@ Each precondition is an object containing `value`, exact `source`, UTC `observed
 | `screen_state` | `interactive`, `non-interactive` | `adb:power`; the captured `mWakefulness=Awake`, `Dreaming`, `Asleep`, or `Dozing` field |
 | `notification_permission` | `allow`, `deny`, `default` | `adb:appops`; captured value |
 | `battery_optimization` | `optimized`, `exempt` | `adb:deviceidle`; captured value |
+| `oem_policy` | known authoritative observation only | vendor-specific OEM policy source; device-idle output is not sufficient |
 | `network_mode` | `connected`, `disconnected`, `airplane` | `adb:connectivity`; captured value |
 | `backend_id` | known authorized backend ID | `operator-authorization`; supplied authorized identifier |
 
@@ -229,7 +231,7 @@ Identity digests use SHA-256 over UTF-8 `json.dumps(value, ensure_ascii=True, so
 
 These are structured operator/lab observations, not cryptographic attestation of physical execution. The authorized evidence producer must run the scenario and retain supporting observations. Unit fixtures test validation only and must never be submitted as hardware receipts. No helper in this branch turns absent hardware into a PASS.
 
-The JSON Schema is the portable structural/lexical receipt contract, including every required test ID exactly once, each test's fixed expected/PASS-observed values and permitted evidence kinds, and the same known-identity placeholder language used by the executable validator for device, WebView, operator, artifact, runtime and installed-package strings. The executable validator additionally checks contextual relationships (matching sibling identities, computed dimensions, event ordering) and external files, which standard JSON Schema cannot compare/read. `test_android_device_schema.py` checks accepted and rejected precondition/hash/timestamp/capability/identity boundary values and the per-test catalog in both paths; it is not a hardware test.
+The JSON Schema is the structural/lexical receipt contract, including every required test ID exactly once, each test's fixed expected/PASS-observed values and permitted evidence kinds, and the same known-identity placeholder language used by the executable validator for device, WebView, operator, artifact, runtime and installed-package strings. Repository schema validation uses strict JSON integer semantics, so decimal encodings such as `api_level=33.0` are rejected rather than treated as an integer-valued number. The executable validator additionally checks contextual relationships (matching sibling identities, computed dimensions, event ordering) and external files, which standard JSON Schema cannot compare/read. `test_android_device_schema.py` checks accepted and rejected precondition/hash/timestamp/capability/identity boundary values and the per-test catalog in both paths; it is not a hardware test.
 
 Validate one receipt:
 
