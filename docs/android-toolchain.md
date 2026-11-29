@@ -31,12 +31,13 @@ The payload-side `android_toolchain.py` supports `inventory`, `preflight`, `inst
 
 - `preflight` rejects wrong ABI, API, libc, missing dependency, failed app-private execution/writable-root checks, or insufficient peak space before extraction.
 - `install` and `update` verify the archive size and SHA-256 from the locked catalog before extraction. Archives are extracted into a transaction directory, checked for path traversal, absolute/escaping symlinks, unsupported hardlinks/device entries, and declared executable entrypoints, then activated by an atomic selection commit.
-- During activation, Termux absolute shebangs, symlink targets, and UTF-8 runtime text/metadata under the package's declared PATH/library roots are rewritten to Android/system or the final entry path. ELF Termux library search strings are rewritten to the relative `$ORIGIN` path for the actual library root, including nested extension directories. Runtime and terminal children also receive the approved active-state PATH/LD_LIBRARY_PATH exports.
+- During activation, Termux absolute shebangs, symlink targets, and UTF-8 runtime text/metadata under declared runtime roots (`bin`, `lib`, `libexec`, `etc`, and non-document `share` data) are rewritten to Android/system or the final entry path. Real ELF `DT_RPATH`/`DT_RUNPATH` strings are parsed before rewriting; raw compiler strings are not mistaken for loader metadata. A small allowlist handles NUL-delimited binary runtime path literals without arbitrary byte replacement. Runtime and terminal children also receive the approved active-state PATH/LD_LIBRARY_PATH exports.
 - The cross-process transaction owner records a nonce and process start identity; stale locks are reclaimed only when the recorded process identity is no longer live, and release verifies ownership before deleting the lock.
 - The manager never executes archive contents during installation.
 - `update` keeps the old active entry as the previous selection. Reinstalling a version never deletes a path referenced by active or previous state.
 - `remove` removes the selected package and recursively drops dependencies that are no longer referenced by another active package. Immutable entry data remains available for repair/rollback.
 - `rollback` swaps active and previous selections only when every previous entry and its recursive dependency closure are present and verified against the current catalog; cross-catalog rollback is rejected before state changes.
+- Environment export and rollback require host ABI/API/libc/architecture compatibility. Facts are catalog-bound and checked against each selected entry/version/hash/export list before they can supply runtime paths.
 - Peak-space preflight compares only incremental download/extraction allocation against `free_bytes`; retained active/previous entries are already included in filesystem free-space accounting.
 - Inventory distinguishes `active`, `available`, `blocked`, `unsupported`, `outdated`, and `corrupt`; a catalog declaration is not reported as executable device capability without installed/host evidence.
 
@@ -46,7 +47,7 @@ Android integration
 - `/__android/toolchain.json` returns the same machine-readable inventory without the runtime status envelope.
 - `RuntimeEnv.kt` prepends active package PATH/library exports to the sealed base payload and retains explicit `/system/bin`, `/system/xbin`, and `/vendor/bin` fallbacks. Active entry containment uses API-24-compatible canonical `File` paths.
 - Each new WebUI terminal child refreshes those exports from the current installed state before applying the terminal allowlist, so installs and updates are visible without restarting the service.
-- The CI smoke launcher installs and validates all Issue #5 default roots, then refreshes the same exports from installed `state.json`/`facts.json` instead of trusting the payload manifest's static paths; command resolution must point into `filesDir/tools/entries`. While the WebUI is alive it performs a bounded locked-tool update and opens a fresh API terminal to verify the new environment.
+- The CI smoke launcher installs and validates all Issue #5 default roots, including `termux-tools`/`termux-info`, then refreshes the same exports from installed `state.json`/`facts.json` instead of trusting the payload manifest's static paths; command resolution must match the active `filesDir/tools/entries/<selection>` generation. While the WebUI is alive it performs a bounded locked-tool update and opens a fresh API terminal to verify the new environment and `hermes --version` separately from path probes.
 - The relocator stages the manager script and catalog into the payload manifest as `toolchain_script` and `toolchain_catalog`.
 
 Integration contract with the Issue #1 staging branch

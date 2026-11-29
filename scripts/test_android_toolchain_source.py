@@ -104,6 +104,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("env=_base_env", self.terminal_stage)
         self.assertNotIn('os.environ["PATH"]', self.terminal_stage)
         self.assertNotIn('os.environ["LD_LIBRARY_PATH"]', self.terminal_stage)
+        self.assertNotIn("+ anchor)", self.terminal_stage)
 
     def test_package_relocation_rewrites_runtime_paths(self):
         manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
@@ -144,6 +145,15 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("toolchain_script", self.relocator)
         self.assertIn("android_toolchain.py", self.relocator)
 
+    def test_python_environment_and_rollback_bind_host_and_facts(self):
+        manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        self.assertIn("_host_tree_valid", manager)
+        self.assertIn("_validated_facts", manager)
+        self.assertIn('"catalog_id": self.catalog.catalog_id', manager)
+        self.assertIn("def rollback(self, host: HostFacts)", manager)
+        self.assertIn("self._host_tree_valid(name, state[\"active\"], host)", manager)
+        self.assertIn("self._host_tree_valid(name, previous, host)", manager)
+
     def test_container_smoke_exercises_locked_dependency_closure(self):
         self.assertIn("install-closure", self.smoke)
         self.assertIn("TOOLCHAIN_INSTALL_OK", self.smoke)
@@ -152,6 +162,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("installed-bash", self.smoke)
         self.assertIn("TOOLCHAIN_ACTIVE_OK", self.smoke)
         self.assertIn("check_tool_path", self.smoke)
+        self.assertIn("termux-tools", self.smoke)
+        self.assertIn("termux-info", self.smoke)
+        self.assertIn("path-termux-tools", self.smoke)
         for probe in ("path-git", "path-curl", "path-wget", "path-tar", "path-unzip", "path-coreutils", "path-findutils"):
             self.assertIn(probe, self.smoke)
         self.assertIn("for mode in ld-path terminal-env", self.smoke)
@@ -173,12 +186,16 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("/api/terminal/output", self.smoke_webui)
         self.assertIn("terminal/input", self.smoke_webui)
         self.assertIn("command -v", self.smoke_webui)
-        self.assertIn("/entries/", self.smoke_webui)
+        self.assertIn("selected['entry']", self.smoke_webui)
         self.assertIn("tool_root", self.smoke_webui)
+        self.assertIn("inventory_path", self.smoke_webui)
+        self.assertIn("HERMES_VERSION_0", self.smoke_webui)
+        self.assertIn("HERMES_VERSION_1", self.smoke_webui)
+        self.assertIn("active_entries", self.smoke_webui)
         self.assertIn("hermes", self.smoke_webui)
         for command in (
             "bash", "git", "curl", "wget", "tar", "unzip", "ls", "find",
-            "python", "node", "npm", "rg", "ffmpeg", "uv", "hermes",
+            "python", "node", "npm", "rg", "ffmpeg", "uv", "termux-info", "hermes",
         ):
             self.assertIn(f"'{command}'", self.smoke_webui)
 

@@ -17,6 +17,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import tarfile
 import tempfile
 import threading
@@ -37,6 +38,7 @@ TARGET_ABI = "arm64-v8a"
 TARGET_LIBC = "bionic"
 TARGET_MIN_SDK = 24
 TERMUX_PREFIX = "/data/data/com.termux/files/usr"
+NON_RUNTIME_SHARE_DIRS = {"doc", "info", "licenses", "man"}
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX40 = re.compile(r"^[0-9A-Fa-f]{40}$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+._-]*$")
@@ -602,6 +604,37 @@ class ToolchainStore:
         finally:
             visiting.remove(name)
 
+    def _host_compatible(self, name: str, host: HostFacts) -> bool:
+        spec = self.catalog.package(name)
+        target = self.catalog.target
+        return (
+            host.abi == target["abi"]
+            and host.api >= max(target["min_sdk"], spec.min_sdk)
+            and host.libc == target["libc"]
+            and spec.architecture in {"aarch64", "all"}
+        )
+
+    def _host_tree_valid(
+        self,
+        name: str,
+        active: dict[str, Any],
+        host: HostFacts,
+        visiting: set[str] | None = None,
+    ) -> bool:
+        visiting = set() if visiting is None else visiting
+        if name in visiting or not self._host_compatible(name, host):
+            return False
+        if not self._active_tree_valid(name, active):
+            return False
+        visiting.add(name)
+        try:
+            return all(
+                self._host_tree_valid(dependency, active, host, visiting)
+                for dependency in self.catalog.package(name).dependencies
+            )
+        finally:
+            visiting.remove(name)
+
     @staticmethod
     def _transaction_owner(lock: Path, handle: Any | None = None) -> dict[str, Any] | None:
         try:
@@ -727,7 +760,7 @@ class ToolchainStore:
         ]
         if conflicts:
             raise PreflightError(f"package conflicts with active package: {', '.join(sorted(conflicts))}")
-        missing = [dep for dep in spec.dependencies if not self._active_tree_valid(dep, active)]
+        missing = [dep for dep in spec.dependencies if not self._host_tree_valid(dep, active, host)]
         if missing:
             raise PreflightError(f"dependency not installed: {', '.join(missing)}")
         required = self._required_bytes(spec, active, previous)
@@ -953,29 +986,194 @@ class ToolchainStore:
         path.symlink_to(new_target)
         return True
 
+    @staticmethod
+    def _elf_dynamic_path_ranges(data: bytes) -> list[tuple[int, int]]:
+        """Return byte ranges for real ELF DT_RPATH/DT_RUNPATH strings.
+
+        A raw byte search is deliberately not used here: ELF string tables also
+        contain compiler paths, help text, and unrelated data that must not be
+        treated as a dynamic loader search path.
+        """
+        if len(data) < 16 or data[:4] != b"\x7fELF" or data[5] != 1:
+            return []
+        elf_class = data[4]
+        if elf_class == 2:
+            if len(data) < 64:
+                return []
+            phoff = struct.unpack_from("<Q", data, 32)[0]
+            phentsize = struct.unpack_from("<H", data, 54)[0]
+            phnum = struct.unpack_from("<H", data, 56)[0]
+            ph_min = 56
+            ph_type = lambda offset: struct.unpack_from("<I", data, offset)[0]
+            ph_offset = lambda offset: struct.unpack_from("<Q", data, offset + 8)[0]
+            ph_vaddr = lambda offset: struct.unpack_from("<Q", data, offset + 16)[0]
+            ph_filesz = lambda offset: struct.unpack_from("<Q", data, offset + 32)[0]
+            dyn_size = 16
+            dyn_tag = lambda offset: struct.unpack_from("<q", data, offset)[0]
+            dyn_value = lambda offset: struct.unpack_from("<Q", data, offset + 8)[0]
+        elif elf_class == 1:
+            if len(data) < 52:
+                return []
+            phoff = struct.unpack_from("<I", data, 28)[0]
+            phentsize = struct.unpack_from("<H", data, 42)[0]
+            phnum = struct.unpack_from("<H", data, 44)[0]
+            ph_min = 32
+            ph_type = lambda offset: struct.unpack_from("<I", data, offset)[0]
+            ph_offset = lambda offset: struct.unpack_from("<I", data, offset + 4)[0]
+            ph_vaddr = lambda offset: struct.unpack_from("<I", data, offset + 8)[0]
+            ph_filesz = lambda offset: struct.unpack_from("<I", data, offset + 16)[0]
+            dyn_size = 8
+            dyn_tag = lambda offset: struct.unpack_from("<i", data, offset)[0]
+            dyn_value = lambda offset: struct.unpack_from("<I", data, offset + 4)[0]
+        else:
+            return []
+        if phentsize < ph_min:
+            return []
+        loads: list[tuple[int, int, int, int]] = []
+        dynamic: tuple[int, int] | None = None
+        for index in range(phnum):
+            offset = phoff + (index * phentsize)
+            if offset < 0 or offset + ph_min > len(data):
+                return []
+            kind = ph_type(offset)
+            file_offset = ph_offset(offset)
+            virtual_address = ph_vaddr(offset)
+            file_size = ph_filesz(offset)
+            if file_offset + file_size > len(data):
+                return []
+            if kind == 1:
+                loads.append((virtual_address, file_offset, file_size, file_offset + file_size))
+            elif kind == 2:
+                dynamic = (file_offset, file_size)
+        if dynamic is None:
+            return []
+
+        string_table = None
+        string_table_size = None
+        runpath_offsets: list[int] = []
+        dynamic_offset, dynamic_size = dynamic
+        for offset in range(dynamic_offset, dynamic_offset + dynamic_size, dyn_size):
+            if offset + dyn_size > len(data):
+                return []
+            tag = dyn_tag(offset)
+            value = dyn_value(offset)
+            if tag == 0:
+                break
+            if tag == 5:  # DT_STRTAB
+                string_table = value
+            elif tag == 10:  # DT_STRSZ
+                string_table_size = value
+            elif tag in (15, 29):  # DT_RPATH / DT_RUNPATH
+                runpath_offsets.append(value)
+            elif tag == 1:  # DT_NEEDED; parsed to distinguish a real dynamic table
+                continue
+        if string_table is None or string_table_size is None:
+            return []
+        string_file_offset = None
+        for virtual_address, file_offset, file_size, _ in loads:
+            if virtual_address <= string_table < virtual_address + file_size:
+                string_file_offset = file_offset + (string_table - virtual_address)
+                break
+        if string_file_offset is None or string_file_offset + string_table_size > len(data):
+            return []
+        ranges = []
+        for string_offset in runpath_offsets:
+            start = string_file_offset + string_offset
+            if start < string_file_offset or start >= string_file_offset + string_table_size:
+                return []
+            end = data.find(b"\0", start, string_file_offset + string_table_size)
+            if end < 0:
+                return []
+            ranges.append((start, end))
+        return ranges
+
     def _relocate_elf_runpath(self, path: Path, root: Path) -> bool:
-        data = path.read_bytes()
+        data = bytearray(path.read_bytes())
         if not data.startswith(b"\x7fELF"):
             return False
         changed = False
-        for old, library_name in (
-            (f"{TERMUX_PREFIX}/lib64".encode(), "lib64"),
-            (f"{TERMUX_PREFIX}/lib".encode(), "lib"),
-        ):
-            if old not in data:
+        for start, end in self._elf_dynamic_path_ranges(bytes(data)):
+            old = bytes(data[start:end])
+            components = old.split(b":")
+            relocated: list[bytes] = []
+            saw_termux = False
+            for component in components:
+                library_name = None
+                suffix = b""
+                for candidate in ("lib64", "lib"):
+                    prefix = f"{TERMUX_PREFIX}/{candidate}".encode()
+                    if component == prefix or component.startswith(prefix + b"/"):
+                        library_name = candidate
+                        suffix = component[len(prefix):]
+                        break
+                if library_name is None:
+                    if TERMUX_PREFIX.encode() in component:
+                        raise TransactionError(f"unsupported ELF dynamic path: {path}")
+                    relocated.append(component)
+                    continue
+                saw_termux = True
+                library_root = root / library_name
+                target = library_root / suffix.decode("utf-8") if suffix else library_root
+                relative = os.path.relpath(target, path.parent).replace(os.sep, "/")
+                relocated.append(b"$ORIGIN" if relative == "." else f"$ORIGIN/{relative}".encode())
+            if not saw_termux:
                 continue
-            library_root = root / library_name
-            if not library_root.is_dir():
-                raise TransactionError(f"ELF references missing library root: {library_name}")
-            relative = os.path.relpath(library_root, path.parent).replace(os.sep, "/")
-            replacement = b"$ORIGIN" if relative == "." else f"$ORIGIN/{relative}".encode()
+            replacement = b":".join(relocated)
             if len(replacement) > len(old):
                 raise TransactionError(f"ELF runpath replacement is too long: {path}")
-            padded = replacement + (b"\0" * (len(old) - len(replacement)))
-            data = data.replace(old, padded)
+            data[start:end] = replacement + (b"\0" * (len(old) - len(replacement)))
             changed = True
         if changed:
-            path.write_bytes(data)
+            path.write_bytes(bytes(data))
+        return changed
+
+    @staticmethod
+    def _binary_runtime_replacement(segment: bytes, runtime_root: Path) -> bytes | None:
+        prefix = TERMUX_PREFIX.encode()
+        marker = segment.find(prefix)
+        if marker < 0:
+            return None
+        suffix = segment[marker + len(prefix):]
+        if suffix == b"/bin/sh" or suffix == b"/bin/bash" or suffix == b"/bin/login":
+            target = b"/system/bin/sh"
+        elif suffix == b"/bin/env":
+            target = b"/system/bin/env"
+        elif suffix.startswith(b"/bin"):
+            target = b"/system" + suffix
+        elif suffix == b"/dev/null":
+            target = b"/dev/null"
+        elif suffix.startswith(b"/tmp"):
+            target = suffix
+        elif suffix.startswith((b"/etc/", b"/share/", b"/libexec")):
+            target = b"/system" + suffix
+        elif suffix == b"":
+            target = b"/system"
+        else:
+            return None
+        candidate = segment[:marker] + target
+        if len(candidate) <= len(segment):
+            return candidate
+        package_candidate = segment[:marker] + runtime_root.as_posix().encode() + suffix
+        return package_candidate if len(package_candidate) <= len(segment) else None
+
+    def _relocate_binary_runtime_literals(self, path: Path, runtime_root: Path) -> bool:
+        data = bytearray(path.read_bytes())
+        if not data.startswith(b"\x7fELF") or b"\0" not in data or TERMUX_PREFIX.encode() not in data:
+            return False
+        changed = False
+        start = 0
+        while start < len(data):
+            end = data.find(b"\0", start)
+            if end < 0:
+                break
+            segment = bytes(data[start:end])
+            replacement = self._binary_runtime_replacement(segment, runtime_root)
+            if replacement is not None and replacement != segment:
+                data[start:end] = replacement + (b"\0" * (len(segment) - len(replacement)))
+                changed = True
+            start = end + 1
+        if changed:
+            path.write_bytes(bytes(data))
         return changed
 
     @staticmethod
@@ -995,7 +1193,7 @@ class ToolchainStore:
         runtime_root: Path,
     ) -> bool:
         relative = path.relative_to(root)
-        if not relative.parts or relative.parts[0] not in self._runtime_roots(spec):
+        if not relative.parts or not self._is_runtime_path(relative, spec):
             return False
         data = path.read_bytes()
         if b"\0" in data:
@@ -1029,6 +1227,19 @@ class ToolchainStore:
         path.write_bytes(text.encode("utf-8"))
         return True
 
+    @staticmethod
+    def _is_runtime_path(relative: PurePosixPath | Path, spec: PackageSpec) -> bool:
+        roots = ToolchainStore._runtime_roots(spec)
+        if not relative.parts:
+            return False
+        if relative.parts[0] in roots:
+            return True
+        if relative.parts[0] in {"etc", "libexec"}:
+            return True
+        return relative.parts[0] == "share" and (
+            len(relative.parts) == 1 or relative.parts[1] not in NON_RUNTIME_SHARE_DIRS
+        )
+
     def _relocate_entry(self, entry: Path, spec: PackageSpec, runtime_root: Path | None = None) -> None:
         """Make extracted Termux scripts, links, and ELF loaders app-private."""
         runtime_root = entry if runtime_root is None else runtime_root
@@ -1042,6 +1253,7 @@ class ToolchainStore:
                 if path.is_file():
                     self._relocate_shebang(path)
                     self._relocate_elf_runpath(path, entry)
+                    self._relocate_binary_runtime_literals(path, runtime_root)
                     self._relocate_runtime_literals(path, entry, spec, runtime_root)
 
     def _validate_entry(self, spec: PackageSpec, entry: Path) -> None:
@@ -1080,7 +1292,42 @@ class ToolchainStore:
                 "dependencies": list(spec.dependencies),
                 "conflicts": list(spec.conflicts),
             }
-        return {"schema_version": INVENTORY_SCHEMA_VERSION, "packages": rows}
+        return {
+            "schema_version": INVENTORY_SCHEMA_VERSION,
+            "catalog_id": self.catalog.catalog_id,
+            "packages": rows,
+        }
+
+    def _validated_facts(self, state: dict[str, Any]) -> dict[str, Any]:
+        facts = state.get("facts")
+        if not isinstance(facts, dict) or facts.get("schema_version") != INVENTORY_SCHEMA_VERSION:
+            raise TransactionError("toolchain facts are missing or malformed")
+        if facts.get("catalog_id") != self.catalog.catalog_id:
+            raise TransactionError("toolchain facts catalog identity mismatch")
+        packages = facts.get("packages")
+        if not isinstance(packages, dict):
+            raise TransactionError("toolchain facts packages are malformed")
+        for name, selected in state["active"].items():
+            if not isinstance(selected, dict):
+                raise TransactionError(f"active selection is malformed: {name}")
+            spec = self.catalog.package(name)
+            row = packages.get(name)
+            if not isinstance(row, dict):
+                raise TransactionError(f"toolchain facts are missing: {name}")
+            expected_path = [f"{selected['entry']}/{item}" for item in spec.path]
+            expected_ld = [f"{selected['entry']}/{item}" for item in spec.ld_library_path]
+            if (
+                row.get("entry") != selected.get("entry")
+                or row.get("version") != selected.get("version")
+                or row.get("sha256") != spec.artifact.sha256
+                or row.get("target") != self.catalog.target["triple"]
+                or row.get("path") != expected_path
+                or row.get("ld_library_path") != expected_ld
+                or row.get("dependencies") != list(spec.dependencies)
+                or row.get("conflicts") != list(spec.conflicts)
+            ):
+                raise TransactionError(f"toolchain facts do not match active selection: {name}")
+        return packages
 
     def _commit(self, active: dict[str, Any], previous: dict[str, Any], operation: str) -> None:
         facts = self._facts(active)
@@ -1261,15 +1508,15 @@ class ToolchainStore:
 
     def environment(self, host: HostFacts) -> dict[str, list[str]]:
         state = self._state()
-        facts = state.get("facts", {}).get("packages", {}) if isinstance(state.get("facts"), dict) else {}
+        facts = self._validated_facts(state)
         path_entries: list[str] = []
         ld_entries: list[str] = []
         for name in sorted(state["active"]):
             selected = state["active"].get(name)
             valid, _ = self._selection_status(name, selected)
-            if not valid or not self._active_tree_valid(name, state["active"]):
+            if not valid or not self._host_tree_valid(name, state["active"], host):
                 continue
-            package_facts = facts.get(name) if isinstance(facts, dict) else None
+            package_facts = facts.get(name)
             if not isinstance(package_facts, dict):
                 continue
             for field, output in (("path", path_entries), ("ld_library_path", ld_entries)):
@@ -1322,7 +1569,7 @@ class ToolchainStore:
             finally:
                 self._release_transaction(transaction_lock)
 
-    def rollback(self) -> dict[str, Any]:
+    def rollback(self, host: HostFacts) -> dict[str, Any]:
         with self._lock:
             transaction_lock = self._acquire_transaction()
             try:
@@ -1334,7 +1581,7 @@ class ToolchainStore:
                     valid, reason = self._selection_status(name, selected, require_current_version=True)
                     if not valid:
                         raise TransactionError(f"rollback requires the current catalog for {name}: {reason}")
-                    if not self._active_tree_valid(name, previous):
+                    if not self._host_tree_valid(name, previous, host):
                         raise TransactionError(f"rollback dependency closure is invalid for {name}")
                 self._commit(previous, state["active"], "rollback")
                 return {"active": previous, "previous": state["active"]}
@@ -1350,8 +1597,11 @@ class ToolchainStore:
             reason = ""
             if name in active:
                 valid, reason = self._selection_status(name, active[name])
-                if valid:
-                    missing = [dep for dep in spec.dependencies if not self._active_tree_valid(dep, active)]
+                if not self._host_compatible(name, host):
+                    status = "unsupported"
+                    reason = "host ABI/API/libc/architecture does not match"
+                elif valid:
+                    missing = [dep for dep in spec.dependencies if not self._host_tree_valid(dep, active, host)]
                     if missing:
                         status = "blocked"
                         reason = f"dependency not installed: {', '.join(missing)}"
@@ -1361,12 +1611,8 @@ class ToolchainStore:
                     status = "outdated"
                 else:
                     status = "corrupt"
-            elif host.abi != self.catalog.target["abi"]:
-                status, reason = "unsupported", "ABI mismatch"
-            elif host.api < max(self.catalog.target["min_sdk"], spec.min_sdk):
-                status, reason = "unsupported", "Android API below package minimum"
-            elif host.libc != self.catalog.target["libc"]:
-                status, reason = "unsupported", "libc mismatch"
+            elif not self._host_compatible(name, host):
+                status, reason = "unsupported", "host ABI/API/libc/architecture does not match"
             else:
                 missing = [
                     dep for dep in spec.dependencies
@@ -1465,7 +1711,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "remove":
             result = store.remove(args.name)
         else:
-            result = store.rollback()
+            result = store.rollback(host)
     except (CatalogError, PreflightError, TransactionError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2

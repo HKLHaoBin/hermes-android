@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import tarfile
 import tempfile
 import time
@@ -44,6 +45,35 @@ class AndroidToolchainTests(unittest.TestCase):
             archive.writestr("share/" + name + ".txt", body)
         data = path.read_bytes()
         return path, hashlib.sha256(data).hexdigest(), len(data)
+
+    @staticmethod
+    def elf_with_runpath(runpath: bytes) -> bytes:
+        phoff = 64
+        phentsize = 56
+        phnum = 2
+        dynamic_offset = 0x100
+        string_offset = 0x200
+        strings = b"\0" + runpath + b"\0libfoo.so\0"
+        dynamic = b"".join([
+            struct.pack("<qQ", 5, string_offset),
+            struct.pack("<qQ", 10, len(strings)),
+            struct.pack("<qQ", 29, 1),
+            struct.pack("<qQ", 1, 1),
+            struct.pack("<qQ", 0, 0),
+        ])
+        total = string_offset + len(strings)
+        header = bytearray(64)
+        header[:16] = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
+        struct.pack_into("<HHIQQQIHHHHHH", header, 16, 3, 183, 1, 0, phoff, 0, 0, 64, phentsize, phnum, 0, 0, 0)
+        load = struct.pack("<IIQQQQQQ", 1, 6, 0, 0, 0, total, total, 0x1000)
+        dynamic_header = struct.pack("<IIQQQQQQ", 2, 6, dynamic_offset, dynamic_offset, dynamic_offset, len(dynamic), len(dynamic), 8)
+        data = bytearray(total)
+        data[:64] = header
+        data[phoff:phoff + 56] = load
+        data[phoff + 56:phoff + 112] = dynamic_header
+        data[dynamic_offset:dynamic_offset + len(dynamic)] = dynamic
+        data[string_offset:string_offset + len(strings)] = strings
+        return bytes(data)
 
     class Response:
         def __init__(self, data: bytes, url: str):
@@ -268,7 +298,7 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertEqual(store.inventory(self.host())["active"]["tool"]["version"], "2.0.0")
         self.assertTrue((self.root / "tools" / "entries" / "tool" / "1.0.0").is_dir())
         with self.assertRaisesRegex(TransactionError, "current catalog"):
-            store.rollback()
+            store.rollback(self.host())
         self.assertEqual(store.inventory(self.host())["active"]["tool"]["version"], "2.0.0")
         self.assertEqual(self.user_state.read_text(encoding="utf-8"), '{"keep": true}\n')
 
@@ -282,9 +312,23 @@ class AndroidToolchainTests(unittest.TestCase):
         store = ToolchainStore(self.root / "tools", catalog)
         store.install("libfoo", lib, self.host())
         store.remove("libfoo")
-        restored = store.rollback()
+        restored = store.rollback(self.host())
         self.assertEqual(restored["active"]["libfoo"]["version"], "1.0.0")
         self.assertEqual(store.inventory(self.host())["active"]["libfoo"]["version"], "1.0.0")
+
+    def test_rollback_rejects_host_incompatible_previous_selection(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib, self.host())
+        store.remove("libfoo")
+        incompatible = HostFacts("armeabi-v7a", 35, "bionic", self.root / "tools", 100_000_000, True)
+        with self.assertRaisesRegex(TransactionError, "dependency closure"):
+            store.rollback(incompatible)
 
     def test_state_persists_catalog_id_and_rejects_catalog_mismatch(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -320,7 +364,7 @@ class AndroidToolchainTests(unittest.TestCase):
         updated_doc["packages"][1]["dependencies"] = ["libfoo"]
         updated = ToolchainStore(self.root / "tools", Catalog.from_dict(updated_doc))
         with self.assertRaisesRegex(TransactionError, "dependency closure"):
-            updated.rollback()
+            updated.rollback(self.host())
         self.assertEqual(updated._state()["active"], {})
 
     def test_remove_cascades_unused_dependencies_but_keeps_shared_dependency(self):
@@ -618,7 +662,29 @@ class AndroidToolchainTests(unittest.TestCase):
         state_path.write_text(json.dumps(state), encoding="utf-8")
         row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "tool")
         self.assertEqual(row["state"], "blocked")
-        self.assertNotIn(str(self.root / "tools/entries/tool/1.0.0/bin"), store.environment(self.host())["path"])
+        self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
+
+    def test_environment_fails_closed_for_host_incompatibility_and_stale_facts(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib, self.host())
+        incompatible = HostFacts("armeabi-v7a", 35, "bionic", self.root / "tools", 100_000_000, True)
+        self.assertEqual(store.environment(incompatible), {"path": [], "ld_library_path": []})
+        self.assertEqual(
+            next(row for row in store.inventory(incompatible)["packages"] if row["name"] == "libfoo")["state"],
+            "unsupported",
+        )
+        state_path = self.root / "tools" / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["facts"]["packages"]["libfoo"]["entry"] = "entries/libfoo/stale"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        with self.assertRaisesRegex(TransactionError, "facts"):
+            store.environment(self.host())
 
     def test_issue5_requested_tools_cover_inventory_install_update_remove_rollback(self):
         requested = {
@@ -684,7 +750,7 @@ class AndroidToolchainTests(unittest.TestCase):
         updated_store.update("ripgrep", update, self.host())
         self.assertEqual(updated_store.inventory(self.host())["active"]["ripgrep"]["version"], "2.0.0")
         with self.assertRaisesRegex(TransactionError, "current catalog"):
-            updated_store.rollback()
+            updated_store.rollback(self.host())
         self.assertEqual(updated_store.inventory(self.host())["active"]["ripgrep"]["version"], "2.0.0")
         updated_store.remove("uv")
         self.assertNotIn("uv", updated_store.inventory(self.host())["active"])
@@ -765,10 +831,20 @@ class AndroidToolchainTests(unittest.TestCase):
         non_runtime.parent.mkdir(parents=True)
         non_runtime.write_text("documentation /data/data/com.termux/files/usr only\n", encoding="utf-8")
         elf = entry / "bin/node"
-        elf.write_bytes(b"\x7fELF" + b"/data/data/com.termux/files/usr/lib\0" + b"payload")
+        elf.write_bytes(self.elf_with_runpath(b"/data/data/com.termux/files/usr/lib"))
         nested_elf = entry / "lib/python3.14/lib-dynload/_ssl.so"
         nested_elf.parent.mkdir(parents=True)
-        nested_elf.write_bytes(b"\x7fELF" + b"/data/data/com.termux/files/usr/lib\0" + b"payload")
+        nested_elf.write_bytes(self.elf_with_runpath(b"/data/data/com.termux/files/usr/lib"))
+        binary_literals = entry / "bin/runtime-literals"
+        binary_literals.write_bytes(
+            b"\x7fELF\0"
+            b"/data/data/com.termux/files/usr/bin/sh\0"
+            b"/data/data/com.termux/files/usr/share/ffmpeg\0"
+            b"/data/data/com.termux/files/usr/etc/profile\0"
+            b"/data/data/com.termux/files/usr/libexec\0"
+        )
+        raw_elf_data = entry / "bin/raw-elf-data"
+        raw_elf_data.write_bytes(b"\x7fELF\0compiler-data:/data/data/com.termux/files/usr/lib\0")
         symlink = entry / "bin/env-link"
         try:
             symlink.symlink_to("/data/data/com.termux/files/usr/bin/env")
@@ -787,6 +863,8 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertNotIn(b"/data/data/com.termux/files/usr/lib", relocated_elf)
         self.assertIn(b"$ORIGIN/../lib", relocated_elf)
         self.assertIn(b"$ORIGIN/../..", nested_elf.read_bytes())
+        self.assertNotIn(TERMUX_PREFIX.encode(), binary_literals.read_bytes())
+        self.assertIn(TERMUX_PREFIX.encode(), raw_elf_data.read_bytes())
         self.assertEqual(os.readlink(symlink), "/system/bin/env")
 
     def test_locked_roots_relocate_runtime_metadata_and_entrypoints(self):

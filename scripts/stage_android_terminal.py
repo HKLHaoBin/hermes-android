@@ -85,6 +85,6 @@ source = source.replace(anchor, '        # Build an isolated environment for thi
     '                pass\n'
     '        # Bundle paths only; do not inherit server passwords or provider keys.\n'
     '        _safe_env_keys = _SAFE_ENV_KEYS | {"HERMES_HOME", "PREFIX", "PATH", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_BASE_PATH", "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH"}\n'
-    '        env = {k: v for k, v in _child_env.items() if k in _safe_env_keys}\n' + anchor)
+    '        env = {k: v for k, v in _child_env.items() if k in _safe_env_keys}\n')
 terminal.write_text(source, encoding='utf-8')
 stage_import(root)

@@ -13,6 +13,9 @@ port = int(sys.argv[1])
 root = f'http://127.0.0.1:{port}'
 payload_root = sys.argv[2].rstrip('/')
 tool_root = sys.argv[3].rstrip('/')
+inventory_path = Path(sys.argv[4])
+inventory = json.loads(inventory_path.read_text(encoding='utf-8'))
+active_entries = inventory.get('active', {})
 ready = Path(os.environ['TMPDIR']) / f'webui-{port}.ready'
 opener = build_opener(ProxyHandler({}))
 for _ in range(120):
@@ -82,10 +85,17 @@ try:
             'bash': 'bash', 'git': 'git', 'curl': 'curl', 'wget': 'wget',
             'tar': 'tar', 'unzip': 'unzip', 'coreutils': 'ls', 'findutils': 'find',
             'python': 'python', 'nodejs': 'node', 'npm': 'npm',
-            'ripgrep': 'rg', 'ffmpeg': 'ffmpeg', 'uv': 'uv', 'hermes': 'hermes',
+            'ripgrep': 'rg', 'ffmpeg': 'ffmpeg', 'uv': 'uv', 'termux-tools': 'termux-info',
+            'hermes': 'hermes',
+        }
+        package_for_label = {
+            'bash': 'bash', 'git': 'git', 'curl': 'curl', 'wget': 'wget',
+            'tar': 'tar', 'unzip': 'unzip', 'coreutils': 'coreutils', 'findutils': 'findutils',
+            'python': 'python', 'nodejs': 'nodejs', 'npm': 'npm',
+            'ripgrep': 'ripgrep', 'ffmpeg': 'ffmpeg', 'uv': 'uv', 'termux-tools': 'termux-tools',
         }
         probe = '; '.join(f'printf "{name}="; command -v {command}' for name, command in terminal_commands.items())
-        post('terminal/input', params | {'data': f'hermes --version; {probe}; printf "ANDROID_TERM_%s\\n" "$?"\r'})
+        post('terminal/input', params | {'data': f'if hermes --version >/dev/null 2>&1; then printf "HERMES_VERSION_0\n"; else printf "HERMES_VERSION_1\n"; fi; {probe}; printf "ANDROID_TERM_%s\n" "$?"\r'})
         received = ''
         for _ in range(150):
             line = response.readline().decode()
@@ -93,8 +103,10 @@ try:
                 break
             if line.startswith('data: '):
                 received += json.loads(line[6:]).get('text', '')
-                if re.search(r'^ANDROID_TERM_0\r?$', received, re.MULTILINE):
+                if 'HERMES_VERSION_0' in received and re.search(r'^ANDROID_TERM_0\r?$', received, re.MULTILINE):
                     break
+        assert 'HERMES_VERSION_0' in received, repr(received[-1200:])
+        assert 'HERMES_VERSION_1' not in received, repr(received[-1200:])
         assert 'ANDROID_TERM_0' in received, repr(received[-1200:])
         normalized = received.replace(chr(13), "")
         observed = {}
@@ -103,8 +115,16 @@ try:
             assert match is not None, (name, received[-2400:])
             observed[name] = match.group(1).strip()
         for name, path in observed.items():
-            expected_root = payload_root + '/' if name == 'hermes' else tool_root + '/entries/'
+            if name == 'hermes':
+                expected_root = payload_root + '/'
+            else:
+                package = package_for_label[name]
+                selected = active_entries.get(package)
+                assert isinstance(selected, dict) and isinstance(selected.get('entry'), str), (name, active_entries)
+                expected_root = tool_root + '/' + selected['entry']
             assert path.startswith(expected_root), (name, path, expected_root, received[-2400:])
+            if name != 'hermes':
+                assert path == expected_root, (name, path, expected_root, received[-2400:])
 finally:
     post('terminal/close', params)
 print('TERMINAL_OK')
