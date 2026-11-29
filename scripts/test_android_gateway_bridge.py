@@ -23,6 +23,7 @@ from android_gateway_bridge import (
     _STREAM_OWNERS,
     _STREAM_EPOCHS,
     _STREAM_OPERATION_LOCKS,
+    _admission_matches_session,
     _prompt_identity,
     _session_projection,
     _stream_operation_lock,
@@ -917,7 +918,8 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         bridge._request = Mock(side_effect=[
             {"session": {"session_id": "sid-1", "model": "test"}},
             OSError("response socket closed after POST"),
-            {"session": {"session_id": "sid-1", "active_stream_id": "stream-1"}},
+            {"session": {"session_id": "sid-1", "active_stream_id": "stream-1",
+                           "pending_user_message": "possibly admitted"}},
         ])
         bridge._start_stream = Mock()
         result = bridge._submit({"session_id": "sid-1", "text": "possibly admitted"})
@@ -935,6 +937,39 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             bridge._submit({"session_id": "sid-1", "text": "retain me"})
         self.assertTrue(raised.exception.data["delivery_uncertain"])
         self.assertEqual(raised.exception.data["session_id"], "sid-1")
+
+        bridge = _GatewayBridge(handler)
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            OSError("response socket closed after admission"),
+            {"session": {"session_id": "sid-1", "active_stream_id": "stream-other",
+                           "pending_user_message": "different turn"}},
+        ])
+        bridge._start_stream = Mock()
+        with self.assertRaises(BridgeHttpError) as raised:
+            bridge._submit({"session_id": "sid-1", "text": "possibly admitted"})
+        self.assertTrue(raised.exception.data["delivery_uncertain"])
+        bridge._start_stream.assert_not_called()
+
+    def test_uncertain_admission_uses_authoritative_pending_continuation(self):
+        session = {
+            "pending_user_message": {
+                "text": "continue the goal",
+                "goal_continuation_id": "goal-authoritative",
+            },
+            "composer_draft": {
+                "text": "continue the goal",
+                "goal_continuation_id": "stale-draft",
+            },
+        }
+        self.assertTrue(_admission_matches_session(session, {
+            "message": "continue the goal",
+            "goal_continuation_id": "goal-authoritative",
+        }))
+        self.assertFalse(_admission_matches_session(session, {
+            "message": "continue the goal",
+            "goal_continuation_id": "stale-draft",
+        }))
 
     def test_done_event_projects_nested_assistant_message(self):
         handler = types.SimpleNamespace(

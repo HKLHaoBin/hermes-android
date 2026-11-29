@@ -195,8 +195,6 @@ class HermesService : Service() {
             }
             publishRuntimeJob(createdRuntimeJob)
             if (!installer.hasPayload()) {
-                runtimeJobs.cancel()
-                publishRuntimeJob(runtimeJobs.current())
                 fail("这个安装包没有内置 Hermes 运行时（构建时缺少 payload）")
                 return
             }

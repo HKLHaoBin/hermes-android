@@ -296,6 +296,34 @@ test('uncertain queued admission is not automatically replayed after completion'
   assert.match(messages[0], /尚未确认|暂停自动重发/);
 });
 
+test('a recovered queued admission remains durably queued until confirmation', async () => {
+  const item = {session_id: 'sid-1', text: 'may already run', goal_continuation_id: '',
+    operation_token: 'ui-op-2'};
+  const f = composer(async method => method === 'prompt.submit'
+    ? {status: 'streaming', stream_id: 'stream-2', recovered: true}
+    : {status: 'streaming', stream_id: 'unused'});
+  f.chat.running = false;
+  f.chat.attachments = [];
+  f.chat.queuedMessages = [item];
+  f.chat.queueDraining = false;
+  const saved = [];
+  const drafts = [];
+  const messages = [];
+  Object.assign(f.ctx, {
+    saveQueuedMessages(rows) { saved.push(JSON.parse(JSON.stringify(rows))); },
+    persistQueuedDraft(sessionId, row) { drafts.push({sessionId, row}); },
+    addSystem(text) { messages.push(text); },
+  });
+  vm.runInContext(between('  function queueNextTurn(', '  function newChat(')
+    + '\nthis.drainQueuedMessages = drainQueuedMessages;', f.ctx);
+  assert.equal(await f.ctx.drainQueuedMessages(), undefined);
+  assert.deepEqual(f.chat.queuedMessages, [item]);
+  assert.equal(item.delivery_uncertain, true);
+  assert.equal(saved.at(-1)[0].operation_token, 'ui-op-2');
+  assert.equal(drafts.at(-1).row, item);
+  assert.match(messages[0], /失去确认|尚未确认|未确认/);
+});
+
 test('an invalidated failed drain preserves a newer session queue wake without resending the failed item', async () => {
   let release;
   const sent = [], timers = [];
@@ -483,7 +511,7 @@ test('queued newer recovery fences every older stream frame and prompt until rep
 function fencedRecoveryFixture() {
   const eventStart = source.indexOf('  const GLOBAL_EVENTS =');
   const eventEnd = source.indexOf('  // ───────────────────────────── server → client questions', eventStart);
-  const promptStart = source.indexOf('  const SESSION_BOUND_PROMPTS =');
+  const promptStart = source.indexOf('  function ownerValue(');
   const promptEnd = source.indexOf('  // ───────────────────────────── sessions', promptStart);
   const sessionStart = source.indexOf('  let sessionOpenGeneration = 0;');
   const sessionEnd = source.indexOf('  const queuedDraftSaves =', sessionStart);
@@ -572,6 +600,68 @@ test('opaque string execution generations remain valid prompt owner metadata', (
   assert.equal(f.failed.at(-1)[0], 'stale-prompt');
 });
 
+test('prompt rendering fences a reused prompt id by run and mirror owner', () => {
+  const f = fencedRecoveryFixture();
+  f.chat.streamId = 'stream-live';
+  f.chat.retiredStreamId = null;
+  f.chat.executionGeneration = 'generation-1';
+  f.chat.runId = 'run-1';
+  f.chat.mirrorToken = 'mirror-1';
+  f.gw.requestHandler({id: 'live-prompt', method: 'approval', params: {
+    session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1',
+  }});
+  assert.equal(f.approvals, 1);
+  f.gw.requestHandler({id: 'stale-prompt', method: 'approval', params: {
+    session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-2',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1',
+  }});
+  assert.equal(f.approvals, 1);
+  assert.equal(f.failed.at(-1)[0], 'stale-prompt');
+});
+
+test('prompt answers and recovery reject a stale full owner tuple', async () => {
+  const promptStart = source.indexOf('  function addPromptRecoveryControl(');
+  const promptEnd = source.indexOf('  const APPROVAL_LABELS', promptStart);
+  const ownerStart = source.indexOf('  function ownerValue(');
+  const ownerEnd = source.indexOf('  const SESSION_BOUND_PROMPTS', ownerStart);
+  assert.ok(promptStart >= 0 && promptEnd > promptStart && ownerStart >= 0 && ownerEnd > ownerStart);
+  const failed = [];
+  let responses = 0;
+  let retryButton = null;
+  const node = () => ({
+    dataset: {}, className: '', type: '', disabled: false,
+    classList: {add() {}, remove() {}, contains() { return false; }},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    appendChild(child) { retryButton = child; },
+  });
+  const ctx = {
+    chat: {sid: 'sid-1', streamId: 'stream-live', runId: 'run-2',
+      mirrorToken: 'mirror-2', executionGeneration: 'generation-2'},
+    asks: new Map(),
+    el: node,
+    isRetiredStream() { return false; },
+    openSession: async () => { throw new Error('must not recover stale prompt'); },
+    gw: {
+      fail: (...args) => failed.push(args),
+      respond: () => { responses += 1; return true; },
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(source.slice(promptStart, promptEnd) + source.slice(ownerStart, ownerEnd)
+    + '\nthis.finishAsk = finishAsk; this.addPromptRecoveryControl = addPromptRecoveryControl;', ctx);
+  const stale = {session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1', _gateway_inflight: true};
+  const card = node();
+  ctx.finishAsk({id: 'stale-answer', params: stale}, card, {choice: 'once'}, 'answered');
+  assert.equal(responses, 0);
+  assert.equal(failed[0][0], 'stale-answer');
+  ctx.addPromptRecoveryControl({id: 'stale-recovery', params: stale}, node());
+  assert.ok(retryButton);
+  await retryButton.onclick();
+  assert.equal(failed.at(-1)[0], 'stale-recovery');
+});
+
 test('numeric zero execution generations remain prompt owner metadata', () => {
   const start = source.indexOf('  function askCard(');
   const end = source.indexOf('  function finishAsk(', start);
@@ -654,6 +744,20 @@ test('lifecycle SSE events preserve compression continuation and runtime state',
   assert.deepEqual(f.statuses.map(item => item.text), [
     'Compressing context', 'Compression finished', 'Context loaded: session recall',
   ]);
+});
+
+test('pending steer leftovers preserve their goal continuation when queued', () => {
+  const f = fencedRecoveryFixture();
+  const queued = [];
+  f.ctx.queueNextTurn = (text, options) => queued.push({text, options});
+  f.chat.streamId = 'stream-live';
+  f.chat.retiredStreamId = null;
+  f.listener({type: 'pending_steer_leftover', session_id: 'sid-1', stream_id: 'stream-live',
+    payload: {text: 'finish the goal', continuation_id: 'goal-2'}});
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].text, 'finish the goal');
+  assert.equal(queued[0].options.session_id, 'sid-1');
+  assert.equal(queued[0].options.goal_continuation_id, 'goal-2');
 });
 
 test('compressed continuation is adopted before the next queued submission', async () => {

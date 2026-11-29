@@ -217,6 +217,7 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("journalMirrorToken", CLIENT)
         self.assertIn("journalExecutionGeneration", CLIENT)
         self.assertIn("runtime_journal", CLIENT)
+        self.assertIn('snapshot?.optJSONObject("anchor_activity_scene")?.optJSONObject("identity")', CLIENT)
         self.assertIn('journal?.nonBlank("stream_id")', CLIENT)
         self.assertIn('journal?.nonBlank("run_id")', CLIENT)
         self.assertIn("hasCompleteOwnerTuple", CLIENT)
@@ -230,6 +231,38 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         recover = operation(RUNTIME_LEDGER, "recover")
         self.assertIn("JobState.QUEUED", recover)
         self.assertIn("JobState.CANCELLED", recover)
+
+    def test_agent_client_identity_parser_preserves_numeric_zero(self):
+        start = CLIENT.index("private fun JSONObject.nonBlank")
+        end = CLIENT.index("    private fun request(", start)
+        parser = CLIENT[start:end]
+        self.assertIn("is String", parser)
+        self.assertIn("is Number", parser)
+        self.assertIn("value.toString()", parser)
+
+    def test_lost_worker_pause_keeps_remote_action_recoverable(self):
+        pause = operation(COORDINATOR, "pauseJob")
+        running = pause[pause.index("if (current.state == JobState.RUNNING)"):pause.index(
+            "if (current.state !in setOf(JobState.QUEUED, JobState.RUNNING))"
+        )]
+        self.assertIn("payloadStore!!.save", running)
+        self.assertIn("pendingAction = durableAction", running)
+        self.assertIn("markRecoveryNeeded", running)
+        self.assertNotIn("finishLocked(current, JobState.PAUSED", running)
+
+    def test_missing_runtime_payload_reaches_failed_state_with_reason(self):
+        run = operation(SERVICE, "runRuntime")
+        missing = run[run.index("if (!installer.hasPayload())"):run.index("val manifest", run.index("if (!installer.hasPayload())"))]
+        self.assertNotIn("runtimeJobs.cancel()", missing)
+        self.assertIn("fail(\"这个安装包没有内置 Hermes 运行时（构建时缺少 payload）\")", missing)
+        failure = operation(SERVICE, "fail")
+        self.assertIn("runtimeJobs.markFailed", failure)
+
+    def test_pause_persists_remote_action_before_local_recovery(self):
+        pause = operation(COORDINATOR, "pauseJob")
+        self.assertIn('payload.copy(pendingAction = durableAction)', pause)
+        self.assertIn('"pause requested; exact remote outcome pending"', pause)
+        self.assertIn("markRecoveryNeeded", pause)
 
     def test_resume_clears_durable_recovery_marker(self):
         resume = operation(LEDGER, "resume")

@@ -129,6 +129,19 @@ def _session_projection(raw: Any) -> dict[str, Any]:
     }
 
 
+def _admission_matches_session(session: dict[str, Any], body: dict[str, Any]) -> bool:
+    pending = session.get("pending_user_message")
+    pending_text = pending.get("text") if isinstance(pending, dict) else pending
+    pending_goal = pending.get("goal_continuation_id") if isinstance(pending, dict) else None
+    if pending_text != body.get("message"):
+        return False
+    draft = session.get("composer_draft")
+    if pending_goal is None and isinstance(draft, dict) and draft.get("text") == body.get("message"):
+        pending_goal = draft.get("goal_continuation_id")
+    expected_goal = body.get("goal_continuation_id", "")
+    return str(pending_goal or "") == str(expected_goal or "")
+
+
 def _ws_frame(payload: bytes, opcode: int = 1) -> bytes:
     first = 0x80 | (opcode & 0x0F)
     length = len(payload)
@@ -1130,7 +1143,8 @@ class _GatewayBridge:
                 )
                 recovered_session = recovered.get("session", recovered) if isinstance(recovered, dict) else {}
                 active = recovered_session.get("active_stream_id") if isinstance(recovered_session, dict) else None
-                if active:
+                if active and isinstance(recovered_session, dict) \
+                        and _admission_matches_session(recovered_session, body):
                     self._start_stream(sid, str(active), reset=True)
                     recovered_result = {
                         "status": "streaming", "stream_id": str(active),

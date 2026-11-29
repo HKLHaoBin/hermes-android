@@ -441,6 +441,8 @@
     running: false,
     runningRevision: 0,
     streamId: null,
+    runId: null,
+    mirrorToken: null,
     retiredStreamId: null,
     retiredStreamIds: new Set(),
     streamFenceGenerations: new Map(),
@@ -538,8 +540,13 @@
     chat.retiredStreamIds.add(streamId);
     if (Number.isSafeInteger(generation)) chat.streamFenceGenerations.set(streamId, generation);
     chat.retiredStreamId = streamId;
+    const ownsCurrentOwner = !chat.streamId || chat.streamId === streamId;
     if (chat.streamId === streamId) chat.streamId = null;
-    chat.executionGeneration = null;
+    if (ownsCurrentOwner) {
+      chat.executionGeneration = null;
+      chat.runId = null;
+      chat.mirrorToken = null;
+    }
   }
 
   function invalidateSubmission() {
@@ -918,8 +925,13 @@
       || (chat.streamId && ev.stream_id !== chat.streamId)
     )) return false;
     if (ev.stream_id && type !== 'session.recovery' && type !== 'session.title' && !streamAnnouncement) {
-      if (!chat.streamId || chat.streamId !== ev.stream_id) chat.executionGeneration = null;
+      if (!chat.streamId || chat.streamId !== ev.stream_id) {
+        chat.executionGeneration = null;
+        chat.runId = null;
+        chat.mirrorToken = null;
+      }
       chat.streamId = ev.stream_id;
+      adoptPromptOwner(Object.assign({}, p, {stream_id: ev.stream_id}));
     }
     switch (type) {
       case 'server_turn_started':
@@ -1029,7 +1041,10 @@
         if (p.message) addSystem(p.message);
         break;
       case 'pending_steer_leftover':
-        queueNextTurn(p.text, { session_id: ev.session_id || p.session_id });
+        queueNextTurn(p.text, {
+          session_id: ev.session_id || p.session_id,
+          goal_continuation_id: p.continuation_id || p.goal_continuation_id || '',
+        });
         break;
       case 'goal_continue':
         queueNextTurn(p.continuation_prompt || p.text, {
@@ -1164,6 +1179,11 @@
     retry.className = 'prompt-recovery-retry';
     retry.onclick = async () => {
       retry.disabled = true;
+      if (!promptOwnerMatches(req.params)) {
+        gw.fail(req.id, -32001, '当前会话已切换，拒绝恢复旧会话请求');
+        card.classList.add('done');
+        return;
+      }
       const sid = String(req.params.session_id || card.dataset.sessionId || '');
       const ok = sid && await openSession(sid, true);
       if (!ok || asks.get(req.id) === card) retry.disabled = false;
@@ -1196,6 +1216,11 @@
 
   function finishAsk(req, card, result, label) {
     if (card.dataset.submitting === '1') return;
+    if (!promptOwnerMatches(req.params)) {
+      gw.fail(req.id, -32001, '当前会话已切换，拒绝处理旧会话请求');
+      card.classList.add('done');
+      return;
+    }
     card.dataset.submitting = '1';
     card.dataset.responseLabel = label || '';
     card.classList.add('submitting');
@@ -1320,34 +1345,64 @@
     placeAsk(card);
   }
 
+  function ownerValue(value) {
+    if (value == null) return null;
+    const text = String(value);
+    return text === '' ? null : text;
+  }
+
+  function promptOwnerTuple(payload) {
+    const p = payload || {};
+    return {
+      sessionId: ownerValue(p.session_id),
+      streamId: ownerValue(p.stream_id ?? p.streamId),
+      runId: ownerValue(p.run_id ?? p.runId ?? p._gateway_run_id),
+      mirrorToken: ownerValue(p.mirror_token ?? p.mirrorToken ?? p._gateway_mirror_token),
+      executionGeneration: ownerValue(
+        p.execution_generation ?? p.generation ?? p._gateway_execution_generation,
+      ),
+    };
+  }
+
+  function promptOwnerMatches(payload) {
+    const owner = promptOwnerTuple(payload);
+    if (!owner.sessionId || owner.sessionId !== String(chat.sid || '')) return false;
+    if (owner.streamId && (
+      isRetiredStream(owner.streamId)
+      || (chat.streamId && owner.streamId !== chat.streamId)
+    )) return false;
+    const current = {
+      streamId: ownerValue(chat.streamId),
+      runId: ownerValue(chat.runId),
+      mirrorToken: ownerValue(chat.mirrorToken),
+      executionGeneration: ownerValue(chat.executionGeneration),
+    };
+    if (current.streamId && owner.streamId && current.streamId !== owner.streamId) return false;
+    for (const key of ['runId', 'mirrorToken', 'executionGeneration']) {
+      if (current[key] != null && owner[key] !== current[key]) return false;
+    }
+    return true;
+  }
+
+  function adoptPromptOwner(payload) {
+    const owner = promptOwnerTuple(payload);
+    if (owner.streamId && !chat.streamId) chat.streamId = owner.streamId;
+    if (owner.runId != null) chat.runId = owner.runId;
+    if (owner.mirrorToken != null) chat.mirrorToken = owner.mirrorToken;
+    if (owner.executionGeneration != null) chat.executionGeneration = owner.executionGeneration;
+  }
+
   const SESSION_BOUND_PROMPTS = new Set([
     'approval', 'clarify', 'secret', 'vault.unlock_prompt', 'vault.code', 'vault.save_login',
   ]);
   gw.requestHandler = req => {
     const p = req.params || {};
     if (SESSION_BOUND_PROMPTS.has(req.method)) {
-      const hasExecutionGeneration = p.execution_generation != null
-        || p._gateway_execution_generation != null;
-      const rawPromptGeneration = p.execution_generation != null
-        ? p.execution_generation : p._gateway_execution_generation;
-      const promptGeneration = hasExecutionGeneration && rawPromptGeneration != null
-        && String(rawPromptGeneration) !== '' ? String(rawPromptGeneration) : null;
-      const currentGeneration = chat.executionGeneration == null
-        ? null : String(chat.executionGeneration);
-      const generationMismatch = currentGeneration != null && promptGeneration !== currentGeneration;
-      const streamMismatch = p.stream_id && (
-        isRetiredStream(p.stream_id)
-        || (chat.streamId && p.stream_id !== chat.streamId)
-      );
-      if (!p.session_id || p.session_id !== chat.sid || streamMismatch
-          || generationMismatch) {
+      if (!promptOwnerMatches(p)) {
         gw.fail(req.id, -32001, '当前会话已切换，拒绝处理旧会话请求');
         return true;
       }
-      if (p.stream_id && !chat.streamId) chat.streamId = p.stream_id;
-      if (promptGeneration != null && currentGeneration !== promptGeneration) {
-        chat.executionGeneration = promptGeneration;
-      }
+      adoptPromptOwner(p);
     }
     switch (req.method) {
       case 'approval':
@@ -1417,6 +1472,8 @@
       chat.streamFenceGenerations = new Map();
       chat.recoveryGeneration = 0;
       chat.executionGeneration = null;
+      chat.runId = null;
+      chat.mirrorToken = null;
       chat.compressionContinuationId = null;
     }
     setTitle((r.info && r.info.title) || '');
@@ -1496,7 +1553,13 @@
       } else if (continuationSessionId === String(storedId)) {
         chat.compressionContinuationId = null;
       }
+      const previousStreamId = chat.streamId;
       chat.streamId = r.active_stream_id || null;
+      if (chat.streamId !== previousStreamId) {
+        chat.executionGeneration = null;
+        chat.runId = null;
+        chat.mirrorToken = null;
+      }
       if (chat.streamId) {
         if (chat.retiredStreamIds instanceof Set) chat.retiredStreamIds.delete(chat.streamId);
         if (chat.streamFenceGenerations instanceof Map) chat.streamFenceGenerations.delete(chat.streamId);
@@ -1649,7 +1712,9 @@
       });
       rotatedSession = item.session_id !== sessionId;
       const currentIndex = chat.queuedMessages.indexOf(item);
-      if (accepted && currentIndex >= 0) chat.queuedMessages.splice(currentIndex, 1);
+      if (accepted && currentIndex >= 0 && item.delivery_uncertain !== true) {
+        chat.queuedMessages.splice(currentIndex, 1);
+      }
       saveQueuedMessages(chat.queuedMessages);
       if (accepted) {
         const next = chat.queuedMessages.find(row => row.session_id === sessionId);
@@ -1687,6 +1752,8 @@
     chat.streamFenceGenerations = new Map();
     chat.recoveryGeneration = 0;
     chat.executionGeneration = null;
+    chat.runId = null;
+    chat.mirrorToken = null;
     chat.compressionContinuationId = null;
     chat.info = null;
     setTitle('');
@@ -1914,6 +1981,10 @@
       promptAttempted = true;
       const r = await gw.request('prompt.submit', request, 60000);
       if (!r || !['streaming', 'steered', 'redirected', 'queued'].includes(r.status)) throw new Error('服务端未确认接收消息，草稿已保留');
+      if (queueItem && (r.delivery_uncertain === true || r.recovered === true)) {
+        queueItem.delivery_uncertain = true;
+        saveQueuedMessages(chat.queuedMessages);
+      }
       const sameSession = ownsSubmission();
       if (sameSession) {
         if (textOverride == null && ui.input.value === inputSnapshot) ui.input.value = '';
@@ -1925,9 +1996,11 @@
           if (chat.streamFenceGenerations instanceof Map) chat.streamFenceGenerations.delete(r.stream_id);
           if (chat.retiredStreamId === r.stream_id) chat.retiredStreamId = null;
           chat.executionGeneration = null;
+          chat.runId = null;
+          chat.mirrorToken = null;
           chat.streamId = r.stream_id;
         }
-        if (r.delivery_uncertain) addSystem('发送结果曾短暂失去确认，已重新连接当前任务；未自动重复发送。');
+        if (r.delivery_uncertain || r.recovered) addSystem('发送结果曾短暂失去确认，已重新连接当前任务；未自动重复发送。');
         if (r && r.status === 'queued') addSystem('已加入队列，当前回复结束后处理');
         else if (r && (r.status === 'steered' || r.status === 'redirected')) addSystem('已把新消息交给正在运行的任务');
       }

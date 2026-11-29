@@ -85,13 +85,21 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         val streamId = session.nonBlank("active_stream_id") ?: session.nonBlank("active_stream") ?: session.nonBlank("stream_id")
         val journal = session.optJSONObject("runtime_journal")
         val snapshot = session.optJSONObject("runtime_journal_snapshot")
-        val journalStreamId = snapshot?.nonBlank("stream_id") ?: journal?.nonBlank("stream_id")
-            ?: journal?.nonBlank("run_id")
-        val journalRunId = snapshot?.nonBlank("run_id") ?: journal?.nonBlank("run_id")
-        val journalMirrorToken = snapshot?.nonBlank("mirror_token") ?: journal?.nonBlank("mirror_token")
+        val snapshotIdentity = snapshot?.optJSONObject("identity")
+            ?: snapshot?.optJSONObject("anchor_activity_scene")?.optJSONObject("identity")
+        val journalIdentity = journal?.optJSONObject("identity")
+        val journalStreamId = snapshot?.nonBlank("stream_id") ?: snapshotIdentity?.nonBlank("stream_id")
+            ?: journal?.nonBlank("stream_id") ?: journalIdentity?.nonBlank("stream_id")
+            ?: journal?.nonBlank("run_id") ?: journalIdentity?.nonBlank("run_id")
+        val journalRunId = snapshot?.nonBlank("run_id") ?: snapshotIdentity?.nonBlank("run_id")
+            ?: journal?.nonBlank("run_id") ?: journalIdentity?.nonBlank("run_id")
+        val journalMirrorToken = snapshot?.nonBlank("mirror_token") ?: snapshotIdentity?.nonBlank("mirror_token")
+            ?: journal?.nonBlank("mirror_token") ?: journalIdentity?.nonBlank("mirror_token")
         val journalExecutionGeneration = snapshot?.nonBlank("execution_generation")
-            ?: snapshot?.nonBlank("generation") ?: journal?.nonBlank("execution_generation")
-            ?: journal?.nonBlank("generation")
+            ?: snapshot?.nonBlank("generation") ?: snapshotIdentity?.nonBlank("execution_generation")
+            ?: snapshotIdentity?.nonBlank("generation") ?: journal?.nonBlank("execution_generation")
+            ?: journal?.nonBlank("generation") ?: journalIdentity?.nonBlank("execution_generation")
+            ?: journalIdentity?.nonBlank("generation")
         val pending = session.opt("pending_user_message")
         val pendingUserMessage = when (pending) {
             is JSONObject -> pending.nonBlank("text") ?: pending.nonBlank("message")
@@ -118,8 +126,12 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
             journalRunId = journalRunId,
             journalMirrorToken = journalMirrorToken,
             journalExecutionGeneration = journalExecutionGeneration,
-            journalTerminal = snapshot?.optBoolean("terminal", false) == true || journal?.optBoolean("terminal", false) == true,
-            journalTerminalState = snapshot?.nonBlank("terminal_state") ?: journal?.nonBlank("terminal_state"),
+            journalTerminal = snapshot?.optBoolean("terminal", false) == true
+                || snapshot?.optJSONObject("lifecycle")?.optBoolean("terminal", false) == true
+                || journal?.optBoolean("terminal", false) == true,
+            journalTerminalState = snapshot?.nonBlank("terminal_state")
+                ?: snapshot?.optJSONObject("lifecycle")?.nonBlank("terminal_state")
+                ?: journal?.nonBlank("terminal_state"),
             pendingUserMessage = pendingUserMessage,
             pendingGoalContinuationId = pendingGoalContinuationId,
             composerDraftText = composerDraftText,
@@ -180,8 +192,13 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         }
     }
 
-    private fun JSONObject.nonBlank(key: String): String? =
-        (opt(key) as? String)?.takeIf { it.isNotBlank() && it != "null" }
+    private fun JSONObject.nonBlank(key: String): String? {
+        return when (val value = opt(key)) {
+            is String -> value.takeIf { it.isNotBlank() && it != "null" }
+            is Number -> value.toString()
+            else -> null
+        }
+    }
 
     private fun request(method: String, path: String, body: JSONObject? = null, csrf: Boolean = false): JSONObject {
         val snapshot = runtime()

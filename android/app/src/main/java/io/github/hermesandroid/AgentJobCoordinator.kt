@@ -211,8 +211,23 @@ object AgentJobCoordinator {
     fun pauseJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean = synchronized(lock) {
         val current = ledger?.get(profileId, jobId) ?: return@synchronized false
         requestQueuedBoundActionLocked(current, JobAction.PAUSE)?.let { return@synchronized it }
-        if (current.state == JobState.RUNNING && activeJobId == jobId && executor != null) {
-            if (actions[jobId] != JobAction.CANCEL) actions[jobId] = JobAction.PAUSE
+        if (current.state == JobState.RUNNING) {
+            val schedule = ledger?.scheduleForJob(profileId, jobId) ?: return@synchronized false
+            val payload = loadPayloadLocked(current, schedule) ?: return@synchronized false
+            val durableAction = if (actions[jobId] == JobAction.CANCEL) "cancel" else "pause"
+            runCatching {
+                payloadStore!!.save(schedule.payloadRef, payload.copy(pendingAction = durableAction))
+            }.getOrElse { return@synchronized false }
+            if (activeJobId == jobId && executor != null) {
+                if (actions[jobId] != JobAction.CANCEL) actions[jobId] = JobAction.PAUSE
+                return@synchronized true
+            }
+            ledger?.markRecoveryNeeded(
+                profileId, jobId, JobState.RUNNING, current.updatedAt,
+                "pause requested; exact remote outcome pending",
+            )?.also { publishJobLocked(it) }
+            enableScheduleLocked(profileId, jobId, System.currentTimeMillis())
+            wakeService()
             return@synchronized true
         }
         if (current.state !in setOf(JobState.QUEUED, JobState.RUNNING)) return@synchronized false
