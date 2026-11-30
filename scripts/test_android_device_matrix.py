@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -266,6 +267,209 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         for slot in required:
             self.assertNotIn("model", slot)
             self.assertNotIn("serial", slot)
+
+    def test_validate_receipt_uses_canonical_test_contract_not_caller_matrix(self):
+        for caller_test_ids in ([], ["RD-ID-01"]):
+            with self.subTest(caller_test_ids=caller_test_ids):
+                receipt = receipt_fixture()
+                receipt["tests"] = receipt["tests"][:len(caller_test_ids)]
+                receipt["aggregate_status"] = "NOT RUN"
+                errors = matrix.validate_receipt(receipt, {"test_ids": caller_test_ids})
+                self.assertTrue(errors)
+                self.assertTrue(any("missing test id" in error for error in errors), errors)
+
+    def test_public_evidence_path_diagnostics_are_safe_without_serial_metadata(self):
+        raw_serial = "R58M1234567"
+        for path_mode in ("missing", "mismatched"):
+            with self.subTest(path_mode=path_mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = receipt_fixture()
+                receipt["device"].update(serial_sha256=None, serial_suffix=None, serial_length=None)
+                evidence = root / f"{path_mode}-{raw_serial}.txt"
+                if path_mode == "mismatched":
+                    evidence.write_text("safe evidence\n", encoding="utf-8")
+                test = receipt["tests"][0]
+                test.update(
+                    status="FAIL",
+                    observed="The evidence path was rejected.",
+                    reason="The evidence path was not valid.",
+                    failure_class="device",
+                    evidence=[{
+                        "path": evidence.name,
+                        "sha256": "0" * 64,
+                        "kind": "device-metadata",
+                    }],
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                )
+                receipt["aggregate_status"] = "FAIL"
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                rendered = "\n".join(errors)
+                self.assertTrue(errors)
+                self.assertNotIn(raw_serial, rendered)
+                self.assertIn("<redacted-evidence-path>", rendered)
+
+                receipt_path = root / "receipt.json"
+                receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+                missing = root / f"record-{raw_serial}.txt"
+                with self.assertRaises(matrix.HarnessError) as raised:
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed="The evidence path was rejected.",
+                        reason="The evidence path was not valid.",
+                        failure_class="device",
+                        evidence_paths=[missing],
+                        evidence_kinds=["device-metadata"],
+                    )
+                self.assertNotIn(raw_serial, str(raised.exception))
+                self.assertIn("<redacted-evidence-path>", str(raised.exception))
+
+    def test_public_validation_and_record_fail_closed_for_non_object_device_metadata(self):
+        for device_metadata in (None, [], "device-R58M1234567"):
+            with self.subTest(device_metadata=device_metadata), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                evidence = root / "device-metadata.txt"
+                evidence.write_text("safe device metadata\n", encoding="utf-8")
+                receipt = receipt_fixture()
+                receipt["device"] = device_metadata
+                test = receipt["tests"][0]
+                test.update(
+                    status="FAIL",
+                    observed="The device metadata was rejected.",
+                    reason="The receipt device metadata is malformed.",
+                    failure_class="device",
+                    evidence=[{
+                        "path": evidence.name,
+                        "sha256": hashlib.sha256(evidence.read_bytes()).hexdigest(),
+                        "kind": "device-metadata",
+                    }],
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                )
+                receipt["aggregate_status"] = "FAIL"
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                self.assertTrue(errors)
+                self.assertTrue(any("device" in error for error in errors), errors)
+
+                receipt_path = root / "receipt.json"
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                with self.assertRaises(matrix.HarnessError) as raised:
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed="The device metadata was rejected.",
+                        reason="The receipt device metadata is malformed.",
+                        failure_class="device",
+                        evidence_paths=[evidence],
+                        evidence_kinds=["device-metadata"],
+                    )
+                self.assertNotIn("AttributeError", str(raised.exception))
+
+    def test_serial_hash_budget_is_global_across_public_validation_operations(self):
+        limit = 32
+        values = [
+            f"{index:04d}" + "z" * (matrix._SERIAL_SCAN_TOKEN_MAX - 4)
+            for index in range(4)
+        ]
+        original_sha256 = hashlib.sha256
+
+        def counted_sha256(data=b"", *args, **kwargs):
+            if isinstance(data, (bytes, bytearray, memoryview)) and 9 <= len(data) <= matrix._SERIAL_SCAN_CANDIDATE_MAX:
+                serial_hashes[0] += 1
+                if serial_hashes[0] > limit:
+                    raise AssertionError("serial hash budget exceeded")
+            return original_sha256(data, *args, **kwargs)
+
+        receipt = receipt_fixture()
+        receipt["untrusted"] = values
+        serial_hashes = [0]
+        with patch.object(matrix, "_SERIAL_SCAN_HASH_BUDGET", limit), \
+             patch.object(matrix.hashlib, "sha256", side_effect=counted_sha256):
+            errors = matrix.validate_receipt(receipt)
+        self.assertTrue(errors)
+        self.assertLessEqual(serial_hashes[0], limit)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+            evidence_paths = []
+            for index, value in enumerate(values):
+                evidence = root / f"evidence-{index}.log"
+                evidence.write_text(value, encoding="utf-8")
+                evidence_paths.append(evidence)
+            serial_hashes = [0]
+            with patch.object(matrix, "_SERIAL_SCAN_HASH_BUDGET", limit), \
+                 patch.object(matrix.hashlib, "sha256", side_effect=counted_sha256):
+                with self.assertRaises(matrix.HarnessError):
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed="Serial scanning was bounded.",
+                        reason="The evidence scan must fail closed at its global budget.",
+                        failure_class="device",
+                        evidence_paths=evidence_paths,
+                        evidence_kinds=["device-metadata"] * len(evidence_paths),
+                    )
+            self.assertLessEqual(serial_hashes[0], limit)
+
+    def test_public_paths_fail_closed_when_evidence_changes_during_bounded_read(self):
+        data = b"safe evidence\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root / "device-metadata.txt"
+            evidence.write_bytes(data)
+            receipt = receipt_fixture()
+            test = receipt["tests"][0]
+            test.update(
+                status="FAIL",
+                observed="The evidence changed during validation.",
+                reason="The evidence file changed during the bounded read.",
+                failure_class="device",
+                evidence=[{
+                    "path": evidence.name,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "kind": "device-metadata",
+                }],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            receipt["aggregate_status"] = "FAIL"
+
+            real_fstat = matrix.os.fstat
+
+            def changed_fstat(fd):
+                observed = real_fstat(fd)
+                return SimpleNamespace(
+                    st_size=observed.st_size + 1,
+                    st_dev=observed.st_dev,
+                    st_ino=observed.st_ino,
+                )
+
+            with patch.object(matrix.os, "fstat", side_effect=changed_fstat):
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            self.assertTrue(any("changed" in error or "race" in error or "bounded" in error for error in errors), errors)
+
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+            original = receipt_path.read_text(encoding="utf-8")
+            with patch.object(matrix.os, "fstat", side_effect=changed_fstat):
+                with self.assertRaisesRegex(matrix.HarnessError, "changed|race|bounded"):
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed="The evidence changed during recording.",
+                        reason="The evidence file changed during the bounded read.",
+                        failure_class="device",
+                        evidence_paths=[evidence],
+                        evidence_kinds=["device-metadata"],
+                    )
+            self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
 
     def test_required_scenarios_reject_unbound_static_json_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
