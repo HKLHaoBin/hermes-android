@@ -38,6 +38,22 @@ def remove_tree(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def rewrite_bytes(data: bytes, replacements: list[tuple[str, str]]) -> bytes:
+    """Rewrite UTF-8 placeholders without decoding unrelated payload bytes."""
+    result = data
+    for old, replacement in replacements:
+        if old:
+            result = result.replace(old.encode("utf-8"), replacement.encode("utf-8"))
+    return result
+
+
+def rewrite_file(path: Path, replacements: list[tuple[str, str]]) -> None:
+    original = path.read_bytes()
+    rewritten = rewrite_bytes(original, replacements)
+    if rewritten != original:
+        path.write_bytes(rewritten)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--zip", type=Path, required=True)
@@ -97,11 +113,11 @@ def main() -> int:
         def resolve(value: str) -> str:
             return value.replace(ph["root"], final).replace(ph["prefix"], prefix)
 
+        replacements = [(ph["root"], final), (ph["prefix"], prefix)]
         for rel in m["rewrite"]:
             f = dest / rel
             if f.is_file():
-                text = f.read_bytes().decode("latin-1")
-                f.write_bytes(resolve(text).encode("latin-1"))
+                rewrite_file(f, replacements)
         for rel, target in m["symlinks"]:
             link = dest / rel
             link.parent.mkdir(parents=True, exist_ok=True)

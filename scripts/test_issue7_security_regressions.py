@@ -1,6 +1,8 @@
 """Focused source contracts for the maintainer findings in this repair stage."""
+import importlib.util
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -230,6 +232,8 @@ class SecurityRepairContracts(unittest.TestCase):
         replace = method(self.installer, "replaceByteSequence")
         rewrite = method(self.installer, "rewriteBytes")
         paths = method(self.installer, "rewriteLegacyPaths")
+        installer_script = ROOT / "scripts/install_payload.py"
+        script = installer_script.read_text(encoding="utf-8")
         self.assertIn("old.indices.all", replace)
         self.assertIn("ByteArrayOutputStream", replace)
         self.assertIn("replaceByteSequence(", rewrite)
@@ -241,6 +245,24 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("rootPh to destination.absolutePath", paths)
         self.assertIn("prefixPh to prefixDir", paths)
         self.assertNotIn("String(oldBytes, Charsets.ISO_8859_1)", self.installer)
+        self.assertIn("def rewrite_bytes", script)
+        self.assertIn("def rewrite_file", script)
+
+        spec = importlib.util.spec_from_file_location("issue7_install_payload", installer_script)
+        if spec is None or spec.loader is None:
+            self.fail("could not load install_payload.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy-内容-π.bin"
+            original = b"prefix:\xff @@ROOT@@/app \x80\n"
+            final_root = str(Path(tmp) / "最终-路径")
+            path.write_bytes(original)
+            module.rewrite_file(path, [("@@ROOT@@", final_root)])
+            self.assertEqual(
+                path.read_bytes(),
+                b"prefix:\xff " + final_root.encode("utf-8") + b"/app \x80\n",
+            )
 
     def test_workflow_keeps_contract_command_continuation_intact(self):
         continuation = "scripts.test_issue7_smoke_contract " + "\\" + "\n" + "            scripts.test_issue7_parent_gate"

@@ -102,9 +102,10 @@ object ProcUtil {
         ownerToken: String? = null,
         rootPath: String? = null,
     ): Boolean {
-        if (expectedStartTime != null && proc.startTime != expectedStartTime) return false
+        if (proc.pid <= 0 || proc.startTime <= 0L) return false
+        if (expectedStartTime != null && (expectedStartTime <= 0L || proc.startTime != expectedStartTime)) return false
         if (rootPath != null && !proc.cmdline.contains(rootPath)) return false
-        if (ownerToken != null && (!proc.ownerTokenKnown || proc.ownerToken != ownerToken)) return false
+        if (ownerToken != null && (ownerToken.isBlank() || !proc.ownerTokenKnown || proc.ownerToken != ownerToken)) return false
         return true
     }
 
@@ -144,6 +145,7 @@ object ProcUtil {
         rootPath: String? = null,
         permit: () -> Boolean = { true },
     ) {
+        if (ownerToken.isNullOrBlank() && rootPath != null) return
         if (pid <= 0 || !permit()) return
         val snapshot = list()
         val root = snapshot.firstOrNull { it.pid == pid } ?: return
@@ -196,13 +198,15 @@ object ProcUtil {
                 throw IOException("process owner lineage does not match owner record")
             }
         }
-        val currentLineage = if (ownerToken == null) {
-            emptySet()
-        } else {
-            snapshot
-                .filter { it.ownerTokenKnown && it.ownerToken == ownerToken }
-                .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
+        if (ownerToken.isNullOrBlank()) {
+            if (lineage?.identities?.isNotEmpty() == true) {
+                throw IOException("process owner token is missing")
+            }
+            return emptyList()
         }
+        val currentLineage = snapshot
+            .filter { it.ownerTokenKnown && it.ownerToken == ownerToken && it.cmdline.contains(rootPath) }
+            .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
             .toSet()
         val tracked = ArrayList<Proc>()
         lineage?.identities?.toMap()?.forEach { (pid, expectedStartTime) ->
@@ -216,15 +220,17 @@ object ProcUtil {
             if (current.startTime != expectedStartTime) {
                 throw IOException("tracked process identity changed")
             }
-            if (ownerToken != null && (!current.ownerTokenKnown || current.ownerToken != ownerToken)) {
+            if (expectedStartTime <= 0L || !current.ownerTokenKnown || current.ownerToken != ownerToken) {
                 throw IOException("tracked process owner identity is unresolved")
             }
             tracked += current
         }
         val currentCandidates = snapshot.filter { proc ->
-            val candidate = proc.cmdline.contains(rootPath) || proc.pid in currentLineage
+            val rootMatch = proc.cmdline.contains(rootPath) &&
+                proc.ownerTokenKnown && proc.ownerToken == ownerToken
+            val candidate = rootMatch || proc.pid in currentLineage
             if (!candidate) return@filter false
-            if (ownerToken != null && (!proc.ownerTokenKnown || proc.ownerToken != ownerToken)) {
+            if (proc.pid <= 0 || proc.startTime <= 0L || !proc.ownerTokenKnown || proc.ownerToken != ownerToken) {
                 throw IOException("process owner identity is unresolved")
             }
             lineage?.identities?.put(proc.pid, proc.startTime)

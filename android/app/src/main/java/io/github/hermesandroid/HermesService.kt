@@ -238,6 +238,14 @@ class HermesService : Service() {
 
     private fun launchLocked() {
         if (worker?.isAlive == true) return
+        val processCommandGeneration = currentProcessCommandGeneration()
+        if (!isProcessCommandCurrent(processCommandGeneration) ||
+            latestCommand !in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART)) {
+            pendingStart = false
+            pendingRestart = false
+            pendingRestartGeneration = null
+            return
+        }
         if (processWideStartHandoffPending() && !processWideStartHandoffClaimedByThisService()) {
             pendingStart = true
             return
@@ -253,7 +261,6 @@ class HermesService : Service() {
         pendingRestart = false
         pendingRestartGeneration = null
         val generation = commandGeneration
-        val processCommandGeneration = currentProcessCommandGeneration()
         worker = thread(name = "hermes-runtime") { runRuntime(generation, processCommandGeneration) }
     }
 
@@ -695,6 +702,19 @@ class HermesService : Service() {
                         stopping = true
                         superseded = true
                     } else {
+                        val launchAllowed = isProcessCommandCurrent(currentProcessCommandGeneration()) &&
+                            latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART)
+                        if (!launchAllowed) {
+                            pendingStart = false
+                            pendingRestart = false
+                            pendingRestartGeneration = null
+                            teardownInProgress = false
+                            stopping = false
+                            if (stopSelfWhenDone && latestCommand != Command.DESTROY) {
+                                if (stopSelfResult(teardownStartId)) stopForegroundCompat()
+                            }
+                            return
+                        }
                         pendingStart = false
                         pendingRestart = false
                         pendingRestartGeneration = null
@@ -702,10 +722,21 @@ class HermesService : Service() {
                         stopping = false
                         crashTimes.clear()
                         if (processWideStartHandoffPending()) {
-                            if (processWideStartHandoffClaimedByThisService()) launchLocked()
+                            if (processWideStartHandoffClaimedByThisService() &&
+                                isProcessCommandCurrent(currentProcessCommandGeneration()) &&
+                                latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART)) {
+                                launchLocked()
+                            }
                             return
                         }
-                        launchLocked()
+                        if (isProcessCommandCurrent(currentProcessCommandGeneration()) &&
+                            latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART)) {
+                            launchLocked()
+                        } else {
+                            pendingStart = false
+                            pendingRestart = false
+                            pendingRestartGeneration = null
+                        }
                         return
                     }
                 }
@@ -933,7 +964,16 @@ class HermesService : Service() {
                     throw PayloadInstaller.InstallCancelledException()
                 }
                 writeProcessOwnerRecord(launchRoot, ownerToken)
-                proc = pb.start()
+                proc = try {
+                    pb.start()
+                } catch (error: Throwable) {
+                    try {
+                        clearProcessOwnerRecord(launchRoot, ownerToken)
+                    } catch (cleanupFailure: Throwable) {
+                        error.addSuppressed(cleanupFailure)
+                    }
+                    throw error
+                }
                 process = proc
                 processGeneration = generation
                 processRoot = launchRoot
@@ -946,6 +986,9 @@ class HermesService : Service() {
             }
             val childPid = child.pid
             val childStartTime = child.startTime
+            // Make the launched identity durable before publishing it only in
+            // memory. App death after this point must retain the exact lineage.
+            writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))
             synchronized(lifecycleLock) {
                 if (generation != commandGeneration || stopping || !isProcessCommandCurrent(processCommandGeneration)) {
                     proc.destroy()
@@ -1105,7 +1148,7 @@ class HermesService : Service() {
                 if (!ownerIsCurrentLocked(owner)) {
                     throw UnexpectedRunningPublicationException("Hermes process identity changed before RUNNING publication")
                 }
-                if (!installer.markHealthy(expectedPendingGeneration)) {
+                if (!installer.markHealthy(expectedPendingGeneration, ::quiescePayload)) {
                     throw UnexpectedRunningPublicationException("payload healthy-state CAS failed before RUNNING publication")
                 }
                 applyManifestIdentity(installer, manifest, updateError)
@@ -1352,33 +1395,38 @@ class HermesService : Service() {
         ownerToken: String,
         lineage: Map<Int, Long> = emptyMap(),
     ) {
-        filesDir.mkdirs()
-        if (FileTools.isSymlink(processOwnerRecord)) {
-            throw IOException("process owner record is symlink")
-        }
-        val temp = File(filesDir, "${processOwnerRecord.name}.tmp")
-        if (FileTools.isSymlink(temp)) throw IOException("process owner record temp is symlink")
-        if (FileTools.exists(temp)) {
-            if (!temp.isFile || !temp.delete() || FileTools.exists(temp)) {
-                throw IOException("process owner record temp is not removable")
+        synchronized(processWidePublicationLock) {
+            if (root.isBlank() || ownerToken.isBlank() || lineage.any { it.key <= 0 || it.value <= 0L }) {
+                throw IOException("process owner record identity is invalid")
             }
-        }
-        val value = org.json.JSONObject()
-            .put("format", 1)
-            .put("root", root)
-            .put("owner_token", ownerToken)
-            .put("lineage", org.json.JSONArray().apply {
-                lineage.toSortedMap().forEach { (pid, startTime) ->
-                    put(org.json.JSONObject().put("pid", pid).put("start_time", startTime))
+            filesDir.mkdirs()
+            if (FileTools.isSymlink(processOwnerRecord)) {
+                throw IOException("process owner record is symlink")
+            }
+            val temp = File(filesDir, "${processOwnerRecord.name}.tmp")
+            if (FileTools.isSymlink(temp)) throw IOException("process owner record temp is symlink")
+            if (FileTools.exists(temp)) {
+                if (!temp.isFile || !temp.delete() || FileTools.exists(temp)) {
+                    throw IOException("process owner record temp is not removable")
                 }
-            })
-        FileOutputStream(temp).use { output ->
-            output.write(value.toString().toByteArray(Charsets.UTF_8))
-            output.fd.sync()
-        }
-        if (!temp.renameTo(processOwnerRecord)) {
-            temp.delete()
-            throw IOException("无法原子写入 process owner record")
+            }
+            val value = org.json.JSONObject()
+                .put("format", 1)
+                .put("root", root)
+                .put("owner_token", ownerToken)
+                .put("lineage", org.json.JSONArray().apply {
+                    lineage.toSortedMap().forEach { (pid, startTime) ->
+                        put(org.json.JSONObject().put("pid", pid).put("start_time", startTime))
+                    }
+                })
+            FileOutputStream(temp).use { output ->
+                output.write(value.toString().toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            if (!temp.renameTo(processOwnerRecord)) {
+                temp.delete()
+                throw IOException("无法原子写入 process owner record")
+            }
         }
     }
 
@@ -1392,7 +1440,10 @@ class HermesService : Service() {
         } catch (error: Throwable) {
             throw IOException("process owner record is corrupt", error)
         }
-        if (value.optInt("format", -1) != 1 || value.optString("root") != root) return null
+        if (value.optInt("format", -1) != 1) {
+            throw IOException("process owner record format is invalid")
+        }
+        if (value.optString("root") != root) return null
         val ownerToken = value.optString("owner_token").takeIf { it.isNotBlank() }
             ?: throw IOException("process owner record has no owner token")
         val lineage = linkedMapOf<Int, Long>()
@@ -1416,6 +1467,9 @@ class HermesService : Service() {
         if (ownerToken != null && record.ownerToken != ownerToken) {
             throw IOException("process owner record changed during cleanup")
         }
+        if (record.lineage.isEmpty()) {
+            throw IOException("process owner lineage is unavailable")
+        }
         return ProcUtil.OwnedLineage(record.root, record.ownerToken, record.lineage)
     }
 
@@ -1425,24 +1479,22 @@ class HermesService : Service() {
         lineage: ProcUtil.OwnedLineage,
     ) {
         if (ownerToken == null) return
-        if (lineage.rootPath != root || lineage.ownerToken != ownerToken ||
-            readProcessOwnerRecord(root) != ownerToken) {
-            throw IOException("process owner lineage changed during cleanup")
+        synchronized(processWidePublicationLock) {
+            if (lineage.rootPath != root || lineage.ownerToken != ownerToken ||
+                readProcessOwnerRecord(root) != ownerToken) {
+                throw IOException("process owner lineage changed during cleanup")
+            }
+            writeProcessOwnerRecord(root, ownerToken, lineage.identities)
         }
-        writeProcessOwnerRecord(root, ownerToken, lineage.identities)
     }
 
     private fun clearProcessOwnerRecord(root: String, ownerToken: String?) {
-        if (!FileTools.exists(processOwnerRecord)) return
-        if (FileTools.isSymlink(processOwnerRecord) || !processOwnerRecord.isFile) {
-            throw IOException("process owner record is not a regular file")
-        }
-        val value = org.json.JSONObject(processOwnerRecord.readText(Charsets.UTF_8))
-        if (value.optString("root") != root) return
-        val recordedToken = value.optString("owner_token")
-        if (ownerToken != null && recordedToken != ownerToken) return
-        if (!processOwnerRecord.delete() && FileTools.exists(processOwnerRecord)) {
-            throw IOException("无法清理 process owner record")
+        synchronized(processWidePublicationLock) {
+            val metadata = readProcessOwnerMetadata(root) ?: return
+            if (ownerToken == null || metadata.ownerToken != ownerToken) return
+            if (!processOwnerRecord.delete() && FileTools.exists(processOwnerRecord)) {
+                throw IOException("无法清理 process owner record")
+            }
         }
     }
 

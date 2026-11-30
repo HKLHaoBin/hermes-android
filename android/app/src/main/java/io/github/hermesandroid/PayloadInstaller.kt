@@ -737,15 +737,18 @@ class PayloadInstaller(private val context: Context) {
         )
         if (!committed) return@synchronized readState().optStringOrNull("active")
         failed?.takeIf { it != restored && it != retained }?.let { FileTools.deleteTree(slotDir(it)) }
-        pruneSlots()
+        pruneSlots(beforeDiscard)
         restored
     }
 
     /** Mark the active candidate healthy while retaining previous-good for rollback. */
-    fun markHealthy(expectedPendingGeneration: Long? = null): Boolean = synchronized(activationStateLock) {
+    fun markHealthy(
+        expectedPendingGeneration: Long? = null,
+        beforeDiscard: ((String) -> Unit)? = null,
+    ): Boolean = synchronized(activationStateLock) {
         val state = readState()
         if (!state.optBoolean("pending", false)) {
-            pruneSlots()
+            pruneSlots(beforeDiscard)
             return@synchronized true
         }
         if (expectedPendingGeneration == null ||
@@ -762,7 +765,7 @@ class PayloadInstaller(private val context: Context) {
             expectedGeneration = state.optLong("generation", 0L),
         )
         if (!committed) return@synchronized false
-        pruneSlots()
+        pruneSlots(beforeDiscard)
         true
     }
 
@@ -776,7 +779,7 @@ class PayloadInstaller(private val context: Context) {
         manifest: JSONObject,
         progress: (Float, String) -> Unit,
         cancelled: () -> Boolean = { false },
-        beforeDiscard: (String) -> Unit = {},
+        beforeDiscard: ((String) -> Unit)? = null,
     ): Long? {
         val payloadId = manifest.getString("payload_id")
         validateSlotId(payloadId)
@@ -815,7 +818,12 @@ class PayloadInstaller(private val context: Context) {
             progress(1f, "运行环境已就绪")
             return pendingGeneration
         }
-        if (FileTools.exists(candidate) && current != payloadId) FileTools.deleteTree(candidate)
+        if (FileTools.exists(candidate) && current != payloadId) {
+            val quiesce = beforeDiscard ?: throw IOException("quiescence callback required before candidate discard")
+            quiesce(candidate.absolutePath)
+            FileTools.deleteTree(candidate)
+            if (FileTools.exists(candidate)) throw IOException("无法清理旧运行环境 candidate")
+        }
         val staging = File(slotsDir, ".staging-$payloadId-${UUID.randomUUID()}")
         FileTools.deleteTree(staging)
         staging.mkdirs()
@@ -942,14 +950,15 @@ class PayloadInstaller(private val context: Context) {
 
     private fun quarantineInvalidActive(
         payloadId: String,
-        beforeDiscard: (String) -> Unit,
+        beforeDiscard: ((String) -> Unit)?,
         rejected: String? = null,
     ) {
         val state = readState()
         if (state.optStringOrNull("active") != payloadId) return
         val previous = state.optStringOrNull("previous_good")
             ?.takeIf { validateSlot(slotDir(it), null) }
-        beforeDiscard(slotDir(payloadId).absolutePath)
+        val quiesce = beforeDiscard ?: throw IOException("quiescence callback required before slot discard")
+        quiesce(slotDir(payloadId).absolutePath)
         writeState(
             previous,
             null,
@@ -958,13 +967,14 @@ class PayloadInstaller(private val context: Context) {
             rejected = rejected,
         )
         FileTools.deleteTree(slotDir(payloadId))
-        pruneSlots()
+        pruneSlots(quiesce)
     }
 
-    private fun quarantineInvalidPreviousGood(payloadId: String, beforeDiscard: (String) -> Unit) {
+    private fun quarantineInvalidPreviousGood(payloadId: String, beforeDiscard: ((String) -> Unit)?) {
         val state = readState()
         if (state.optStringOrNull("previous_good") != payloadId) return
-        beforeDiscard(slotDir(payloadId).absolutePath)
+        val quiesce = beforeDiscard ?: throw IOException("quiescence callback required before slot discard")
+        quiesce(slotDir(payloadId).absolutePath)
         writeState(
             state.optStringOrNull("active"),
             null,
@@ -973,7 +983,7 @@ class PayloadInstaller(private val context: Context) {
             rejected = state.optStringOrNull("rejected"),
         )
         FileTools.deleteTree(slotDir(payloadId))
-        pruneSlots()
+        pruneSlots(quiesce)
     }
 
     private fun activateExisting(
@@ -1130,13 +1140,18 @@ class PayloadInstaller(private val context: Context) {
         val validPrevious = previous?.takeIf { it != validActive && validateSlot(slotDir(it), null) }
         val invalidActive = active != null && validActive == null
         val invalidPrevious = previous != null && validPrevious == null
-        if (invalidActive && beforeDiscard == null) {
-            throw IOException("active slot integrity invalid; quiescence callback required")
-        }
-        if (invalidActive) beforeDiscard?.invoke(slotDir(active!!).absolutePath)
-        if (invalidPrevious) beforeDiscard?.invoke(slotDir(previous!!).absolutePath)
         val newActive = validActive ?: validPrevious
         val newPrevious = if (validActive == null) null else validPrevious
+        val children = slotsDir.listFiles()?.toList().orEmpty()
+        val discardedChildren = children.filter { it.name !in setOfNotNull(newActive, newPrevious) }
+        val discardedRoots = LinkedHashSet<String>()
+        if (invalidActive) discardedRoots += slotDir(active!!).absolutePath
+        if (invalidPrevious) discardedRoots += slotDir(previous!!).absolutePath
+        discardedChildren.forEach { discardedRoots += it.absolutePath }
+        if (discardedRoots.isNotEmpty() && beforeDiscard == null) {
+            throw IOException("quiescence callback required before slot discard")
+        }
+        discardedRoots.forEach { beforeDiscard?.invoke(it) }
         if (invalidActive || invalidPrevious) {
             writeState(
                 newActive,
@@ -1147,12 +1162,9 @@ class PayloadInstaller(private val context: Context) {
                 reusedPreviousGood = false,
             )
         }
-        val keep = setOfNotNull(newActive, newPrevious)
-        slotsDir.listFiles()?.forEach { child ->
-            if (child.name !in keep) {
-                FileTools.deleteTree(child)
-                if (FileTools.exists(child)) throw IOException("无法清理旧运行环境 slot：${child.name}")
-            }
+        discardedChildren.forEach { child ->
+            FileTools.deleteTree(child)
+            if (FileTools.exists(child)) throw IOException("无法清理旧运行环境 slot：${child.name}")
         }
     }
 

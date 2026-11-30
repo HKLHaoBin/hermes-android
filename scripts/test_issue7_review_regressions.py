@@ -140,7 +140,7 @@ class ReviewedSourceTests(unittest.TestCase):
         service = method(self.service, "runRuntime")
         self.assertLess(service.index("installer.pruneStaleSlots(::quiescePayload)"), service.index("if (needsInstall"))
         healthy = method(self.installer, "markHealthy")
-        self.assertIn("pruneSlots()", healthy)
+        self.assertIn("pruneSlots(beforeDiscard)", healthy)
         self.assertIn("expectedPendingGeneration", healthy)
         prune = method(self.installer, "pruneSlots")
         self.assertIn('state.optStringOrNull("active")', prune)
@@ -223,6 +223,28 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("pendingRestartGeneration == commandGeneration", preserve)
         self.assertIn("pendingRestartGeneration = null", self.service)
 
+    def test_teardown_rechecks_process_command_before_launching_a_replacement(self):
+        teardown = method(self.service, "teardownLoop")
+        launch = method(self.service, "launchLocked")
+        self.assertIn("isProcessCommandCurrent(currentProcessCommandGeneration())", teardown)
+        self.assertIn("pendingStart = false", teardown)
+        self.assertIn("pendingRestart = false", teardown)
+        self.assertIn("pendingRestartGeneration = null", teardown)
+        self.assertLess(teardown.index("isProcessCommandCurrent(currentProcessCommandGeneration())"),
+                        teardown.index("launchLocked()"))
+        self.assertIn("isProcessCommandCurrent(processCommandGeneration)", launch)
+        self.assertIn("pendingStart = false", launch)
+        self.assertIn("pendingRestart = false", launch)
+
+    def test_launched_owner_lineage_is_durable_before_process_publication(self):
+        run = method(self.service, "runRuntime")
+        lineage = method(self.service, "readProcessOwnerLineage")
+        persist = "writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))"
+        self.assertIn(persist, run)
+        self.assertLess(run.index(persist), run.index("processOwner = ProcessOwner("))
+        self.assertIn("clearProcessOwnerRecord(launchRoot, ownerToken)", run)
+        self.assertIn("process owner lineage is unavailable", lineage)
+
     def test_unexpected_running_publication_failure_is_not_command_cancellation(self):
         run = method(self.service, "runRuntime")
         publish = method(self.service, "publishRunningIfCurrent")
@@ -258,10 +280,21 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("ownerTokenKnown", candidates)
         self.assertIn("throw IOException", candidates)
         self.assertIn("ownedCandidates(rootPath, ownerToken, snapshot)", sweep)
+        self.assertIn("if (ownerToken.isNullOrBlank())", candidates)
+        self.assertIn("return emptyList()", candidates)
+        self.assertIn("ownerTokenKnown && it.ownerToken == ownerToken && it.cmdline.contains(rootPath)", candidates)
         quiesce = self.service[self.service.index("private fun quiescePayload(root: String, permit"):self.service.index("    private fun waitHealthy")]
         self.assertIn("val ownerToken = readProcessOwnerRecord(root)", quiesce)
         self.assertIn("ProcUtil.ownedCandidates(root, ownerToken", quiesce)
         self.assertNotIn("ownerToken != null && (!p.ownerTokenKnown", quiesce)
+
+    def test_invalid_owner_metadata_cannot_be_cleared_as_unowned(self):
+        metadata = method(self.service, "readProcessOwnerMetadata")
+        clear = method(self.service, "clearProcessOwnerRecord")
+        self.assertIn('if (value.optInt("format", -1) != 1)', metadata)
+        self.assertIn('throw IOException("process owner record format is invalid")', metadata)
+        self.assertIn("val metadata = readProcessOwnerMetadata(root) ?: return", clear)
+        self.assertIn("if (ownerToken == null || metadata.ownerToken != ownerToken) return", clear)
 
     def test_post_sweep_cleanup_reuses_persisted_process_lineage(self):
         proc_lineage = method(self.procutil, "captureOwnedLineage")
@@ -362,6 +395,20 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("if (FileTools.exists(legacyMarker)) return", retry)
         self.assertLess(delete.index('put("status", "migration-status-pending-clear")'), delete.index("legacyMarker.delete()"))
         self.assertLess(delete.index("legacyMarker.delete()"), delete.index("clearLegacyStatus()"))
+
+    def test_prune_quiesces_every_slot_before_discard_and_health_paths_pass_it(self):
+        prune = method(self.installer, "pruneSlots")
+        rollback = method(self.installer, "rollback")
+        healthy = method(self.installer, "markHealthy")
+        publish = method(self.service, "publishRunningIfCurrent")
+        install = method(self.installer, "install")
+        self.assertIn("val children = slotsDir.listFiles()", prune)
+        self.assertIn("quiescence callback required", prune)
+        self.assertIn("discardedRoots.forEach { beforeDiscard?.invoke(it) }", prune)
+        self.assertIn("pruneSlots(beforeDiscard)", rollback)
+        self.assertIn("pruneSlots(beforeDiscard)", healthy)
+        self.assertIn("beforeDiscard: ((String) -> Unit)? = null", install)
+        self.assertIn("installer.markHealthy(expectedPendingGeneration, ::quiescePayload)", publish)
 
 
 if __name__ == "__main__":
