@@ -415,7 +415,10 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(matrix._evidence_content_findings(safe_minified, "evidence", embedded_digest, embedded_serial[-4:], len(embedded_serial)), [])
         self.assertEqual(matrix._evidence_content_findings(b"safe-token-" + b"z" * 400, "evidence", embedded_digest, embedded_serial[-4:], len(embedded_serial)), [])
         self.assertEqual(matrix._evidence_content_findings(b"safe-token-" + b"z" * 400, "evidence", embedded_digest), [])
-        self.assertEqual(matrix._evidence_content_findings(b"safe-token-" + b"z" * 4097, "evidence", embedded_digest), [])
+        self.assertTrue(
+            matrix._evidence_content_findings(b"safe-token-" + b"z" * 4097, "evidence", embedded_digest),
+            "oversized untrusted tokens must fail closed",
+        )
         for suffix in ("ZZ", embedded_serial[-4:] + "\n"):
             with self.subTest(invalid_or_absent_suffix=suffix):
                 self.assertTrue(
@@ -472,13 +475,13 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt["device"]["device_id"] = "device-R58M1234567"
         self.assertTrue(any("serial" in error.lower() for error in matrix.validate_receipt(receipt)))
 
-    def test_serial_redaction_falls_back_when_declared_length_is_wrong(self):
+    def test_serial_redaction_falls_back_when_declared_length_or_suffix_is_wrong(self):
         raw_serial = "R58M1234567"
         serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
         declared_length = len(raw_serial) + 1
         receipt = receipt_fixture()
         receipt["device"]["serial_sha256"] = serial_digest
-        receipt["device"]["serial_suffix"] = raw_serial[-4:]
+        receipt["device"]["serial_suffix"] = "ZZZZ"
         receipt["device"]["serial_length"] = declared_length
         receipt["device"]["device_id"] = f"device-{raw_serial}"
         errors = matrix.validate_receipt(receipt)
@@ -494,6 +497,54 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 declared_length,
             )
         )
+
+    def test_serial_redaction_fails_closed_before_hashing_an_unbounded_token(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        with patch.object(matrix.hashlib, "sha256", side_effect=AssertionError("unbounded serial scan")):
+            self.assertTrue(matrix._serial_digest_matches("z" * 100_000, serial_digest))
+
+    def test_validate_receipt_redacts_raw_serial_from_structural_diagnostics(self):
+        raw_serial = "R58M1234567"
+        receipt = receipt_fixture()
+        receipt["device"].update(
+            serial_sha256=hashlib.sha256(raw_serial.encode("utf-8")).hexdigest(),
+            serial_suffix="ZZZZ",
+            serial_length=len(raw_serial) + 1,
+        )
+        receipt["device"][raw_serial] = "leaked-value"
+        errors = matrix.validate_receipt(receipt)
+        rendered = "\n".join(errors)
+        self.assertTrue(errors)
+        self.assertNotIn(raw_serial, rendered)
+        self.assertIn("<redacted-serial>", rendered)
+
+    def test_validate_receipt_redacts_raw_serial_from_structured_proof_diagnostics(self):
+        raw_serial = "R58M1234567"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = self._materialize_pass_receipt(root)
+            receipt["device"].update(
+                serial_sha256=hashlib.sha256(raw_serial.encode("utf-8")).hexdigest(),
+                serial_suffix="ZZZZ",
+                serial_length=len(raw_serial) + 1,
+            )
+            identity_sha256 = matrix._device_identity_digest(receipt["device"])
+            target = receipt["tests"][0]
+            for test in receipt["tests"]:
+                evidence_path = root / test["evidence"][0]["path"]
+                proof = json.loads(evidence_path.read_text(encoding="utf-8"))
+                proof["device"]["serial_sha256"] = receipt["device"]["serial_sha256"]
+                proof["device"]["identity_sha256"] = identity_sha256
+                if test is target:
+                    proof[raw_serial] = "leaked-value"
+                evidence_path.write_text(json.dumps(proof), encoding="utf-8")
+                test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(raw_serial, rendered)
+            self.assertIn("<redacted-serial>", rendered)
 
     def test_raw_serial_diagnostics_never_echo_serial_in_json_key_or_capture_error(self):
         raw_serial = "R58M1234567"
@@ -524,9 +575,28 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
     def test_load_json_rejects_duplicate_keys_in_receipt_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "duplicate.json"
-            path.write_text('{"device_id":"device-R58M1234567","device_id":"safe-device"}\n', encoding="utf-8")
-            with self.assertRaises(matrix.HarnessError):
+            raw_serial = "R58M1234567"
+            path.write_text(f'{{"device_id":"device-{raw_serial}","device_id":"safe-device"}}\n', encoding="utf-8")
+            with self.assertRaises(matrix.HarnessError) as raised:
                 matrix.load_json(path)
+            self.assertNotIn(raw_serial, str(raised.exception))
+
+    def test_list_adb_devices_suppresses_serial_bearing_daemon_failure_output(self):
+        raw_serial = "R58M1234567"
+        completed = type(
+            "Completed",
+            (),
+            {
+                "returncode": 1,
+                "stdout": f"List of devices attached\n{raw_serial}\tdevice\n",
+                "stderr": f"adb server failed while inspecting {raw_serial}",
+            },
+        )()
+        with patch.object(matrix.subprocess, "run", return_value=completed):
+            with self.assertRaises(matrix.BlockedError) as raised:
+                matrix.list_adb_devices("adb")
+        self.assertNotIn(raw_serial, str(raised.exception))
+        self.assertIn("daemon diagnostics suppressed", str(raised.exception))
 
     def test_record_rejects_unbound_proof_without_overwriting_the_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -171,6 +172,9 @@ _FINGERPRINT = re.compile(
 )
 _MAX_SERIAL_LENGTH = 256
 _SERIAL_SCAN_CANDIDATE_MAX = 1024
+_SERIAL_SCAN_TOKEN_MAX = 4096
+_SERIAL_SCAN_INPUT_MAX = 64 * 1024
+_SERIAL_SCAN_HASH_BUDGET = 250_000
 _SERIAL_SUFFIX_PATTERN = r"^[^\s\x00-\x1f\x7f-\x9f]{1,8}(?![\s\S])"
 _SERIAL_SUFFIX = re.compile(_SERIAL_SUFFIX_PATTERN)
 _DEVICE_IDLE_POLICY = re.compile(r"device(?:[^\w]|_)*idle", re.IGNORECASE)
@@ -240,6 +244,7 @@ _RAW_SERIAL_VALUE = re.compile(
     r"|\badb\s+-s\s+\S+|^\s*\S+\s+(?:device|unauthorized|offline)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
+_SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
 _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
@@ -378,8 +383,27 @@ def _object_shape(
         errors.append(f"{name} must be an object")
         return False
     errors.extend(f"{name} is missing required field {field}" for field in sorted(required - set(value)))
-    errors.extend(f"{name} contains undeclared field {field}" for field in sorted(set(value) - allowed))
+    errors.extend(
+        f"{name} contains undeclared field {_diagnostic_field_name(field)}"
+        for field in sorted(set(value) - allowed)
+    )
     return True
+
+
+def _diagnostic_field_name(value: Any) -> str:
+    text = str(value)
+    normalized = text.lower().replace("-", "_").replace(".", "_")
+    if normalized in {
+        "serial",
+        "raw_serial",
+        "device_serial",
+        "serial_number",
+        "serialno",
+        "ro_serialno",
+        "ro_boot_serialno",
+    } or _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(text):
+        return "<redacted-serial>"
+    return text
 
 
 def _sha(value: Any, name: str, errors: list[str], *, length: int = 64) -> None:
@@ -516,17 +540,29 @@ def _serial_value_findings(
     return findings
 
 
-def _serial_digest_matches(
+def _serial_digest_matches_uncached(
     value: str,
     serial_sha256: str,
     serial_suffix: str | None = None,
     serial_length: int | None = None,
 ) -> bool:
+    # Receipt metadata is an optimization hint, not proof. Bound both the
+    # input and the substring work, and reject oversized material closed so an
+    # attacker cannot turn validation into an unbounded hash scan.
+    if len(value) > _SERIAL_SCAN_INPUT_MAX:
+        return True
     declared_length = serial_length if type(serial_length) is int and 9 <= serial_length <= _MAX_SERIAL_LENGTH else None
+    hash_attempts = 0
+    budget_exhausted = False
 
     def matches(candidate: str) -> bool:
+        nonlocal hash_attempts, budget_exhausted
         if not 9 <= len(candidate) <= _SERIAL_SCAN_CANDIDATE_MAX:
             return False
+        if hash_attempts >= _SERIAL_SCAN_HASH_BUDGET:
+            budget_exhausted = True
+            return False
+        hash_attempts += 1
         return hashlib.sha256(candidate.encode("utf-8")).hexdigest() == serial_sha256
 
     def scan_fixed_length(token: str, length: int) -> bool:
@@ -545,6 +581,8 @@ def _serial_digest_matches(
             for start in range(max(0, end - max_length), end - 8):
                 if matches(token[start:end]) and end - start <= max_length:
                     return True
+                if budget_exhausted:
+                    return True
             search_from = suffix_start + 1
 
     def scan_all(token: str, max_length: int) -> bool:
@@ -552,29 +590,94 @@ def _serial_digest_matches(
             for end in range(start + 9, min(len(token), start + max_length) + 1):
                 if matches(token[start:end]):
                     return True
+                if budget_exhausted:
+                    return True
         return False
 
     def scan_token(token: str) -> bool:
+        if len(token) > _SERIAL_SCAN_TOKEN_MAX:
+            return True
         # serial_length is receipt metadata, not proof. Use it as a fast path,
         # then derive candidate lengths from the observed digest if it misses.
         if declared_length is not None and scan_fixed_length(token, declared_length):
             return True
+        if budget_exhausted:
+            return True
         if matches(token):
             return True
+        if budget_exhausted:
+            return True
         suffix = serial_suffix if isinstance(serial_suffix, str) and _SERIAL_SUFFIX.fullmatch(serial_suffix) else None
-        if suffix:
-            if scan_suffix_anchored(
-                token,
-                suffix,
-                _MAX_SERIAL_LENGTH if declared_length is not None else _SERIAL_SCAN_CANDIDATE_MAX,
-            ):
-                return True
-            if declared_length is not None:
-                return False
+        if suffix and scan_suffix_anchored(token, suffix, _SERIAL_SCAN_CANDIDATE_MAX):
+            return True
+        if budget_exhausted:
+            return True
+        # Never trust a stale suffix or an incorrect declared length: the
+        # bounded digest search remains the final source of truth.
         return scan_all(token, _MAX_SERIAL_LENGTH if declared_length is not None else _SERIAL_SCAN_CANDIDATE_MAX)
 
     tokens = [value] if not any(char.isspace() for char in value) else _SERIAL_TOKEN.findall(value)
     return any(scan_token(token) for token in tokens)
+
+
+@lru_cache(maxsize=4096)
+def _serial_digest_matches_cached(
+    value: str,
+    serial_sha256: str,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+) -> bool:
+    return _serial_digest_matches_uncached(value, serial_sha256, serial_suffix, serial_length)
+
+
+def _serial_digest_matches(
+    value: str,
+    serial_sha256: str,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+) -> bool:
+    if len(value) > _SERIAL_SCAN_INPUT_MAX:
+        return True
+    if (
+        not isinstance(serial_sha256, str)
+        or not isinstance(serial_suffix, (str, type(None)))
+        or (serial_length is not None and type(serial_length) is not int)
+    ):
+        return _serial_digest_matches_uncached(value, serial_sha256, serial_suffix, serial_length)
+    if len(value) > _SERIAL_SCAN_TOKEN_MAX:
+        return _serial_digest_matches_uncached(value, serial_sha256, serial_suffix, serial_length)
+    return _serial_digest_matches_cached(value, serial_sha256, serial_suffix, serial_length)
+
+
+def _redact_serial_diagnostic(
+    text: str,
+    serial_sha256: str | None,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+) -> str:
+    if not isinstance(serial_sha256, str) or not _SHA256.fullmatch(serial_sha256):
+        return text
+
+    def replace_token(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return "<redacted-serial>" if _serial_digest_matches(token, serial_sha256, serial_suffix, serial_length) else token
+
+    return re.sub(r"\S+", replace_token, text)
+
+
+def _redact_diagnostics(errors: Iterable[str], receipt: Any) -> list[str]:
+    serial_sha256 = None
+    serial_suffix = None
+    serial_length = None
+    if isinstance(receipt, dict) and isinstance(receipt.get("device"), dict):
+        device = receipt["device"]
+        serial_sha256 = device.get("serial_sha256")
+        serial_suffix = device.get("serial_suffix")
+        serial_length = device.get("serial_length")
+    return [
+        _redact_serial_diagnostic(error, serial_sha256, serial_suffix, serial_length)
+        for error in errors
+    ]
 
 
 def _serial_path(
@@ -912,7 +1015,10 @@ def _structured_evidence_errors(
         required.add("capability")
     allowed = required
     errors.extend(f"{test.get('id')}.structured_evidence missing field {field}" for field in sorted(required - set(envelope)))
-    errors.extend(f"{test.get('id')}.structured_evidence contains undeclared field {field}" for field in sorted(set(envelope) - allowed))
+    errors.extend(
+        f"{test.get('id')}.structured_evidence contains undeclared field {_diagnostic_field_name(field)}"
+        for field in sorted(set(envelope) - allowed)
+    )
     if errors:
         return errors
     if type(envelope.get("evidence_schema_version")) is not int or envelope.get("evidence_schema_version") != EVIDENCE_SCHEMA_VERSION:
@@ -1310,7 +1416,7 @@ def validate_receipt(
         "redaction",
     }
     if not _object_shape(receipt, "receipt", required=required, allowed=required, errors=errors):
-        return errors
+        return _redact_diagnostics(errors, receipt)
     if receipt.get("receipt_kind") != RECEIPT_KIND:
         errors.append(f"receipt_kind must be {RECEIPT_KIND}")
     if type(receipt.get("schema_version")) is not int or receipt.get("schema_version") != SCHEMA_VERSION:
@@ -1375,7 +1481,7 @@ def validate_receipt(
             errors.append("redaction.patterns_checked must be true")
     tests = receipt.get("tests")
     if not isinstance(tests, list):
-        return errors + ["tests must be an array"]
+        return _redact_diagnostics(errors + ["tests must be an array"], receipt)
     expected_ids = tuple(matrix.get("test_ids", TEST_IDS)) if matrix else TEST_IDS
     by_id: dict[str, Any] = {}
     for index, test in enumerate(tests):
@@ -1417,7 +1523,7 @@ def validate_receipt(
         errors.append(f"aggregate_status must be {computed}, got {receipt.get('aggregate_status')}")
     if not isinstance(receipt.get("aggregate_status"), str) or receipt.get("aggregate_status") not in STATUSES:
         errors.append(f"aggregate_status must be one of {STATUSES}")
-    return errors
+    return _redact_diagnostics(errors, receipt)
 
 
 def validate_matrix(matrix: Any) -> list[str]:
@@ -1493,7 +1599,8 @@ def load_json(path: Path) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError) as exc:
         raise HarnessError(f"cannot read JSON {path}: {exc}") from exc
     if duplicate_keys:
-        raise HarnessError(f"JSON contains duplicate keys in {path}: {sorted(set(duplicate_keys))}")
+        duplicate_count = len(set(duplicate_keys))
+        raise HarnessError(f"JSON contains duplicate keys in {path} ({duplicate_count} duplicate key(s))")
     if not isinstance(value, dict):
         raise HarnessError(f"JSON root must be an object: {path}")
     return value
@@ -1629,7 +1736,7 @@ def list_adb_devices(adb: str = "adb") -> list[dict[str, str]]:
     except OSError as exc:
         raise BlockedError(f"cannot execute ADB: {exc}") from exc
     if completed.returncode != 0:
-        raise BlockedError(f"adb devices failed: {(completed.stderr or completed.stdout).strip()}")
+        raise BlockedError(f"adb devices failed with exit status {completed.returncode}; daemon diagnostics suppressed")
     devices: list[dict[str, str]] = []
     for line in completed.stdout.splitlines():
         line = line.strip()
