@@ -68,6 +68,27 @@ source = source.replace(anchor, '        # Build an isolated environment for thi
     '            _child_env["PATH"] = _base_toolchain_path\n'
     '        if "LD_LIBRARY_PATH" in _base_env:\n'
     '            _child_env["LD_LIBRARY_PATH"] = _base_toolchain_ld\n'
+    '        _toolchain_anchor_fd = 3\n'
+    '        _toolchain_anchor_ready = False\n'
+    '        _anchor_root = os.path.dirname(_base_env.get("HERMES_ANDROID_TOOLCHAIN_ROOT", ""))\n'
+    '        if _anchor_root:\n'
+    '            try:\n'
+    '                _expected_anchor = os.stat(_anchor_root)\n'
+    '                _actual_anchor = os.fstat(_toolchain_anchor_fd)\n'
+    '                if (_actual_anchor.st_dev, _actual_anchor.st_ino) != (_expected_anchor.st_dev, _expected_anchor.st_ino):\n'
+    '                    raise OSError("toolchain alias fd points outside filesDir")\n'
+    '                os.set_inheritable(_toolchain_anchor_fd, True)\n'
+    '                _toolchain_anchor_ready = True\n'
+    '            except OSError:\n'
+    '                try:\n'
+    '                    _opened_anchor = os.open(_anchor_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))\n'
+    '                    if _opened_anchor != _toolchain_anchor_fd:\n'
+    '                        os.dup2(_opened_anchor, _toolchain_anchor_fd)\n'
+    '                        os.close(_opened_anchor)\n'
+    '                    os.set_inheritable(_toolchain_anchor_fd, True)\n'
+    '                    _toolchain_anchor_ready = True\n'
+    '                except OSError:\n'
+    '                    _toolchain_anchor_ready = False\n'
     '        if _toolchain_script and os.path.isfile(_toolchain_script):\n'
     '            try:\n'
     '                _runner = _base_env.get("HERMES_PYTHON") or __import__("sys").executable\n'
@@ -84,7 +105,11 @@ source = source.replace(anchor, '        # Build an isolated environment for thi
     '            except (OSError, ValueError, KeyError, TypeError):\n'
     '                pass\n'
     '        # Bundle paths only; do not inherit server passwords or provider keys.\n'
-    '        _safe_env_keys = _SAFE_ENV_KEYS | {"HERMES_HOME", "PREFIX", "PATH", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_BASE_PATH", "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH"}\n'
+    '        _safe_env_keys = _SAFE_ENV_KEYS | {"HERMES_HOME", "PREFIX", "PATH", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD", "HERMES_ANDROID_TOOLCHAIN_BASE_PATH", "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH"}\n'
     '        env = {k: v for k, v in _child_env.items() if k in _safe_env_keys}\n')
+pass_fds_anchor = '                "close_fds": True,\n'
+if source.count(pass_fds_anchor) != 1:
+    raise SystemExit('Embedded terminal spawn contract changed')
+source = source.replace(pass_fds_anchor, pass_fds_anchor + '                "pass_fds": (3,) if _toolchain_anchor_ready else (),\n')
 terminal.write_text(source, encoding='utf-8')
 stage_import(root)

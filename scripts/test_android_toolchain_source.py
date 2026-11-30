@@ -102,7 +102,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("val state = readState(stateFile)", manager)
 
         start = self.runtime_env.index("    fun environment(")
-        end = self.runtime_env.index("    /** Same bootstrap", start)
+        end = self.runtime_env.index("    /**\n     * Start the WebUI", start)
         environment = self.runtime_env[start:end]
         self.assertIn("ToolchainManager.environmentSnapshot(context)", environment)
         self.assertNotIn("ToolchainManager.pathEntries(context", environment)
@@ -116,9 +116,11 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn('pathEntriesFromState(context, catalog, state, "ld_library_path")', snapshot)
 
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
-        for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT"):
+        for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD"):
             self.assertIn(f'"{key}"', self.terminal_stage)
         self.assertIn("_toolchain_script", self.terminal_stage)
+        self.assertIn("_toolchain_anchor_fd = 3", self.terminal_stage)
+        self.assertIn('"pass_fds": (3,) if _toolchain_anchor_ready else ()', self.terminal_stage)
         self.assertIn('"env"', self.terminal_stage)
         self.assertIn("_base_env = dict(os.environ)", self.terminal_stage)
         self.assertIn("_child_env = dict(_base_env)", self.terminal_stage)
@@ -135,10 +137,20 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("_OPENSSL_BINARY_RUNTIME_LABELS", manager)
         self.assertIn("_BINARY_PACKAGE_RUNTIME_SUFFIXES", manager)
         self.assertIn("_BINARY_RESOURCE_ALIAS_PREFIX", manager)
+        self.assertIn("b\"/proc/self/fd/3/.t/\"", manager)
+        self.assertNotIn("/proc/self/cwd/../.t/", manager)
         self.assertIn("_sync_resource_aliases", manager)
+        self.assertIn("_reconcile_resource_aliases", manager)
         for label in ("MODULESDIR", "ENGINESDIR", "OPENSSLDIR"):
             self.assertIn(label, manager)
         self.assertIn("TERMUX_PREFIX", manager)
+
+    def test_resource_alias_anchor_is_opened_before_runtime_children(self):
+        self.assertIn('"HERMES_ANDROID_TOOLCHAIN_ALIAS_FD" to "3"', self.runtime_env)
+        self.assertIn(r'exec 3< \"$anchor\"', self.runtime_env)
+        self.assertIn('"HERMES_ANDROID_TOOLCHAIN_ALIAS_FD": "3"', self.smoke_env)
+        self.assertIn('exec 3< "$HERMES_ANDROID_TOOLCHAIN_ROOT/.."', self.smoke_env)
+        self.assertIn("pass_fds", self.terminal_stage)
 
     def test_native_inventory_validates_authoritative_selection(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
@@ -162,6 +174,10 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("activeTreeValid(context, catalog, records, name, active", manager)
         self.assertIn("canonicalPath", manager)
         self.assertIn("File.separator", manager)
+        self.assertIn("val toolchainRoot = root(context).canonicalFile", manager)
+        self.assertIn("isWithin(toolchainRoot, entry)", manager)
+        self.assertIn("isWithin(toolchainRoot, file)", manager)
+        self.assertIn("isWithin(entry, file)", manager)
         self.assertNotIn("toPath()", manager)
         self.assertNotIn('readObject(File(root(context), "active.json"))', manager)
         self.assertNotIn('readObject(File(root(context), "previous.json"))', manager)
@@ -171,6 +187,17 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         valid_state = manager[valid_state_start:valid_state_end]
         self.assertNotIn("selectionStatus", valid_state)
         self.assertNotIn("activeTreeValid", valid_state)
+
+    def test_native_selection_containment_rejects_symlinked_package_slot(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        selection_start = manager.index("    private fun selectionStatus")
+        selection_end = manager.index("    private fun sameJsonArray", selection_start)
+        selection = manager[selection_start:selection_end]
+        self.assertIn("val toolchainRoot = root(context).canonicalFile", selection)
+        self.assertIn("!isWithin(toolchainRoot, entry)", selection)
+        self.assertIn("!isWithin(packageRoot, entry)", selection)
+        self.assertIn("!isWithin(toolchainRoot, file)", selection)
+        self.assertIn("!isWithin(entry, file)", selection)
 
     def test_native_inventory_classifies_bad_rows_without_poisoning_healthy_environment(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
@@ -262,6 +289,12 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("scripts/test_job_ledger_source.py", self.workflow)
         self.assertIn("scripts/test_android_toolchain.py", self.workflow)
         self.assertIn("scripts/test_termux_catalog.py", self.workflow)
+
+    def test_workflow_requires_real_locked_toolchain_artifacts(self):
+        self.assertIn("scripts/fetch_toolchain_artifacts.py", self.workflow)
+        self.assertIn("HERMES_ANDROID_TOOLCHAIN_ARTIFACT_DIR", self.workflow)
+        self.assertIn("gawk ncurses openssl", self.workflow)
+        self.assertIn("Download exact locked Termux toolchain closure", self.workflow)
 
 
 if __name__ == "__main__":

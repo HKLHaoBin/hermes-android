@@ -55,9 +55,11 @@ _BINARY_PACKAGE_RUNTIME_SUFFIXES = {
 }
 # Android app-private roots are longer than the fixed literals shipped by some
 # Termux binaries. A short alias under filesDir is activated atomically for the
-# selected package; binaries refer to it through the service's stable working
-# directory without changing the literal width or rewriting opaque strings.
-_BINARY_RESOURCE_ALIAS_PREFIX = b"/proc/self/cwd/../.t/"
+# selected package. The Android launcher keeps filesDir open on descriptor 3 and
+# passes it through terminal children, so this anchor is stable when a shell
+# changes cwd; unlike /proc/self/cwd it cannot escape filesDir on chdir.
+_RESOURCE_ALIAS_FD = 3
+_BINARY_RESOURCE_ALIAS_PREFIX = b"/proc/self/fd/3/.t/"
 _RESOURCE_ALIAS_DIRECTORY = ".t"
 _BINARY_RESOURCE_TRAILING_DELIMITERS = (b'"', b"'", b")", b"]", b"}", b",", b";")
 _OPENSSL_BINARY_RUNTIME_LABELS = (b"MODULESDIR", b"ENGINESDIR", b"OPENSSLDIR")
@@ -522,6 +524,10 @@ class ToolchainStore:
         for key in ("active", "previous"):
             if not isinstance(state.get(key), dict):
                 raise TransactionError(f"invalid toolchain state field: {key}")
+        # state.json is authoritative. Materialized aliases may be ahead or
+        # behind after a process death, so repair them from the committed active
+        # selection before any caller consumes the state.
+        self._reconcile_resource_aliases(state["active"])
         return state
 
     def _active_bytes(self, active: dict[str, Any]) -> int:
@@ -1477,23 +1483,55 @@ class ToolchainStore:
             except OSError:
                 pass
 
+    def _resource_alias_targets(self, active: dict[str, Any]) -> dict[str, Path]:
+        desired: dict[str, Path] = {}
+        for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
+            selected = active.get(name)
+            if selected is None:
+                continue
+            if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
+                raise TransactionError(f"active resource selection is malformed: {name}")
+            entry = self._safe_path(self.root, selected["entry"])
+            expected_root = (self.entries / name).resolve()
+            if not entry.resolve().is_relative_to(expected_root) or not entry.is_dir():
+                raise TransactionError(f"active resource selection is unsafe: {name}")
+            desired[name] = entry
+        return desired
+
+    def _resource_aliases_match(self, active: dict[str, Any]) -> bool:
+        desired = self._resource_alias_targets(active)
+        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        if not alias_root.exists():
+            if alias_root.is_symlink():
+                raise TransactionError("resource alias directory is a symlink")
+            return not desired
+        if not alias_root.is_dir() or alias_root.is_symlink():
+            raise TransactionError("resource alias directory is unsafe")
+        for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
+            alias = alias_root / name
+            if name not in desired:
+                if self._alias_exists(alias):
+                    return False
+                continue
+            if not alias.is_symlink():
+                return False
+            try:
+                if alias.resolve() != desired[name].resolve():
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _reconcile_resource_aliases(self, active: dict[str, Any]) -> None:
+        if not self._resource_aliases_match(active):
+            self._sync_resource_aliases(active)
+
     def _sync_resource_aliases(self, active: dict[str, Any]) -> tuple[bool, dict[str, str | None]]:
         snapshot = self._resource_alias_snapshot()
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
         temporary: list[Path] = []
         try:
-            desired: dict[str, Path] = {}
-            for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
-                selected = active.get(name)
-                if selected is None:
-                    continue
-                if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
-                    raise TransactionError(f"active resource selection is malformed: {name}")
-                entry = self._safe_path(self.root, selected["entry"])
-                expected_root = (self.entries / name).resolve()
-                if not entry.resolve().is_relative_to(expected_root) or not entry.is_dir():
-                    raise TransactionError(f"active resource selection is unsafe: {name}")
-                desired[name] = entry
+            desired = self._resource_alias_targets(active)
             alias_root.mkdir(parents=True, exist_ok=True)
             for name, target in desired.items():
                 temporary_path = alias_root / f".{name}.{uuid.uuid4().hex}.tmp"
@@ -1626,8 +1664,9 @@ class ToolchainStore:
             _atomic_json(self.root / "active.json", active)
             _atomic_json(self.root / "previous.json", previous)
             _atomic_json(self.facts_path, facts)
-            # state.json is the authoritative commit point; materialized files may lag
-            # after process death and are regenerated by the next operation.
+            # state.json is the authoritative commit point; aliases and
+            # materialized files may lag after process death and are regenerated
+            # from this committed selection at the next state read.
             _atomic_json(self.state_path, state)
         except Exception as exc:
             try:
@@ -1768,6 +1807,17 @@ class ToolchainStore:
                 before = self._state()
                 active = dict(before["active"])
                 for package_name in order:
+                    sampled_host = self._sample_host_free_bytes(host)
+                    # Re-run the complete host preflight even when the selected
+                    # entry already matches the catalog. A valid-on-disk entry
+                    # must not bypass API/ABI/libc, writable-root, dependency,
+                    # conflict, or space checks for the current host.
+                    self._preflight_spec(
+                        package_name,
+                        sampled_host,
+                        active,
+                        before["previous"],
+                    )
                     selected = active.get(package_name)
                     valid, _ = self._selection_status(package_name, selected)
                     if valid:
@@ -1776,15 +1826,16 @@ class ToolchainStore:
                     self._stage_package(
                         self.catalog.package(package_name),
                         archive,
-                        self._sample_host_free_bytes(host),
+                        sampled_host,
                         active,
                         before["previous"],
                         transaction,
                         created_entries,
+                        preflighted=True,
                     )
                 for package_name in requested:
-                    if not self._active_tree_valid(package_name, active):
-                        raise TransactionError(f"dependency closure is invalid for {package_name}")
+                    if not self._host_tree_valid(package_name, active, host):
+                        raise TransactionError(f"host-compatible dependency closure is invalid for {package_name}")
                 if active != before["active"]:
                     self._commit(active, before["active"], "install-closure")
                 created_entries.clear()

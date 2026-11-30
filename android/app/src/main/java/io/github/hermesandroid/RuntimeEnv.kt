@@ -54,6 +54,7 @@ object RuntimeEnv {
             "HERMES_PYTHON_SRC_ROOT" to repo,
             "HERMES_RUNTIME_DIR" to "$r/tools",
             "HERMES_ANDROID_TOOLCHAIN_ROOT" to ToolchainManager.root(context).absolutePath,
+            "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD" to "3",
             "HERMES_ANDROID_TOOLCHAIN_BASE_PATH" to basePath.joinToString(":"),
             "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH" to baseLd.joinToString(":"),
             "HERMES_DASHBOARD_SESSION_TOKEN" to token,
@@ -82,10 +83,16 @@ object RuntimeEnv {
         return env
     }
 
-    /** Same bootstrap the upstream `bin/hermes` launcher runs, minus the shell wrapper. */
+    /**
+     * Start the WebUI through Android's shell so fd 3 remains an inherited,
+     * cwd-independent anchor for app-private package-resource aliases.
+     */
     fun command(root: File, manifest: JSONObject, port: Int): List<String> {
         val python = root.absolutePath + "/" + manifest.getJSONObject("launcher").getString("python")
-        return listOf(python, "-P", File(root, "webui/android_webui.py").absolutePath)
+        val script = root.absolutePath + "/webui/android_webui.py"
+        val anchor = "$" + "HERMES_ANDROID_TOOLCHAIN_ROOT/.."
+        val shell = "exec 3< \"$anchor\"; \"$python\" -P \"$script\""
+        return listOf("/system/bin/sh", "-c", shell)
     }
 
     /**

@@ -52,6 +52,7 @@ def main() -> int:
         "HERMES_PYTHON_SRC_ROOT": repo,
         "HERMES_RUNTIME_DIR": f"{r}/tools",
         "HERMES_ANDROID_TOOLCHAIN_ROOT": f"{args.files}/tools",
+        "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD": "3",
         "HERMES_DASHBOARD_SESSION_TOKEN": args.token,
         "HERMES_ANDROID_APP": "smoke",
     }
@@ -71,6 +72,7 @@ def main() -> int:
             "from hermes_cli.main import main; sys.exit(main())")
     lines = ["#!/system/bin/sh", "unset PYTHONHOME PYTHONSTARTUP LD_PRELOAD"]
     lines += [f"export {k}={shlex.quote(v)}" for k, v in env.items()]
+    lines.append('exec 3< "$HERMES_ANDROID_TOOLCHAIN_ROOT/.."')
     lines += [f"mkdir -p {shlex.quote(env['HERMES_HOME'])} {shlex.quote(env['TMPDIR'])}", f"cd {shlex.quote(home)}"]
     if "HERMES_ANDROID_TOOLCHAIN_SCRIPT" in env and "HERMES_ANDROID_TOOLCHAIN_CATALOG" in env:
         lines.extend([

@@ -24,6 +24,7 @@ from android_toolchain import (
     ToolchainStore,
     TransactionError,
 )
+from fetch_toolchain_artifacts import storage_filename
 
 
 class AndroidToolchainTests(unittest.TestCase):
@@ -440,6 +441,38 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertFalse((self.root / "tools" / "entries" / "tool" / "1.0.0").exists())
         self.assertTrue(alias.is_dir())
 
+    def test_resource_alias_reconciles_after_crash_before_state_commit(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        entry.mkdir(parents=True)
+        active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
+        state_path = self.root / "tools" / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "catalog_id": catalog.catalog_id,
+                "active": {},
+                "previous": {},
+            }),
+            encoding="utf-8",
+        )
+        try:
+            # Simulate process death after aliases were published but before the
+            # authoritative state replacement reached durable storage.
+            store._sync_resource_aliases(active)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+        alias = self.root / ".t" / "gawk"
+        self.assertTrue(alias.is_symlink())
+
+        recovered = ToolchainStore(self.root / "tools", catalog)
+        recovered.inventory(self.host())
+
+        self.assertFalse(alias.exists() or alias.is_symlink())
+        self.assertEqual(recovered._state()["active"], {})
+
     def test_install_without_archive_downloads_only_the_locked_artifact(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -467,6 +500,25 @@ class AndroidToolchainTests(unittest.TestCase):
         )
         self.assertEqual(result["active"]["libfoo"]["version"], "1.0.0")
         self.assertEqual(result["active"]["tool"]["version"], "1.0.0")
+
+    def test_install_closure_rechecks_host_for_current_selection(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install_closure(["tool"], self.host(), {"libfoo": lib, "tool": tool})
+        before_state = (self.root / "tools" / "state.json").read_bytes()
+        bad_hosts = (
+            (HostFacts("arm64-v8a", 23, "bionic", self.root / "tools", 100_000_000, True), "below package minimum"),
+            (HostFacts("armeabi-v7a", 35, "bionic", self.root / "tools", 100_000_000, True), "ABI mismatch"),
+        )
+        for bad_host, reason in bad_hosts:
+            with self.subTest(reason=reason), self.assertRaisesRegex(PreflightError, reason):
+                store.install_closure(["tool"], bad_host)
+        self.assertEqual((self.root / "tools" / "state.json").read_bytes(), before_state)
 
     def test_install_closure_resamples_free_space_for_each_package(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -1050,7 +1102,7 @@ class AndroidToolchainTests(unittest.TestCase):
         runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / "openssl" / "version"
         original_literal = b'MODULESDIR: "' + prefix + b"/lib/ossl-modules\""
         direct = b'MODULESDIR: "' + runtime_root.as_posix().encode() + b"/lib/ossl-modules\""
-        indirect = b'MODULESDIR: "/proc/self/cwd/../.t/openssl/lib/ossl-modules\"'
+        indirect = b'MODULESDIR: "/proc/self/fd/3/.t/openssl/lib/ossl-modules\"'
         self.assertGreater(len(direct), len(original_literal))
         self.assertLessEqual(len(indirect), len(original_literal))
         binary = self.root / "openssl-labeled-long.elf"
@@ -1076,7 +1128,7 @@ class AndroidToolchainTests(unittest.TestCase):
             with self.subTest(name=name):
                 runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / package_name / "version"
                 target = (b".:" if path_list else b"") + runtime_root.as_posix().encode() + suffix
-                indirect = (b".:" if path_list else b"") + b"/proc/self/cwd/../.t/" + package_name.encode() + suffix
+                indirect = (b".:" if path_list else b"") + b"/proc/self/fd/3/.t/" + package_name.encode() + suffix
                 self.assertGreater(len(target), len(literal))
                 self.assertLessEqual(len(indirect), len(literal))
                 binary = self.root / f"{name}-long.elf"
@@ -1092,6 +1144,27 @@ class AndroidToolchainTests(unittest.TestCase):
                 data = binary.read_bytes()
                 self.assertIn(indirect + b"\0", data)
                 self.assertNotIn(literal + b"\0", data)
+
+    def test_binary_resource_alias_is_independent_of_non_home_cwd(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        catalog = Catalog.load(catalog_path)
+        store = ToolchainStore(self.root / "tools", catalog)
+        workdir = self.root / "unrelated-workdir"
+        workdir.mkdir()
+        prefix = TERMUX_PREFIX.encode()
+        runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / "gawk" / "version"
+        literal = prefix + b"/share/awk"
+        binary = self.root / "gawk-cwd-fixture.elf"
+        binary.write_bytes(b"\x7fELF\0" + literal + b"\0")
+        previous = Path.cwd()
+        try:
+            os.chdir(workdir)
+            store._relocate_binary_runtime_literals(binary, runtime_root, catalog.package("gawk"))
+        finally:
+            os.chdir(previous)
+        data = binary.read_bytes()
+        self.assertIn(b"/proc/self/fd/3/.t/gawk/share/awk\0", data)
+        self.assertNotIn(b"/proc/self/cwd", data)
 
     def test_install_ignores_unlabelled_long_binary_resource(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -1153,7 +1226,10 @@ class AndroidToolchainTests(unittest.TestCase):
     def test_exact_locked_gawk_ncurses_openssl_closure_relocates_when_artifacts_are_available(self):
         artifact_root = os.environ.get("HERMES_ANDROID_TOOLCHAIN_ARTIFACT_DIR")
         if not artifact_root:
-            self.skipTest("set HERMES_ANDROID_TOOLCHAIN_ARTIFACT_DIR for exact locked artifact coverage")
+            self.fail("HERMES_ANDROID_TOOLCHAIN_ARTIFACT_DIR is required for exact locked artifact coverage")
+        artifact_path = Path(artifact_root)
+        if not artifact_path.is_dir():
+            self.fail(f"exact locked artifact directory is unavailable: {artifact_path}")
         catalog = Catalog.load(
             Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
         )
@@ -1177,7 +1253,7 @@ class AndroidToolchainTests(unittest.TestCase):
             visit(name)
         for name in ordered:
             spec = catalog.package(name)
-            archive = Path(artifact_root) / spec.artifact.filename
+            archive = artifact_path / storage_filename(spec.artifact.filename)
             if not archive.is_file():
                 self.fail(f"missing exact locked artifact for {name}: {archive}")
             archives[name] = archive
@@ -1197,10 +1273,10 @@ class AndroidToolchainTests(unittest.TestCase):
         ncurses = self.root / "tools" / result["active"]["ncurses"]["entry"] / "lib/libncursesw.so.6.5"
         crypto = self.root / "tools" / result["active"]["openssl"]["entry"] / "lib/libcrypto.so.3"
         crypto_data = crypto.read_bytes()
-        self.assertIn(b"/proc/self/cwd/../.t/gawk/share/awk", gawk.read_bytes())
-        self.assertIn(b"/proc/self/cwd/../.t/ncurses/share/terminfo", ncurses.read_bytes())
-        self.assertIn(b"/proc/self/cwd/../.t/openssl/etc/tls", crypto_data)
-        self.assertIn(b"/proc/self/cwd/../.t/openssl/lib/ossl-modules", crypto_data)
+        self.assertIn(b"/proc/self/fd/3/.t/gawk/share/awk", gawk.read_bytes())
+        self.assertIn(b"/proc/self/fd/3/.t/ncurses/share/terminfo", ncurses.read_bytes())
+        self.assertIn(b"/proc/self/fd/3/.t/openssl/etc/tls", crypto_data)
+        self.assertIn(b"/proc/self/fd/3/.t/openssl/lib/ossl-modules", crypto_data)
         for suffix in (
             b"/lib/gawk",
             b"/share/awk",

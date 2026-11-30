@@ -36,13 +36,6 @@ jobs:
       - name: Runtime package lock regressions
         run: python3 scripts/test_fetch_payload.py
 
-      - name: Android toolchain contract regressions
-        run: |
-          PYTHONPATH=scripts python3 -m unittest \
-            scripts/test_android_toolchain.py \
-            scripts/test_termux_catalog.py \
-            scripts/test_android_toolchain_source.py
-
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk || true
@@ -90,6 +83,22 @@ jobs:
           python3 scripts/fetch_termux_catalog.py \
             --lock toolchain/termux-catalog.lock.json \
             --out android/app/src/main/assets/toolchain/catalog.json
+
+      - name: Download exact locked Termux toolchain closure
+        run: |
+          python3 scripts/fetch_toolchain_artifacts.py \
+            --catalog android/app/src/main/assets/toolchain/catalog.json \
+            --out build/toolchain-artifacts \
+            gawk ncurses openssl
+
+      - name: Android toolchain contract regressions
+        env:
+          HERMES_ANDROID_TOOLCHAIN_ARTIFACT_DIR: ${{ github.workspace }}/build/toolchain-artifacts
+        run: |
+          PYTHONPATH=scripts python3 -m unittest \
+            scripts/test_android_toolchain.py \
+            scripts/test_termux_catalog.py \
+            scripts/test_android_toolchain_source.py
 
       - name: Inspect runtime layout
         run: |

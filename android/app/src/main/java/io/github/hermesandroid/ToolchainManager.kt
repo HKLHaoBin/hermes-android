@@ -222,10 +222,14 @@ object ToolchainManager {
         if (relative.isBlank() || relative.startsWith("/") || relative.contains("\\") || relative.split('/').contains("..")) {
             return SelectionStatus("corrupt", "active entry is unsafe")
         }
-        val entry = File(root(context), relative)
-        val packageRoot = File(root(context), "entries/$name")
-        if (!entry.isDirectory || !isWithin(packageRoot, entry)) {
-            return SelectionStatus("corrupt", "active entry is missing or outside package slot")
+        val toolchainRoot = root(context).canonicalFile
+        val entry = File(toolchainRoot, relative)
+        val packageRoot = File(toolchainRoot, "entries/$name")
+        if (!entry.isDirectory ||
+            !isWithin(toolchainRoot, entry) ||
+            !isWithin(packageRoot, entry)
+        ) {
+            return SelectionStatus("corrupt", "active entry is missing or outside toolchain root/package slot")
         }
         val manifestFile = File(entry, ".hermes-package.json")
         val manifest = try {
@@ -256,8 +260,12 @@ object ToolchainManager {
                 return SelectionStatus("corrupt", "package manifest entrypoint is unsafe")
             }
             val file = File(entry, entrypoint)
-            if (!file.isFile || !file.canExecute()) {
-                return SelectionStatus("corrupt", "declared entrypoint is missing or not executable: $entrypoint")
+            if (!file.isFile ||
+                !file.canExecute() ||
+                !isWithin(toolchainRoot, file) ||
+                !isWithin(entry, file)
+            ) {
+                return SelectionStatus("corrupt", "declared entrypoint is missing, outside toolchain root, or not executable: $entrypoint")
             }
         }
         return SelectionStatus("active")
