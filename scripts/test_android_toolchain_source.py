@@ -120,6 +120,13 @@ class AndroidToolchainSourceTests(unittest.TestCase):
             self.assertIn(f'"{key}"', self.terminal_stage)
         self.assertIn("_toolchain_script", self.terminal_stage)
         self.assertIn("_toolchain_anchor_fd = 3", self.terminal_stage)
+        self.assertIn("_toolchain_anchor_reserved", self.terminal_stage)
+        self.assertIn("Keep descriptor 3 occupied before openpty", self.terminal_stage)
+        self.assertLess(
+            self.terminal_stage.index("Keep descriptor 3 occupied before openpty"),
+            self.terminal_stage.index("master_fd, slave_fd = os.openpty()", self.terminal_stage.index("Keep descriptor 3 occupied before openpty")),
+        )
+        self.assertIn("if _anchor_root and _toolchain_anchor_reserved", self.terminal_stage)
         self.assertIn('"pass_fds": (3,) if _toolchain_anchor_ready else ()', self.terminal_stage)
         self.assertIn('"env"', self.terminal_stage)
         self.assertIn("_base_env = dict(os.environ)", self.terminal_stage)
@@ -141,6 +148,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertNotIn("/proc/self/cwd/../.t/", manager)
         self.assertIn("_sync_resource_aliases", manager)
         self.assertIn("_reconcile_resource_aliases", manager)
+        self.assertIn("_resource_alias_generation", manager)
+        self.assertIn("generation resource alias target changed", manager)
+        self.assertIn("_state_locked", manager)
         for label in ("MODULESDIR", "ENGINESDIR", "OPENSSLDIR"):
             self.assertIn(label, manager)
         self.assertIn("TERMUX_PREFIX", manager)
@@ -198,6 +208,21 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("!isWithin(packageRoot, entry)", selection)
         self.assertIn("!isWithin(toolchainRoot, file)", selection)
         self.assertIn("!isWithin(entry, file)", selection)
+
+    def test_native_environment_exports_reject_symlinked_bin_or_library_paths(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        exports_start = manager.index("    private fun pathEntriesFromState")
+        exports_end = manager.index("    fun toolchainScript", exports_start)
+        exports = manager[exports_start:exports_end]
+        self.assertIn("root(context).canonicalFile", exports)
+        self.assertIn("val selectedEntry = try", exports)
+        self.assertIn("val exported = canonicalExportPath(toolchainRoot, selectedEntry, relative)", exports)
+        helper_start = manager.index("    private fun canonicalExportPath")
+        helper_end = manager.index("    /** Canonical File paths", helper_start)
+        helper = manager[helper_start:helper_end]
+        self.assertIn("File(selectedEntry, relative).canonicalFile", helper)
+        self.assertIn("!isWithin(toolchainRoot, exported)", helper)
+        self.assertIn("!isWithin(selectedEntry, exported)", helper)
 
     def test_native_inventory_classifies_bad_rows_without_poisoning_healthy_environment(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")

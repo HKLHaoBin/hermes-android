@@ -510,7 +510,7 @@ class ToolchainStore:
         self.state_path = self.root / "state.json"
         self.facts_path = self.root / "facts.json"
 
-    def _state(self) -> dict[str, Any]:
+    def _state_locked(self) -> dict[str, Any]:
         state = _read_json(self.state_path, {
             "schema_version": INVENTORY_SCHEMA_VERSION,
             "catalog_id": self.catalog.catalog_id,
@@ -529,6 +529,26 @@ class ToolchainStore:
         # selection before any caller consumes the state.
         self._reconcile_resource_aliases(state["active"])
         return state
+
+    def _state(self, transaction_lock: TransactionLock | None = None) -> dict[str, Any]:
+        """Read and reconcile one state generation under the transaction lock."""
+        if transaction_lock is not None:
+            return self._state_locked()
+        if (
+            not self.root.exists()
+            and not self.state_path.exists()
+            and not (self.root.parent / _RESOURCE_ALIAS_DIRECTORY).exists()
+        ):
+            # An empty store has no materialized aliases to reconcile and can
+            # remain a read-only preflight/inventory query without creating the
+            # app-private root or lock file.
+            return self._state_locked()
+        with self._lock:
+            lock = self._acquire_transaction()
+            try:
+                return self._state_locked()
+            finally:
+                self._release_transaction(lock)
 
     def _active_bytes(self, active: dict[str, Any]) -> int:
         return sum(_tree_bytes(self.root / item["entry"]) for item in active.values() if isinstance(item, dict))
@@ -705,20 +725,19 @@ class ToolchainStore:
     def _acquire_transaction(self) -> TransactionLock:
         self.root.mkdir(parents=True, exist_ok=True)
         lock = self.root / ".transaction.lock"
-        created = False
         try:
-            descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-            created = True
-        except FileExistsError:
-            try:
-                descriptor = os.open(lock, os.O_RDWR)
-            except OSError as exc:
-                raise TransactionError("cannot open toolchain transaction lock") from exc
+            # Keep one inode for the lifetime of the store. Unlinking a POSIX
+            # lock path before releasing flock lets a concurrent caller create
+            # and lock a replacement inode while this transaction is still
+            # publishing state.
+            descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise TransactionError("cannot open toolchain transaction lock") from exc
         handle = os.fdopen(descriptor, "r+b")
         if not _try_lock_transaction_handle(handle):
             handle.close()
             raise TransactionError("another toolchain transaction is active")
-        if not created and self._transaction_owner_alive(self._transaction_owner(lock, handle)):
+        if self._transaction_owner_alive(self._transaction_owner(lock, handle)):
             _unlock_transaction_handle(handle)
             handle.close()
             raise TransactionError("another toolchain transaction is active")
@@ -752,13 +771,21 @@ class ToolchainStore:
             actual_start = _process_start_time(lock.pid)
             owned = not (expected_start and actual_start is not None and expected_start != actual_start)
         try:
-            if owned and os.name != "nt":
-                lock.path.unlink(missing_ok=True)
+            if owned:
+                # Clear the owner record while the OS lock is still held. The
+                # lock inode itself is intentionally retained so the next
+                # caller cannot race a path replacement against flock release.
+                try:
+                    lock.handle.seek(0)
+                    lock.handle.truncate()
+                    lock.handle.write(b"{}")
+                    lock.handle.flush()
+                    os.fsync(lock.handle.fileno())
+                except OSError:
+                    pass
         finally:
             _unlock_transaction_handle(lock.handle)
             lock.handle.close()
-            if owned and os.name == "nt":
-                lock.path.unlink(missing_ok=True)
 
     def _preflight_spec(
         self,
@@ -798,8 +825,15 @@ class ToolchainStore:
             raise PreflightError(f"insufficient space: need {required}, have {host.free_bytes}")
         return spec
 
-    def preflight(self, name: str, host: HostFacts, *, abi: str | None = None) -> PackageSpec:
-        state = self._state()
+    def preflight(
+        self,
+        name: str,
+        host: HostFacts,
+        *,
+        abi: str | None = None,
+        _transaction_lock: TransactionLock | None = None,
+    ) -> PackageSpec:
+        state = self._state(_transaction_lock)
         return self._preflight_spec(name, host, state["active"], state["previous"], abi=abi)
 
     def _verify_artifact(self, spec: PackageSpec, archive: Path) -> None:
@@ -1193,12 +1227,33 @@ class ToolchainStore:
         return None
 
     @staticmethod
-    def _binary_resource_alias(spec: PackageSpec | None, suffix: bytes) -> bytes | None:
+    def _resource_alias_generation(runtime_root: Path) -> str:
+        """Return a short, entry-bound alias component that fits fixed slots."""
+        return hashlib.sha256(runtime_root.name.encode("utf-8")).hexdigest()[:4]
+
+    @staticmethod
+    def _resource_alias_name(name: str, entry: Path) -> str:
+        return f"{name}@{ToolchainStore._resource_alias_generation(entry)}"
+
+    @staticmethod
+    def _binary_resource_alias(
+        spec: PackageSpec | None,
+        runtime_root: Path,
+        suffix: bytes,
+    ) -> bytes | None:
         parts = ToolchainStore._binary_package_resource_parts(spec, suffix)
         if spec is None or parts is None:
             return None
         resource, trailing = parts
-        return _BINARY_RESOURCE_ALIAS_PREFIX + spec.name.encode("ascii") + resource + trailing
+        generation = ToolchainStore._resource_alias_generation(runtime_root).encode("ascii")
+        return (
+            _BINARY_RESOURCE_ALIAS_PREFIX
+            + spec.name.encode("ascii")
+            + b"@"
+            + generation
+            + resource
+            + trailing
+        )
 
     def _binary_runtime_replacement(
         self,
@@ -1236,7 +1291,7 @@ class ToolchainStore:
                 return None
             resource_suffix, trailing = resource_parts
             if indirect:
-                return self._binary_resource_alias(spec, suffix)
+                return self._binary_resource_alias(spec, runtime_root, suffix)
             return runtime_root.as_posix().encode() + resource_suffix + trailing
 
         def path_list_candidate(indirect: bool) -> tuple[bytes | None, bool]:
@@ -1446,37 +1501,31 @@ class ToolchainStore:
 
     def _resource_alias_snapshot(self) -> tuple[bool, dict[str, str | None]]:
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
-        names = tuple(sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES))
         if not alias_root.exists():
             if alias_root.is_symlink():
                 raise TransactionError("resource alias directory is a symlink")
-            return False, {name: None for name in names}
+            return False, {}
         if not alias_root.is_dir() or alias_root.is_symlink():
             raise TransactionError("resource alias directory is unsafe")
         snapshot: dict[str, str | None] = {}
-        for name in names:
-            alias = alias_root / name
-            if not self._alias_exists(alias):
-                snapshot[name] = None
-                continue
+        for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
             if not alias.is_symlink():
-                raise TransactionError(f"resource alias is not a symlink: {name}")
-            snapshot[name] = os.readlink(alias)
+                raise TransactionError(f"resource alias is not a symlink: {alias.name}")
+            snapshot[alias.name] = os.readlink(alias)
         return True, snapshot
 
     def _restore_resource_aliases(self, snapshot: tuple[bool, dict[str, str | None]]) -> None:
         root_existed, links = snapshot
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
         alias_root.mkdir(parents=True, exist_ok=True)
-        for name in sorted(links):
-            alias = alias_root / name
+        for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
             if self._alias_exists(alias):
                 if not alias.is_symlink():
-                    raise TransactionError(f"resource alias is not a symlink: {name}")
+                    raise TransactionError(f"resource alias is not a symlink: {alias.name}")
                 alias.unlink()
-            target = links[name]
+        for name, target in sorted(links.items()):
             if target is not None:
-                alias.symlink_to(target, target_is_directory=True)
+                (alias_root / name).symlink_to(target, target_is_directory=True)
         if not root_existed and alias_root.exists():
             try:
                 alias_root.rmdir()
@@ -1498,15 +1547,27 @@ class ToolchainStore:
             desired[name] = entry
         return desired
 
+    def _resource_generation_alias_targets(self, active: dict[str, Any]) -> dict[str, Path]:
+        return {
+            self._resource_alias_name(name, entry): entry
+            for name, entry in self._resource_alias_targets(active).items()
+        }
+
     def _resource_aliases_match(self, active: dict[str, Any]) -> bool:
         desired = self._resource_alias_targets(active)
+        generation_desired = self._resource_generation_alias_targets(active)
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
         if not alias_root.exists():
             if alias_root.is_symlink():
                 raise TransactionError("resource alias directory is a symlink")
-            return not desired
+            return not desired and not generation_desired
         if not alias_root.is_dir() or alias_root.is_symlink():
             raise TransactionError("resource alias directory is unsafe")
+
+        for alias in alias_root.iterdir():
+            if not alias.is_symlink():
+                raise TransactionError(f"resource alias is not a symlink: {alias.name}")
+
         for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
             alias = alias_root / name
             if name not in desired:
@@ -1520,6 +1581,16 @@ class ToolchainStore:
                     return False
             except OSError:
                 return False
+
+        for name, target in generation_desired.items():
+            alias = alias_root / name
+            if not alias.is_symlink():
+                return False
+            try:
+                if alias.resolve() != target.resolve():
+                    return False
+            except OSError:
+                return False
         return True
 
     def _reconcile_resource_aliases(self, active: dict[str, Any]) -> None:
@@ -1529,30 +1600,54 @@ class ToolchainStore:
     def _sync_resource_aliases(self, active: dict[str, Any]) -> tuple[bool, dict[str, str | None]]:
         snapshot = self._resource_alias_snapshot()
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
-        temporary: list[Path] = []
+        temporary: list[tuple[Path, Path]] = []
         try:
             desired = self._resource_alias_targets(active)
+            generation_desired = self._resource_generation_alias_targets(active)
             alias_root.mkdir(parents=True, exist_ok=True)
-            for name, target in desired.items():
+            for name, target in generation_desired.items():
+                alias = alias_root / name
+                if self._alias_exists(alias):
+                    if not alias.is_symlink():
+                        raise TransactionError(f"resource alias is not a symlink: {name}")
+                    try:
+                        if alias.resolve() != target.resolve():
+                            raise TransactionError(f"generation resource alias target changed: {name}")
+                    except OSError as exc:
+                        raise TransactionError(f"generation resource alias is unreadable: {name}") from exc
+                    continue
                 temporary_path = alias_root / f".{name}.{uuid.uuid4().hex}.tmp"
                 temporary_path.symlink_to(
                     os.path.relpath(target, alias_root),
                     target_is_directory=True,
                 )
-                temporary.append(temporary_path)
-            for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
+                temporary.append((temporary_path, alias))
+
+            for name, target in desired.items():
                 alias = alias_root / name
                 if self._alias_exists(alias):
                     if not alias.is_symlink():
                         raise TransactionError(f"resource alias is not a symlink: {name}")
                     alias.unlink()
-                if name in desired:
-                    temporary_path = next(path for path in temporary if path.name.startswith(f".{name}."))
-                    os.replace(temporary_path, alias)
-                    temporary.remove(temporary_path)
+                temporary_path = alias_root / f".{name}.{uuid.uuid4().hex}.tmp"
+                temporary_path.symlink_to(
+                    os.path.relpath(target, alias_root),
+                    target_is_directory=True,
+                )
+                temporary.append((temporary_path, alias))
+
+            for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
+                alias = alias_root / name
+                if name not in desired and self._alias_exists(alias):
+                    if not alias.is_symlink():
+                        raise TransactionError(f"resource alias is not a symlink: {name}")
+                    alias.unlink()
+
+            for temporary_path, alias in temporary:
+                os.replace(temporary_path, alias)
         except Exception as exc:
-            for path in temporary:
-                path.unlink(missing_ok=True)
+            for temporary_path, _ in temporary:
+                temporary_path.unlink(missing_ok=True)
             try:
                 self._restore_resource_aliases(snapshot)
             except (OSError, TransactionError, ValueError) as restore_error:
@@ -1737,10 +1832,10 @@ class ToolchainStore:
             transaction = self.staging / uuid.uuid4().hex
             created_entries: list[Path] = []
             try:
-                before = self._state()
+                before = self._state(transaction_lock)
                 active = dict(before["active"])
                 sampled_host = self._sample_host_free_bytes(host)
-                self.preflight(name, sampled_host)
+                self.preflight(name, sampled_host, _transaction_lock=transaction_lock)
                 self._stage_package(
                     self.catalog.package(name),
                     archive,
@@ -1753,7 +1848,10 @@ class ToolchainStore:
                 )
                 self._commit(active, before["active"], "install")
                 created_entries.clear()
-                return self.inventory(self._sample_host_free_bytes(host))
+                return self.inventory(
+                    self._sample_host_free_bytes(host),
+                    _transaction_lock=transaction_lock,
+                )
             except Exception:
                 self._discard_created_entries(created_entries)
                 raise
@@ -1804,7 +1902,7 @@ class ToolchainStore:
             transaction = self.staging / uuid.uuid4().hex
             created_entries: list[Path] = []
             try:
-                before = self._state()
+                before = self._state(transaction_lock)
                 active = dict(before["active"])
                 for package_name in order:
                     sampled_host = self._sample_host_free_bytes(host)
@@ -1839,7 +1937,10 @@ class ToolchainStore:
                 if active != before["active"]:
                     self._commit(active, before["active"], "install-closure")
                 created_entries.clear()
-                return self.inventory(self._sample_host_free_bytes(host))
+                return self.inventory(
+                    self._sample_host_free_bytes(host),
+                    _transaction_lock=transaction_lock,
+                )
             except Exception:
                 self._discard_created_entries(created_entries)
                 raise
@@ -1847,8 +1948,13 @@ class ToolchainStore:
                 shutil.rmtree(transaction, ignore_errors=True)
                 self._release_transaction(transaction_lock)
 
-    def environment(self, host: HostFacts) -> dict[str, list[str]]:
-        state = self._state()
+    def environment(
+        self,
+        host: HostFacts,
+        *,
+        _transaction_lock: TransactionLock | None = None,
+    ) -> dict[str, list[str]]:
+        state = self._state(_transaction_lock)
         facts = self._validated_facts(state)
         path_entries: list[str] = []
         ld_entries: list[str] = []
@@ -1873,7 +1979,7 @@ class ToolchainStore:
         with self._lock:
             transaction_lock = self._acquire_transaction()
             try:
-                before = self._state()
+                before = self._state(transaction_lock)
                 if name not in before["active"]:
                     raise TransactionError(f"package is not active: {name}")
                 active = dict(before["active"])
@@ -1910,7 +2016,7 @@ class ToolchainStore:
         with self._lock:
             transaction_lock = self._acquire_transaction()
             try:
-                state = self._state()
+                state = self._state(transaction_lock)
                 previous = state["previous"]
                 if not previous:
                     raise TransactionError("no rollback selection is available")
@@ -1925,8 +2031,13 @@ class ToolchainStore:
             finally:
                 self._release_transaction(transaction_lock)
 
-    def inventory(self, host: HostFacts) -> dict[str, Any]:
-        state = self._state()
+    def inventory(
+        self,
+        host: HostFacts,
+        *,
+        _transaction_lock: TransactionLock | None = None,
+    ) -> dict[str, Any]:
+        state = self._state(_transaction_lock)
         active = state["active"]
         rows = []
         for name in self.catalog.names():
@@ -2032,12 +2143,13 @@ def main(argv: list[str] | None = None) -> int:
             result = store.inventory(host)
         elif args.command == "preflight":
             spec = store.preflight(args.name, host)
+            state = store._state()
             result = {
                 "ok": True,
                 "package": spec.name,
                 "version": spec.version,
                 "required_bytes": store._required_bytes(
-                    spec, store._state()["active"], store._state()["previous"]
+                    spec, state["active"], state["previous"]
                 ),
             }
         elif args.command in {"install", "update"}:

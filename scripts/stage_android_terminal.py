@@ -55,6 +55,28 @@ index.write_text(html, encoding='utf-8')
 
 terminal = root / 'api/terminal.py'
 source = terminal.read_text(encoding='utf-8')
+openpty_anchor = '        master_fd, slave_fd = os.openpty()\n'
+if source.count(openpty_anchor) != 1:
+    raise SystemExit('Embedded terminal PTY setup contract changed')
+source = source.replace(openpty_anchor, '''        # Keep descriptor 3 occupied before openpty so repair cannot overwrite a PTY master.
+        _toolchain_anchor_fd = 3
+        _toolchain_anchor_reserved = False
+        _anchor_root = os.path.dirname(os.environ.get("HERMES_ANDROID_TOOLCHAIN_ROOT", ""))
+        if _anchor_root:
+            try:
+                os.fstat(_toolchain_anchor_fd)
+                _toolchain_anchor_reserved = True
+            except OSError:
+                try:
+                    _reserved_anchor_fd = os.open(os.devnull, os.O_RDONLY)
+                    if _reserved_anchor_fd != _toolchain_anchor_fd:
+                        os.dup2(_reserved_anchor_fd, _toolchain_anchor_fd)
+                        os.close(_reserved_anchor_fd)
+                    _toolchain_anchor_reserved = True
+                except OSError:
+                    _toolchain_anchor_reserved = False
+        master_fd, slave_fd = os.openpty()
+''')
 anchor = '        env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}'
 if source.count(anchor) != 1:
     raise SystemExit('Embedded terminal environment contract changed')
@@ -71,7 +93,7 @@ source = source.replace(anchor, '        # Build an isolated environment for thi
     '        _toolchain_anchor_fd = 3\n'
     '        _toolchain_anchor_ready = False\n'
     '        _anchor_root = os.path.dirname(_base_env.get("HERMES_ANDROID_TOOLCHAIN_ROOT", ""))\n'
-    '        if _anchor_root:\n'
+    '        if _anchor_root and _toolchain_anchor_reserved:\n'
     '            try:\n'
     '                _expected_anchor = os.stat(_anchor_root)\n'
     '                _actual_anchor = os.fstat(_toolchain_anchor_fd)\n'

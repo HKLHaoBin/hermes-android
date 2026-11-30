@@ -165,6 +165,11 @@ object ToolchainManager {
     ): List<String> {
         val active = state.getJSONObject("active")
         val records = catalog.optJSONArray("packages") ?: return emptyList()
+        val toolchainRoot = try {
+            root(context).canonicalFile
+        } catch (_: IOException) {
+            return emptyList()
+        }
         val output = ArrayList<String>()
         val names = active.keys()
         while (names.hasNext()) {
@@ -173,11 +178,19 @@ object ToolchainManager {
             if (!activeTreeValid(context, catalog, records, name, active, HashSet())) continue
             val selected = active.optJSONObject(name) ?: continue
             val entry = selected.optString("entry")
+            if (entry.isBlank() || entry.startsWith("/") || entry.contains("\\") || entry.split('/').contains("..")) continue
+            val selectedEntry = try {
+                File(toolchainRoot, entry).canonicalFile
+            } catch (_: IOException) {
+                continue
+            }
+            if (!isWithin(toolchainRoot, selectedEntry)) continue
             val entries = record.optJSONObject("exports")?.optJSONArray(field) ?: continue
             for (i in 0 until entries.length()) {
                 val relative = entries.optString(i)
                 if (relative.isBlank() || relative.startsWith("/") || relative.contains("\\") || relative.split('/').contains("..")) continue
-                output.add(File(root(context), "$entry/$relative").absolutePath)
+                val exported = canonicalExportPath(toolchainRoot, selectedEntry, relative) ?: continue
+                output.add(exported)
             }
         }
         return output.distinct()
@@ -277,6 +290,14 @@ object ToolchainManager {
             if (left.optString(i) != right.optString(i)) return false
         }
         return true
+    }
+
+    private fun canonicalExportPath(toolchainRoot: File, selectedEntry: File, relative: String): String? = try {
+        val exported = File(selectedEntry, relative).canonicalFile
+        if (!isWithin(toolchainRoot, exported) || !isWithin(selectedEntry, exported)) null
+        else exported.absolutePath
+    } catch (_: IOException) {
+        null
     }
 
     /** Canonical File paths are available on the minSdk 24 runtime. */

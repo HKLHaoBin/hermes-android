@@ -473,6 +473,37 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertFalse(alias.exists() or alias.is_symlink())
         self.assertEqual(recovered._state()["active"], {})
 
+    def test_resource_aliases_remain_bound_to_each_generation(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        spec = catalog.package("gawk")
+        first_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        second_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2-reinstall"
+        first_entry.mkdir(parents=True)
+        second_entry.mkdir(parents=True)
+        first_active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
+        second_active = {"gawk": {"entry": "entries/gawk/5.4.2-reinstall", "version": "5.4.2"}}
+        try:
+            store._sync_resource_aliases(first_active)
+            binary = self.root / "gawk-generation.elf"
+            binary.write_bytes(b"\x7fELF\0" + TERMUX_PREFIX.encode() + b"/share/awk\0")
+            store._relocate_binary_runtime_literals(binary, first_entry, spec)
+            store._sync_resource_aliases(second_active)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        first_alias_name = store._resource_alias_name("gawk", first_entry)
+        second_alias_name = store._resource_alias_name("gawk", second_entry)
+        first_alias = self.root / ".t" / first_alias_name
+        second_alias = self.root / ".t" / second_alias_name
+        self.assertEqual(first_alias.resolve(), first_entry.resolve())
+        self.assertEqual(second_alias.resolve(), second_entry.resolve())
+        self.assertEqual((self.root / ".t" / "gawk").resolve(), second_entry.resolve())
+        self.assertIn(
+            f"/proc/self/fd/3/.t/{first_alias_name}/share/awk".encode(),
+            binary.read_bytes(),
+        )
+
     def test_install_without_archive_downloads_only_the_locked_artifact(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -664,7 +695,8 @@ class AndroidToolchainTests(unittest.TestCase):
         with self.assertRaisesRegex(TransactionError, "active"):
             ToolchainStore(self.root / "tools", catalog)._acquire_transaction()
         store._release_transaction(held)
-        self.assertFalse(held.path.exists())
+        self.assertTrue(held.path.is_file())
+        self.assertEqual(json.loads(held.path.read_text(encoding="utf-8")), {})
 
         stale = self.root / "tools" / ".transaction.lock"
         stale.write_text(json.dumps({
@@ -681,6 +713,66 @@ class AndroidToolchainTests(unittest.TestCase):
         recovered = store._acquire_transaction()
         self.assertTrue(recovered.path.is_file())
         store._release_transaction(recovered)
+
+    def test_transaction_release_keeps_lock_inode_stable(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        held = store._acquire_transaction()
+        identity = (held.path.stat().st_dev, held.path.stat().st_ino)
+        unlocked_while_present = []
+        unlock = __import__("android_toolchain")._unlock_transaction_handle
+
+        def observed_unlock(handle):
+            unlocked_while_present.append(handle is held.handle and held.path.is_file())
+            unlock(handle)
+
+        try:
+            with patch("android_toolchain._unlock_transaction_handle", side_effect=observed_unlock):
+                store._release_transaction(held)
+            self.assertEqual(unlocked_while_present, [True])
+            next_lock = store._acquire_transaction()
+            try:
+                self.assertEqual(
+                    (next_lock.path.stat().st_dev, next_lock.path.stat().st_ino),
+                    identity,
+                )
+            finally:
+                store._release_transaction(next_lock)
+        finally:
+            if held.handle is not None and not held.handle.closed:
+                store._release_transaction(held)
+
+    def test_state_reconciliation_runs_under_transaction_lock(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.root.mkdir(parents=True)
+        events = []
+        acquire = store._acquire_transaction
+        reconcile = store._reconcile_resource_aliases
+
+        def observed_acquire():
+            events.append("lock")
+            return acquire()
+
+        def observed_reconcile(active):
+            events.append("reconcile")
+            return reconcile(active)
+
+        with patch.object(store, "_acquire_transaction", side_effect=observed_acquire), patch.object(
+            store, "_reconcile_resource_aliases", side_effect=observed_reconcile
+        ):
+            store._state()
+        self.assertEqual(events[:2], ["lock", "reconcile"])
 
     def test_transaction_release_does_not_remove_replaced_owner(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -1102,7 +1194,10 @@ class AndroidToolchainTests(unittest.TestCase):
         runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / "openssl" / "version"
         original_literal = b'MODULESDIR: "' + prefix + b"/lib/ossl-modules\""
         direct = b'MODULESDIR: "' + runtime_root.as_posix().encode() + b"/lib/ossl-modules\""
-        indirect = b'MODULESDIR: "/proc/self/fd/3/.t/openssl/lib/ossl-modules\"'
+        indirect = (
+            f'MODULESDIR: "/proc/self/fd/3/.t/openssl@{store._resource_alias_generation(runtime_root)}'
+            '/lib/ossl-modules"'
+        ).encode()
         self.assertGreater(len(direct), len(original_literal))
         self.assertLessEqual(len(indirect), len(original_literal))
         binary = self.root / "openssl-labeled-long.elf"
@@ -1128,7 +1223,11 @@ class AndroidToolchainTests(unittest.TestCase):
             with self.subTest(name=name):
                 runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / package_name / "version"
                 target = (b".:" if path_list else b"") + runtime_root.as_posix().encode() + suffix
-                indirect = (b".:" if path_list else b"") + b"/proc/self/fd/3/.t/" + package_name.encode() + suffix
+                indirect = (
+                    (b".:" if path_list else b"")
+                    + f"/proc/self/fd/3/.t/{package_name}@{store._resource_alias_generation(runtime_root)}".encode()
+                    + suffix
+                )
                 self.assertGreater(len(target), len(literal))
                 self.assertLessEqual(len(indirect), len(literal))
                 binary = self.root / f"{name}-long.elf"
@@ -1163,7 +1262,8 @@ class AndroidToolchainTests(unittest.TestCase):
         finally:
             os.chdir(previous)
         data = binary.read_bytes()
-        self.assertIn(b"/proc/self/fd/3/.t/gawk/share/awk\0", data)
+        expected = f"/proc/self/fd/3/.t/gawk@{store._resource_alias_generation(runtime_root)}/share/awk".encode() + bytes((0,))
+        self.assertIn(expected, data)
         self.assertNotIn(b"/proc/self/cwd", data)
 
     def test_install_ignores_unlabelled_long_binary_resource(self):
@@ -1273,10 +1373,25 @@ class AndroidToolchainTests(unittest.TestCase):
         ncurses = self.root / "tools" / result["active"]["ncurses"]["entry"] / "lib/libncursesw.so.6.5"
         crypto = self.root / "tools" / result["active"]["openssl"]["entry"] / "lib/libcrypto.so.3"
         crypto_data = crypto.read_bytes()
-        self.assertIn(b"/proc/self/fd/3/.t/gawk/share/awk", gawk.read_bytes())
-        self.assertIn(b"/proc/self/fd/3/.t/ncurses/share/terminfo", ncurses.read_bytes())
-        self.assertIn(b"/proc/self/fd/3/.t/openssl/etc/tls", crypto_data)
-        self.assertIn(b"/proc/self/fd/3/.t/openssl/lib/ossl-modules", crypto_data)
+        gawk_entry = self.root / "tools" / result["active"]["gawk"]["entry"]
+        ncurses_entry = self.root / "tools" / result["active"]["ncurses"]["entry"]
+        openssl_entry = self.root / "tools" / result["active"]["openssl"]["entry"]
+        self.assertIn(
+            f"/proc/self/fd/3/.t/gawk@{store._resource_alias_generation(gawk_entry)}/share/awk".encode(),
+            gawk.read_bytes(),
+        )
+        self.assertIn(
+            f"/proc/self/fd/3/.t/ncurses@{store._resource_alias_generation(ncurses_entry)}/share/terminfo".encode(),
+            ncurses.read_bytes(),
+        )
+        self.assertIn(
+            f"/proc/self/fd/3/.t/openssl@{store._resource_alias_generation(openssl_entry)}/etc/tls".encode(),
+            crypto_data,
+        )
+        self.assertIn(
+            f"/proc/self/fd/3/.t/openssl@{store._resource_alias_generation(openssl_entry)}/lib/ossl-modules".encode(),
+            crypto_data,
+        )
         for suffix in (
             b"/lib/gawk",
             b"/share/awk",
