@@ -103,7 +103,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("expectedStartTime: Long?", self.procutil)
         self.assertIn("while (permit() && still(root)", self.procutil)
         self.assertIn("for (child in tree) if (permit() && still(child))", self.procutil)
-        self.assertIn("isCurrent(p.pid, p.startTime, rootPath = rootPath)", self.procutil)
+        self.assertIn("rootPath = rootPath.takeIf { ownerToken == null }", self.procutil)
 
     def test_invalid_delayed_handoff_cannot_remove_newer_foreground_state(self):
         start = self.service[self.service.index("override fun onStartCommand") : self.service.index("override fun onDestroy")]
@@ -226,12 +226,20 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("deleteLegacyMarkerOrRecord", finish)
         self.assertIn("migration-marker-pending-delete", self.installer)
 
-    def test_rewrite_preserves_non_ascii_bytes(self):
-        fixture = "前缀\x00é:/old/path".encode("utf-8")
-        rewritten = fixture.replace(b"/old/path", b"/new/path")
-        self.assertEqual(rewritten, "前缀\x00é:/new/path".encode("utf-8"))
-        self.assertIn("writeAtomicNoFollowBytes", self.installer)
-        self.assertIn("replaceByteSequence", self.installer)
+    def test_legacy_rewrite_uses_the_production_byte_and_file_seams(self):
+        replace = method(self.installer, "replaceByteSequence")
+        rewrite = method(self.installer, "rewriteBytes")
+        paths = method(self.installer, "rewriteLegacyPaths")
+        self.assertIn("old.indices.all", replace)
+        self.assertIn("ByteArrayOutputStream", replace)
+        self.assertIn("replaceByteSequence(", rewrite)
+        self.assertIn("old.toByteArray(Charsets.UTF_8)", rewrite)
+        self.assertIn("readNoFollowBytes(destination, relative)", paths)
+        self.assertIn("rewriteBytes(", paths)
+        self.assertIn("writeAtomicNoFollowBytes(destination, relative, fixedBytes)", paths)
+        self.assertIn("legacyPath to destination.absolutePath", paths)
+        self.assertIn("rootPh to destination.absolutePath", paths)
+        self.assertIn("prefixPh to prefixDir", paths)
         self.assertNotIn("String(oldBytes, Charsets.ISO_8859_1)", self.installer)
 
     def test_workflow_keeps_contract_command_continuation_intact(self):
@@ -312,7 +320,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("writeProcessOwnerRecord", self.service)
         self.assertIn("readProcessOwnerRecord", self.service)
         self.assertIn("ProcUtil.sweep(root, ownerToken = ownerToken", self.service)
-        self.assertIn("ownerToken == p.ownerToken", self.service)
+        self.assertIn("proc.ownerToken == ownerToken", self.procutil)
         self.assertIn("ownerToken = ownerToken", self.service)
 
 

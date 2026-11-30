@@ -541,7 +541,8 @@ class PayloadInstaller(private val context: Context) {
         if (marker.optInt("format", -1) != 2) throw IOException("旧运行环境迁移标记版本无效")
         val id = marker.optString("slot")
         validateSlotId(id)
-        val legacyManifest = marker.optJSONObject("manifest") ?: return
+        val legacyManifest = marker.optJSONObject("manifest")
+            ?: throw IOException("迁移标记缺少 manifest")
         val migratedManifest = JSONObject(legacyManifest.toString()).put("legacy_migrated", true)
         val stateActive = activeSlotId()
         val destination = slotDir(id)
@@ -595,7 +596,7 @@ class PayloadInstaller(private val context: Context) {
 
     private fun deleteLegacyMarkerOrRecord(id: String) {
         if (FileTools.isSymlink(legacyMarker)) throw IOException("迁移标记是 symlink")
-        if (!legacyMarker.delete() && FileTools.exists(legacyMarker)) {
+        if (FileTools.exists(legacyMarker) && !legacyMarker.delete() && FileTools.exists(legacyMarker)) {
             writeAtomicNoFollow(
                 filesDir,
                 LEGACY_STATUS_FILE,
@@ -605,6 +606,20 @@ class PayloadInstaller(private val context: Context) {
                     .put("slot", id)
                     .put("reason", "migration committed; marker deletion will be retried idempotently"),
             )
+            return
+        }
+        // unlink is atomic; only clear the status after the marker is gone.
+        clearLegacyStatus()
+    }
+
+    private fun clearLegacyStatus() {
+        val status = File(filesDir, LEGACY_STATUS_FILE)
+        if (!FileTools.exists(status)) return
+        if (FileTools.isSymlink(status) || !status.isFile) {
+            throw IOException("迁移状态文件不是普通文件")
+        }
+        if (!status.delete() && FileTools.exists(status)) {
+            throw IOException("无法清理迁移状态")
         }
     }
 

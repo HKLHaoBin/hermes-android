@@ -245,17 +245,39 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertNotIn("child?.startTime ?: 0L", run)
         self.assertIn("if (!ownerIsCurrentLocked(owner))", publish)
 
-    def test_unresolved_owner_identity_keeps_orphan_cleanup_fail_closed(self):
+    def test_unresolved_owner_identity_is_scoped_to_the_durable_owner_lineage(self):
         self.assertIn("ownerTokenKnown", self.procutil)
         self.assertIn("OwnerTokenRead", self.procutil)
         self.assertIn("ownerTokenKnown = false", self.procutil)
         self.assertIn("ownerTokenKnown = token != null", self.procutil)
+        candidates = method(self.procutil, "ownedCandidates")
         sweep = method(self.procutil, "sweep")
-        self.assertIn("ownerTokenKnown", sweep)
-        self.assertIn("throw IOException", sweep)
+        self.assertIn("proc.cmdline.contains(rootPath)", candidates)
+        self.assertIn("proc.pid in lineage", candidates)
+        self.assertIn("if (!candidate)", candidates)
+        self.assertIn("ownerTokenKnown", candidates)
+        self.assertIn("throw IOException", candidates)
+        self.assertIn("ownedCandidates(rootPath, ownerToken, snapshot)", sweep)
         quiesce = self.service[self.service.index("private fun quiescePayload(root: String, permit"):self.service.index("    private fun waitHealthy")]
-        self.assertIn("ProcUtil.sweep(root, ownerToken = ownerToken", quiesce)
-        self.assertIn("ownerTokenKnown", quiesce)
+        self.assertIn("val ownerToken = readProcessOwnerRecord(root)", quiesce)
+        self.assertIn("ProcUtil.ownedCandidates(root, ownerToken", quiesce)
+        self.assertNotIn("ownerToken != null && (!p.ownerTokenKnown", quiesce)
+
+    def test_stop_owned_cleanup_rechecks_teardown_without_joining_under_the_fence(self):
+        stop_owned = method(self.service, "stopOwnedProcess")
+        stop_runtime = method(self.service, "stopRuntime")
+        self.assertNotIn("val skipForTeardown", stop_owned)
+        self.assertIn("stopping && teardownInProgress", stop_owned)
+        self.assertIn("processWideTeardownFence.lock()", stop_owned)
+        self.assertIn("processWideTeardownFence.unlock()", stop_runtime)
+        self.assertLess(stop_runtime.index("processWideTeardownFence.unlock()"), stop_runtime.index("worker?.join()"))
+        self.assertLess(stop_runtime.index("worker?.join()"), stop_runtime.rindex("processWideTeardownFence.lock()"))
+
+    def test_auto_restart_handoff_admission_matches_dispatch(self):
+        accept = method(self.service, "acceptTeardownHandoff")
+        dispatch = method(self.service, "dispatchTeardownStartIfCurrent")
+        self.assertIn("Command.AUTO_RESTART", accept)
+        self.assertIn("Command.AUTO_RESTART", dispatch)
 
     def test_stale_worker_cannot_destroy_or_clear_a_successor_process(self):
         stop = method(self.service, "stopOwnedProcess")
@@ -293,6 +315,18 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertNotIn("legacy-unusable", failure)
         self.assertNotIn("deleteLegacyMarkerOrRecord(id)", failure)
         self.assertNotIn("return", failure)
+
+    def test_legacy_marker_without_manifest_fails_closed(self):
+        finish = method(self.installer, "finishLegacyMigration")
+        self.assertIn('throw IOException("迁移标记缺少 manifest")', finish)
+        self.assertNotIn("legacyManifest = marker.optJSONObject(\"manifest\") ?: return", finish)
+
+    def test_successful_marker_retry_clears_the_legacy_status_record(self):
+        delete = method(self.installer, "deleteLegacyMarkerOrRecord")
+        clear = method(self.installer, "clearLegacyStatus")
+        self.assertIn("clearLegacyStatus()", delete)
+        self.assertIn("LEGACY_STATUS_FILE", clear)
+        self.assertLess(delete.index("legacyMarker.delete()"), delete.index("clearLegacyStatus()"))
 
 
 if __name__ == "__main__":

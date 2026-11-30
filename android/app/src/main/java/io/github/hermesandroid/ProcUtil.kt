@@ -153,6 +153,33 @@ object ProcUtil {
         if (permit() && still(root)) signal(pid, OsConstants.SIGKILL)
     }
 
+    /**
+     * Return only processes that can belong to [rootPath]/[ownerToken]. With a
+     * durable owner token, descendants of an exact-token process are candidates
+     * too: an unreadable token in that lineage remains fail-closed. Unrelated
+     * tokenless processes are deliberately outside the candidate set.
+     */
+    fun ownedCandidates(
+        rootPath: String,
+        ownerToken: String?,
+        procs: List<Proc> = list(),
+    ): List<Proc> {
+        val snapshot = procs
+        if (ownerToken == null) return snapshot.filter { it.cmdline.contains(rootPath) }
+        val lineage = snapshot
+            .filter { it.ownerTokenKnown && it.ownerToken == ownerToken }
+            .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
+            .toSet()
+        return snapshot.filter { proc ->
+            val candidate = proc.cmdline.contains(rootPath) || proc.pid in lineage
+            if (!candidate) return@filter false
+            if (!proc.ownerTokenKnown) {
+                throw IOException("process owner identity is unresolved")
+            }
+            proc.ownerToken == ownerToken
+        }
+    }
+
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
     fun sweep(
         rootPath: String,
@@ -160,18 +187,14 @@ object ProcUtil {
         permit: () -> Boolean = { true },
     ): Int {
         var killed = 0
-        for (p in list()) {
-            if (ownerToken != null && !p.ownerTokenKnown) {
-                throw IOException("process owner identity is unresolved; refusing to clear payload owner")
-            }
-            if (ownerToken == null) {
-                if (permit() && matches(p, p.startTime, rootPath = rootPath) &&
-                    isCurrent(p.pid, p.startTime, rootPath = rootPath)) {
-                    signal(p.pid, OsConstants.SIGKILL)
-                    killed++
-                }
-            } else if (permit() && ownerToken == p.ownerToken &&
-                isCurrent(p.pid, p.startTime, ownerToken = ownerToken)) {
+        val snapshot = list()
+        for (p in ownedCandidates(rootPath, ownerToken, snapshot)) {
+            if (permit() && isCurrent(
+                    p.pid,
+                    p.startTime,
+                    ownerToken = ownerToken,
+                    rootPath = rootPath.takeIf { ownerToken == null },
+                )) {
                 signal(p.pid, OsConstants.SIGKILL)
                 killed++
             }
