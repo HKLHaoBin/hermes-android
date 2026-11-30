@@ -342,10 +342,11 @@ object ToolchainManager {
     private fun hostCompatible(context: Context, catalog: JSONObject, record: JSONObject): Boolean {
         val target = catalog.optJSONObject("target") ?: return false
         val abi = target.optString("abi")
-        val minSdk = target.optInt("min_sdk", Int.MAX_VALUE)
+        val targetMinSdk = target.optInt("min_sdk", Int.MAX_VALUE)
+        val packageMinSdk = record.optInt("min_sdk", Int.MAX_VALUE)
         val architecture = record.optString("architecture")
         return (abi == Build.SUPPORTED_ABIS.firstOrNull()) &&
-            Build.VERSION.SDK_INT >= minSdk &&
+            Build.VERSION.SDK_INT >= maxOf(targetMinSdk, packageMinSdk) &&
             (architecture == "aarch64" || architecture == "all")
     }
 

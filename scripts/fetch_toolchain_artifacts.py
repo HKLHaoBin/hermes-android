@@ -85,31 +85,36 @@ def _fetch(path: Path, artifact: dict[str, Any], name: str) -> None:
     digest = hashlib.sha256()
     total = 0
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "hermes-android-toolchain/1"})
-        with urllib.request.urlopen(request, timeout=300) as response, os.fdopen(fd, "wb") as output:
-            if response.geturl() != url:
-                raise ArtifactFetchError(f"artifact redirect differs from lock for {name}")
-            while True:
-                block = response.read(1024 * 1024)
-                if not block:
-                    break
-                total += len(block)
-                if total > expected_size:
-                    raise ArtifactFetchError(f"artifact is larger than lock for {name}")
-                digest.update(block)
-                output.write(block)
+        with os.fdopen(fd, "wb") as output:
+            fd = None
+            request = urllib.request.Request(url, headers={"User-Agent": "hermes-android-toolchain/1"})
+            with urllib.request.urlopen(request, timeout=300) as response:
+                if response.geturl() != url:
+                    raise ArtifactFetchError(f"artifact redirect differs from lock for {name}")
+                while True:
+                    block = response.read(1024 * 1024)
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > expected_size:
+                        raise ArtifactFetchError(f"artifact is larger than lock for {name}")
+                    digest.update(block)
+                    output.write(block)
             output.flush()
             os.fsync(output.fileno())
         if total != expected_size or digest.hexdigest() != expected_hash:
             raise ArtifactFetchError(f"downloaded artifact does not match lock for {name}")
         os.replace(temporary, path)
     except ArtifactFetchError:
-        temporary.unlink(missing_ok=True)
         raise
     except (OSError, ValueError) as exc:
-        temporary.unlink(missing_ok=True)
         raise ArtifactFetchError(f"artifact download failed for {name}: {exc}") from exc
     finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         temporary.unlink(missing_ok=True)
 
 

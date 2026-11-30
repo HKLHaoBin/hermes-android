@@ -1499,6 +1499,29 @@ class ToolchainStore:
     def _alias_exists(path: Path) -> bool:
         return path.is_symlink() or path.exists()
 
+    def _validated_resource_alias_target(self, alias: Path) -> Path:
+        """Return a canonical package-generation target for one alias."""
+        if not alias.is_symlink():
+            raise TransactionError(f"resource alias is not a symlink: {alias.name}")
+        try:
+            target = alias.resolve(strict=False)
+            root = self.root.resolve()
+            entries_root = self.entries.resolve()
+            relative = target.relative_to(entries_root)
+        except (OSError, ValueError) as exc:
+            raise TransactionError(f"resource alias target is unsafe: {alias.name}") from exc
+        if (
+            not target.is_relative_to(root)
+            or len(relative.parts) != 2
+            or relative.parts[0] not in _BINARY_PACKAGE_RUNTIME_SUFFIXES
+        ):
+            raise TransactionError(f"resource alias target is unsafe: {alias.name}")
+        package, _generation = relative.parts
+        expected_generation_alias = self._resource_alias_name(package, target)
+        if alias.name not in {package, expected_generation_alias}:
+            raise TransactionError(f"resource alias generation does not match target: {alias.name}")
+        return target
+
     def _resource_alias_snapshot(self) -> tuple[bool, dict[str, str | None]]:
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
         if not alias_root.exists():
@@ -1509,8 +1532,7 @@ class ToolchainStore:
             raise TransactionError("resource alias directory is unsafe")
         snapshot: dict[str, str | None] = {}
         for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
-            if not alias.is_symlink():
-                raise TransactionError(f"resource alias is not a symlink: {alias.name}")
+            self._validated_resource_alias_target(alias)
             snapshot[alias.name] = os.readlink(alias)
         return True, snapshot
 
@@ -1523,20 +1545,10 @@ class ToolchainStore:
             return set()
         if not alias_root.is_dir() or alias_root.is_symlink():
             raise TransactionError("resource alias directory is unsafe")
-        entries_root = self.entries.resolve()
         reserved: set[str] = set()
         for alias in alias_root.iterdir():
-            if not alias.is_symlink():
-                raise TransactionError(f"resource alias is not a symlink: {alias.name}")
-            try:
-                target = alias.resolve(strict=False)
-                relative = target.relative_to(entries_root)
-                if len(relative.parts) < 2:
-                    raise ValueError("alias target is not a package generation")
-                generation = entries_root / relative.parts[0] / relative.parts[1]
-                reserved.add(generation.relative_to(self.root).as_posix())
-            except (OSError, ValueError) as exc:
-                raise TransactionError(f"resource alias target is unsafe: {alias.name}") from exc
+            target = self._validated_resource_alias_target(alias)
+            reserved.add(target.relative_to(self.root).as_posix())
         return reserved
 
     def _restore_resource_aliases(self, snapshot: tuple[bool, dict[str, str | None]]) -> None:
@@ -1594,8 +1606,7 @@ class ToolchainStore:
             raise TransactionError("resource alias directory is unsafe")
 
         for alias in alias_root.iterdir():
-            if not alias.is_symlink():
-                raise TransactionError(f"resource alias is not a symlink: {alias.name}")
+            self._validated_resource_alias_target(alias)
 
         for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
             alias = alias_root / name

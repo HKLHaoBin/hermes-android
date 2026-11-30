@@ -24,7 +24,7 @@ from android_toolchain import (
     ToolchainStore,
     TransactionError,
 )
-from fetch_toolchain_artifacts import storage_filename
+from fetch_toolchain_artifacts import ArtifactFetchError, _fetch, storage_filename
 
 
 class AndroidToolchainTests(unittest.TestCase):
@@ -546,6 +546,37 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertTrue(first_entry.is_dir())
         self.assertNotEqual(store.inventory(self.host())["active"]["gawk"]["entry"], first)
 
+    def test_historical_resource_alias_rejects_target_outside_entries(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            store.install("gawk", archive, self.host())
+            entry = self.root / "tools" / "entries" / "gawk" / "1.0.0"
+            with tempfile.TemporaryDirectory(dir=self.root.parent) as outside_dir:
+                outside = Path(outside_dir)
+                alias = self.root / ".t" / store._resource_alias_name("gawk", entry)
+                alias.unlink()
+                alias.symlink_to(outside, target_is_directory=True)
+                with self.assertRaisesRegex(TransactionError, "resource alias"):
+                    store.inventory(self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+    def test_historical_resource_alias_rejects_mismatched_generation(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            store.install("gawk", archive, self.host())
+            entry = self.root / "tools" / "entries" / "gawk" / "1.0.0"
+            alias = self.root / ".t" / "gawk@0000"
+            alias.symlink_to(entry, target_is_directory=True)
+            with self.assertRaisesRegex(TransactionError, "generation"):
+                store.inventory(self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
     def test_missing_active_resource_entry_isolated_for_inventory_environment_and_repair(self):
         archive, digest, size = self.archive("gawk", "1.0.0")
         catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
@@ -599,6 +630,46 @@ class AndroidToolchainTests(unittest.TestCase):
         )):
             store.install("libfoo", None, self.host())
         self.assertEqual(store.inventory(self.host())["active"]["libfoo"]["version"], "1.0.0")
+
+    def test_fetch_closes_mkstemp_descriptor_when_urlopen_fails(self):
+        destination = self.root / "artifacts" / "item.zip"
+        artifact = {
+            "url": "https://packages.invalid/item.zip",
+            "size": 1,
+            "sha256": "0" * 64,
+        }
+        created_fd: int | None = None
+        created_path: Path | None = None
+        real_mkstemp = tempfile.mkstemp
+
+        def recording_mkstemp(*args, **kwargs):
+            nonlocal created_fd, created_path
+            fd, name = real_mkstemp(*args, **kwargs)
+            created_fd = fd
+            created_path = Path(name)
+            return fd, name
+
+        with patch("fetch_toolchain_artifacts.tempfile.mkstemp", side_effect=recording_mkstemp), patch(
+            "fetch_toolchain_artifacts.urllib.request.urlopen",
+            side_effect=OSError("network down"),
+        ), self.assertRaisesRegex(ArtifactFetchError, "artifact download failed"):
+            _fetch(destination, artifact, "item")
+
+        assert created_path is not None
+        self.assertFalse(created_path.exists())
+        assert created_fd is not None
+        fd = created_fd
+        try:
+            os.fstat(fd)
+        except OSError:
+            pass
+        else:
+            self.fail("mkstemp descriptor remained open after fetch failure")
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def test_install_closure_orders_dependencies_before_requested_tool(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")

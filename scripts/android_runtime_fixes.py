@@ -63,7 +63,7 @@ def patch_agent_launcher(stage):
             # detached-spawn: ok — owned via own_process_groups right below
             start_new_session=True, cwd=self._spawn_cwd(),''',
         '''        _toolchain_alias_pass_fds = ()
-        if not _IS_WINDOWS and os.environ.get("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD") == "3":
+        if not _IS_WINDOWS and run_env.get("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD") == "3":
             try:
                 os.fstat(3)
                 os.set_inheritable(3, True)

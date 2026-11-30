@@ -5,6 +5,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from android_runtime_fixes import patch_agent_launcher
 
@@ -153,6 +154,8 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("os.fstat(3)", self.runtime_fixes)
         self.assertIn("os.set_inheritable(3, True)", self.runtime_fixes)
         self.assertIn("pass_fds=_toolchain_alias_pass_fds", self.runtime_fixes)
+        self.assertIn('run_env.get("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD")', self.runtime_fixes)
+        self.assertNotIn('os.environ.get("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD")', self.runtime_fixes)
 
     def test_direct_agent_launcher_patch_applies_to_pinned_popen_contract(self):
         source = '''import os
@@ -181,6 +184,44 @@ class LocalEnvironment:
             patched = target.read_text(encoding="utf-8")
             self.assertIn("pass_fds=_toolchain_alias_pass_fds", patched)
             self.assertIn("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD", patched)
+
+    def test_direct_agent_launcher_reads_alias_fd_from_run_env(self):
+        source = '''import os
+import subprocess
+_IS_WINDOWS = False
+
+class LocalEnvironment:
+    def _spawn_cwd(self):
+        return "."
+
+    def _run_bash(self, args, run_env, stdin_data=None):
+        proc = subprocess.Popen(
+            args, text=True, env=run_env, encoding="utf-8", errors="replace",
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            # detached-spawn: ok — owned via own_process_groups right below
+            start_new_session=True, cwd=self._spawn_cwd(),
+            **({"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}))
+'''
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            stage = Path(temp)
+            target = stage / "app/tools/environments/local.py"
+            target.parent.mkdir(parents=True)
+            target.write_text(source, encoding="utf-8")
+            patch_agent_launcher(stage)
+            patched = target.read_text(encoding="utf-8")
+            namespace = {}
+            with patch.dict(os.environ, {}, clear=True), patch("os.fstat"), patch("os.set_inheritable"), patch(
+                "subprocess.Popen"
+            ) as popen:
+                exec(compile(patched, str(target), "exec"), namespace)
+                namespace["LocalEnvironment"]()._run_bash(
+                    ["sh"], {"HERMES_ANDROID_TOOLCHAIN_ALIAS_FD": "3"}
+                )
+                self.assertEqual(popen.call_args.kwargs["pass_fds"], (3,))
+                popen.reset_mock()
+                namespace["LocalEnvironment"]()._run_bash(["sh"], {})
+                self.assertEqual(popen.call_args.kwargs["pass_fds"], ())
 
     def test_package_relocation_rewrites_runtime_paths(self):
         manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
@@ -256,6 +297,15 @@ class LocalEnvironment:
         self.assertIn("!isWithin(packageRoot, entry)", selection)
         self.assertIn("!isWithin(toolchainRoot, file)", selection)
         self.assertIn("!isWithin(entry, file)", selection)
+
+    def test_native_host_validation_enforces_package_min_sdk(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        host_start = manager.index("    private fun hostCompatible")
+        host_end = manager.index("    private fun hostJson", host_start)
+        host = manager[host_start:host_end]
+        self.assertIn('val targetMinSdk = target.optInt("min_sdk", Int.MAX_VALUE)', host)
+        self.assertIn('val packageMinSdk = record.optInt("min_sdk", Int.MAX_VALUE)', host)
+        self.assertIn("Build.VERSION.SDK_INT >= maxOf(targetMinSdk, packageMinSdk)", host)
 
     def test_native_environment_exports_reject_symlinked_bin_or_library_paths(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
