@@ -1425,8 +1425,10 @@
   function promptOwnerMatches(payload) {
     const owner = promptOwnerTuple(payload);
     if (!owner.sessionId || owner.sessionId !== String(chat.sid || '')) return false;
-    if ([owner.streamId, owner.runId, owner.mirrorToken, owner.executionGeneration]
-      .some(value => value == null)) return false;
+    // The pinned stream-status projection guarantees stream_id + run_id. The
+    // mirror/generation fields are optional extensions and may be absent on a
+    // prompt re-emitted from durable recovery.
+    if (owner.streamId == null || owner.runId == null) return false;
     if (owner.streamId && (
       isRetiredStream(owner.streamId)
       || (chat.streamId && owner.streamId !== chat.streamId)
@@ -1437,11 +1439,10 @@
       mirrorToken: ownerValue(chat.mirrorToken),
       executionGeneration: ownerValue(chat.executionGeneration),
     };
-    if ([current.streamId, current.runId, current.mirrorToken, current.executionGeneration]
-      .some(value => value == null)) return false;
     if (current.streamId && owner.streamId && current.streamId !== owner.streamId) return false;
-    for (const key of ['runId', 'mirrorToken', 'executionGeneration']) {
-      if (current[key] != null && owner[key] !== current[key]) return false;
+    if (current.runId && owner.runId && current.runId !== owner.runId) return false;
+    for (const key of ['mirrorToken', 'executionGeneration']) {
+      if (current[key] != null && owner[key] != null && owner[key] !== current[key]) return false;
     }
     return true;
   }
@@ -1470,15 +1471,7 @@
   }
 
   function rejectStalePrompt(req, card) {
-    const sent = gw.fail(req.id, -32001, '当前会话已切换，拒绝处理旧会话请求');
-    if (sent) {
-      dropPromptCorrelation(req.id);
-      if (card) {
-        card.classList.add('done');
-        asks.delete(req.id);
-      }
-      return true;
-    }
+    gw.fail(req.id, -32001, '当前会话已切换，拒绝处理旧会话请求');
     retainPromptCorrelation(req);
     if (card) {
       card.dataset.submitting = '1';
@@ -1489,6 +1482,9 @@
         button.disabled = !button.classList.contains('prompt-recovery-retry');
       });
     }
+    // The bridge must cancel the exact stale stream before it can resolve this
+    // correlation. Keep the retryable record even when the error frame was
+    // written successfully; cancellation may still be delivery-uncertain.
     return false;
   }
 
@@ -1979,20 +1975,21 @@
     const sid = String(sessionId || '').trim();
     const value = String(text || '').trim();
     const exactText = String(submittedText || value).trim();
-    if (!sid || !value) return null;
+    const queuedText = value || exactText;
+    if (!sid || !exactText) return null;
     if (!Array.isArray(chat.queuedMessages)) chat.queuedMessages = [];
     const token = String(operationToken || '').trim() || ('ui-' + (
       typeof newOperationNonce === 'function'
         ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
     ));
     let item = chat.queuedMessages.find(row => row.operation_token === token
-      || (row.session_id === sid && row.text === value
+      || (row.session_id === sid && row.text === queuedText
         && row.goal_continuation_id === String(goalContinuationId || '').trim()
         && row.delivery_uncertain === true));
     if (!item) {
       item = {
         session_id: sid,
-        text: value,
+        text: queuedText,
         submitted_text: exactText,
         attachments: Array.isArray(attachments)
           ? attachments.map(entry => Object.assign({}, entry)) : [],

@@ -31,6 +31,7 @@ _STREAM_OWNERS: dict[str, tuple[Any, str]] = {}
 _STREAM_EPOCHS: dict[str, str] = {}
 _STREAM_OPERATION_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 _OWNER_KEYS = ("run_id", "mirror_token", "stream_id", "execution_generation")
+_SAFE_OWNER_KEYS = ("run_id", "stream_id")
 
 
 class BridgeHttpError(RuntimeError):
@@ -153,8 +154,13 @@ def _admission_matches_session(session: dict[str, Any], body: dict[str, Any]) ->
     if operation_token is not None:
         observed_token = _operation_token(pending) or _operation_token(draft) \
             or _operation_token(session)
-        return observed_token == operation_token and _owner_is_complete(observed)
+        return observed_token == operation_token and _owner_is_safe(observed)
     return _owner_matches(_prompt_owner_tuple(body), observed)
+
+
+def _owner_is_safe(owner: dict[str, Any]) -> bool:
+    """The pinned endpoint guarantees stream_id + run_id, not extensions."""
+    return all(owner.get(key) not in (None, "") for key in _SAFE_OWNER_KEYS)
 
 
 def _owner_is_complete(owner: dict[str, Any]) -> bool:
@@ -162,9 +168,18 @@ def _owner_is_complete(owner: dict[str, Any]) -> bool:
 
 
 def _owner_matches(expected: dict[str, Any], observed: dict[str, Any]) -> bool:
-    if not _owner_is_complete(expected) or not _owner_is_complete(observed):
+    if not _owner_is_safe(expected) or not _owner_is_safe(observed):
         return False
-    return all(str(expected[key]) == str(observed[key]) for key in _OWNER_KEYS)
+    if any(str(expected[key]) != str(observed[key]) for key in _SAFE_OWNER_KEYS):
+        return False
+    # Optional owner extensions strengthen the comparison when both sides
+    # expose them, but are absent from the pinned journal status projection.
+    return all(
+        expected[key] in (None, "")
+        or observed[key] in (None, "")
+        or str(expected[key]) == str(observed[key])
+        for key in ("mirror_token", "execution_generation")
+    )
 
 
 def _operation_token(payload: Any) -> str | None:
@@ -203,7 +218,7 @@ def _recovered_owner(session: dict[str, Any], stream_id: str) -> dict[str, Any]:
         owner = _prompt_owner_tuple(source, stream_id)
         if owner["stream_id"] not in (None, "", str(stream_id)):
             continue
-        if _owner_is_complete(owner):
+        if _owner_is_safe(owner):
             result = dict(owner)
             token = _operation_token(source)
             if token is not None:
@@ -355,7 +370,7 @@ def _validate_clarify_owner(requester, payload: dict[str, Any]) -> None:
     clarify_id = str(payload.get("clarify_id") or payload.get("id") or "")
     if not session_id or not clarify_id:
         raise BridgeHttpError(409, "clarify owner is incomplete", {"stale_owner": True})
-    if any(owner[key] in (None, "") for key in ("run_id", "mirror_token", "stream_id", "execution_generation")):
+    if not _owner_is_safe(owner):
         raise BridgeHttpError(409, "clarify owner is incomplete", {"stale_owner": True})
     session_data = requester._request(
         "GET", "/api/session?session_id=" + urllib.parse.quote(session_id) + "&messages=0",
@@ -385,10 +400,15 @@ def _validate_clarify_owner(requester, payload: dict[str, Any]) -> None:
     if not matches:
         raise BridgeHttpError(409, "clarify is no longer pending", {"stale_owner": True})
     observed = _prompt_owner_tuple(matches[0])
-    for key in ("run_id", "mirror_token", "stream_id", "execution_generation"):
+    for key in _SAFE_OWNER_KEYS:
         expected = owner[key]
         actual = observed[key]
         if actual in (None, "") or str(expected) != str(actual):
+            raise BridgeHttpError(409, "clarify owner changed", {"stale_owner": True})
+    for key in ("mirror_token", "execution_generation"):
+        expected = owner[key]
+        actual = observed[key]
+        if expected not in (None, "") and actual not in (None, "") and str(expected) != str(actual):
             raise BridgeHttpError(409, "clarify owner changed", {"stale_owner": True})
 
 
@@ -1191,7 +1211,7 @@ class _GatewayBridge:
             if active and isinstance(recovered_session, dict) \
                     and _admission_matches_session(recovered_session, body):
                 owner = _recovered_owner(recovered_session, str(active))
-                if _owner_is_complete(owner):
+                if _owner_is_safe(owner):
                     self._start_stream(session_id, str(active), reset=True)
                     recovered_result = {
                         "status": "streaming", "stream_id": str(active),
@@ -1606,9 +1626,16 @@ class _GatewayBridge:
             if frame.get("error"):
                 error_payload = frame["error"] if isinstance(frame["error"], dict) else {}
                 if error_payload.get("code") == -32001:
+                    cancel_state = self._cancel_stream(
+                        _prompt_owner_tuple(payload).get("stream_id")
+                    )
                     raise BridgeHttpError(409, str(
                         error_payload.get("message") or "Android prompt owner changed"
-                    ), {"stale_owner": True})
+                    ), {
+                        "stale_owner": True,
+                        "cancel_state": cancel_state,
+                        "delivery_uncertain": cancel_state == "unknown",
+                    })
                 raise RuntimeError(str(error_payload.get("message") or "Android prompt response failed"))
             result = frame.get("result") or {}
             if not isinstance(result, dict):
@@ -1619,13 +1646,10 @@ class _GatewayBridge:
                     "session_id": payload.get("session_id"),
                     "approval_id": payload.get("approval_id") or payload.get("id") or "",
                     "choice": result.get("choice", "deny"),
-                    "run_id": owner["run_id"] or "",
-                    "mirror_token": owner["mirror_token"] or "",
-                    "stream_id": owner["stream_id"] or "",
                 }
-                generation = owner["execution_generation"]
-                if generation is not None:
-                    body["execution_generation"] = generation
+                for key in _OWNER_KEYS:
+                    if owner[key] not in (None, ""):
+                        body[key] = owner[key]
                 response = self._request("POST", "/api/approval/respond", body)
             elif kind == "clarify":
                 answer = _clarify_answer(result)
@@ -1636,20 +1660,20 @@ class _GatewayBridge:
                     "clarify_id": payload.get("clarify_id") or payload.get("id") or "",
                     "answer": answer,
                     "response": answer,
-                    "run_id": owner["run_id"] or "",
-                    "mirror_token": owner["mirror_token"] or "",
-                    "stream_id": owner["stream_id"] or "",
                 }
-                generation = owner["execution_generation"]
-                if generation is not None:
-                    body["execution_generation"] = generation
+                for key in _OWNER_KEYS:
+                    if owner[key] not in (None, ""):
+                        body[key] = owner[key]
                 response = self._request("POST", "/api/clarify/respond", body)
             else:
                 raise RuntimeError(f"Unsupported prompt type: {kind}")
             if isinstance(response, dict) and response.get("ok") is False:
                 raise BridgeHttpError(409, str(response.get("error") or "Prompt was not accepted"))
         except Exception as exc:
-            terminal = isinstance(exc, BridgeHttpError) and exc.status == 409
+            error_data = getattr(exc, "data", {}) if isinstance(exc, BridgeHttpError) else {}
+            stale_cancel_state = error_data.get("cancel_state")
+            terminal = isinstance(exc, BridgeHttpError) and exc.status == 409 \
+                and stale_cancel_state != "unknown"
             with self.server_request_lock:
                 self.server_request_inflight.discard(request_id)
                 if terminal:
@@ -1658,13 +1682,23 @@ class _GatewayBridge:
                         self.server_requests.pop(request_id, None)
                         if self.prompt_keys.get(prompt_key) == request_id:
                             self.prompt_keys.pop(prompt_key, None)
+            if error_data.get("stale_owner") and stale_cancel_state in {"cancelled", "no_active"}:
+                self._event("prompt.resolved", payload.get("session_id"), {
+                    "request_id": request_id,
+                    "kind": kind,
+                    "stale_owner": True,
+                    "cancel_state": stale_cancel_state,
+                })
+                return
             self._event("prompt.error", payload.get("session_id"), {
                 "request_id": request_id,
                 "kind": kind,
                 "message": str(exc),
                 "retryable": not terminal,
-                "stale_owner": bool(getattr(exc, "data", {}).get("stale_owner")),
-                "delivery_uncertain": False if terminal else True,
+                "stale_owner": bool(error_data.get("stale_owner")),
+                "cancel_state": stale_cancel_state,
+                "delivery_uncertain": bool(error_data.get("delivery_uncertain"))
+                or (False if terminal else True),
             })
             return
         with self.server_request_lock:

@@ -156,28 +156,27 @@ object AgentJobCoordinator {
         val boundIdentity = AgentJobClient.RunIdentity(
             streamId, boundRunId, boundMirror, boundGeneration,
         )
-        if (!boundIdentity.hasCompleteOwnerTuple) return@synchronized false
+        if (!boundIdentity.hasSafeOwnerTuple) return@synchronized false
         if (payload.runId != null && boundRunId != payload.runId) return@synchronized false
         if (payload.mirrorToken != null && boundMirror != payload.mirrorToken) return@synchronized false
         if (payload.executionGeneration != null && boundGeneration != payload.executionGeneration) return@synchronized false
-        if (record.state.isTerminal) {
-            // A terminal local row may have raced an admitted UI turn. It is
-            // not a successful bind until the stored payload proves the same
-            // owner tuple; a CANCELLED row must still drive remote cancel.
-            if (payload.streamId != null && payload.streamId != streamId) return@synchronized false
-            if (record.state == JobState.CANCELLED) {
-                val boundPayload = payload.copy(
-                    streamId = streamId,
-                    runId = boundRunId,
-                    mirrorToken = boundMirror,
-                    executionGeneration = boundGeneration,
-                    pendingAction = "cancel",
-                    admissionPending = false,
-                )
-                payloadStore!!.save(schedule.payloadRef, boundPayload)
-                requestTerminalBoundCancellationLocked(record, schedule, boundPayload, boundIdentity)
-                return@synchronized false
-            }
+        if (record.state in setOf(JobState.CANCELLED, JobState.PAUSED, JobState.FAILED)) {
+            // A local cancel/pause/failure may race an admitted UI turn. Keep
+            // the exact owner long enough to cancel that stream; never drop the
+            // payload merely because the local row settled first.
+            val boundPayload = payload.copy(
+                streamId = streamId,
+                runId = boundRunId,
+                mirrorToken = boundMirror,
+                executionGeneration = boundGeneration,
+                pendingAction = "cancel",
+                admissionPending = false,
+            )
+            payloadStore!!.save(schedule.payloadRef, boundPayload)
+            requestLateBoundCancellationLocked(record, schedule, boundPayload, boundIdentity)
+            return@synchronized false
+        }
+        if (record.state == JobState.SUCCEEDED) {
             return@synchronized true
         }
         if (record.state != JobState.QUEUED && record.state != JobState.RUNNING) return@synchronized false
@@ -208,13 +207,8 @@ object AgentJobCoordinator {
         val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return@synchronized false
         val payload = loadPayloadLocked(record, schedule) ?: return@synchronized false
         // Explicit Resume retries on an idle session; never wait on an expired UI stream.
-        val resumed = runCatching { jobLedger.resumeWithSchedule(profileId, jobId) }.getOrNull() ?: return@synchronized false
-        actions.remove(jobId)
-        publishJobLocked(resumed.job)
-        if (resumed.job.state != JobState.QUEUED) return@synchronized false
-        if (payload.mode == AgentJobMode.UI_HANDOFF) {
-            runCatching {
-                payloadStore!!.save(schedule.payloadRef, payload.copy(
+        val resetPayload = when {
+            payload.mode == AgentJobMode.UI_HANDOFF -> payload.copy(
                     mode = AgentJobMode.NATIVE,
                     streamId = null,
                     runId = null,
@@ -222,17 +216,28 @@ object AgentJobCoordinator {
                     executionGeneration = null,
                     pendingAction = null,
                     admissionPending = false,
-                ))
-            }.getOrElse { return@synchronized false }
-        } else if (payload.pendingAction != null || payload.admissionPending) {
-            runCatching {
-                payloadStore!!.save(schedule.payloadRef, payload.copy(
+                )
+            payload.pendingAction != null || payload.admissionPending -> payload.copy(
                     pendingAction = null,
                     admissionPending = false,
-                ))
-            }
+                )
+            else -> null
+        }
+        if (resetPayload != null) {
+            runCatching { payloadStore!!.save(schedule.payloadRef, resetPayload) }
                 .getOrElse { return@synchronized false }
         }
+        val resumed = runCatching { jobLedger.resumeWithSchedule(profileId, jobId) }.getOrNull()
+        if (resumed == null) {
+            if (resetPayload != null) restorePayloadLocked(schedule.payloadRef, payload)
+            return@synchronized false
+        }
+        if (resumed.job.state != JobState.QUEUED) {
+            if (resetPayload != null) restorePayloadLocked(schedule.payloadRef, payload)
+            return@synchronized false
+        }
+        actions.remove(jobId)
+        publishJobLocked(resumed.job)
         runCatching { scheduleAlarm(resumed.schedule) }
         wakeService()
         true
@@ -290,18 +295,30 @@ object AgentJobCoordinator {
             wakeService()
             return@synchronized true
         }
+        if (current.state in setOf(JobState.PAUSED, JobState.FAILED)) {
+            val schedule = ledger?.scheduleForJob(profileId, jobId)
+            val payload = schedule?.let { loadPayloadLocked(current, it) }
+            val identity = payload?.runIdentity()
+            if (schedule != null && payload != null && identity?.hasSafeOwnerTuple == true) {
+                runCatching {
+                    payloadStore!!.save(schedule.payloadRef, payload.copy(pendingAction = "cancel"))
+                }.getOrElse { return@synchronized false }
+                requestLateBoundCancellationLocked(current, schedule, payload, identity)
+                return@synchronized true
+            }
+        }
         if (!JobLedger.canTransition(current.state, JobState.CANCELLED)) return@synchronized false
         finishLocked(current, JobState.CANCELLED, null) != null
     }
 
-    /** Finish a late CANCELLED bind by cancelling its exact admitted stream. */
-    private fun requestTerminalBoundCancellationLocked(
+    /** Finish a late local-state bind by cancelling its exact admitted stream. */
+    private fun requestLateBoundCancellationLocked(
         record: JobRecord,
         schedule: JobSchedule,
         payload: AgentJobPayload,
         identity: AgentJobClient.RunIdentity,
     ) {
-        val controlId = "terminal-cancel:${record.jobId}"
+        val controlId = "late-bind-cancel:${record.jobId}"
         if (!controlJobs.add(controlId)) return
         val snapshot = runtime
         Thread({
@@ -310,11 +327,12 @@ object AgentJobCoordinator {
             }.getOrDefault(AgentJobClient.CancelResult.DELIVERY_UNCERTAIN)
             synchronized(lock) {
                 val latest = ledger?.get(record.profileId, record.jobId)
-                if (latest == null || latest.state != JobState.CANCELLED ||
+                if (latest == null || latest.state !in setOf(JobState.CANCELLED, JobState.PAUSED, JobState.FAILED) ||
                     latest.updatedAt != record.updatedAt) return@synchronized
                 if (result == AgentJobClient.CancelResult.CONFIRMED ||
                     result == AgentJobClient.CancelResult.NOT_ACTIVE) {
                     payloadStore?.delete(schedule.payloadRef)
+                    disableScheduleLocked(latest.profileId, latest.jobId)
                 } else {
                     payloadStore?.save(schedule.payloadRef, payload.copy(pendingAction = "cancel"))
                     ledger?.markRecoveryNeeded(
@@ -518,11 +536,16 @@ object AgentJobCoordinator {
         }
     }
 
+    /** Restore the pre-resume payload when the SQLite transition did not commit. */
+    private fun restorePayloadLocked(payloadRef: String, payload: AgentJobPayload) {
+        runCatching { payloadStore?.save(payloadRef, payload) }
+    }
+
     private fun retainLateUiBinding(
         record: JobRecord,
         schedule: JobSchedule,
         payload: AgentJobPayload,
-    ): Boolean = record.state == JobState.CANCELLED &&
+    ): Boolean = record.state in setOf(JobState.CANCELLED, JobState.PAUSED, JobState.FAILED) &&
         schedule.payloadRef == record.jobId &&
         payload.mode == AgentJobMode.UI_HANDOFF && payload.streamId == null &&
         System.currentTimeMillis() - payload.createdAt < UI_HANDOFF_TIMEOUT_MS
@@ -849,11 +872,11 @@ object AgentJobCoordinator {
             mirrorToken = session.journalMirrorToken,
             executionGeneration = session.journalExecutionGeneration,
         )
-        if (!expected.hasCompleteOwnerTuple) return null
+        if (!expected.hasSafeOwnerTuple) return null
         val recovered = runCatching { client.streamStatus(admission.sessionId, expected) }.getOrNull() ?: return null
         if (!recovered.active && !recovered.terminal) return null
         val identity = recovered.identity
-        if (!identity.hasCompleteOwnerTuple) return null
+        if (!identity.hasSafeOwnerTuple) return null
         return admission.withIdentity(identity) to identity
     }
 

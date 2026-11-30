@@ -145,8 +145,9 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertNotIn("status.running", binding)
 
     def test_agent_outcome_comes_from_the_bound_journal_not_session_idleness(self):
-        for value in ('/api/chat/stream/status?stream_id=', 'result.nonBlank("stream_id") == expected.streamId',
-                      'observedRunId = journal?.nonBlank("run_id")', 'journal.nonBlank("session_id")',
+        for value in ('/api/chat/stream/status?stream_id=', 'if (observedStreamId != null)',
+                      'observedRunId = journal?.nonBlank("run_id")',
+                      'observedSessionId = journal?.nonBlank("session_id")',
                       'journal?.optBoolean("terminal", false)', 'journal?.nonBlank("terminal_state")',
                       'Agent journal run identity changed'):
             self.assertIn(value, CLIENT)
@@ -228,7 +229,7 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn('journal?.nonBlank("run_id")', CLIENT)
         self.assertIn("hasCompleteOwnerTuple", CLIENT)
         self.assertIn('require(expected.streamId.isNotBlank())', CLIENT)
-        self.assertIn("!identity.hasCompleteOwnerTuple", CLIENT)
+        self.assertIn("!identity.hasSafeOwnerTuple", CLIENT)
         self.assertIn("observedMirrorToken", CLIENT)
         self.assertIn('snapshot?.nonBlank("run_id")', CLIENT)
         stream_start = CLIENT.index("fun streamStatus(sessionId: String, expected: RunIdentity)")
@@ -269,24 +270,50 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertFalse(_admission_matches_session(session, {
             **expected_owner, "run_id": "run-2",
         }))
-        self.assertFalse(_admission_matches_session(session, {
+        self.assertTrue(_admission_matches_session(session, {
             **expected_owner, "mirror_token": None,
         }))
         recovered = _recovered_owner(session, "stream-1")
         self.assertEqual(recovered["run_id"], "run-1")
         self.assertEqual(recovered["execution_generation"], "generation-1")
 
+        pinned_session = {
+            "active_stream_id": "stream-pinned",
+            "pending_user_message": {
+                "text": "pinned response",
+                "operation_token": "op-pinned",
+            },
+            "runtime_journal": {
+                "session_id": "sid-pinned",
+                "run_id": "run-pinned",
+            },
+        }
+        self.assertTrue(_admission_matches_session(pinned_session, {
+            "message": "pinned response",
+            "goal_continuation_id": "",
+            "operation_token": "op-pinned",
+        }))
+        recovered_pinned = _recovered_owner(pinned_session, "stream-pinned")
+        self.assertEqual(recovered_pinned["stream_id"], "stream-pinned")
+        self.assertEqual(recovered_pinned["run_id"], "run-pinned")
+        self.assertIsNone(recovered_pinned["mirror_token"])
+        self.assertIsNone(recovered_pinned["execution_generation"])
+
     def test_agent_client_accepts_stream_only_start_response_until_status_fills_owner_tuple(self):
         start = operation(CLIENT, "start")
         self.assertIn("streamStatus(payload.sessionId, responseIdentity)", start)
         self.assertIn("status?.identity", start)
+        self.assertIn("hasSafeOwnerTuple", start)
         stream_start = CLIENT.index("fun streamStatus(sessionId: String, expected: RunIdentity)")
         stream_end = CLIENT.index("    fun cancel(", stream_start)
         stream = CLIENT[stream_start:stream_end]
         self.assertIn('require(expected.streamId.isNotBlank())', stream)
         self.assertNotIn('require(expected.hasCompleteOwnerTuple)', stream)
+        self.assertIn('val observedStreamId = result.nonBlank("stream_id")', stream)
+        self.assertIn('if (observedStreamId != null', stream)
         self.assertIn("observedRunId != null", stream)
         self.assertIn("expected.runId != null", stream)
+        self.assertIn('result.optBoolean("terminal", false)', stream)
 
     def test_native_admission_pending_is_cleared_for_an_explicit_resume_retry(self):
         resume = operation(COORDINATOR, "resumeJob")
@@ -295,9 +322,9 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
 
     def test_terminal_bind_validates_the_payload_owner_before_short_circuiting(self):
         bind = operation(COORDINATOR, "bindUiStream")
-        self.assertLess(bind.index("val schedule ="), bind.index("if (record.state.isTerminal)"))
-        self.assertLess(bind.index("val payload ="), bind.index("if (record.state.isTerminal)"))
-        self.assertIn("boundIdentity.hasCompleteOwnerTuple", bind)
+        self.assertLess(bind.index("val schedule ="), bind.index("if (record.state in setOf"))
+        self.assertLess(bind.index("val payload ="), bind.index("if (record.state in setOf"))
+        self.assertIn("boundIdentity.hasSafeOwnerTuple", bind)
         self.assertIn("payload.runId", bind)
         self.assertIn("payload.mirrorToken", bind)
 
@@ -341,8 +368,28 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
 
     def test_resume_keeps_ui_owner_until_the_ledger_transition_is_confirmed(self):
         resume = operation(COORDINATOR, "resumeJob")
-        self.assertLess(resume.index("resumeWithSchedule"), resume.index("payloadStore!!.save"))
-        self.assertIn("if (resumed.job.state != JobState.QUEUED) return@synchronized false", resume)
+        self.assertLess(resume.index("payloadStore!!.save"), resume.index("resumeWithSchedule"))
+        self.assertIn("restorePayload", resume)
+        self.assertIn("if (resumed.job.state != JobState.QUEUED)", resume)
+
+    def test_late_bind_on_failed_or_paused_handoff_keeps_owner_for_exact_cancel(self):
+        bind = operation(COORDINATOR, "bindUiStream")
+        self.assertIn(
+            "record.state in setOf(JobState.CANCELLED, JobState.PAUSED, JobState.FAILED)",
+            bind,
+        )
+        self.assertIn('pendingAction = "cancel"', bind)
+        self.assertIn("requestLateBoundCancellationLocked", bind)
+        cancel = operation(COORDINATOR, "cancelJob")
+        self.assertIn("payload?.runIdentity()", cancel)
+        self.assertIn("identity?.hasSafeOwnerTuple == true", cancel)
+        self.assertIn("requestLateBoundCancellationLocked(current, schedule, payload, identity)", cancel)
+        late_cancel = operation(COORDINATOR, "requestLateBoundCancellationLocked")
+        self.assertIn("AgentJobClient { snapshot }.cancel(identity)", late_cancel)
+        self.assertIn("CancelResult.CONFIRMED", late_cancel)
+        self.assertIn("CancelResult.NOT_ACTIVE", late_cancel)
+        self.assertIn("pendingAction = \"cancel\"", late_cancel)
+        self.assertIn("enableScheduleLocked", late_cancel)
 
     def test_service_commands_and_destroy_share_process_wide_serialization(self):
         self.assertIn("private val lifecycleCommands = Executors.newSingleThreadExecutor()", SERVICE)

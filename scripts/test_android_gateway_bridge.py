@@ -981,24 +981,90 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         start = next(body for method, path, body in bodies if path == "/api/chat/start")
         self.assertEqual(start["goal_continuation_id"], "")
 
-    def test_submit_projects_complete_owner_tuple_from_nested_stream_status(self):
+    def test_submit_projects_pinned_stream_status_safe_owner_without_optional_tokens(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
         ))
         bridge._request = Mock(side_effect=[
             {"session": {"session_id": "sid-1", "model": "test"}},
             {"stream_id": "stream-1"},
-            {"stream_id": "stream-1", "journal": {"identity": {
-                "run_id": "run-1", "mirror_token": "mirror-1",
-                "stream_id": "stream-1", "execution_generation": "generation-1",
-            }}},
+            {"active": True, "stream_id": "stream-1", "journal": {
+                "session_id": "sid-1", "run_id": "run-1",
+                "terminal": False, "terminal_state": None,
+            }},
         ])
         bridge._start_stream = Mock()
         result = bridge._submit({"session_id": "sid-1", "text": "hello"})
         self.assertEqual(result["stream_id"], "stream-1")
         self.assertEqual(result["run_id"], "run-1")
-        self.assertEqual(result["mirror_token"], "mirror-1")
-        self.assertEqual(result["execution_generation"], "generation-1")
+        self.assertIsNone(result["mirror_token"])
+        self.assertIsNone(result["execution_generation"])
+
+    def test_pinned_admission_recovery_accepts_stream_and_run_without_optional_tokens(self):
+        session = {
+            "active_stream_id": "stream-pinned",
+            "pending_user_message": {
+                "text": "possibly admitted",
+                "operation_token": "op-pinned",
+            },
+            "runtime_journal": {
+                "session_id": "sid-1",
+                "run_id": "run-pinned",
+            },
+        }
+        self.assertTrue(_admission_matches_session(session, {
+            "message": "possibly admitted",
+            "goal_continuation_id": "",
+            "operation_token": "op-pinned",
+        }))
+
+    def test_stale_prompt_response_cancels_exact_stream_and_resolves_correlation(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        request_id = bridge._register_prompt("approval", {
+            "session_id": "sid-1", "approval_id": "approval-old",
+            "run_id": "run-old", "stream_id": "stream-old",
+        })
+        assert request_id is not None
+        bridge._request = Mock(return_value={
+            "ok": True, "cancelled": True, "stream_id": "stream-old",
+        })
+        bridge._handle_server_response({"id": request_id, "error": {
+            "code": -32001, "message": "stale prompt owner",
+        }})
+        self.assertEqual(bridge._request.call_args.args[1], "/api/chat/cancel?stream_id=stream-old")
+        self.assertNotIn(request_id, bridge.server_requests)
+        self.assertEqual(events[-1][0], "prompt.resolved")
+        self.assertEqual(events[-1][2]["cancel_state"], "cancelled")
+
+    def test_stale_prompt_response_retains_retry_when_exact_cancel_is_uncertain(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        request_id = bridge._register_prompt("approval", {
+            "session_id": "sid-1", "approval_id": "approval-old",
+            "run_id": "run-old", "stream_id": "stream-old",
+        })
+        assert request_id is not None
+        bridge._request = Mock(return_value={"ok": False, "cancelled": False})
+        bridge._handle_server_response({"id": request_id, "error": {
+            "code": -32001, "message": "stale prompt owner",
+        }})
+        self.assertIn(request_id, bridge.server_requests)
+        self.assertNotIn(request_id, bridge.server_request_inflight)
+        self.assertEqual(events[-1][0], "prompt.error")
+        self.assertTrue(events[-1][2]["retryable"])
+        self.assertTrue(events[-1][2]["delivery_uncertain"])
+        self.assertEqual(events[-1][2]["cancel_state"], "unknown")
 
     def test_cancel_false_without_explicit_no_active_contract_is_delivery_uncertain(self):
         bridge = _GatewayBridge(types.SimpleNamespace(

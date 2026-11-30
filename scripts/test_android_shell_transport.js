@@ -111,6 +111,25 @@ test('uncertain attachment submission preserves the uploaded turn for an exact r
   assert.equal(h.calls.filter(call => call.method === 'file.attach').length, 1);
 });
 
+test('uncertain attachment-only submission preserves exact uploaded text and references', async () => {
+  const h = composer(async method => {
+    if (method === 'file.attach') return {
+      path: '/ws/image.png', ref_text: '附件路径：/ws/image.png', upload_id: 'upload-only',
+    };
+    const error = new Error('response lost after attachment admission');
+    error.data = {delivery_uncertain: true, active_stream_id: 'stream-only'};
+    throw error;
+  });
+  h.ui.input.value = '';
+  await h.ctx.submit();
+  const item = h.chat.queuedMessages[0];
+  assert.ok(item);
+  assert.equal(item.text, '附件路径：/ws/image.png');
+  assert.equal(item.submitted_text, '附件路径：/ws/image.png');
+  assert.equal(item.attachments[0].upload_id, 'upload-only');
+  assert.equal(item.delivery_uncertain, true);
+});
+
 test('successful admission retains the complete owner tuple for later prompts', async () => {
   const h = composer(async method => method === 'file.attach'
     ? {path: '/ws/note.md', ref_text: 'file: /ws/note.md'}
@@ -684,7 +703,7 @@ test('opaque string execution generations remain valid prompt owner metadata', (
   assert.equal(f.failed.at(-1)[0], 'stale-prompt');
 });
 
-test('a complete incoming prompt is rejected when the current owner tuple is incomplete', () => {
+test('a safe incoming stream/run owner rehydrates missing optional current metadata', () => {
   const f = fencedRecoveryFixture();
   f.chat.streamId = 'stream-live';
   f.chat.retiredStreamId = null;
@@ -693,8 +712,9 @@ test('a complete incoming prompt is rejected when the current owner tuple is inc
     session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1',
     mirror_token: 'mirror-1', execution_generation: 'generation-1',
   }});
-  assert.equal(f.approvals, 0);
-  assert.equal(f.failed.at(-1)[0], 'incomplete-current-owner');
+  assert.equal(f.approvals, 1);
+  assert.equal(f.chat.runId, 'run-1');
+  assert.equal(f.chat.mirrorToken, 'mirror-1');
 });
 
 test('prompt rendering fences a reused prompt id by run and mirror owner', () => {
@@ -715,6 +735,20 @@ test('prompt rendering fences a reused prompt id by run and mirror owner', () =>
   }});
   assert.equal(f.approvals, 1);
   assert.equal(f.failed.at(-1)[0], 'stale-prompt');
+});
+
+test('recovered prompt with the pinned stream/run owner does not require optional tokens', () => {
+  const f = fencedRecoveryFixture();
+  f.chat.streamId = 'stream-pinned';
+  f.chat.retiredStreamId = null;
+  f.chat.runId = 'run-pinned';
+  f.chat.mirrorToken = null;
+  f.chat.executionGeneration = null;
+  f.gw.requestHandler({id: 'pinned-prompt', method: 'approval', params: {
+    session_id: 'sid-1', stream_id: 'stream-pinned', run_id: 'run-pinned',
+  }});
+  assert.equal(f.approvals, 1);
+  assert.deepEqual(f.failed, []);
 });
 
 test('prompt answers and recovery reject a stale full owner tuple', async () => {
@@ -778,6 +812,28 @@ test('stale prompt denial retains correlation when the scoped denial cannot be s
   ctx.requestHandler({id: 'old-prompt', method: 'approval', params: {
     session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1',
     mirror_token: 'mirror-1', execution_generation: 'generation-1',
+  }});
+  assert.equal(ctx.chat.pendingPromptRecoveries.get('old-prompt').params.run_id, 'run-1');
+});
+
+test('stale prompt denial retains correlation while the bridge resolves exact cancellation', () => {
+  const ownerStart = source.indexOf('  function ownerValue(');
+  const ownerEnd = source.indexOf('  // ───────────────────────────── sessions', ownerStart);
+  assert.ok(ownerStart >= 0 && ownerEnd > ownerStart);
+  const ctx = {
+    chat: {sid: 'sid-1', streamId: 'stream-live', runId: 'run-2',
+      mirrorToken: null, executionGeneration: null,
+      pendingPromptRecoveries: null},
+    asks: new Map(),
+    gw: {fail: () => true},
+    isRetiredStream() { return false; },
+  };
+  vm.createContext(ctx);
+  vm.runInContext('chat.pendingPromptRecoveries = new Map();', ctx);
+  vm.runInContext(source.slice(ownerStart, ownerEnd)
+    + '\nthis.requestHandler = gw.requestHandler;', ctx);
+  ctx.requestHandler({id: 'old-prompt', method: 'approval', params: {
+    session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1',
   }});
   assert.equal(ctx.chat.pendingPromptRecoveries.get('old-prompt').params.run_id, 'run-1');
 });
