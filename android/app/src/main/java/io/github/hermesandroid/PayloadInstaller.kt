@@ -583,11 +583,10 @@ class PayloadInstaller(private val context: Context) {
                     .toString(),
             )
             if (!validateSlot(destination, migratedManifest)) throw IOException("legacy slot integrity validation failed")
-        } catch (_: Throwable) {
-            val quarantine = File(filesDir, "hermes-agent-legacy-unusable-${UUID.randomUUID()}")
-            if (FileTools.exists(destination)) destination.renameTo(quarantine)
-            deleteLegacyMarkerOrRecord(id)
-            return
+        } catch (t: Throwable) {
+            // Keep the migrated tree and marker together. The next startup must
+            // retry this exact candidate instead of deleting the only fallback.
+            throw t
         }
         checkCancelled(cancelled)
         writeState(id, null, pending = false, generation = priorState.optLong("generation", 0L) + 1L)

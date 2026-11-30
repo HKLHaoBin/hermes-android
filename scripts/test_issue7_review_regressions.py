@@ -26,6 +26,7 @@ class ReviewedSourceTests(unittest.TestCase):
     def setUpClass(cls):
         cls.service = (JAVA / "HermesService.kt").read_text(encoding="utf-8")
         cls.installer = (JAVA / "PayloadInstaller.kt").read_text(encoding="utf-8")
+        cls.procutil = (JAVA / "ProcUtil.kt").read_text(encoding="utf-8")
 
     def test_recovery_requires_quiescence_before_state_change(self):
         recovery = method(self.installer, "recoverPending")
@@ -50,7 +51,7 @@ class ReviewedSourceTests(unittest.TestCase):
     def test_all_activation_failures_cleanup_before_rollback_and_restart_fallback(self):
         service = method(self.service, "runRuntime")
         failure = service[service.index("} catch (t: Throwable)"):]
-        self.assertLess(failure.index("stopOwnedProcess(attemptedRoot, generation)"), failure.index("installer.rollback("))
+        self.assertLess(failure.index("stopOwnedProcess(attemptedRoot, generation"), failure.index("installer.rollback("))
         self.assertIn("installer.rollback(::quiescePayload,", failure)
         self.assertIn("return runRuntime(generation, processCommandGeneration)", failure)
         self.assertIn("if (isGenerationCurrent(generation) && isProcessCommandCurrent(processCommandGeneration) &&", failure)
@@ -234,6 +235,64 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("RunningPublicationResult.COMMAND_CANCELLED", run)
         self.assertIn("throw PayloadInstaller.InstallCancelledException", run)
         self.assertNotIn("throw PayloadInstaller.InstallCancelledException", publish)
+
+    def test_child_discovery_timeout_cannot_publish_an_unverified_owner(self):
+        run = method(self.service, "runRuntime")
+        publish = method(self.service, "publishRunningIfCurrent")
+        self.assertIn("ProcUtil.findOwnedChild(ownerToken)", run)
+        self.assertIn("?: throw IOException", run)
+        self.assertNotIn("child?.pid ?: 0", run)
+        self.assertNotIn("child?.startTime ?: 0L", run)
+        self.assertIn("if (!ownerIsCurrentLocked(owner))", publish)
+
+    def test_unresolved_owner_identity_keeps_orphan_cleanup_fail_closed(self):
+        self.assertIn("ownerTokenKnown", self.procutil)
+        self.assertIn("OwnerTokenRead", self.procutil)
+        self.assertIn("ownerTokenKnown = false", self.procutil)
+        self.assertIn("ownerTokenKnown = token != null", self.procutil)
+        sweep = method(self.procutil, "sweep")
+        self.assertIn("ownerTokenKnown", sweep)
+        self.assertIn("throw IOException", sweep)
+        quiesce = self.service[self.service.index("private fun quiescePayload(root: String, permit"):self.service.index("    private fun waitHealthy")]
+        self.assertIn("ProcUtil.sweep(root, ownerToken = ownerToken", quiesce)
+        self.assertIn("ownerTokenKnown", quiesce)
+
+    def test_stale_worker_cannot_destroy_or_clear_a_successor_process(self):
+        stop = method(self.service, "stopOwnedProcess")
+        self.assertIn("ownerMatches", stop)
+        self.assertIn("if (!ownerMatches)", stop)
+        self.assertLess(stop.index("if (ownerMatches)"), stop.index("proc.destroy()"))
+        self.assertIn("processOwner === owner", stop)
+        self.assertIn("process === proc", stop)
+        self.assertIn("generation", stop)
+
+    def test_stop_follower_acknowledges_its_start_id_after_owner_finishes(self):
+        await_handoff = method(self.service, "awaitTeardownHandoff")
+        stale = await_handoff[await_handoff.rfind("if (!currentLease)"):await_handoff.index("if (launchAfterHandoff)")]
+        self.assertIn("success", stale)
+        self.assertIn("stopSelfResult(startId)", stale)
+        self.assertLess(stale.index("success"), stale.index("stopSelfResult(startId)"))
+        self.assertIn("stopForegroundCompat()", stale)
+
+    def test_recovery_failure_reconciles_a_preserved_pending_start(self):
+        run = method(self.service, "runRuntime")
+        recovery = run[run.index("} catch (recoveryFailure"):run.index("        } finally {")]
+        self.assertIn("if (preservedStart && !failedTeardown)", recovery)
+        self.assertIn("stopping = false", recovery)
+        self.assertIn("teardownInProgress = false", recovery)
+        start = self.service[self.service.index("override fun onStartCommand") : self.service.index("override fun onDestroy")]
+        self.assertIn("worker?.isAlive != true", start)
+        self.assertIn("launchLocked()", start)
+
+    def test_legacy_migration_failure_preserves_marker_and_candidate_for_retry(self):
+        finish = method(self.installer, "finishLegacyMigration")
+        catch_start = finish.index("} catch", finish.index("legacy slot integrity validation failed"))
+        catch_end = finish.index("        checkCancelled(cancelled)", catch_start)
+        failure = finish[catch_start:catch_end]
+        self.assertIn("throw t", failure)
+        self.assertNotIn("legacy-unusable", failure)
+        self.assertNotIn("deleteLegacyMarkerOrRecord(id)", failure)
+        self.assertNotIn("return", failure)
 
 
 if __name__ == "__main__":

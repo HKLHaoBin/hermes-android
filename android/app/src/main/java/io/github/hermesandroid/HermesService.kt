@@ -70,6 +70,8 @@ class HermesService : Service() {
     private var worker: Thread? = null
     @Volatile private var process: java.lang.Process? = null
     @Volatile private var processOwner: ProcessOwner? = null
+    @Volatile private var processGeneration: Long? = null
+    @Volatile private var processRoot: String? = null
     @Volatile private var pid: Int = 0
     @Volatile private var stopping = false
     private var commandGeneration = 0L
@@ -192,6 +194,8 @@ class HermesService : Service() {
                         pendingRestartGeneration = null
                         activeTeardownGeneration = commandGeneration
                         activeTeardownProcessGeneration = currentProcessCommandGeneration()
+                        stopping = stopping && teardownInProgress
+                        if (!stopping && !teardownInProgress && worker?.isAlive != true) launchLocked()
                     } else if (worker?.isAlive != true) {
                         clearAutoRestartLocked()
                         latestCommand = Command.START
@@ -380,6 +384,9 @@ class HermesService : Service() {
         val success = lease.result.get() == true
         var currentLease = synchronized(lifecycleLock) { isCurrentTeardownLeaseLocked(lease) }
         if (!currentLease) {
+            if (success && stopSelfWhenDone) {
+                if (stopSelfResult(startId)) stopForegroundCompat()
+            }
             if (interrupted) Thread.currentThread().interrupt()
             return
         }
@@ -412,6 +419,9 @@ class HermesService : Service() {
             }
         }
         if (!currentLease) {
+            if (success && stopSelfWhenDone) {
+                if (stopSelfResult(startId)) stopForegroundCompat()
+            }
             if (interrupted) Thread.currentThread().interrupt()
             return
         }
@@ -793,6 +803,7 @@ class HermesService : Service() {
         val installer = PayloadInstaller(this)
         var readyFile: File? = null
         var attemptedRoot: String? = null
+        var launchedProcess: java.lang.Process? = null
         var pump: Thread? = null
         var expectedPendingGeneration: Long? = null
         try {
@@ -918,10 +929,17 @@ class HermesService : Service() {
                 writeProcessOwnerRecord(launchRoot, ownerToken)
                 proc = pb.start()
                 process = proc
+                processGeneration = generation
+                processRoot = launchRoot
             }
+            launchedProcess = proc
             val child = ProcUtil.findOwnedChild(ownerToken)
-            val childPid = child?.pid ?: 0
-            val childStartTime = child?.startTime ?: 0L
+                ?: throw IOException("Hermes runtime child owner was not observed before timeout")
+            if (child.pid <= 0 || child.startTime <= 0L) {
+                throw IOException("Hermes runtime child owner identity is invalid")
+            }
+            val childPid = child.pid
+            val childStartTime = child.startTime
             synchronized(lifecycleLock) {
                 if (generation != commandGeneration || stopping || !isProcessCommandCurrent(processCommandGeneration)) {
                     proc.destroy()
@@ -962,7 +980,7 @@ class HermesService : Service() {
                 throw IOException("运行环境未通过启动健康检查")
             }
             val code = proc.waitFor()
-            stopOwnedProcess(attemptedRoot, generation)
+            stopOwnedProcess(attemptedRoot, generation, proc)
             pump?.join(2000)
             if (!isGenerationCurrent(generation) || !isProcessCommandCurrent(processCommandGeneration)) {
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", exitCode = code, pid = 0) }
@@ -988,7 +1006,7 @@ class HermesService : Service() {
                 if (cancellation != null && cancellation.expectedPendingGeneration != null) {
                     expectedPendingGeneration = cancellation.expectedPendingGeneration
                 }
-                stopOwnedProcess(attemptedRoot, generation)
+                stopOwnedProcess(attemptedRoot, generation, launchedProcess)
                 pump?.join(2000)
                 val cancelled = !isGenerationCurrent(generation) ||
                     !isProcessCommandCurrent(processCommandGeneration) ||
@@ -1032,8 +1050,16 @@ class HermesService : Service() {
                         pendingRestart = false
                         pendingRestartGeneration = null
                     }
-                    stopping = true
-                    teardownInProgress = failedTeardown
+                    if (preservedStart && !failedTeardown) {
+                        // Cleanup completed, but rollback did not. Retire this
+                        // worker and let its preserved START launch a fresh
+                        // worker that retries durable recovery.
+                        stopping = false
+                        teardownInProgress = false
+                    } else {
+                        stopping = true
+                        teardownInProgress = failedTeardown
+                    }
                 }
                 fail("运行环境清理或回滚未完成，请查看日志", updateError = "payload-recovery-failed")
                 return
@@ -1070,7 +1096,7 @@ class HermesService : Service() {
                 if (!proc.isAliveCompat()) {
                     throw UnexpectedRunningPublicationException("Hermes process exited before RUNNING publication")
                 }
-                if (owner.startTime > 0L && !ownerIsCurrentLocked(owner)) {
+                if (!ownerIsCurrentLocked(owner)) {
                     throw UnexpectedRunningPublicationException("Hermes process identity changed before RUNNING publication")
                 }
                 if (!installer.markHealthy(expectedPendingGeneration)) {
@@ -1095,7 +1121,8 @@ class HermesService : Service() {
         var scheduleReplacement = false
         synchronized(lifecycleLock) {
             if (worker !== retiredWorker) return
-            scheduleReplacement = pendingStart && latestCommand == Command.START &&
+            scheduleReplacement = pendingStart &&
+                latestCommand in setOf(Command.START, Command.RESTART) &&
                 !stopping && !teardownInProgress &&
                 isProcessCommandCurrent(currentProcessCommandGeneration())
             if (!scheduleReplacement) worker = null
@@ -1117,7 +1144,7 @@ class HermesService : Service() {
             synchronized(lifecycleLock) {
                 if (worker !== retiredWorker) return@synchronized
                 worker = null
-                if (pendingStart && latestCommand == Command.START && !stopping && !teardownInProgress &&
+                if (pendingStart && latestCommand in setOf(Command.START, Command.RESTART) && !stopping && !teardownInProgress &&
                     isProcessCommandCurrent(currentProcessCommandGeneration()) &&
                     (!processWideStartHandoffPending() || processWideStartHandoffClaimedByThisService())) {
                     pendingStart = false
@@ -1166,12 +1193,33 @@ class HermesService : Service() {
     }
 
     /** Stop the process before changing the slot it was executing from. */
-    private fun stopOwnedProcess(root: String?, generation: Long?) {
+    private fun stopOwnedProcess(
+        root: String?,
+        generation: Long?,
+        expectedProcess: java.lang.Process? = null,
+    ) {
         val skipForTeardown: Boolean
         synchronized(lifecycleLock) {
             skipForTeardown = stopping && teardownInProgress
         }
         if (skipForTeardown) return
+        val requestedProcess = expectedProcess ?: synchronized(lifecycleLock) {
+            processOwner?.process ?: process
+        }
+        val targetMatches = synchronized(lifecycleLock) {
+            val current = process
+            val owner = processOwner
+            val processMatches = requestedProcess != null && current === requestedProcess &&
+                (root == null || processRoot == root) &&
+                (generation == null || processGeneration == generation)
+            val ownerMatches = owner != null && processMatches && current === owner.process &&
+                (root == null || owner.root == root) &&
+                (generation == null || owner.generation == generation)
+            val unownedMatches = owner == null && processMatches
+            ownerMatches || unownedMatches
+        }
+        // A retired worker must not acquire a teardown lease for a successor.
+        if (!targetMatches) return
         val retiredWorker = synchronized(lifecycleLock) {
             worker?.takeIf { it === Thread.currentThread() }
         }
@@ -1190,44 +1238,79 @@ class HermesService : Service() {
             val ownerMatches: Boolean
             synchronized(lifecycleLock) {
                 owner = processOwner
-                val current = process
-                ownerMatches = owner != null && current === owner.process &&
-                    (root == null || owner.root == root) &&
-                    (generation == null || owner.generation == generation)
-                proc = owner?.process ?: current
-                target = if (ownerMatches) owner?.pid ?: 0 else 0
-                if (ownerMatches && owner != null && ownerIsCurrentLocked(owner) &&
-                    target > 0 && proc?.isAliveCompat() == true) {
-                    ProcUtil.stopTree(
-                        target,
-                        graceMs = 0,
-                        expectedStartTime = owner.startTime,
-                        ownerToken = owner.ownerToken,
-                        rootPath = owner.root,
+                proc = process
+                val processMatches = proc != null && proc === requestedProcess &&
+                    (root == null || processRoot == root) &&
+                    (generation == null || processGeneration == generation)
+                ownerMatches = processMatches && (
+                    (owner != null && proc === owner.process &&
+                        (root == null || owner.root == root) &&
+                        (generation == null || owner.generation == generation)) ||
+                        owner == null
                     )
-                }
+                target = if (ownerMatches) owner?.pid ?: 0 else 0
             }
-            proc?.destroy()
-            val cleanupRoot = root ?: owner?.root
-            if (proc != null && cleanupRoot == null) throw IOException("owned process has no trusted payload root")
-            cleanupRoot?.let { quiescePayload(it) }
-            while (true) {
-                try {
-                    proc?.waitFor()
-                    break
-                } catch (_: InterruptedException) {
-                    interrupted = true
-                }
+            if (!ownerMatches) {
+                // The owner/generation changed while the lease was acquired;
+                // abandon this stale cleanup without touching the successor.
+                success = true
+                return
             }
-            cleanupRoot?.let { quiescePayload(it) }
-            synchronized(lifecycleLock) {
-                if (process === proc) {
+            if (ownerMatches) {
+                val identityCurrent = synchronized(lifecycleLock) {
+                    owner == null || proc == null || !proc.isAliveCompat() || ownerIsCurrentLocked(owner)
+                }
+                if (!identityCurrent) {
+                    throw IOException("owned process identity changed during cleanup")
+                }
+                synchronized(lifecycleLock) {
+                    if (owner != null && target > 0 && proc?.isAliveCompat() == true &&
+                        ownerIsCurrentLocked(owner)) {
+                        ProcUtil.stopTree(
+                            target,
+                            graceMs = 0,
+                            expectedStartTime = owner.startTime,
+                            ownerToken = owner.ownerToken,
+                            rootPath = owner.root,
+                        )
+                    }
+                }
+                if (proc?.isAliveCompat() == true) proc.destroy()
+                val cleanupRoot = root ?: owner?.root
+                if (proc != null && cleanupRoot == null) {
+                    throw IOException("owned process has no trusted payload root")
+                }
+                cleanupRoot?.let { quiescePayload(it) }
+                while (true) {
+                    try {
+                        proc?.waitFor()
+                        break
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+                cleanupRoot?.let { quiescePayload(it) }
+                synchronized(lifecycleLock) {
+                    val currentOwner = processOwner
+                    val stillMatches = process === proc &&
+                        (root == null || processRoot == root) &&
+                        (generation == null || processGeneration == generation) &&
+                        if (owner == null) {
+                            currentOwner == null
+                        } else {
+                            currentOwner === owner && process === owner.process
+                        }
+                    if (!stillMatches) {
+                        throw IOException("owned process changed before cleanup could be committed")
+                    }
                     process = null
-                    if (processOwner?.process === proc) processOwner = null
+                    processGeneration = null
+                    processRoot = null
+                    if (owner == null || processOwner === owner) processOwner = null
+                    if (pid == target) pid = 0
                 }
+                success = true
             }
-            if (pid == target) pid = 0
-            success = true
         } finally {
             releaseProcessWideTeardown(teardownLease.epoch, success, retiredWorker)
             if (!success) retainFailedTeardownForRetry(generation)
@@ -1306,8 +1389,12 @@ class HermesService : Service() {
     private fun quiescePayload(root: String, permit: () -> Boolean) {
         val ownerToken = readProcessOwnerRecord(root)
         val owners = ProcUtil.list().filter { p ->
+            val hasRoot = p.cmdline.contains(root)
+            if (ownerToken != null && hasRoot && (!p.ownerTokenKnown || p.ownerToken == null)) {
+                throw IOException("payload process owner identity is unresolved")
+            }
             val ownedByRecord = ownerToken != null && ownerToken == p.ownerToken
-            p.cmdline.contains(root) && (ownerToken == null || ownedByRecord)
+            hasRoot && (ownerToken == null || ownedByRecord)
         }
         owners.forEach {
             if (!permit()) return
@@ -1324,7 +1411,8 @@ class HermesService : Service() {
         ProcUtil.sweep(root, ownerToken = ownerToken, permit = permit)
         val deadline = android.os.SystemClock.elapsedRealtime() + 5000L
         while (ProcUtil.list().any { p ->
-            p.cmdline.contains(root) || (ownerToken != null && ownerToken == p.ownerToken)
+            p.cmdline.contains(root) ||
+                (ownerToken != null && (!p.ownerTokenKnown || ownerToken == p.ownerToken))
         }) {
             if (!permit()) return
             if (android.os.SystemClock.elapsedRealtime() >= deadline) throw IOException("payload process cleanup timed out")
@@ -1437,6 +1525,8 @@ class HermesService : Service() {
                 if (!teardownGenerationOwns(generation)) return false
                 process = null
                 processOwner = null
+                processGeneration = null
+                processRoot = null
                 pid = 0
                 if (generation == activeTeardownGeneration) {
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", pid = 0) }

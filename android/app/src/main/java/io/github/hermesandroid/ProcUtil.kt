@@ -5,9 +5,15 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import java.io.File
+import java.io.IOException
 
 /** Minimal /proc helpers to find and stop Hermes processes (the runtime and its children). */
 object ProcUtil {
+
+    private data class OwnerTokenRead(
+        val token: String?,
+        val ownerTokenKnown: Boolean,
+    )
 
     data class Proc(
         val pid: Int,
@@ -15,6 +21,7 @@ object ProcUtil {
         val cmdline: String,
         val startTime: Long,
         val ownerToken: String?,
+        val ownerTokenKnown: Boolean,
     )
 
     fun list(): List<Proc> {
@@ -38,7 +45,8 @@ object ProcUtil {
             } catch (_: Exception) {
                 ""
             }
-            result.add(Proc(pid, ppid, cmd, startTime, readOwnerToken(pid)))
+            val owner = readOwnerToken(pid)
+            result.add(Proc(pid, ppid, cmd, startTime, owner.token, owner.ownerTokenKnown))
         }
         return result
     }
@@ -85,18 +93,22 @@ object ProcUtil {
     ): Boolean {
         if (expectedStartTime != null && proc.startTime != expectedStartTime) return false
         if (rootPath != null && !proc.cmdline.contains(rootPath)) return false
-        if (ownerToken != null && proc.ownerToken != ownerToken) return false
+        if (ownerToken != null && (!proc.ownerTokenKnown || proc.ownerToken != ownerToken)) return false
         return true
     }
 
-    private fun readOwnerToken(pid: Int): String? = try {
+    private fun readOwnerToken(pid: Int): OwnerTokenRead = try {
         val prefix = "$OWNER_ENV="
-        File("/proc/$pid/environ").readBytes().toString(Charsets.UTF_8)
+        val token = File("/proc/$pid/environ").readBytes().toString(Charsets.UTF_8)
             .split('\u0000')
             .firstOrNull { it.startsWith(prefix) }
             ?.removePrefix(prefix)
+            ?.takeIf { it.isNotBlank() }
+        OwnerTokenRead(token, ownerTokenKnown = token != null)
     } catch (_: Exception) {
-        null
+        // An unreadable or tokenless environ is not proof that the process is
+        // unrelated. Preserve an unresolved identity so cleanup fails closed.
+        OwnerTokenRead(null, ownerTokenKnown = false)
     }
 
     fun alive(pid: Int): Boolean = pid > 0 && File("/proc/$pid").exists()
@@ -149,6 +161,9 @@ object ProcUtil {
     ): Int {
         var killed = 0
         for (p in list()) {
+            if (ownerToken != null && !p.ownerTokenKnown) {
+                throw IOException("process owner identity is unresolved; refusing to clear payload owner")
+            }
             if (ownerToken == null) {
                 if (permit() && matches(p, p.startTime, rootPath = rootPath) &&
                     isCurrent(p.pid, p.startTime, rootPath = rootPath)) {
