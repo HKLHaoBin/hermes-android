@@ -58,6 +58,8 @@ function fixture(result, overrides = {}) {
     toast() {}, updateSendButton() {},
     sessionOpenGeneration: 0,
     openSession: async () => true,
+    recoverSessionFromStream() {},
+    queueUncertainSubmission() {},
     saveQueuedMessages() {},
     addSystem: text => calls.messages.push(text),
     addError: text => calls.errors.push(text),
@@ -146,8 +148,7 @@ test('uncertain prompt delivery preserves the durable operation instead of cance
   await f.run();
   assert.deepEqual(f.calls.cancel, []);
   assert.equal(f.calls.reconcile.length, 1);
-  assert.equal(f.calls.errors.length, 1);
-  assert.match(f.calls.errors[0], /尚未确认/);
+  assert.deepEqual(f.calls.errors, []);
 });
 
 test('activation ambiguity reconciles before any cancellation', async () => {

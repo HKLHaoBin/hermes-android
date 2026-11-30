@@ -433,7 +433,9 @@ class HermesService : Service() {
     }
 
     private fun choosePort(preferred: Int): Int {
-        for (candidate in listOf(preferred) + (9120..9199)) {
+        val candidates = (listOf(preferred) + (9120..9199).toList()).distinct()
+        for (candidate in candidates) {
+            if (candidate !in 1024..65535 || candidate == AssetServer.SHELL_PORT) continue
             try {
                 ServerSocket(candidate, 1, InetAddress.getByName("127.0.0.1")).close()
                 if (candidate != preferred) Prefs.setPort(this, candidate)

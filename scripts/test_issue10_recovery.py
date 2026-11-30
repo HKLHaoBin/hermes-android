@@ -14,6 +14,8 @@ import subprocess
 import unittest
 from urllib.parse import urlsplit
 
+from android_gateway_bridge import _admission_matches_session, _recovered_owner
+
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = "android/app/src/main/java/io/github/hermesandroid/"
 
@@ -204,8 +206,8 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
 
     def test_uncertain_admission_requires_prompt_match_and_runtime_recovery_cancels_queued_rows(self):
         execute = operation(COORDINATOR, "execute")
-        self.assertIn("pendingUserMessage == payload.prompt", execute)
-        self.assertIn("active session stream does not match this Agent admission", execute)
+        self.assertNotIn("pendingUserMessage == payload.prompt", execute)
+        self.assertIn("Agent admission identity unavailable; refusing duplicate start", execute)
         self.assertIn("recoverUiHandoffIdentity(client, binding)", execute)
         handoff = operation(COORDINATOR, "recoverUiHandoffIdentity")
         self.assertIn("promptMatches", handoff)
@@ -221,6 +223,8 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn('journal?.nonBlank("stream_id")', CLIENT)
         self.assertIn('journal?.nonBlank("run_id")', CLIENT)
         self.assertIn("hasCompleteOwnerTuple", CLIENT)
+        self.assertIn("require(expected.hasCompleteOwnerTuple)", CLIENT)
+        self.assertIn("!identity.hasCompleteOwnerTuple", CLIENT)
         self.assertIn("observedMirrorToken", CLIENT)
         stream_start = CLIENT.index("fun streamStatus(sessionId: String, expected: RunIdentity)")
         stream_end = CLIENT.index("    fun cancel(", stream_start)
@@ -231,6 +235,41 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         recover = operation(RUNTIME_LEDGER, "recover")
         self.assertIn("JobState.QUEUED", recover)
         self.assertIn("JobState.CANCELLED", recover)
+
+    def test_uncertain_admission_requires_exact_owner_or_operation_token(self):
+        session = {
+            "active_stream_id": "stream-1",
+            "pending_user_message": {
+                "text": "same text",
+                "goal_continuation_id": "goal-1",
+                "operation_token": "op-1",
+            },
+            "runtime_journal": {"identity": {
+                "run_id": "run-1", "mirror_token": "mirror-1",
+                "stream_id": "stream-1", "execution_generation": "generation-1",
+            }},
+        }
+        self.assertTrue(_admission_matches_session(session, {
+            "message": "same text", "goal_continuation_id": "goal-1", "operation_token": "op-1",
+        }))
+        self.assertFalse(_admission_matches_session(session, {
+            "message": "same text", "goal_continuation_id": "goal-1", "operation_token": "op-2",
+        }))
+        expected_owner = {
+            "message": "same text", "goal_continuation_id": "goal-1",
+            "run_id": "run-1", "mirror_token": "mirror-1",
+            "stream_id": "stream-1", "execution_generation": "generation-1",
+        }
+        self.assertTrue(_admission_matches_session(session, expected_owner))
+        self.assertFalse(_admission_matches_session(session, {
+            **expected_owner, "run_id": "run-2",
+        }))
+        self.assertFalse(_admission_matches_session(session, {
+            **expected_owner, "mirror_token": None,
+        }))
+        recovered = _recovered_owner(session, "stream-1")
+        self.assertEqual(recovered["run_id"], "run-1")
+        self.assertEqual(recovered["execution_generation"], "generation-1")
 
     def test_agent_client_identity_parser_preserves_numeric_zero(self):
         start = CLIENT.index("private fun JSONObject.nonBlank")
@@ -267,9 +306,17 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
     def test_resume_clears_durable_recovery_marker(self):
         resume = operation(LEDGER, "resume")
         self.assertIn('put("recovery_needed", 0)', resume)
+        transition = operation(LEDGER, "transition")
+        self.assertIn("next == JobState.PAUSED || next == JobState.FAILED || next.isTerminal", transition)
+
+    def test_resume_keeps_ui_owner_until_the_ledger_transition_is_confirmed(self):
+        resume = operation(COORDINATOR, "resumeJob")
+        self.assertLess(resume.index("resumeWithSchedule"), resume.index("payloadStore!!.save"))
+        self.assertIn("if (resumed.job.state != JobState.QUEUED) return@synchronized false", resume)
 
     def test_service_commands_and_destroy_share_process_wide_serialization(self):
         self.assertIn("private val lifecycleCommands = Executors.newSingleThreadExecutor()", SERVICE)
+        self.assertIn("candidate !in 1024..65535", SERVICE)
         start = SERVICE[SERVICE.index("override fun onStartCommand"):SERVICE.index("private val notifier:")]
         self.assertIn("lifecycleCommands.execute", start)
         self.assertIn("if (generation != lifecycleGeneration) return@execute", start)

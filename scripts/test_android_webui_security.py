@@ -286,15 +286,21 @@ class AndroidWebUISecurityContractTests(unittest.TestCase):
     def test_mock_gateway_uses_the_same_cookie_origin_handshake_as_the_adapter(self):
         self.assertIn('headers.get("origin", "")', MOCK_GATEWAY)
         self.assertIn('headers.get("cookie", "")', MOCK_GATEWAY)
+        self.assertIn('SHELL_ORIGIN = "http://hermes.localhost:19123"', MOCK_GATEWAY)
+        self.assertNotIn("MOCK_SHELL_ORIGIN", MOCK_GATEWAY)
         self.assertIn("hermes_session=", MOCK_GATEWAY)
         self.assertIn('cookie_value(cookie, "hermes_session") == configured_cookie_value', MOCK_GATEWAY)
         self.assertNotIn("/api/ws?token=", MOCK_GATEWAY)
+        self.assertNotIn('f"http://127.0.0.1:{PORT}"', MOCK_GATEWAY)
 
     def test_session_event_recovery_and_prompt_retry_contracts_are_explicit(self):
         self.assertIn("_gateway_inflight", UI)
         self.assertIn("重新检查原提交", UI)
         self.assertIn("delivery_uncertain === true", UI)
         self.assertIn("addPromptRecoveryControl(req, card)", UI)
+        self.assertIn("_gateway_inflight: true", UI)
+        self.assertIn("queueUncertainSubmission", UI)
+        self.assertIn("operation_token", UI)
         self.assertIn("item.delivery_uncertain !== true", UI)
         self.assertIn("goal_continuation_id: p.continuation_id || p.goal_continuation_id || ''", UI)
         self.assertIn("unsupported", BRIDGE)

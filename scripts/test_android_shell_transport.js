@@ -16,7 +16,7 @@ function between(start, end) {
 function composer(rpc) {
   const file = {name: 'note.md', type: 'text/markdown', size: 4};
   const chat = {sid: 'sid-1', storedId: 'sid-1', running: true, runningRevision: 0,
-    submissionToken: 0, activeSubmissionToken: 0, attachments: [file]};
+    submissionToken: 0, activeSubmissionToken: 0, attachments: [file], queuedMessages: []};
   const ui = {input: {value: 'keep this', style: {}}};
   const calls = [];
   const removed = [];
@@ -28,6 +28,12 @@ function composer(rpc) {
     renderAttachments() {}, autosize() {}, updateSendButton() {}, toast() {},
     addUser: value => ({remove: () => removed.push(value)}),
     addSystem() {}, addError: value => errors.push(value),
+    saveQueuedMessages() {}, persistQueuedDraft() {},
+    adoptPromptOwner(owner) {
+      if (owner.run_id != null) chat.runId = owner.run_id;
+      if (owner.mirror_token != null) chat.mirrorToken = owner.mirror_token;
+      if (owner.execution_generation != null) chat.executionGeneration = owner.execution_generation;
+    },
     adoptCompressionContinuation: async () => true,
     retireStream(id) { ctx.retired = id; if (chat.streamId === id) chat.streamId = null; },
     recoverSessionFromStream(id) { ctx.recovered = id; },
@@ -51,6 +57,11 @@ test('uncertain active steer keeps running and the exact text/file draft, with n
   assert.equal(h.ui.input.value, 'keep this');
   assert.deepEqual(h.chat.attachments, [h.file]);
   assert.deepEqual(h.calls.map(c => c.method), ['file.attach', 'prompt.submit']);
+  assert.equal(h.chat.queuedMessages.length, 1);
+  assert.equal(h.chat.queuedMessages[0].delivery_uncertain, true);
+  assert.ok(h.chat.queuedMessages[0].operation_token);
+  await h.ctx.submit();
+  assert.equal(h.calls.filter(c => c.method === 'prompt.submit').length, 1);
   assert.equal(h.removed.length, 1);
   assert.match(h.errors[0], /尚未确认|未确认/);
 });
@@ -68,6 +79,18 @@ test('successful submission uploads captured files and preserves edits/new files
   assert.equal(h.calls[1].params.attachments[0].path, '/ws/note.md');
   assert.equal(h.ui.input.value, 'typed later');
   assert.deepEqual(h.chat.attachments, [newer]);
+});
+
+test('successful admission retains the complete owner tuple for later prompts', async () => {
+  const h = composer(async method => method === 'file.attach'
+    ? {path: '/ws/note.md', ref_text: 'file: /ws/note.md'}
+    : {status: 'streaming', stream_id: 'stream-owner', run_id: 'run-owner',
+      mirror_token: 'mirror-owner', execution_generation: 'generation-owner'});
+  await h.ctx.submit();
+  assert.equal(h.chat.streamId, 'stream-owner');
+  assert.equal(h.chat.runId, 'run-owner');
+  assert.equal(h.chat.mirrorToken, 'mirror-owner');
+  assert.equal(h.chat.executionGeneration, 'generation-owner');
 });
 
 test('submission adopts a compressed continuation before admission', async () => {
@@ -421,6 +444,30 @@ function sessionsFixture(snapshot) {
   const renders = [], text = [], reasoning = [], tools = [], calls = [];
   h.gw.request = async (method, params) => { calls.push({method, params}); return snapshot; };
   const ctx = {chat, gw: h.gw, sessionOpenGeneration: 0, asks: new Map(),
+    sessionResumeOwner(r) {
+      const snapshot = r.runtime_journal_snapshot || {};
+      const sources = [r, r.runtime_journal, snapshot, snapshot.identity,
+        snapshot.anchor_activity_scene && snapshot.anchor_activity_scene.identity];
+      const first = (...keys) => {
+        for (const source of sources) {
+          if (!source || typeof source !== 'object') continue;
+          for (const key of keys) if (source[key] != null && String(source[key]) !== '') return source[key];
+        }
+        return null;
+      };
+      return {
+        session_id: r.session_id,
+        stream_id: r.active_stream_id || first('stream_id', 'streamId'),
+        run_id: first('run_id', 'runId'), mirror_token: first('mirror_token', 'mirrorToken'),
+        execution_generation: first('execution_generation', 'generation'),
+      };
+    },
+    adoptPromptOwner(owner) {
+      if (owner.stream_id && !chat.streamId) chat.streamId = owner.stream_id;
+      if (owner.run_id != null) chat.runId = owner.run_id;
+      if (owner.mirror_token != null) chat.mirrorToken = owner.mirror_token;
+      if (owner.execution_generation != null) chat.executionGeneration = owner.execution_generation;
+    },
     adoptSnapshot(r) { chat.sid = r.session_id; chat.storedId = r.session_id; },
     renderHistory(messages) { renders.push(messages); },
     addUser() {}, appendText(value) { text.push(value); }, appendReasoning(value) { reasoning.push(value); },
@@ -588,16 +635,35 @@ test('opaque string execution generations remain valid prompt owner metadata', (
   const f = fencedRecoveryFixture();
   f.chat.streamId = 'stream-live';
   f.chat.retiredStreamId = null;
+  f.chat.runId = 'run-1';
+  f.chat.mirrorToken = 'mirror-1';
   f.chat.executionGeneration = 'generation-1';
+  f.chat.runId = 'run-1';
+  f.chat.mirrorToken = 'mirror-1';
   f.gw.requestHandler({id: 'live-prompt', method: 'approval', params: {
-    session_id: 'sid-1', stream_id: 'stream-live', execution_generation: 'generation-1',
+    session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1', mirror_token: 'mirror-1',
+    execution_generation: 'generation-1',
   }});
   assert.equal(f.approvals, 1);
   f.gw.requestHandler({id: 'stale-prompt', method: 'approval', params: {
-    session_id: 'sid-1', stream_id: 'stream-live', execution_generation: 'generation-2',
+    session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1', mirror_token: 'mirror-1',
+    execution_generation: 'generation-2',
   }});
   assert.equal(f.approvals, 1);
   assert.equal(f.failed.at(-1)[0], 'stale-prompt');
+});
+
+test('a complete incoming prompt is rejected when the current owner tuple is incomplete', () => {
+  const f = fencedRecoveryFixture();
+  f.chat.streamId = 'stream-live';
+  f.chat.retiredStreamId = null;
+  f.chat.executionGeneration = 'generation-1';
+  f.gw.requestHandler({id: 'incomplete-current-owner', method: 'approval', params: {
+    session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1',
+  }});
+  assert.equal(f.approvals, 0);
+  assert.equal(f.failed.at(-1)[0], 'incomplete-current-owner');
 });
 
 test('prompt rendering fences a reused prompt id by run and mirror owner', () => {
@@ -660,6 +726,40 @@ test('prompt answers and recovery reject a stale full owner tuple', async () => 
   assert.ok(retryButton);
   await retryButton.onclick();
   assert.equal(failed.at(-1)[0], 'stale-recovery');
+});
+
+test('transient prompt answer send failure keeps correlation and exposes recovery', () => {
+  const promptStart = source.indexOf('  function addPromptRecoveryControl(');
+  const promptEnd = source.indexOf('  const APPROVAL_LABELS', promptStart);
+  const ownerStart = source.indexOf('  function ownerValue(');
+  const ownerEnd = source.indexOf('  const SESSION_BOUND_PROMPTS', ownerStart);
+  const failed = [];
+  let retryButton = null;
+  const node = () => ({
+    dataset: {}, className: '', type: '', disabled: false,
+    classList: {add() {}, remove() {}, contains() { return false; }},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    appendChild(child) { retryButton = child; },
+  });
+  const ctx = {
+    chat: {sid: 'sid-1', streamId: 'stream-live', runId: 'run-1',
+      mirrorToken: 'mirror-1', executionGeneration: 'generation-1'},
+    asks: new Map(), el: node, isRetiredStream() { return false; },
+    openSession: async () => true,
+    gw: {fail: (...args) => failed.push(args), respond: () => false},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(source.slice(promptStart, promptEnd) + source.slice(ownerStart, ownerEnd)
+    + '\nthis.finishAsk = finishAsk;', ctx);
+  const req = {id: 'transient-answer', params: {
+    session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1',
+  }};
+  const card = node();
+  ctx.finishAsk(req, card, {choice: 'once'}, 'answered');
+  assert.equal(card.dataset.submitting, '1');
+  assert.ok(retryButton);
+  assert.equal(failed.length, 0);
 });
 
 test('numeric zero execution generations remain prompt owner metadata', () => {

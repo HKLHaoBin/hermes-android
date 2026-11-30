@@ -384,15 +384,36 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         bridge._event = lambda event_type, session_id=None, payload=None: events.append(
             (event_type, session_id, payload)
         )
+        bridge._request = Mock(return_value={"ok": True, "cancelled": True})
         handled = bridge._dispatch_sse(
             "vault.code",
             json.dumps({"session_id": "sid-1", "prompt": "code", "run_id": "run-1"}),
             "sid-1", "stream-1",
         )
-        self.assertFalse(handled)
+        self.assertTrue(handled)
         error = next(event[2] for event in events if event[0] == "prompt.error")
         self.assertTrue(error["unsupported"])
         self.assertFalse(error["retryable"])
+        self.assertEqual(error["cancel_state"], "cancelled")
+        self.assertEqual(bridge._request.call_args.args[0], "GET")
+        self.assertTrue(any(event[0] == "message.complete" for event in events))
+
+    def test_unsupported_credential_prompt_keeps_recovery_when_cancel_is_unknown(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        bridge._request = Mock(side_effect=BridgeHttpError(502, "cancel unavailable"))
+        self.assertTrue(bridge._dispatch_sse(
+            "vault.code", json.dumps({"session_id": "sid-1"}), "sid-1", "stream-1",
+        ))
+        error = next(event[2] for event in events if event[0] == "prompt.error")
+        self.assertTrue(error["delivery_uncertain"])
+        self.assertTrue(any(event[0] == "session.recovery" for event in events))
+        self.assertFalse(any(event[0] == "message.complete" for event in events))
 
     def test_pending_prompt_is_reemitted_after_returning_to_a_session(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -666,6 +687,38 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertTrue(events[-1][2]["stale_owner"])
         self.assertNotIn(request_id, bridge.server_requests)
 
+    def test_clarify_response_fails_closed_when_pending_row_omits_owner_tuple(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        payload = {
+            "session_id": "sid-1", "clarify_id": "clarify-1", "run_id": "run-1",
+            "mirror_token": "mirror-1", "stream_id": "stream-1", "execution_generation": "generation-1",
+        }
+        request_id = bridge._register_prompt("clarify", payload)
+        calls = []
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": "stream-1"}}
+            if path.startswith("/api/clarify/pending?"):
+                return {"pending": {"session_id": "sid-1", "clarify_id": "clarify-1"}}
+            raise AssertionError((method, path, body))
+        bridge._request = request
+        bridge._handle_server_response({"id": request_id, "result": {"answer": "old"}})
+        self.assertEqual([path for _, path, _ in calls], [
+            "/api/session?session_id=sid-1&messages=0",
+            "/api/clarify/pending?session_id=sid-1",
+        ])
+        self.assertFalse(events[-1][2]["retryable"])
+        self.assertTrue(events[-1][2]["stale_owner"])
+        self.assertNotIn(request_id, bridge.server_requests)
+
     def test_failed_prompt_response_stays_retryable(self):
         handler = types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123),
@@ -919,13 +972,41 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             {"session": {"session_id": "sid-1", "model": "test"}},
             OSError("response socket closed after POST"),
             {"session": {"session_id": "sid-1", "active_stream_id": "stream-1",
-                           "pending_user_message": "possibly admitted"}},
+                           "pending_user_message": {
+                               "text": "possibly admitted", "operation_token": "op-1",
+                           },
+                           "runtime_journal": {"identity": {
+                               "run_id": "run-1", "mirror_token": "mirror-1",
+                               "stream_id": "stream-1", "execution_generation": "generation-1",
+                           }}}},
         ])
         bridge._start_stream = Mock()
-        result = bridge._submit({"session_id": "sid-1", "text": "possibly admitted"})
+        result = bridge._submit({"session_id": "sid-1", "text": "possibly admitted", "operation_token": "op-1"})
         self.assertEqual(result["status"], "streaming")
         self.assertTrue(result["delivery_uncertain"])
+        self.assertEqual(result["run_id"], "run-1")
+        self.assertEqual(result["mirror_token"], "mirror-1")
+        self.assertEqual(result["execution_generation"], "generation-1")
         bridge._start_stream.assert_called_once_with("sid-1", "stream-1", reset=True)
+
+        bridge = _GatewayBridge(handler)
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            BridgeHttpError(503, "admission response unavailable"),
+            {"session": {"session_id": "sid-1", "active_stream_id": "stream-2",
+                           "pending_user_message": {
+                               "text": "possibly admitted", "operation_token": "op-2",
+                           },
+                           "runtime_journal_snapshot": {"identity": {
+                               "run_id": "run-2", "mirror_token": "mirror-2",
+                               "stream_id": "stream-2", "execution_generation": "generation-2",
+                           }}}},
+        ])
+        bridge._start_stream = Mock()
+        result = bridge._submit({"session_id": "sid-1", "text": "possibly admitted", "operation_token": "op-2"})
+        self.assertEqual(result["stream_id"], "stream-2")
+        self.assertTrue(result["delivery_uncertain"])
+        bridge._start_stream.assert_called_once_with("sid-1", "stream-2", reset=True)
 
         bridge = _GatewayBridge(handler)
         bridge._request = Mock(side_effect=[
@@ -953,6 +1034,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
 
     def test_uncertain_admission_uses_authoritative_pending_continuation(self):
         session = {
+            "active_stream_id": "stream-1",
             "pending_user_message": {
                 "text": "continue the goal",
                 "goal_continuation_id": "goal-authoritative",
@@ -961,14 +1043,22 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
                 "text": "continue the goal",
                 "goal_continuation_id": "stale-draft",
             },
+            "runtime_journal_snapshot": {"identity": {
+                "run_id": "run-1", "mirror_token": "mirror-1",
+                "stream_id": "stream-1", "execution_generation": "generation-1",
+            }},
         }
         self.assertTrue(_admission_matches_session(session, {
             "message": "continue the goal",
             "goal_continuation_id": "goal-authoritative",
+            "run_id": "run-1", "mirror_token": "mirror-1",
+            "stream_id": "stream-1", "execution_generation": "generation-1",
         }))
         self.assertFalse(_admission_matches_session(session, {
             "message": "continue the goal",
             "goal_continuation_id": "stale-draft",
+            "run_id": "run-1", "mirror_token": "mirror-1",
+            "stream_id": "stream-1", "execution_generation": "generation-1",
         }))
 
     def test_done_event_projects_nested_assistant_message(self):

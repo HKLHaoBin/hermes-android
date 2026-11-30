@@ -17,7 +17,7 @@ import time
 UI = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 9119
 TOKEN = "test-token"
-SHELL_ORIGIN = os.environ.get("MOCK_SHELL_ORIGIN", "http://hermes.localhost:19123")
+SHELL_ORIGIN = "http://hermes.localhost:19123"
 AUTH_COOKIE = os.environ.get("MOCK_AUTH_COOKIE", "hermes_session=smoke-token")
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MIME = {"html": "text/html", "js": "text/javascript", "css": "text/css", "json": "application/json"}
@@ -172,7 +172,7 @@ async def handle(reader, writer):
     if path == "/api/ws":
         origin = headers.get("origin", "")
         cookie = headers.get("cookie", "")
-        allowed_origins = {SHELL_ORIGIN, f"http://127.0.0.1:{PORT}"}
+        allowed_origins = {SHELL_ORIGIN}
         configured_cookie_value = cookie_value(AUTH_COOKIE, "hermes_session")
         cookie_ok = bool(configured_cookie_value) and \
             cookie_value(cookie, "hermes_session") == configured_cookie_value

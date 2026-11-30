@@ -30,6 +30,7 @@ _STREAM_CURSORS: dict[str, str] = {}
 _STREAM_OWNERS: dict[str, tuple[Any, str]] = {}
 _STREAM_EPOCHS: dict[str, str] = {}
 _STREAM_OPERATION_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
+_OWNER_KEYS = ("run_id", "mirror_token", "stream_id", "execution_generation")
 
 
 class BridgeHttpError(RuntimeError):
@@ -131,7 +132,10 @@ def _session_projection(raw: Any) -> dict[str, Any]:
 
 def _admission_matches_session(session: dict[str, Any], body: dict[str, Any]) -> bool:
     pending = session.get("pending_user_message")
-    pending_text = pending.get("text") if isinstance(pending, dict) else pending
+    pending_text = (
+        pending.get("text") or pending.get("message")
+        if isinstance(pending, dict) else pending
+    )
     pending_goal = pending.get("goal_continuation_id") if isinstance(pending, dict) else None
     if pending_text != body.get("message"):
         return False
@@ -139,7 +143,81 @@ def _admission_matches_session(session: dict[str, Any], body: dict[str, Any]) ->
     if pending_goal is None and isinstance(draft, dict) and draft.get("text") == body.get("message"):
         pending_goal = draft.get("goal_continuation_id")
     expected_goal = body.get("goal_continuation_id", "")
-    return str(pending_goal or "") == str(expected_goal or "")
+    if str(pending_goal or "") != str(expected_goal or ""):
+        return False
+    active = session.get("active_stream_id")
+    if active in (None, ""):
+        return False
+    observed = _recovered_owner(session, str(active))
+    operation_token = _operation_token(body)
+    if operation_token is not None:
+        observed_token = _operation_token(pending) or _operation_token(draft) \
+            or _operation_token(session)
+        return observed_token == operation_token and _owner_is_complete(observed)
+    return _owner_matches(_prompt_owner_tuple(body), observed)
+
+
+def _owner_is_complete(owner: dict[str, Any]) -> bool:
+    return all(owner.get(key) not in (None, "") for key in _OWNER_KEYS)
+
+
+def _owner_matches(expected: dict[str, Any], observed: dict[str, Any]) -> bool:
+    if not _owner_is_complete(expected) or not _owner_is_complete(observed):
+        return False
+    return all(str(expected[key]) == str(observed[key]) for key in _OWNER_KEYS)
+
+
+def _operation_token(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in ("operation_token", "operationToken", "_gateway_operation_token"):
+        value = payload.get(key)
+        if value not in (None, ""):
+            return str(value)
+    return None
+
+
+def _owner_sources(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+    sources: list[dict[str, Any]] = [payload]
+    index = 0
+    while index < len(sources):
+        source = sources[index]
+        index += 1
+        for key in (
+            "runtime_journal", "runtime_journal_snapshot",
+            "identity", "owner", "run_identity", "runIdentity",
+            "anchor_activity_scene", "lifecycle",
+        ):
+            nested = source.get(key)
+            if isinstance(nested, dict) and nested not in sources:
+                sources.append(nested)
+    return sources
+
+
+def _recovered_owner(session: dict[str, Any], stream_id: str) -> dict[str, Any]:
+    recovered = {"stream_id": str(stream_id)}
+    partial = dict(recovered)
+    for source in _owner_sources(session):
+        owner = _prompt_owner_tuple(source, stream_id)
+        if owner["stream_id"] not in (None, "", str(stream_id)):
+            continue
+        if _owner_is_complete(owner):
+            result = dict(owner)
+            token = _operation_token(source)
+            if token is not None:
+                result["operation_token"] = token
+            return result
+        for key in _OWNER_KEYS:
+            if partial.get(key) in (None, "") and owner.get(key) not in (None, ""):
+                partial[key] = owner[key]
+    token = _operation_token(session.get("pending_user_message")) \
+        or _operation_token(session.get("composer_draft")) \
+        or _operation_token(session)
+    if token is not None:
+        partial["operation_token"] = token
+    return partial
 
 
 def _ws_frame(payload: bytes, opcode: int = 1) -> bytes:
@@ -275,8 +353,10 @@ def _validate_clarify_owner(requester, payload: dict[str, Any]) -> None:
     owner = _prompt_owner_tuple(payload)
     session_id = str(payload.get("session_id") or "")
     clarify_id = str(payload.get("clarify_id") or payload.get("id") or "")
-    if not session_id:
-        return
+    if not session_id or not clarify_id:
+        raise BridgeHttpError(409, "clarify owner is incomplete", {"stale_owner": True})
+    if any(owner[key] in (None, "") for key in ("run_id", "mirror_token", "stream_id", "execution_generation")):
+        raise BridgeHttpError(409, "clarify owner is incomplete", {"stale_owner": True})
     session_data = requester._request(
         "GET", "/api/session?session_id=" + urllib.parse.quote(session_id) + "&messages=0",
     )
@@ -287,21 +367,6 @@ def _validate_clarify_owner(requester, payload: dict[str, Any]) -> None:
     if owner["stream_id"] and active_stream and active_stream != owner["stream_id"]:
         raise BridgeHttpError(409, "clarify owner changed", {"stale_owner": True})
 
-    # Clarify's REST response historically accepted only clarify_id, so the
-    # bridge must verify the richer owner tuple before forwarding a response.
-    # Compare every owner component that the server exposes; legacy rows that
-    # omit newer fields still retain the exact clarify_id/session/stream checks.
-    needs_pending_check = bool(
-        clarify_id
-        and (
-            not active_stream
-            or owner["run_id"]
-            or owner["mirror_token"]
-            or owner["execution_generation"] is not None
-        )
-    )
-    if not needs_pending_check:
-        return
     pending = requester._request(
         "GET", "/api/clarify/pending?session_id=" + urllib.parse.quote(session_id),
     )
@@ -323,7 +388,7 @@ def _validate_clarify_owner(requester, payload: dict[str, Any]) -> None:
     for key in ("run_id", "mirror_token", "stream_id", "execution_generation"):
         expected = owner[key]
         actual = observed[key]
-        if expected is not None and actual is not None and str(expected) != str(actual):
+        if actual in (None, "") or str(expected) != str(actual):
             raise BridgeHttpError(409, "clarify owner changed", {"stale_owner": True})
 
 
@@ -1113,6 +1178,34 @@ class _GatewayBridge:
                 payload.setdefault("session_id", session_id)
                 self._emit_prompt(kind, payload, force=True, stream_id=stream_id)
 
+    def _recover_uncertain_admission(
+        self, session_id: str, body: dict[str, Any], error: Exception,
+    ) -> dict[str, Any]:
+        """Reconcile an admission whose HTTP response was not authoritative."""
+        try:
+            recovered = self._request(
+                "GET", "/api/session?session_id=" + urllib.parse.quote(session_id) + "&messages=1",
+            )
+            recovered_session = recovered.get("session", recovered) if isinstance(recovered, dict) else {}
+            active = recovered_session.get("active_stream_id") if isinstance(recovered_session, dict) else None
+            if active and isinstance(recovered_session, dict) \
+                    and _admission_matches_session(recovered_session, body):
+                owner = _recovered_owner(recovered_session, str(active))
+                if _owner_is_complete(owner):
+                    self._start_stream(session_id, str(active), reset=True)
+                    recovered_result = {
+                        "status": "streaming", "stream_id": str(active),
+                        "delivery_uncertain": True, "recovered": True,
+                    }
+                    recovered_result.update(owner)
+                    return recovered_result
+        except Exception:
+            pass
+        details: dict[str, Any] = {"session_id": session_id, "delivery_uncertain": True}
+        if isinstance(error, BridgeHttpError):
+            details["admission_status"] = error.status
+        raise BridgeHttpError(502, "chat admission unconfirmed", details) from error
+
     def _submit(self, params: dict[str, Any]) -> dict[str, Any]:
         sid = str(params.get("session_id") or "")
         if not sid:
@@ -1129,40 +1222,17 @@ class _GatewayBridge:
         }
         if "goal_continuation_id" in params:
             body["goal_continuation_id"] = str(params.get("goal_continuation_id") or "").strip()
+        if _operation_token(params) is not None:
+            body["operation_token"] = _operation_token(params)
         if params.get("attachments"):
             body["attachments"] = params["attachments"]
         try:
             result = self._request("POST", "/api/chat/start", body)
         except (OSError, http.client.HTTPException) as error:
-            # The request may have been admitted before the response socket
-            # disappeared. Re-read the session once and attach to an active
-            # stream instead of asking the user to resend blindly.
-            try:
-                recovered = self._request(
-                    "GET", "/api/session?session_id=" + urllib.parse.quote(sid) + "&messages=1",
-                )
-                recovered_session = recovered.get("session", recovered) if isinstance(recovered, dict) else {}
-                active = recovered_session.get("active_stream_id") if isinstance(recovered_session, dict) else None
-                if active and isinstance(recovered_session, dict) \
-                        and _admission_matches_session(recovered_session, body):
-                    self._start_stream(sid, str(active), reset=True)
-                    recovered_result = {
-                        "status": "streaming", "stream_id": str(active),
-                        "delivery_uncertain": True, "recovered": True,
-                    }
-                    snapshot = recovered_session.get("runtime_journal_snapshot") if isinstance(recovered_session, dict) else None
-                    for source in (recovered_session, snapshot):
-                        if isinstance(source, dict):
-                            for key in ("run_id", "mirror_token", "execution_generation", "generation"):
-                                if source.get(key) not in (None, ""):
-                                    recovered_result["execution_generation" if key == "generation" else key] = source[key]
-                    return recovered_result
-            except Exception:
-                pass
-            raise BridgeHttpError(502, "chat admission unconfirmed", {
-                "session_id": sid, "delivery_uncertain": True,
-            }) from error
+            return self._recover_uncertain_admission(sid, body, error)
         except BridgeHttpError as exc:
+            if exc.status >= 500:
+                return self._recover_uncertain_admission(sid, body, exc)
             active = exc.data.get("active_stream_id")
             if (exc.status != 409 or not active or params.get("attachments")
                     or exc.data.get("error") != "session already has an active stream"
@@ -1353,6 +1423,7 @@ class _GatewayBridge:
                     except (OSError, ValueError, _StaleStreamDelivery):
                         return
                 time.sleep(min(0.5 * (2 ** (reconnects - 1)), 4.0))
+
         finally:
             with _STREAM_CURSOR_LOCK:
                 if _STREAM_OWNERS.get(stream_id) == (self, token):
@@ -1364,6 +1435,20 @@ class _GatewayBridge:
                     self.stream_terminal.discard(stream_id)
                     self.stream_tokens.pop(stream_id, None)
                     self.stream_pending.pop(stream_id, None)
+
+    def _cancel_stream(self, stream_id: str | None) -> str:
+        """Cancel one server stream and classify whether the terminal edge is known."""
+        if not stream_id:
+            return "unknown"
+        try:
+            result = self._request(
+                "GET", "/api/chat/cancel?stream_id=" + urllib.parse.quote(str(stream_id)),
+            )
+        except Exception:
+            return "unknown"
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return "unknown"
+        return "cancelled" if result.get("cancelled") is True else "no_active"
 
     def _dispatch_sse(self, event_name: str, raw: str, session_id: str, stream_id: str | None = None) -> bool:
         try:
@@ -1440,19 +1525,36 @@ class _GatewayBridge:
         if event_name in {"secret", "vault.unlock_prompt", "vault.code", "vault.save_login"}:
             payload.setdefault("session_id", session_id)
             request_id = "android-prompt-" + _prompt_identity(event_name, payload, stream_id)
+            cancel_state = self._cancel_stream(stream_id)
             self._event("prompt.error", session_id, {
                 "request_id": request_id,
                 "kind": event_name,
                 "retryable": False,
                 "unsupported": True,
-                "delivery_uncertain": False,
+                "cancel_state": cancel_state,
+                "delivery_uncertain": cancel_state == "unknown",
                 "message": "Android gateway 不支持此类凭据提示，已拒绝显示或保存敏感信息。",
             })
             self._event("notice", session_id, {
                 "message": "服务端请求了 Android 尚不支持的凭据提示，已拒绝该提示。",
                 "stream_id": stream_id,
             })
-            return False
+            if cancel_state in {"cancelled", "no_active"}:
+                self._event("message.complete", session_id, {
+                    "status": "error",
+                    "error": "Android gateway 不支持此类凭据提示。",
+                    "unsupported": True,
+                    "terminal": True,
+                    "stream_end": True,
+                    "stream_id": stream_id,
+                })
+            else:
+                self._event("session.recovery", session_id, {
+                    "stream_id": stream_id,
+                    "delivery_uncertain": True,
+                    "reason": "unsupported credential prompt cancellation is unconfirmed",
+                })
+            return True
         if event_name in {"approval", "clarify"}:
             payload.setdefault("session_id", session_id)
             self._emit_prompt(event_name, payload, stream_id=stream_id)

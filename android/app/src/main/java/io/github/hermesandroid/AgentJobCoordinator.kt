@@ -156,14 +156,21 @@ object AgentJobCoordinator {
         val normalizedRunId = runId?.takeIf { it.isNotBlank() }
         val normalizedMirror = mirrorToken?.takeIf { it.isNotBlank() }
         val normalizedGeneration = executionGeneration?.takeIf { it.isNotBlank() }
-        if (payload.runId != null && normalizedRunId != null && payload.runId != normalizedRunId) return@synchronized false
-        if (payload.mirrorToken != null && normalizedMirror != null && payload.mirrorToken != normalizedMirror) return@synchronized false
-        if (payload.executionGeneration != null && normalizedGeneration != null && payload.executionGeneration != normalizedGeneration) return@synchronized false
+        val boundRunId = normalizedRunId ?: payload.runId
+        val boundMirror = normalizedMirror ?: payload.mirrorToken
+        val boundGeneration = normalizedGeneration ?: payload.executionGeneration
+        val boundIdentity = AgentJobClient.RunIdentity(
+            streamId, boundRunId, boundMirror, boundGeneration,
+        )
+        if (!boundIdentity.hasCompleteOwnerTuple) return@synchronized false
+        if (payload.runId != null && boundRunId != payload.runId) return@synchronized false
+        if (payload.mirrorToken != null && boundMirror != payload.mirrorToken) return@synchronized false
+        if (payload.executionGeneration != null && boundGeneration != payload.executionGeneration) return@synchronized false
         val boundPayload = payload.copy(
             streamId = streamId,
-            runId = normalizedRunId,
-            mirrorToken = normalizedMirror ?: payload.mirrorToken,
-            executionGeneration = normalizedGeneration ?: payload.executionGeneration,
+            runId = boundRunId,
+            mirrorToken = boundMirror,
+            executionGeneration = boundGeneration,
             admissionPending = false,
         )
         payloadStore!!.save(schedule.payloadRef, boundPayload)
@@ -186,23 +193,26 @@ object AgentJobCoordinator {
         val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return@synchronized false
         val payload = loadPayloadLocked(record, schedule) ?: return@synchronized false
         // Explicit Resume retries on an idle session; never wait on an expired UI stream.
-        if (payload.mode == AgentJobMode.UI_HANDOFF) {
-            payloadStore!!.save(schedule.payloadRef, payload.copy(
-                mode = AgentJobMode.NATIVE,
-                streamId = null,
-                runId = null,
-                mirrorToken = null,
-                executionGeneration = null,
-                pendingAction = null,
-                admissionPending = false,
-            ))
-        } else if (payload.pendingAction != null) {
-            payloadStore!!.save(schedule.payloadRef, payload.copy(pendingAction = null))
-        }
         val resumed = runCatching { jobLedger.resumeWithSchedule(profileId, jobId) }.getOrNull() ?: return@synchronized false
         actions.remove(jobId)
         publishJobLocked(resumed.job)
         if (resumed.job.state != JobState.QUEUED) return@synchronized false
+        if (payload.mode == AgentJobMode.UI_HANDOFF) {
+            runCatching {
+                payloadStore!!.save(schedule.payloadRef, payload.copy(
+                    mode = AgentJobMode.NATIVE,
+                    streamId = null,
+                    runId = null,
+                    mirrorToken = null,
+                    executionGeneration = null,
+                    pendingAction = null,
+                    admissionPending = false,
+                ))
+            }.getOrElse { return@synchronized false }
+        } else if (payload.pendingAction != null) {
+            runCatching { payloadStore!!.save(schedule.payloadRef, payload.copy(pendingAction = null)) }
+                .getOrElse { return@synchronized false }
+        }
         runCatching { scheduleAlarm(resumed.schedule) }
         wakeService()
         true
@@ -638,44 +648,14 @@ object AgentJobCoordinator {
                     JobState.RUNNING, workerId = owner)?.also { publishJobLocked(it) } ?: return
             }
             if (payload.mode == AgentJobMode.NATIVE && payload.admissionPending && identity == null) {
-                val session = client.sessionStatus(payload.sessionId)
-                val recoveredStream = session.streamId ?: session.journalStreamId
-                if (recoveredStream != null) {
-                    val recoveredGoal = session.pendingGoalContinuationId ?:
-                        session.composerDraftGoalContinuationId.takeIf { session.composerDraftText == payload.prompt }
-                    val promptMatches = session.pendingUserMessage == payload.prompt &&
-                        recoveredGoal == payload.goalContinuationId
-                    if (!promptMatches) {
-                        markRecovery(generation, current, "active session stream does not match this Agent admission")
-                        return
-                    }
-                    val recoveredIdentity = AgentJobClient.RunIdentity(
-                        streamId = recoveredStream,
-                        runId = session.journalRunId,
-                        mirrorToken = session.journalMirrorToken,
-                        executionGeneration = session.journalExecutionGeneration,
-                    )
-                    val recovered = runCatching {
-                        client.streamStatus(payload.sessionId, recoveredIdentity)
-                    }.getOrNull()
-                    if (recovered == null || (!recovered.active && !recovered.terminal)) {
-                        markRecovery(generation, current, "previous Agent admission is not conclusively terminal")
-                        return
-                    }
-                    identity = recovered.identity
-                    boundPayload = persistIdentity(current, schedule, boundPayload, identity) ?: return
-                } else {
-                    markRecovery(
-                        generation,
-                        current,
-                        if (session.journalTerminal) {
-                            "terminal Agent admission identity unavailable; refusing duplicate start"
-                        } else {
-                            "Agent admission outcome unavailable"
-                        },
-                    )
-                    return
-                }
+                // A prompt/continuation match is not proof that this worker
+                // admitted the currently visible stream: ordinary turns may
+                // legitimately reuse the same text and an empty continuation.
+                // Without the complete persisted owner tuple, refuse both
+                // binding and duplicate start; the durable recovery marker lets
+                // a later generation reconcile it without guessing ownership.
+                markRecovery(generation, current, "Agent admission identity unavailable; refusing duplicate start")
+                return
             }
             if (boundPayload.pendingAction == "cancel" && identity == null) {
                 markRecovery(generation, current, "cancel requested before exact stream identity was recovered")
@@ -772,10 +752,14 @@ object AgentJobCoordinator {
         val continuationMatches = recoveredGoal == binding.goalContinuationId
         val promptMatches = session.pendingUserMessage == binding.prompt &&
             continuationMatches
+        val recoveredOperationToken = session.pendingOperationToken ?:
+            session.composerDraftOperationToken.takeIf { session.composerDraftText == binding.prompt }
+        val operationMatches = binding.operationToken != null &&
+            recoveredOperationToken == binding.operationToken
         // A terminal journal without the authoritative prompt/draft proof is
         // not enough to bind a UI handoff: it may belong to a later turn.
         // Leave the durable row recoverable instead of adopting the wrong run.
-        if (!promptMatches) return null
+        if (!promptMatches || !operationMatches) return null
         val recovered = runCatching {
             client.streamStatus(
                 binding.sessionId,

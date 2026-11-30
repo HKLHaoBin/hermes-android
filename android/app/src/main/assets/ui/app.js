@@ -1111,6 +1111,17 @@
     }
     error.textContent = '提交失败：' + (payload.message || '请重试');
     if (payload.delivery_uncertain === true) {
+      const request = card._promptRequest || {
+        id,
+        params: {
+          session_id: card.dataset.sessionId,
+          run_id: card.dataset.runId,
+          mirror_token: card.dataset.mirrorToken,
+          stream_id: card.dataset.streamId,
+          execution_generation: card.dataset.executionGeneration,
+        },
+      };
+      addPromptRecoveryControl(request, card, true);
       card.dataset.submitting = '1';
       card.classList.add('submitting');
       card.querySelectorAll('button').forEach(button => {
@@ -1171,8 +1182,8 @@
     scrollToBottom(true);
   }
 
-  function addPromptRecoveryControl(req, card) {
-    if (!req.params || !req.params._gateway_inflight
+  function addPromptRecoveryControl(req, card, force) {
+    if (!req.params || (!force && !req.params._gateway_inflight)
         || card.querySelector('.prompt-recovery-retry')) return;
     const retry = el('button', null, '重新检查原提交');
     retry.type = 'button';
@@ -1193,6 +1204,7 @@
 
   function askCard(req, title) {
     const card = el('div', 'ask');
+    card._promptRequest = req;
     card.dataset.sessionId = String((req.params && req.params.session_id) || chat.sid || '');
     card.dataset.promptKind = String(req.method || '');
     const promptParams = req.params || {};
@@ -1226,15 +1238,18 @@
     card.classList.add('submitting');
     card.querySelectorAll('button').forEach(button => { button.disabled = true; });
     if (gw.respond(req.id, result) === false) {
-      card.dataset.submitting = '';
-      card.classList.remove('submitting');
+      req.params = Object.assign({}, req.params || {}, { _gateway_inflight: true });
+      card._promptRequest = req;
       let error = card.querySelector('.ask-error');
       if (!error) {
         error = el('div', 'ask-error');
         card.appendChild(error);
       }
-      error.textContent = '发送失败：连接已断开，请重试。';
-      card.querySelectorAll('button').forEach(button => { button.disabled = false; });
+      error.textContent = '发送失败：连接已断开，请恢复会话后重试。';
+      addPromptRecoveryControl(req, card, true);
+      card.querySelectorAll('button').forEach(button => {
+        button.disabled = !button.classList.contains('prompt-recovery-retry');
+      });
     }
   }
 
@@ -1364,9 +1379,40 @@
     };
   }
 
+  function sessionResumeOwner(payload) {
+    const r = payload || {};
+    const snapshot = r.runtime_journal_snapshot || {};
+    const journal = r.runtime_journal || {};
+    const scene = snapshot.anchor_activity_scene || {};
+    const journalScene = journal.anchor_activity_scene || {};
+    const sources = [
+      r, journal, journal.identity, journalScene, journalScene.identity,
+      snapshot, snapshot.identity, scene, scene.identity,
+    ];
+    const first = (...keys) => {
+      for (const source of sources) {
+        if (!source || typeof source !== 'object') continue;
+        for (const key of keys) {
+          const value = ownerValue(source[key]);
+          if (value != null) return value;
+        }
+      }
+      return null;
+    };
+    return {
+      session_id: ownerValue(r.session_id),
+      stream_id: ownerValue(r.active_stream_id) || first('stream_id', 'streamId'),
+      run_id: first('run_id', 'runId'),
+      mirror_token: first('mirror_token', 'mirrorToken'),
+      execution_generation: first('execution_generation', 'generation'),
+    };
+  }
+
   function promptOwnerMatches(payload) {
     const owner = promptOwnerTuple(payload);
     if (!owner.sessionId || owner.sessionId !== String(chat.sid || '')) return false;
+    if ([owner.streamId, owner.runId, owner.mirrorToken, owner.executionGeneration]
+      .some(value => value == null)) return false;
     if (owner.streamId && (
       isRetiredStream(owner.streamId)
       || (chat.streamId && owner.streamId !== chat.streamId)
@@ -1377,6 +1423,8 @@
       mirrorToken: ownerValue(chat.mirrorToken),
       executionGeneration: ownerValue(chat.executionGeneration),
     };
+    if ([current.streamId, current.runId, current.mirrorToken, current.executionGeneration]
+      .some(value => value == null)) return false;
     if (current.streamId && owner.streamId && current.streamId !== owner.streamId) return false;
     for (const key of ['runId', 'mirrorToken', 'executionGeneration']) {
       if (current[key] != null && owner[key] !== current[key]) return false;
@@ -1568,7 +1616,7 @@
             ? Array.from(chat.retiredStreamIds) : [];
           chat.retiredStreamId = retained.length ? retained[retained.length - 1] : null;
         }
-        chat.executionGeneration = null;
+        adoptPromptOwner(sessionResumeOwner(r));
       }
       if (!preserveLive) {
         const snapshot = r.runtime_journal_snapshot;
@@ -1850,12 +1898,74 @@
     return { refs, attachments };
   }
 
+  function queueUncertainSubmission(sessionId, text, goalContinuationId, operationToken) {
+    const sid = String(sessionId || '').trim();
+    const value = String(text || '').trim();
+    if (!sid || !value) return null;
+    if (!Array.isArray(chat.queuedMessages)) chat.queuedMessages = [];
+    const token = String(operationToken || '').trim() || ('ui-' + (
+      typeof newOperationNonce === 'function'
+        ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
+    ));
+    let item = chat.queuedMessages.find(row => row.operation_token === token
+      || (row.session_id === sid && row.text === value
+        && row.goal_continuation_id === String(goalContinuationId || '').trim()
+        && row.delivery_uncertain === true));
+    if (!item) {
+      item = {
+        session_id: sid,
+        text: value,
+        goal_continuation_id: String(goalContinuationId || '').trim(),
+        operation_token: token,
+        delivery_uncertain: true,
+      };
+      chat.queuedMessages.push(item);
+    } else {
+      item.operation_token = item.operation_token || token;
+      item.delivery_uncertain = true;
+    }
+    if (typeof saveQueuedMessages === 'function') saveQueuedMessages(chat.queuedMessages);
+    if (typeof persistQueuedDraft === 'function') persistQueuedDraft(sid, item);
+    return item;
+  }
+
+  function retryUncertainQueuedMessage(item) {
+    if (!item || item.delivery_uncertain !== true) return;
+    item.delivery_uncertain = false;
+    if (typeof saveQueuedMessages === 'function') saveQueuedMessages(chat.queuedMessages);
+    if (typeof persistQueuedDraft === 'function') persistQueuedDraft(item.session_id, item);
+    if (typeof drainQueuedMessages === 'function' && !chat.running && !chat.submitting) {
+      drainQueuedMessages();
+    }
+  }
+
+  function showUncertainSubmission(item) {
+    const card = addError('提交结果尚未确认，已保存未决操作；请先恢复会话，或显式重试。');
+    if (!card || typeof el !== 'function' || typeof card.appendChild !== 'function') return;
+    const retry = el('button', null, '显式重试未确认提交');
+    retry.type = 'button';
+    retry.onclick = () => {
+      retry.disabled = true;
+      retryUncertainQueuedMessage(item);
+    };
+    card.appendChild(retry);
+  }
+
   async function submit(textOverride, options) {
     if (chat.submitting) return false;
     const submitOptions = options || {};
     const goalContinuationId = String(submitOptions.goal_continuation_id || '');
     const queueItem = submitOptions.queueItem || null;
     const text = (textOverride != null ? textOverride : ui.input.value).trim();
+    const unresolved = !queueItem && text && Array.isArray(chat.queuedMessages)
+      ? chat.queuedMessages.find(item => item.session_id === String(chat.storedId || chat.sid || '')
+        && item.text === text && item.goal_continuation_id === goalContinuationId
+        && item.delivery_uncertain === true)
+      : null;
+    if (unresolved) {
+      addError('已有一条相同消息的提交结果尚未确认；请先恢复会话或显式重试。');
+      return false;
+    }
     const inputSnapshot = ui.input.value;
     const files = queueItem ? [] : chat.attachments.slice();
     if (!text && !files.length) {
@@ -1943,7 +2053,8 @@
       optimisticRevision = chat.runningRevision;
       if (typeof bridge !== 'undefined' && bridge) {
         operationToken = String(queueItem && queueItem.operation_token || '').trim()
-          || ('ui-' + newOperationNonce());
+          || ('ui-' + (typeof newOperationNonce === 'function'
+            ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)));
         if (queueItem && !queueItem.operation_token) {
           queueItem.operation_token = operationToken;
           saveQueuedMessages(chat.queuedMessages);
@@ -1977,6 +2088,9 @@
         text: finalText,
       };
       request.goal_continuation_id = goalContinuationId || '';
+      if (!operationToken) operationToken = 'ui-' + (typeof newOperationNonce === 'function'
+        ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+      request.operation_token = operationToken;
       if (upload.attachments.length) request.attachments = upload.attachments;
       promptAttempted = true;
       const r = await gw.request('prompt.submit', request, 60000);
@@ -1995,10 +2109,15 @@
           if (chat.retiredStreamIds instanceof Set) chat.retiredStreamIds.delete(r.stream_id);
           if (chat.streamFenceGenerations instanceof Map) chat.streamFenceGenerations.delete(r.stream_id);
           if (chat.retiredStreamId === r.stream_id) chat.retiredStreamId = null;
-          chat.executionGeneration = null;
-          chat.runId = null;
-          chat.mirrorToken = null;
+          if (chat.streamId !== r.stream_id) {
+            chat.runId = null;
+            chat.mirrorToken = null;
+            chat.executionGeneration = null;
+          }
           chat.streamId = r.stream_id;
+          if (typeof adoptPromptOwner === 'function') {
+            adoptPromptOwner(Object.assign({}, r, {session_id: sid, stream_id: r.stream_id}));
+          }
         }
         if (r.delivery_uncertain || r.recovered) addSystem('发送结果曾短暂失去确认，已重新连接当前任务；未自动重复发送。');
         if (r && r.status === 'queued') addSystem('已加入队列，当前回复结束后处理');
@@ -2064,12 +2183,25 @@
             saveQueuedMessages(chat.queuedMessages);
           }
         }
-        if (uncertain) addError('提交结果尚未确认，当前任务继续运行；草稿已保留，请勿直接重复发送。');
-        else addError('发送失败，草稿已保留：' + e.message);
+        if (uncertain) {
+          const activeStream = data.active_stream_id || data.stream_id;
+          if (activeStream) recoverSessionFromStream(activeStream);
+          else if (sid) openSession(sid, true);
+        }
+        if (!uncertain) addError('发送失败，草稿已保留：' + e.message);
       }
-      if (uncertain && queueItem) {
-        queueItem.delivery_uncertain = true;
-        saveQueuedMessages(chat.queuedMessages);
+      if (uncertain) {
+        let unresolvedItem = queueItem;
+        if (unresolvedItem) {
+          unresolvedItem.delivery_uncertain = true;
+          saveQueuedMessages(chat.queuedMessages);
+          persistQueuedDraft(unresolvedItem.session_id, unresolvedItem);
+        } else {
+          unresolvedItem = queueUncertainSubmission(
+            sid, text, goalContinuationId, operationToken,
+          );
+        }
+        if (ownsSubmission() && unresolvedItem) showUncertainSubmission(unresolvedItem);
       }
     } finally {
       if (chat.activeSubmissionToken === submissionToken) {

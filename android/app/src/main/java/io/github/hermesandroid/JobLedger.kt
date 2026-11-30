@@ -289,7 +289,9 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
             } else {
                 putNull("worker_id")
                 putNullableLong("heartbeat_at", current.heartbeatAt)
-                if (next.isTerminal) put("recovery_needed", 0)
+                if (next == JobState.PAUSED || next == JobState.FAILED || next.isTerminal) {
+                    put("recovery_needed", 0)
+                }
             }
             if (next.isTerminal) {
                 require(current.startedAt == null || effectiveNow >= current.startedAt) { "finished_at precedes started_at" }
