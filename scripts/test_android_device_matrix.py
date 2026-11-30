@@ -11,9 +11,11 @@ import hashlib
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,6 +25,38 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import android_device_matrix as matrix
 
+
+def _png_1x1(idat_payload: bytes | None = None) -> bytes:
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    if idat_payload is None:
+        idat_payload = zlib.compress(b"\x00\xff\x00\x00\xff")
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", idat_payload)
+        + chunk(b"IEND", b"")
+    )
+
+
+def _jpeg_1x1(scan_data: bytes = b"\x00") -> bytes:
+    def segment(marker: int, payload: bytes) -> bytes:
+        return b"\xff" + bytes([marker]) + struct.pack(">H", len(payload) + 2) + payload
+
+    return (
+        b"\xff\xd8"
+        + segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00")
+        + segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00")
+        + segment(0xDA, b"\x01\x01\x00\x00\x3f\x00")
+        + scan_data
+        + b"\xff\xd9"
+    )
 
 
 def artifact_fixture() -> dict:
@@ -374,6 +408,48 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     evidence_kinds=[bearer],
                 )
             self.assertNotIn(bearer, str(invalid_kind.exception))
+
+    def test_public_diagnostics_redact_alpha_only_serial_like_tokens_without_serial_metadata(self):
+        raw_serial = "ABCDEFGHIJKL"
+        receipt = receipt_fixture()
+        receipt["device"].update(serial_sha256=None, serial_suffix=None, serial_length=None)
+        receipt[raw_serial] = "undeclared value"
+        errors = matrix.validate_receipt(receipt)
+        rendered = "\n".join(errors)
+        self.assertTrue(errors)
+        self.assertNotIn(raw_serial, rendered)
+        self.assertIn("<redacted-serial>", rendered)
+
+    def test_public_diagnostics_redact_lowercase_alpha_only_serial_like_tokens_without_serial_metadata(self):
+        raw_serial = "abcdefghijkl"
+        receipt = receipt_fixture()
+        receipt["device"].update(serial_sha256=None, serial_suffix=None, serial_length=None)
+        receipt[raw_serial] = "undeclared value"
+        errors = matrix.validate_receipt(receipt)
+        rendered = "\n".join(errors)
+        self.assertTrue(errors)
+        self.assertNotIn(raw_serial, rendered)
+        self.assertIn("<redacted-serial>", rendered)
+
+    def test_public_load_and_validation_outputs_redact_caller_supplied_paths(self):
+        raw_token = "ABCDEFGHIJKL"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / f"input-{raw_token}"
+            root.mkdir()
+            missing = root / "missing.json"
+            with self.assertRaises(matrix.HarnessError) as raised:
+                matrix.load_json(missing)
+            self.assertNotIn(raw_token, str(raised.exception))
+            self.assertIn("<redacted-input-path>", str(raised.exception))
+
+            artifact = root / "artifact.json"
+            artifact.write_text(json.dumps(artifact_fixture()), encoding="utf-8")
+            printed = []
+            with patch("builtins.print", side_effect=lambda *args, **kwargs: printed.append(" ".join(map(str, args)))):
+                self.assertEqual(matrix.main(["validate-artifact", "--artifact", str(artifact)]), matrix.EXIT_PASS)
+            rendered = "\n".join(printed)
+            self.assertNotIn(raw_token, rendered)
+            self.assertIn("<redacted-input-path>", rendered)
 
     def test_public_validation_and_record_fail_closed_for_non_object_device_metadata(self):
         for device_metadata in (None, [], "device-R58M1234567"):
@@ -1056,8 +1132,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
 
     def test_public_paths_accept_valid_binary_png_and_jpeg_screenshot_evidence(self):
         cases = (
-            ("png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00"),
-            ("jpeg", b"\xff\xd8\xff\xe0binary-screenshot\xff\xd9"),
+            ("png", _png_1x1()),
+            ("jpeg", _jpeg_1x1()),
         )
         for label, data in cases:
             with self.subTest(kind=label), tempfile.TemporaryDirectory() as tmp:
@@ -1119,6 +1195,52 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             receipt["aggregate_status"] = "FAIL"
             errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
             self.assertTrue(any("PNG" in error or "JPEG" in error or "screenshot" in error.lower() for error in errors), errors)
+
+    def test_public_paths_reject_truncated_image_screenshot_evidence(self):
+        cases = (
+            ("png", _png_1x1()[:-1]),
+            ("jpeg", _jpeg_1x1()[:-1]),
+            ("png-empty-idat", _png_1x1(b"")),
+            ("jpeg-empty-scan", _jpeg_1x1(b"")),
+        )
+        for label, data in cases:
+            with self.subTest(kind=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                evidence = root / f"{label}.bin"
+                evidence.write_bytes(data)
+                receipt = receipt_fixture()
+                test = next(item for item in receipt["tests"] if item["id"] == "RD-WEB-01")
+                test.update(
+                    status="FAIL",
+                    observed="The truncated screenshot was rejected.",
+                    reason="The screenshot does not contain a complete bounded image.",
+                    failure_class="webview",
+                    evidence=[{
+                        "path": evidence.name,
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "kind": "screenshot",
+                    }],
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                )
+                receipt["aggregate_status"] = "FAIL"
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                self.assertTrue(any("screenshot" in error.lower() or "truncated" in error.lower() for error in errors), errors)
+
+                receipt_path = root / "receipt.json"
+                receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+                with self.assertRaisesRegex(matrix.HarnessError, "screenshot|truncated"):
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-WEB-01",
+                        status="FAIL",
+                        observed="The truncated screenshot was rejected.",
+                        reason="The screenshot does not contain a complete bounded image.",
+                        failure_class="webview",
+                        evidence_paths=[evidence],
+                        evidence_kinds=["screenshot"],
+                    )
+                self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["aggregate_status"], "NOT RUN")
 
     def test_validate_receipt_rejects_deep_nested_python_receipts_without_recursion_error(self):
         receipt = receipt_fixture()
@@ -1297,6 +1419,41 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 matrix.list_adb_devices("adb")
         self.assertNotIn(raw_serial, str(raised.exception))
         self.assertIn("daemon diagnostics suppressed", str(raised.exception))
+
+    def test_run_adb_failure_redacts_casefolded_transformed_and_other_serials(self):
+        selected = "ABCDEFGHIJKL"
+        casefolded = selected.lower()
+        transformed = "-".join(selected)
+        other = "ZYXWVUTSRQPO"
+        other_transformed = "-".join(other)
+        other_lower = other.lower()
+        completed = type(
+            "Completed",
+            (),
+            {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": f"failed for {casefolded} via {transformed}; other={other}; transformed={other_transformed}; lower={other_lower}",
+            },
+        )()
+        with patch.object(matrix.subprocess, "run", return_value=completed), \
+             patch.object(matrix, "list_adb_devices", return_value=[{"serial": selected, "state": "device"}]), \
+             tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(matrix.BlockedError) as raised:
+                matrix.capture_receipt(
+                    artifact=artifact_fixture(),
+                    output=Path(tmp) / "receipt.json",
+                    slot_id="A13-Google",
+                    serial=selected,
+                    adb="adb",
+                    operator_id="operator",
+                    authorization_ref="auth-record",
+                    backend_id="controlled",
+                )
+        rendered = str(raised.exception)
+        for secret in (selected, casefolded, transformed, other, other_transformed, other_lower):
+            self.assertNotIn(secret, rendered)
+        self.assertIn("<unknown-serial>", rendered)
 
     def test_record_rejects_unbound_proof_without_overwriting_the_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1598,6 +1755,80 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     evidence_paths=[evidence],
                 )
             self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["aggregate_status"], "NOT RUN")
+
+    def test_public_evidence_limits_reserve_before_read_for_validation_and_record(self):
+        data = b"x" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root / "evidence.log"
+            evidence.write_bytes(data)
+            receipt = receipt_fixture()
+            test = receipt["tests"][0]
+            test.update(
+                status="FAIL",
+                observed="The evidence exceeded the aggregate bound.",
+                reason="The evidence must be rejected before reading over the operation limit.",
+                failure_class="operator",
+                evidence=[{
+                    "path": evidence.name,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "kind": "device-metadata",
+                }],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            receipt["aggregate_status"] = "FAIL"
+            with patch.object(matrix, "_MAX_EVIDENCE_BYTES", len(data) - 1), \
+                 patch.object(matrix.os, "read", side_effect=AssertionError("aggregate limit must be checked before os.read")):
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            self.assertTrue(any("aggregate byte limit" in error for error in errors), errors)
+
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+            with patch.object(matrix, "_MAX_EVIDENCE_BYTES", len(data) - 1), \
+                 patch.object(matrix.os, "read", side_effect=AssertionError("aggregate limit must be checked before os.read")):
+                with self.assertRaisesRegex(matrix.HarnessError, "aggregate byte limit"):
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed="The evidence exceeded the aggregate bound.",
+                        reason="The evidence must be rejected before reading over the operation limit.",
+                        failure_class="operator",
+                        evidence_paths=[evidence],
+                        evidence_kinds=["device-metadata"],
+                    )
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["aggregate_status"], "NOT RUN")
+
+    def test_record_test_reuses_cached_evidence_for_final_public_validation(self):
+        data = b"safe evidence for one bounded operation\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+            evidence = root / "evidence.log"
+            evidence.write_bytes(data)
+            real_read = matrix.os.read
+            reads = [0]
+
+            def counted_read(fd, size):
+                reads[0] += 1
+                return real_read(fd, size)
+
+            with patch.object(matrix, "_MAX_EVIDENCE_BYTES", len(data)), \
+                 patch.object(matrix.os, "read", side_effect=counted_read):
+                updated = matrix.record_test(
+                    receipt_path,
+                    "RD-ID-01",
+                    status="FAIL",
+                    observed="The evidence was recorded once.",
+                    reason="The record operation must share its evidence budget and cache.",
+                    failure_class="operator",
+                    evidence_paths=[evidence],
+                    evidence_kinds=["device-metadata"],
+                )
+            self.assertEqual(updated["aggregate_status"], "FAIL")
+            self.assertEqual(reads[0], 1)
 
     def test_validate_device_rejects_emulator_identity(self):
         receipt = receipt_fixture()

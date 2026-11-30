@@ -17,9 +17,11 @@ import json
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from collections import OrderedDict
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -313,21 +315,61 @@ class _SerialScanBudget:
 class _EvidenceScanBudget:
     """Bound evidence-file count and bytes across one public operation."""
 
-    __slots__ = ("max_files", "max_bytes", "files", "bytes")
+    __slots__ = ("max_files", "max_bytes", "files", "bytes", "cache")
 
     def __init__(self, max_files: int | None = None, max_bytes: int | None = None) -> None:
         self.max_files = _MAX_EVIDENCE_FILES if max_files is None else max(0, max_files)
         self.max_bytes = _MAX_EVIDENCE_BYTES if max_bytes is None else max(0, max_bytes)
         self.files = 0
         self.bytes = 0
+        self.cache: dict[str, tuple[bytes, str | None, os.stat_result]] = {}
 
-    def reserve_file(self) -> str | None:
+    @staticmethod
+    def key(path: Path) -> str:
+        try:
+            return os.fspath(path.resolve(strict=False))
+        except (OSError, RuntimeError, ValueError):
+            return os.fspath(path)
+
+    def has_cached(self, path: Path) -> bool:
+        return self.key(path) in self.cache
+
+    def cached(self, path: Path) -> tuple[tuple[bytes, str | None] | None, str | None]:
+        entry = self.cache.get(self.key(path))
+        if entry is None:
+            return None, None
+        try:
+            current = path.stat()
+        except (OSError, ValueError):
+            return None, "evidence changed during the bounded read"
+        if not stat.S_ISREG(getattr(current, "st_mode", 0)) or not _same_file_identity(entry[2], current):
+            return None, "evidence changed during the bounded read"
+        return (entry[0], entry[1]), None
+
+    def cache_read(self, path: Path, data: bytes, identity: os.stat_result) -> None:
+        self.cache[self.key(path)] = (data, None, identity)
+
+    def cache_digest(self, path: Path, digest: str) -> None:
+        key = self.key(path)
+        entry = self.cache.get(key)
+        if entry is not None:
+            self.cache[key] = (entry[0], digest, entry[2])
+
+    def cached_digest(self, path: Path) -> str | None:
+        entry = self.cache.get(self.key(path))
+        return entry[1] if entry is not None else None
+
+    def reserve_file(self, path: Path | None = None) -> str | None:
+        if path is not None and self.has_cached(path):
+            return None
         if self.files >= self.max_files:
             return f"evidence exceeds aggregate file limit of {self.max_files}"
         self.files += 1
         return None
 
-    def reserve_bytes(self, size: int) -> str | None:
+    def reserve_bytes(self, size: int, path: Path | None = None) -> str | None:
+        if path is not None and self.has_cached(path):
+            return None
         if size < 0 or self.bytes > self.max_bytes - size:
             return f"evidence exceeds aggregate byte limit of {self.max_bytes}"
         self.bytes += size
@@ -335,6 +377,12 @@ class _EvidenceScanBudget:
 
 
 _SAFE_EVIDENCE_PATH = "<redacted-evidence-path>"
+_SAFE_INPUT_PATH = "<redacted-input-path>"
+
+
+def _safe_path_diagnostic(_path: Path | str) -> str:
+    del _path
+    return _SAFE_INPUT_PATH
 
 
 def utc_now() -> str:
@@ -343,9 +391,12 @@ def utc_now() -> str:
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
+    try:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as exc:
+        raise HarnessError(f"cannot read file: {_safe_path_diagnostic(path)}: {type(exc).__name__}") from exc
     return digest.hexdigest()
 
 
@@ -358,7 +409,12 @@ def _same_file_identity(first: os.stat_result, second: os.stat_result) -> bool:
     return True
 
 
-def _read_bounded_evidence(path: Path, *, root: Path | None = None) -> tuple[bytes | None, str | None]:
+def _read_bounded_evidence(
+    path: Path,
+    *,
+    root: Path | None = None,
+    evidence_scan_budget: _EvidenceScanBudget | None = None,
+) -> tuple[bytes | None, str | None]:
     """Read one descriptor and reject containment, size, and identity races."""
     root_real: Path | None = None
     root_path = root
@@ -367,6 +423,17 @@ def _read_bounded_evidence(path: Path, *, root: Path | None = None) -> tuple[byt
             root_real = root_path.resolve(strict=True)
             if not path.resolve(strict=True).is_relative_to(root_real):
                 return None, "evidence path escaped the receipt directory"
+    except (OSError, RuntimeError, ValueError):
+        return None, "evidence could not be read safely"
+
+    if evidence_scan_budget is not None:
+        cached, cache_error = evidence_scan_budget.cached(path)
+        if cache_error is not None:
+            return None, cache_error
+        if cached is not None:
+            return cached[0], None
+
+    try:
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
         descriptor = os.open(os.fspath(path), flags)
     except (OSError, RuntimeError, ValueError):
@@ -398,17 +465,19 @@ def _read_bounded_evidence(path: Path, *, root: Path | None = None) -> tuple[byt
         location_error = verify_location(before)
         if location_error is not None:
             return None, location_error
+        if evidence_scan_budget is not None:
+            evidence_limit_error = evidence_scan_budget.reserve_bytes(before_size, path)
+            if evidence_limit_error is not None:
+                return None, evidence_limit_error
 
         chunks: list[bytes] = []
         total = 0
-        while total <= _MAX_JSON_INPUT_BYTES:
-            chunk = os.read(descriptor, min(1024 * 1024, _MAX_JSON_INPUT_BYTES + 1 - total))
+        while total < before_size:
+            chunk = os.read(descriptor, min(1024 * 1024, before_size - total))
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
-            if total > _MAX_JSON_INPUT_BYTES:
-                return None, "evidence exceeds the bounded JSON input limit"
 
         after = os.fstat(descriptor)
         after_mode = getattr(after, "st_mode", None)
@@ -422,7 +491,10 @@ def _read_bounded_evidence(path: Path, *, root: Path | None = None) -> tuple[byt
         location_error = verify_location(after)
         if location_error is not None:
             return None, location_error
-        return b"".join(chunks), None
+        data = b"".join(chunks)
+        if evidence_scan_budget is not None:
+            evidence_scan_budget.cache_read(path, data, after)
+        return data, None
     except (OSError, ValueError):
         return None, "evidence could not be read safely"
     finally:
@@ -559,6 +631,9 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     token = value.strip("[](){}<>,\"'")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS:
         return False
+    normalized = token.casefold()
+    if normalized in {"redacted-serial", "unknown-serial", "redacted-secret", "redacted-serial-evidence"}:
+        return False
     if any(marker in token for marker in ("<redacted-serial>", "<unknown-serial>", "<redacted-secret>")):
         return False
     if any(token.startswith(f"{known}.") for known in TEST_IDS):
@@ -572,6 +647,9 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return True
     if not _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(token):
         return False
+    components = [part for part in re.split(r"[^A-Za-z0-9]+", token) if part]
+    if any(part.isalpha() and part.isupper() and len(part) >= 9 for part in components):
+        return True
     return any(char.isalpha() for char in token) and sum(char.isdigit() for char in token) >= 2
 
 
@@ -585,7 +663,24 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
         return "<unknown-serial>" if _unknown_sensitive_diagnostic_token(token) else token
 
     sanitized = re.sub(r"\S+", replace_token, sanitized)
-    return _RAW_SERIAL_VALUE.sub("<redacted-serial-evidence>", sanitized)
+    def replace_uppercase_serial(match: re.Match[str]) -> str:
+        start = sanitized.rfind(" ", 0, match.start()) + 1
+        newline = sanitized.rfind("\n", 0, match.start()) + 1
+        start = max(start, newline)
+        end_candidates = [index for index in (sanitized.find(" ", match.end()), sanitized.find("\n", match.end())) if index >= 0]
+        end = min(end_candidates) if end_candidates else len(sanitized)
+        token = sanitized[start:end].strip("[](){}<>,\"'")
+        if token in _SAFE_DIAGNOSTIC_TOKENS or any(token.startswith(f"{known}.") for known in TEST_IDS):
+            return match.group(0)
+        return "<unknown-serial>"
+
+    sanitized = re.sub(r"(?<![A-Za-z0-9])[A-Z]{9,}(?![A-Za-z0-9])", replace_uppercase_serial, sanitized)
+
+    def replace_serial_fragment(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return "<unknown-serial>" if _unknown_sensitive_diagnostic_token(token) else token
+
+    return re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9._:-]{9,}(?![A-Za-z0-9])", replace_serial_fragment, sanitized)
 
 
 def _diagnostic_field_name(value: Any) -> str:
@@ -603,6 +698,8 @@ def _diagnostic_field_name(value: Any) -> str:
         return "<redacted-serial>"
     if _SECRET_KEY.search(text):
         return "<redacted-secret-field>"
+    if text.isalpha() and len(text) >= 9:
+        return "<redacted-serial>"
     return text
 
 
@@ -734,6 +831,157 @@ def _redaction_findings(
     return findings
 
 
+def _png_screenshot_error(data: bytes) -> str | None:
+    if not data.startswith(_PNG_SIGNATURE):
+        return "screenshot must be PNG or JPEG binary data"
+    if len(data) < len(_PNG_SIGNATURE) + 12:
+        return "PNG screenshot is truncated before its first chunk"
+    offset = len(_PNG_SIGNATURE)
+    saw_ihdr = False
+    saw_idat = False
+    idat_bytes = 0
+    saw_iend = False
+    while offset < len(data):
+        if len(data) - offset < 12:
+            return "PNG screenshot is truncated inside a chunk"
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        chunk_type = data[offset + 4:offset + 8]
+        if any(byte < 65 or byte > 122 or 90 < byte < 97 for byte in chunk_type):
+            return "PNG screenshot contains an invalid chunk type"
+        chunk_end = offset + 12 + length
+        if chunk_end > len(data):
+            return "PNG screenshot is truncated inside a chunk"
+        payload = data[offset + 8:offset + 8 + length]
+        expected_crc = int.from_bytes(data[offset + 8 + length:chunk_end], "big")
+        if zlib.crc32(chunk_type + payload) & 0xFFFFFFFF != expected_crc:
+            return "PNG screenshot contains an invalid chunk checksum"
+        if chunk_type == b"IHDR":
+            if saw_ihdr or offset != len(_PNG_SIGNATURE) or length != 13:
+                return "PNG screenshot has an invalid image header"
+            width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
+                ">IIBBBBB", payload
+            )
+            valid_depths = {
+                0: {1, 2, 4, 8, 16},
+                2: {8, 16},
+                3: {1, 2, 4, 8},
+                4: {8, 16},
+                6: {8, 16},
+            }
+            if width <= 0 or height <= 0 or bit_depth not in valid_depths.get(color_type, set()):
+                return "PNG screenshot must declare positive dimensions and a valid color format"
+            if compression != 0 or filter_method != 0 or interlace not in {0, 1}:
+                return "PNG screenshot has an unsupported image encoding"
+            saw_ihdr = True
+        elif not saw_ihdr:
+            return "PNG screenshot is missing its image header"
+        if chunk_type == b"IDAT":
+            saw_idat = True
+            idat_bytes += length
+        if chunk_type == b"IEND":
+            if length != 0:
+                return "PNG screenshot has an invalid end marker"
+            saw_iend = True
+            if chunk_end != len(data):
+                return "PNG screenshot contains trailing bytes after IEND"
+            break
+        offset = chunk_end
+    if not saw_ihdr or not saw_idat or idat_bytes == 0 or not saw_iend:
+        return "PNG screenshot is missing image data or a complete IEND marker"
+    return None
+
+
+def _jpeg_screenshot_error(data: bytes) -> str | None:
+    if not data.startswith(_JPEG_SIGNATURE[:2]):
+        return "screenshot must be PNG or JPEG binary data"
+    if len(data) < 4:
+        return "JPEG screenshot is truncated before its first segment"
+    offset = 2
+    saw_frame = False
+    saw_scan = False
+    saw_scan_data = False
+    in_scan = False
+    saw_eoi = False
+    width = height = 0
+    while offset < len(data):
+        if in_scan:
+            if data[offset] != 0xFF:
+                saw_scan_data = True
+                offset += 1
+                continue
+            while offset < len(data) and data[offset] == 0xFF:
+                offset += 1
+            if offset >= len(data):
+                return "JPEG screenshot is truncated inside scan data"
+            marker = data[offset]
+            offset += 1
+            if marker == 0x00:
+                saw_scan_data = True
+                continue
+            if 0xD0 <= marker <= 0xD7:
+                continue
+            if marker == 0xD9:
+                saw_eoi = True
+                if offset != len(data):
+                    return "JPEG screenshot contains trailing bytes after EOI"
+                break
+            in_scan = False
+        else:
+            if data[offset] != 0xFF:
+                return "JPEG screenshot contains bytes outside a segment"
+            while offset < len(data) and data[offset] == 0xFF:
+                offset += 1
+            if offset >= len(data):
+                return "JPEG screenshot is truncated after a marker prefix"
+            marker = data[offset]
+            offset += 1
+            if marker == 0x00:
+                return "JPEG screenshot contains an invalid stuffed byte outside scan data"
+            if marker == 0xD9:
+                saw_eoi = True
+                if offset != len(data):
+                    return "JPEG screenshot contains trailing bytes after EOI"
+                break
+        if marker == 0xD8 or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            continue
+        if offset + 2 > len(data):
+            return "JPEG screenshot is truncated before a segment length"
+        segment_length = int.from_bytes(data[offset:offset + 2], "big")
+        if segment_length < 2 or offset + segment_length > len(data):
+            return "JPEG screenshot is truncated inside a segment"
+        payload = data[offset + 2:offset + segment_length]
+        offset += segment_length
+        if 0xC0 <= marker <= 0xC3 or 0xC5 <= marker <= 0xC7 or 0xC9 <= marker <= 0xCB or 0xCD <= marker <= 0xCF:
+            if len(payload) < 6:
+                return "JPEG screenshot has an incomplete image header"
+            height, width = struct.unpack(">HH", payload[1:5])
+            components = payload[5]
+            if width <= 0 or height <= 0 or components <= 0 or len(payload) < 6 + 3 * components:
+                return "JPEG screenshot must declare positive dimensions and complete frame components"
+            saw_frame = True
+        elif marker == 0xDA:
+            if len(payload) < 4:
+                return "JPEG screenshot has an incomplete scan header"
+            components = payload[0]
+            if components <= 0 or len(payload) < 4 + 2 * components:
+                return "JPEG screenshot has an incomplete scan header"
+            saw_scan = True
+            in_scan = True
+    if not saw_frame or width <= 0 or height <= 0:
+        return "JPEG screenshot is missing positive image dimensions"
+    if not saw_scan or not saw_scan_data or not saw_eoi:
+        return "JPEG screenshot is missing a complete scan or EOI marker"
+    return None
+
+
+def _screenshot_structure_error(data: bytes) -> str | None:
+    if data.startswith(_PNG_SIGNATURE):
+        return _png_screenshot_error(data)
+    if data.startswith(_JPEG_SIGNATURE):
+        return _jpeg_screenshot_error(data)
+    return "screenshot must be PNG or JPEG binary data"
+
+
 def _evidence_content_findings(
     data: bytes,
     path: str,
@@ -748,9 +996,10 @@ def _evidence_content_findings(
     if len(data) > _MAX_JSON_INPUT_BYTES:
         return [f"redaction: {path}: evidence exceeds the bounded JSON input limit"]
     if kind == "screenshot":
-        if data.startswith(_PNG_SIGNATURE) or data.startswith(_JPEG_SIGNATURE):
+        screenshot_error = _screenshot_structure_error(data)
+        if screenshot_error is None:
             return []
-        return [f"evidence: {path}: screenshot must be PNG or JPEG binary data"]
+        return [f"evidence: {path}: {screenshot_error}"]
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -1113,7 +1362,7 @@ def _serial_path(
         return f"{path}.<redacted-serial>"
     if _serial_candidate_has_declared_suffix(key, serial_suffix, serial_length):
         return f"{path}.<unknown-serial>"
-    return f"{path}.{key}"
+    return f"{path}.{_diagnostic_field_name(key)}"
 
 
 def _receipt_serial_findings(
@@ -1162,10 +1411,6 @@ def _evidence_errors(
         return [f"{test.get('id', '<unknown>')}.evidence must be an array"]
     for index, item in enumerate(evidence):
         prefix = f"{test.get('id', '<unknown>')}.evidence[{index}]"
-        evidence_limit_error = evidence_budget.reserve_file()
-        if evidence_limit_error is not None:
-            errors.append(f"{test.get('id', '<unknown>')}.evidence {evidence_limit_error}")
-            return errors
         if not _object_shape(
             item,
             prefix,
@@ -1194,17 +1439,25 @@ def _evidence_errors(
             if not evidence_path.is_file():
                 errors.append(f"{prefix}.path does not exist: {_SAFE_EVIDENCE_PATH}")
                 continue
-            data, read_error = _read_bounded_evidence(evidence_path, root=receipt_root)
+            evidence_limit_error = evidence_budget.reserve_file(evidence_path)
+            if evidence_limit_error is not None:
+                errors.append(f"{test.get('id', '<unknown>')}.evidence {evidence_limit_error}")
+                return errors
+            data, read_error = _read_bounded_evidence(
+                evidence_path,
+                root=receipt_root,
+                evidence_scan_budget=evidence_budget,
+            )
             if read_error is not None or data is None:
                 errors.append(f"{prefix}.bytes {read_error or 'could not be read safely'}")
                 continue
-            evidence_bytes_error = evidence_budget.reserve_bytes(len(data))
-            if evidence_bytes_error is not None:
-                errors.append(f"{prefix}.bytes {evidence_bytes_error}")
-                return errors
             if not data:
                 errors.append(f"{prefix}.path must reference non-empty evidence: {_SAFE_EVIDENCE_PATH}")
-            if hashlib.sha256(data).hexdigest() != item.get("sha256"):
+            evidence_digest = evidence_budget.cached_digest(evidence_path)
+            if evidence_digest is None:
+                evidence_digest = hashlib.sha256(data).hexdigest()
+                evidence_budget.cache_digest(evidence_path, evidence_digest)
+            if evidence_digest != item.get("sha256"):
                 errors.append(f"{prefix}.sha256 does not match file: {_SAFE_EVIDENCE_PATH}")
             device = receipt.get("device") if isinstance(receipt, dict) else None
             serial_sha256 = device.get("serial_sha256") if isinstance(device, dict) else None
@@ -1879,9 +2132,10 @@ def validate_receipt(
     receipt_root: Path | None = None,
     check_evidence: bool = False,
     serial_scan_budget: _SerialScanBudget | None = None,
+    evidence_scan_budget: _EvidenceScanBudget | None = None,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget(shared=True)
-    evidence_budget = _EvidenceScanBudget()
+    evidence_budget = evidence_scan_budget or _EvidenceScanBudget()
     structure_error = _json_structure_error(receipt, "receipt")
     if structure_error:
         return _redact_diagnostics([structure_error], receipt, serial_scan_budget=budget)
@@ -2101,6 +2355,7 @@ def validate_matrix(matrix: Any) -> list[str]:
 
 
 def load_json(path: Path) -> dict[str, Any]:
+    safe_path = _safe_path_diagnostic(path)
     duplicate_keys: list[str] = []
 
     def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -2113,28 +2368,28 @@ def load_json(path: Path) -> dict[str, Any]:
 
     try:
         if path.stat().st_size > _MAX_JSON_INPUT_BYTES:
-            raise HarnessError(f"cannot read JSON {path}: input exceeds the bounded limit")
+            raise HarnessError(f"cannot read JSON {safe_path}: input exceeds the bounded limit")
         raw = path.read_bytes()
     except HarnessError:
         raise
     except OSError as exc:
-        raise HarnessError(f"cannot read JSON {path}: {exc}") from exc
+        raise HarnessError(f"cannot read JSON {safe_path}: {type(exc).__name__}") from exc
     if len(raw) > _MAX_JSON_INPUT_BYTES:
-        raise HarnessError(f"cannot read JSON {path}: input exceeds the bounded limit")
+        raise HarnessError(f"cannot read JSON {safe_path}: input exceeds the bounded limit")
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=object_pairs)
     except RecursionError as exc:
-        raise HarnessError(f"cannot read JSON {path}: nesting exceeds the maximum depth of {_MAX_JSON_DEPTH}") from exc
+        raise HarnessError(f"cannot read JSON {safe_path}: nesting exceeds the maximum depth of {_MAX_JSON_DEPTH}") from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HarnessError(f"cannot read JSON {path}: {exc}") from exc
-    structure_error = _json_structure_error(value, f"JSON {path}")
+        raise HarnessError(f"cannot read JSON {safe_path}: {_redact_unknown_diagnostic_text(str(exc))}") from exc
+    structure_error = _json_structure_error(value, f"JSON {safe_path}")
     if structure_error:
         raise HarnessError(structure_error)
     if duplicate_keys:
         duplicate_count = len(set(duplicate_keys))
-        raise HarnessError(f"JSON contains duplicate keys in {path} ({duplicate_count} duplicate key(s))")
+        raise HarnessError(f"JSON contains duplicate keys in {safe_path} ({duplicate_count} duplicate key(s))")
     if not isinstance(value, dict):
-        raise HarnessError(f"JSON root must be an object: {path}")
+        raise HarnessError(f"JSON root must be an object: {safe_path}")
     return value
 
 
@@ -2147,18 +2402,23 @@ def load_matrix(path: Path = DEFAULT_MATRIX_PATH) -> dict[str, Any]:
 
 
 def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary: str | None = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             json.dump(value, stream, ensure_ascii=False, indent=2, sort_keys=True)
             stream.write("\n")
         os.replace(temporary, path)
+        temporary = None
+    except OSError as exc:
+        raise HarnessError(f"cannot write JSON: {_safe_path_diagnostic(path)}: {type(exc).__name__}") from exc
     finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
 
 def _resolve_repository(
@@ -2200,20 +2460,28 @@ def build_artifact_manifest(
     workflow: str = "Build APK",
 ) -> dict[str, Any]:
     if not apk_path.is_file():
-        raise HarnessError(f"APK does not exist: {apk_path}")
+        raise HarnessError(f"APK does not exist: {_safe_path_diagnostic(apk_path)}")
     digest = sha256_file(apk_path)
+    try:
+        apk_size = apk_path.stat().st_size
+    except OSError as exc:
+        raise HarnessError(f"cannot stat APK: {_safe_path_diagnostic(apk_path)}: {type(exc).__name__}") from exc
     sidecar = Path(str(apk_path) + ".sha256")
     if sidecar.is_file():
-        expected = sidecar.read_text(encoding="utf-8").strip().split()[0] if sidecar.read_text(encoding="utf-8").strip() else ""
+        try:
+            sidecar_text = sidecar.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise HarnessError(f"cannot read APK SHA-256 sidecar: {_safe_path_diagnostic(sidecar)}: {type(exc).__name__}") from exc
+        expected = sidecar_text.split()[0] if sidecar_text else ""
         if expected.lower() != digest:
-            raise ValueError(f"APK SHA-256 sidecar does not match {apk_path}")
+            raise ValueError(f"APK SHA-256 sidecar does not match {_safe_path_diagnostic(apk_path)}")
     manifest = {
         "artifact_kind": ARTIFACT_KIND,
         "schema_version": SCHEMA_VERSION,
         "apk": {
             "filename": apk_path.name,
             "sha256": digest,
-            "size_bytes": apk_path.stat().st_size,
+            "size_bytes": apk_size,
             "application_id": application_id,
             "version_name": version_name,
             "version_code": version_code,
@@ -2248,17 +2516,61 @@ def _adb_command(adb: str, serial: str | None, *args: str) -> list[str]:
     return command
 
 
+def _redact_known_serial_variants(text: str, serial: str | None) -> str:
+    if not isinstance(serial, str) or not serial:
+        return text
+    sanitized = re.sub(re.escape(serial), "<redacted-serial>", text, flags=re.IGNORECASE)
+    if len(serial) > _MAX_SERIAL_LENGTH:
+        return sanitized
+    compact = re.sub(r"[^A-Za-z0-9]", "", serial)
+    if len(compact) < 9:
+        return sanitized
+    separator = r"[-_.:/\\\s]*"
+    pattern = separator.join(re.escape(character) for character in compact)
+    return re.sub(pattern, "<redacted-serial>", sanitized, flags=re.IGNORECASE)
+
+
+def _redact_adb_alpha_serials(text: str) -> str:
+    pattern = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]+(?:[-_.:][A-Za-z]+)+|[A-Za-z]{9,})(?![A-Za-z0-9])")
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.casefold() in {
+            "redacted-serial",
+            "unknown-serial",
+            "redacted-secret",
+            "redacted-serial-evidence",
+            "redacted-input-path",
+            "redacted-evidence-path",
+        }:
+            return token
+        if not token.isalpha():
+            parts = re.split(r"[-_.:]", token)
+            if sum(len(part) for part in parts) < 9 or any(len(part) > 4 for part in parts):
+                return token
+        elif len(token) < 9:
+            return token
+        return "<unknown-serial>"
+
+    return pattern.sub(replace, text)
+
+
+def _sanitize_adb_diagnostic(text: str, serial: str | None = None) -> str:
+    redacted = _redact_unknown_diagnostic_text(_redact_known_serial_variants(text, serial))
+    return _redact_adb_alpha_serials(redacted)
+
+
 def _run_adb(adb: str, serial: str | None, *args: str) -> str:
     command = _adb_command(adb, serial, *args)
     try:
         completed = subprocess.run(command, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as exc:
-        raise BlockedError(f"cannot execute ADB: {exc}") from exc
+        raise BlockedError(f"cannot execute ADB: {_sanitize_adb_diagnostic(str(exc), serial)}") from exc
     if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout).strip().splitlines()
-        if serial:
-            detail = [line.replace(serial, "<redacted-serial>") for line in detail]
-        raise BlockedError(f"ADB command failed ({' '.join(args)}): {detail[-1] if detail else completed.returncode}")
+        source = completed.stderr or completed.stdout
+        detail = [_sanitize_adb_diagnostic(line, serial) for line in source.strip().splitlines()]
+        safe_args = " ".join(_sanitize_adb_diagnostic(arg, serial) for arg in args)
+        raise BlockedError(f"ADB command failed ({safe_args}): {detail[-1] if detail else completed.returncode}")
     return completed.stdout
 
 
@@ -2266,7 +2578,7 @@ def list_adb_devices(adb: str = "adb") -> list[dict[str, str]]:
     try:
         completed = subprocess.run([adb, "devices"], check=False, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as exc:
-        raise BlockedError(f"cannot execute ADB: {exc}") from exc
+        raise BlockedError(f"cannot execute ADB: {_sanitize_adb_diagnostic(str(exc), None)}") from exc
     if completed.returncode != 0:
         raise BlockedError(f"adb devices failed with exit status {completed.returncode}; daemon diagnostics suppressed")
     devices: list[dict[str, str]] = []
@@ -2745,9 +3057,6 @@ def record_test(
     allowed_kinds = TEST_CONTRACT[test_id]["evidence_kinds"]
     invalid_kinds: list[Any] = []
     for index, (path, kind) in enumerate(zip(evidence_paths, kinds)):
-        evidence_limit_error = evidence_budget.reserve_file()
-        if evidence_limit_error is not None:
-            raise HarnessError(evidence_limit_error)
         if kind not in allowed_kinds:
             invalid_kinds.append(kind)
         try:
@@ -2758,15 +3067,19 @@ def record_test(
             relative = resolved.relative_to(root)
         except ValueError as exc:
             raise HarnessError("evidence must be under the receipt directory") from exc
-        if not path.is_file():
+        if not resolved.is_file():
             raise HarnessError(f"evidence does not exist: {_SAFE_EVIDENCE_PATH}")
-        data, read_error = _read_bounded_evidence(path, root=root)
+        evidence_limit_error = evidence_budget.reserve_file(resolved)
+        if evidence_limit_error is not None:
+            raise HarnessError(evidence_limit_error)
+        data, read_error = _read_bounded_evidence(
+            resolved,
+            root=root,
+            evidence_scan_budget=evidence_budget,
+        )
         if read_error is not None or data is None:
             evidence_redaction_errors.append(f"redaction: {read_error or 'evidence could not be read safely'}")
             continue
-        evidence_bytes_error = evidence_budget.reserve_bytes(len(data))
-        if evidence_bytes_error is not None:
-            raise HarnessError(evidence_bytes_error)
         if kind == "json" and proof_data is None:
             proof_data = data
         evidence_redaction_errors.extend(
@@ -2780,9 +3093,13 @@ def record_test(
                 serial_scan_budget=serial_scan_budget,
             )
         )
+        evidence_digest = evidence_budget.cached_digest(resolved)
+        if evidence_digest is None:
+            evidence_digest = hashlib.sha256(data).hexdigest()
+            evidence_budget.cache_digest(resolved, evidence_digest)
         evidence.append({
             "path": relative.as_posix(),
-            "sha256": hashlib.sha256(data).hexdigest(),
+            "sha256": evidence_digest,
             "kind": kind,
         })
     if evidence_redaction_errors:
@@ -2844,6 +3161,7 @@ def record_test(
         receipt_root=root,
         check_evidence=True,
         serial_scan_budget=serial_scan_budget,
+        evidence_scan_budget=evidence_budget,
     )
     if errors:
         raise HarnessError("updated receipt failed validation:\n- " + "\n- ".join(errors))
@@ -2992,7 +3310,7 @@ def _command_validate_artifact(args: argparse.Namespace) -> int:
     path = Path(args.artifact)
     artifact = load_json(path)
     errors = validate_artifact(artifact)
-    print(json.dumps({"valid": not errors, "errors": errors, "artifact": str(path)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"valid": not errors, "errors": errors, "artifact": _safe_path_diagnostic(path)}, ensure_ascii=False, indent=2))
     return EXIT_PASS if not errors else EXIT_FAIL
 
 
@@ -3002,7 +3320,7 @@ def _command_validate_matrix(args: argparse.Namespace) -> int:
     if errors:
         print(json.dumps({"valid": False, "errors": errors}, ensure_ascii=False, indent=2))
         return EXIT_FAIL
-    print(json.dumps({"valid": True, "matrix": str(Path(args.matrix))}, ensure_ascii=False, indent=2))
+    print(json.dumps({"valid": True, "matrix": _SAFE_INPUT_PATH}, ensure_ascii=False, indent=2))
     return EXIT_PASS
 
 
@@ -3011,7 +3329,7 @@ def _command_validate_receipt(args: argparse.Namespace) -> int:
     receipt = load_json(path)
     matrix = load_matrix(Path(args.matrix))
     errors = validate_receipt(receipt, matrix, receipt_root=path.parent, check_evidence=args.check_evidence)
-    print(json.dumps({"valid": not errors, "errors": errors, "receipt": str(path)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"valid": not errors, "errors": errors, "receipt": _safe_path_diagnostic(path)}, ensure_ascii=False, indent=2))
     return EXIT_PASS if not errors else EXIT_FAIL
 
 
@@ -3029,7 +3347,7 @@ def _command_capture(args: argparse.Namespace) -> int:
         backend_id=args.backend_id,
         matrix=matrix,
     )
-    print(json.dumps({"created": args.output, "status": "NOT RUN"}, ensure_ascii=False, indent=2))
+    print(json.dumps({"created": _safe_path_diagnostic(args.output), "status": "NOT RUN"}, ensure_ascii=False, indent=2))
     return EXIT_PASS
 
 
@@ -3044,7 +3362,7 @@ def _command_record(args: argparse.Namespace) -> int:
         evidence_paths=[Path(item) for item in args.evidence],
         evidence_kinds=args.evidence_kind or None,
     )
-    print(json.dumps({"updated": args.receipt, "aggregate_status": receipt["aggregate_status"]}, ensure_ascii=False, indent=2))
+    print(json.dumps({"updated": _safe_path_diagnostic(args.receipt), "aggregate_status": receipt["aggregate_status"]}, ensure_ascii=False, indent=2))
     return EXIT_PASS
 
 

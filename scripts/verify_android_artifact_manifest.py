@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from android_device_matrix import HarnessError, load_json, sha256_file, validate_release_artifact
+from android_device_matrix import HarnessError, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
 
 
 _PACKAGE_BADGING = re.compile(
@@ -25,9 +25,9 @@ def _read_text(path: Path, label: str) -> str:
     try:
         value = path.read_text(encoding="utf-8").strip()
     except OSError as exc:
-        raise HarnessError(f"cannot read {label}: {path}: {exc}") from exc
+        raise HarnessError(f"cannot read {label}: {_safe_path_diagnostic(path)}: {type(exc).__name__}") from exc
     if not value:
-        raise HarnessError(f"{label} is empty: {path}")
+        raise HarnessError(f"{label} is empty: {_safe_path_diagnostic(path)}")
     return value
 
 
@@ -54,9 +54,9 @@ def read_apk_metadata(aapt: Path, apk: Path) -> dict[str, Any]:
             errors="replace",
         )
     except OSError as exc:
-        raise HarnessError(f"cannot execute aapt: {exc}") from exc
+        raise HarnessError(f"cannot execute aapt: {type(exc).__name__}") from exc
     if completed.returncode != 0:
-        raise HarnessError(f"aapt dump badging failed: {(completed.stderr or completed.stdout).strip()}")
+        raise HarnessError("aapt dump badging failed; diagnostics suppressed")
     return parse_aapt_badging(completed.stdout)
 
 
@@ -98,9 +98,13 @@ def verify_manifest(
 
     apk_manifest = manifest["apk"]
     apk_digest = sha256_file(apk_path)
+    try:
+        apk_size = apk_path.stat().st_size
+    except OSError as exc:
+        raise HarnessError(f"cannot stat APK: {_safe_path_diagnostic(apk_path)}: {type(exc).__name__}") from exc
     _compare(errors, "apk.filename", apk_manifest["filename"], apk_path.name)
     _compare(errors, "apk.sha256", apk_manifest["sha256"], apk_digest)
-    _compare(errors, "apk.size_bytes", apk_manifest["size_bytes"], apk_path.stat().st_size)
+    _compare(errors, "apk.size_bytes", apk_manifest["size_bytes"], apk_size)
     apk_metadata = read_apk_metadata(aapt_path, apk_path)
     for field in ("application_id", "version_name", "version_code"):
         _compare(errors, f"apk.{field}", apk_manifest[field], apk_metadata[field])
@@ -113,7 +117,15 @@ def verify_manifest(
     runtime_meta = load_json(runtime_meta_path)
     install_stamp = load_json(install_stamp_path)
     payload = load_json(payload_manifest_path)
-    if hashlib.sha256(payload_manifest_path.read_bytes()).hexdigest() != hashlib.sha256(payload_artifact_manifest_path.read_bytes()).hexdigest():
+    try:
+        payload_digest = hashlib.sha256(payload_manifest_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise HarnessError(f"cannot read payload manifest: {_safe_path_diagnostic(payload_manifest_path)}: {type(exc).__name__}") from exc
+    try:
+        payload_artifact_digest = hashlib.sha256(payload_artifact_manifest_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise HarnessError(f"cannot read payload artifact manifest: {_safe_path_diagnostic(payload_artifact_manifest_path)}: {type(exc).__name__}") from exc
+    if payload_digest != payload_artifact_digest:
         errors.append("payload manifest in apk artifact differs from payload Actions artifact")
     runtime = manifest["runtime"]
     _compare(errors, "runtime.version", runtime["version"], runtime_meta.get("version"))
@@ -130,7 +142,11 @@ def verify_manifest(
     webui_revision = _read_text(webui_revision_path, "WebUI revision")
     _compare(errors, "webui_revision", manifest["webui_revision"], webui_revision)
 
-    if payload_zip_path.stat().st_size != payload.get("zip_bytes"):
+    try:
+        payload_zip_size = payload_zip_path.stat().st_size
+    except OSError as exc:
+        raise HarnessError(f"cannot stat payload zip: {_safe_path_diagnostic(payload_zip_path)}: {type(exc).__name__}") from exc
+    if payload_zip_size != payload.get("zip_bytes"):
         errors.append("payload zip size differs from payload manifest")
     if isinstance(runtime_meta.get("version"), str) and isinstance(runtime_meta.get("sha256"), str):
         expected_payload_id = (
@@ -181,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         run_id=args.run_id,
         head_sha=args.head_sha,
     )
-    print(json.dumps({"verified": True, "manifest": str(args.manifest), "apk": str(args.apk)}, indent=2))
+    print(json.dumps({"verified": True, "manifest": _safe_path_diagnostic(args.manifest), "apk": _safe_path_diagnostic(args.apk)}, indent=2))
     return 0
 
 

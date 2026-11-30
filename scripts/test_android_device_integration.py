@@ -164,7 +164,35 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             with self.assertRaisesRegex(matrix.HarnessError, "runtime SHA-256"):
                 artifact_builder.create_manifest(args)
 
-    def test_publish_verifier_rebinds_apk_runtime_payload_and_webui_fields(self):
+    def test_public_file_diagnostics_redact_caller_paths(self):
+        raw_token = "ABCDEFGHIJKL"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / f"missing-{raw_token}.json"
+            with self.assertRaises(matrix.HarnessError) as matrix_error:
+                matrix.sha256_file(missing)
+            self.assertNotIn(raw_token, str(matrix_error.exception))
+            self.assertIn("<redacted-input-path>", str(matrix_error.exception))
+
+            with self.assertRaises(matrix.HarnessError) as builder_error:
+                artifact_builder._read_text(missing, "signer SHA-256")
+            self.assertNotIn(raw_token, str(builder_error.exception))
+            self.assertIn("<redacted-input-path>", str(builder_error.exception))
+
+            with self.assertRaises(matrix.HarnessError) as verifier_error:
+                artifact_verifier._read_text(missing, "release certificate")
+            self.assertNotIn(raw_token, str(verifier_error.exception))
+            self.assertIn("<redacted-input-path>", str(verifier_error.exception))
+
+            with patch.object(
+                artifact_verifier.subprocess,
+                "run",
+                side_effect=OSError(f"cannot execute {raw_token} for {missing}"),
+            ):
+                with self.assertRaises(matrix.HarnessError) as aapt_error:
+                    artifact_verifier.read_apk_metadata(root / raw_token, missing)
+            self.assertNotIn(raw_token, str(aapt_error.exception))
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             apk = root / "hermes-android-test.apk"

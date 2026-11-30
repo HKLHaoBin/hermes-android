@@ -10,16 +10,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from android_device_matrix import HarnessError, _write_json_atomic, build_artifact_manifest, load_json
+from android_device_matrix import HarnessError, _safe_path_diagnostic, _write_json_atomic, build_artifact_manifest, load_json
 
 
 def _read_text(path: Path, name: str) -> str:
     try:
         value = path.read_text(encoding="utf-8").strip()
     except OSError as exc:
-        raise HarnessError(f"cannot read {name}: {path}: {exc}") from exc
+        raise HarnessError(f"cannot read {name}: {_safe_path_diagnostic(path)}: {type(exc).__name__}") from exc
     if not value:
-        raise HarnessError(f"{name} is empty: {path}")
+        raise HarnessError(f"{name} is empty: {_safe_path_diagnostic(path)}")
     return value
 
 
