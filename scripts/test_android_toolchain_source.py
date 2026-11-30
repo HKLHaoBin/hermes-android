@@ -202,7 +202,8 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("_validated_facts", manager)
         self.assertIn('"catalog_id": self.catalog.catalog_id', manager)
         self.assertIn("def rollback(self, host: HostFacts)", manager)
-        self.assertIn("self._host_tree_valid(name, state[\"active\"], host)", manager)
+        self.assertIn("def _facts_tree_valid", manager)
+        self.assertIn("self._host_tree_valid(name, active, host)", manager)
         self.assertIn("self._host_tree_valid(name, previous, host)", manager)
 
     def test_container_smoke_exercises_locked_dependency_closure(self):

@@ -44,6 +44,15 @@ _BINARY_SYSTEM_RUNTIME_LITERALS = {
     b"/bin/env": b"/system/bin/env",
     b"/dev/null": b"/dev/null",
 }
+# These package data literals are explicit declarations, not a generic
+# "anything below the package runtime root" rule. Other ELF string-table
+# entries remain opaque unless they are verified DT_RPATH/DT_RUNPATH values or
+# carry one of the explicit labels below.
+_BINARY_PACKAGE_RUNTIME_SUFFIXES = {
+    "gawk": frozenset({b"/share/awk"}),
+    "ncurses": frozenset({b"/share/terminfo"}),
+    "openssl": frozenset({b"/etc/tls", b"/lib/engines-3", b"/lib/ossl-modules"}),
+}
 _OPENSSL_BINARY_RUNTIME_LABELS = (b"MODULESDIR", b"ENGINESDIR", b"OPENSSLDIR")
 _TERMUX_LITERAL_START = r"(?:(?<![A-Za-z0-9_.+/-])|(?<=-L))"
 _TERMUX_LITERAL_END = r"(?![A-Za-z0-9_.+-])"
@@ -1153,11 +1162,10 @@ class ToolchainStore:
         """Relocate one declared NUL-delimited runtime literal.
 
         ELF string tables contain arbitrary diagnostics, compiler paths, and
-        package metadata. Only an exact Termux-prefixed path or an unambiguous
-        colon-separated path list is eligible here; DT_RPATH/DT_RUNPATH are
-        handled separately by the dynamic-table parser. System paths are an
-        explicit allowlist. Other paths must belong to the package's declared
-        runtime roots and are never redirected to /system.
+        package metadata. Only explicit system literals, explicitly declared
+        package resource suffixes, and labeled OpenSSL literals are eligible
+        here; DT_RPATH/DT_RUNPATH are handled separately by the dynamic-table
+        parser.
 
         A NUL-delimited literal is fixed-width. App-private replacements that
         do not fit are an installation error, not a truncation or a silent
@@ -1173,23 +1181,9 @@ class ToolchainStore:
                 return _BINARY_SYSTEM_RUNTIME_LITERALS[suffix]
             if suffix == b"/tmp" or suffix.startswith(b"/tmp/"):
                 return suffix
-            if suffix == b"":
-                return runtime_root.as_posix().encode()
-            if spec is None:
+            if spec is None or suffix not in _BINARY_PACKAGE_RUNTIME_SUFFIXES.get(spec.name, ()):
                 return None
-            try:
-                relative_text = suffix.decode("utf-8").lstrip("/")
-            except UnicodeDecodeError:
-                return None
-            relative = PurePosixPath(relative_text)
-            if (
-                not relative.parts
-                or relative.is_absolute()
-                or ".." in relative.parts
-                or not ToolchainStore._is_runtime_path(relative, spec)
-            ):
-                return None
-            return runtime_root.as_posix().encode() + b"/" + relative.as_posix().encode()
+            return runtime_root.as_posix().encode() + suffix
 
         labeled_replacement = None
         if spec is not None and spec.name == "openssl":
@@ -1391,7 +1385,7 @@ class ToolchainStore:
             "packages": rows,
         }
 
-    def _validated_facts(self, state: dict[str, Any]) -> dict[str, Any]:
+    def _validated_facts(self, state: dict[str, Any]) -> dict[str, dict[str, Any]]:
         facts = state.get("facts")
         if not isinstance(facts, dict) or facts.get("schema_version") != INVENTORY_SCHEMA_VERSION:
             raise TransactionError("toolchain facts are missing or malformed")
@@ -1400,15 +1394,24 @@ class ToolchainStore:
         packages = facts.get("packages")
         if not isinstance(packages, dict):
             raise TransactionError("toolchain facts packages are malformed")
+
+        # The facts envelope and catalog identity are generation-wide invariants,
+        # but one bad active row must not poison unrelated healthy exports. Keep
+        # only rows that match their own authoritative selection and catalog
+        # declaration; environment() applies the dependency/host checks below.
+        valid_packages: dict[str, dict[str, Any]] = {}
         for name, selected in state["active"].items():
-            if not isinstance(selected, dict):
-                raise TransactionError(f"active selection is malformed: {name}")
-            spec = self.catalog.package(name)
+            if not isinstance(name, str) or not isinstance(selected, dict):
+                continue
+            try:
+                spec = self.catalog.package(name)
+            except CatalogError:
+                continue
             row = packages.get(name)
             if not isinstance(row, dict):
-                raise TransactionError(f"toolchain facts are missing: {name}")
-            expected_path = [f"{selected['entry']}/{item}" for item in spec.path]
-            expected_ld = [f"{selected['entry']}/{item}" for item in spec.ld_library_path]
+                continue
+            expected_path = [f"{selected.get('entry')}/{item}" for item in spec.path]
+            expected_ld = [f"{selected.get('entry')}/{item}" for item in spec.ld_library_path]
             if (
                 row.get("entry") != selected.get("entry")
                 or row.get("version") != selected.get("version")
@@ -1419,8 +1422,35 @@ class ToolchainStore:
                 or row.get("dependencies") != list(spec.dependencies)
                 or row.get("conflicts") != list(spec.conflicts)
             ):
-                raise TransactionError(f"toolchain facts do not match active selection: {name}")
-        return packages
+                continue
+            valid_packages[name] = row
+        return valid_packages
+
+    def _facts_tree_valid(
+        self,
+        name: str,
+        active: dict[str, Any],
+        facts: dict[str, dict[str, Any]],
+        host: HostFacts,
+        visiting: set[str] | None = None,
+    ) -> bool:
+        visiting = set() if visiting is None else visiting
+        if name in visiting or name not in facts:
+            return False
+        try:
+            if not self._host_tree_valid(name, active, host):
+                return False
+            spec = self.catalog.package(name)
+        except (CatalogError, TransactionError):
+            return False
+        visiting.add(name)
+        try:
+            return all(
+                self._facts_tree_valid(dependency, active, facts, host, visiting)
+                for dependency in spec.dependencies
+            )
+        finally:
+            visiting.remove(name)
 
     def _commit(self, active: dict[str, Any], previous: dict[str, Any], operation: str) -> None:
         facts = self._facts(active)
@@ -1605,13 +1635,9 @@ class ToolchainStore:
         path_entries: list[str] = []
         ld_entries: list[str] = []
         for name in sorted(state["active"]):
-            selected = state["active"].get(name)
-            valid, _ = self._selection_status(name, selected)
-            if not valid or not self._host_tree_valid(name, state["active"], host):
+            if name not in facts or not self._facts_tree_valid(name, state["active"], facts, host):
                 continue
-            package_facts = facts.get(name)
-            if not isinstance(package_facts, dict):
-                continue
+            package_facts = facts[name]
             for field, output in (("path", path_entries), ("ld_library_path", ld_entries)):
                 values = package_facts.get(field, [])
                 if not isinstance(values, list):

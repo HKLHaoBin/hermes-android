@@ -683,8 +683,39 @@ class AndroidToolchainTests(unittest.TestCase):
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["facts"]["packages"]["libfoo"]["entry"] = "entries/libfoo/stale"
         state_path.write_text(json.dumps(state), encoding="utf-8")
-        with self.assertRaisesRegex(TransactionError, "facts"):
-            store.environment(self.host())
+        self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
+
+    def test_environment_isolates_bad_facts_rows_from_healthy_active_entries(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib, self.host())
+        store.install("tool", tool, self.host())
+        state_path = self.root / "tools" / "state.json"
+        baseline = json.loads(state_path.read_text(encoding="utf-8"))
+        healthy_path = str(self.root / "tools/entries/libfoo/1.0.0/lib")
+        healthy_ld = str(self.root / "tools/entries/libfoo/1.0.0/lib")
+        tool_path = str(self.root / "tools/entries/tool/1.0.0/bin")
+
+        cases = {
+            "stale": lambda state: state["facts"]["packages"]["tool"].update(entry="entries/tool/stale"),
+            "malformed": lambda state: state["facts"]["packages"].update(tool="not-a-facts-row"),
+            "unknown": lambda state: state["active"].update(ghost={"version": "1.0.0", "entry": "entries/ghost/1.0.0"}),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label=label):
+                state = json.loads(json.dumps(baseline))
+                mutate(state)
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                exported = store.environment(self.host())
+                self.assertIn(healthy_path, exported["path"])
+                self.assertIn(healthy_ld, exported["ld_library_path"])
+                if label != "unknown":
+                    self.assertNotIn(tool_path, exported["path"])
 
     def test_issue5_requested_tools_cover_inventory_install_update_remove_rollback(self):
         requested = {
@@ -1011,12 +1042,13 @@ class AndroidToolchainTests(unittest.TestCase):
                     )
                 self.assertEqual(binary.read_bytes(), original)
 
-    def test_install_rejects_long_binary_resource_before_activation(self):
+    def test_install_ignores_unlabelled_long_binary_resource(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
-        tool = self.root / "tool-long-resource.zip"
+        tool = self.root / "tool-unlabelled-resource.zip"
         prefix = TERMUX_PREFIX.encode()
+        literal = b"\x7fELF\0" + prefix + b"/share/gawk/awk\0"
         with zipfile.ZipFile(tool, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("bin/tool", b"\x7fELF\0" + prefix + b"/share/gawk/awk\0")
+            archive.writestr("bin/tool", literal)
         tool_data = tool.read_bytes()
         catalog = self.catalog({
             "libfoo": (lib_hash, lib_size),
@@ -1024,15 +1056,12 @@ class AndroidToolchainTests(unittest.TestCase):
         })
         store = ToolchainStore(self.root / "tools", catalog)
         store.install("libfoo", lib, self.host())
-        state_path = self.root / "tools" / "state.json"
-        before = json.loads(state_path.read_text(encoding="utf-8"))["active"]
 
-        with self.assertRaisesRegex(TransactionError, "binary runtime literal replacement is too long"):
-            store.install("tool", tool, self.host())
+        store.install("tool", tool, self.host())
 
-        after = json.loads(state_path.read_text(encoding="utf-8"))["active"]
-        self.assertEqual(after, before)
-        self.assertFalse((self.root / "tools" / "entries" / "tool").exists())
+        active = store.inventory(self.host())["active"]
+        entry = self.root / "tools" / active["tool"]["entry"]
+        self.assertEqual((entry / "bin/tool").read_bytes(), literal)
 
     def test_elf_runpath_parser_ignores_unreferenced_string_table_paths(self):
         catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
@@ -1053,6 +1082,22 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertIn(b"$ORIGIN/lib", data)
         self.assertIn(prefix + b"/share/gawk", data)
         self.assertNotIn(b"/system/share/gawk", data)
+
+    def test_binary_relocation_ignores_unlabelled_termux_strings_without_abort(self):
+        catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        catalog = Catalog.load(catalog_path)
+        store = ToolchainStore(self.root / "tools", catalog)
+        prefix = TERMUX_PREFIX.encode()
+        runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / "tool" / "version"
+        raw = prefix + b"/lib"
+        compiler = b"compiler diagnostic: " + prefix + b"/share/awk"
+        binary = self.root / "unlabelled.elf"
+        original = b"\x7fELF\0" + raw + b"\0" + compiler + b"\0"
+        binary.write_bytes(original)
+
+        store._relocate_binary_runtime_literals(binary, runtime_root, catalog.package("gawk"))
+
+        self.assertEqual(binary.read_bytes(), original)
 
     def test_tar_symlink_must_resolve_inside_staging_root(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
