@@ -291,10 +291,16 @@ def _non_empty(value: Any, name: str, errors: list[str]) -> None:
         errors.append(f"{name} must be a non-empty string")
 
 
+def _safe_identity_placeholder(value: str) -> str:
+    if _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(value.strip()):
+        return "<unknown-serial>"
+    return "<redacted-identity>"
+
+
 def _known_identity(value: Any, name: str, errors: list[str]) -> None:
     _non_empty(value, name, errors)
     if isinstance(value, str) and not re.fullmatch(_KNOWN_IDENTITY_PATTERN, value):
-        errors.append(f"{name} must contain a captured identity, not {value!r}")
+        errors.append(f"{name} must contain a captured identity, not {_safe_identity_placeholder(value)}")
 
 
 def _known_precondition(value: Any, name: str, errors: list[str]) -> None:
@@ -532,7 +538,14 @@ def _evidence_content_findings(
     serial_suffix: str | None = None,
     serial_length: int | None = None,
 ) -> list[str]:
-    text = data.decode("utf-8", errors="replace")
+    if len(data) > _MAX_JSON_INPUT_BYTES:
+        return [f"redaction: {path}: evidence exceeds the bounded JSON input limit"]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return [f"redaction: {path}: evidence is not safely decodable as UTF-8; serial redaction cannot be verified"]
+    if "\x00" in text:
+        return [f"redaction: {path}: evidence contains NUL bytes or an unsupported encoding; serial redaction cannot be verified"]
     findings = _redaction_findings(
         text,
         path,
@@ -540,9 +553,6 @@ def _evidence_content_findings(
         serial_suffix=serial_suffix,
         serial_length=serial_length,
     )
-    if len(data) > _MAX_JSON_INPUT_BYTES:
-        findings.append(f"redaction: {path}: evidence exceeds the bounded JSON input limit")
-        return findings
     if serial_sha256 and _serial_digest_matches(text, serial_sha256, serial_suffix, serial_length):
         findings.append(f"redaction: {path}: unredacted device serial matches receipt identity")
     elif serial_sha256 and _serial_candidate_has_declared_suffix(text, serial_suffix, serial_length):

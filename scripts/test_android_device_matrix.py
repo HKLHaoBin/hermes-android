@@ -580,6 +580,109 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn(raw_serial, rendered)
         self.assertIn("<unknown-serial>", rendered)
 
+    def test_public_identity_paths_do_not_echo_serial_with_malformed_or_missing_serial_metadata(self):
+        raw_serial = "R58M1234567"
+        metadata_variants = (
+            ("malformed", {"serial_sha256": "not-a-sha256", "serial_suffix": "", "serial_length": 0}),
+            ("missing", {"serial_sha256": None, "serial_suffix": None, "serial_length": None}),
+        )
+        for label, metadata in metadata_variants:
+            with self.subTest(metadata=label):
+                receipt = receipt_fixture()
+                receipt["device"]["model"] = raw_serial + "\n"
+                receipt["device"].update(metadata)
+                errors = matrix.validate_receipt(receipt)
+                rendered = "\n".join(errors)
+                self.assertTrue(errors)
+                self.assertNotIn(raw_serial, rendered)
+                self.assertIn("<unknown-serial>", rendered)
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    receipt_path = root / "receipt.json"
+                    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                    evidence = root / "device-metadata.txt"
+                    evidence.write_text("safe device metadata\n", encoding="utf-8")
+                    original = receipt_path.read_text(encoding="utf-8")
+                    with self.assertRaises(matrix.HarnessError) as raised:
+                        matrix.record_test(
+                            receipt_path,
+                            "RD-ID-01",
+                            status="FAIL",
+                            observed="The identity metadata was rejected.",
+                            reason="The receipt contains malformed identity metadata.",
+                            failure_class="device",
+                            evidence_paths=[evidence],
+                            evidence_kinds=["device-metadata"],
+                        )
+                    self.assertNotIn(raw_serial, str(raised.exception))
+                    self.assertIn("<unknown-serial>", str(raised.exception))
+                    self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+
+    def test_public_paths_fail_closed_for_utf16_and_non_utf8_evidence(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        evidence_variants = (
+            ("utf-16le", ("Observed " + raw_serial + "\n").encode("utf-16-le")),
+            ("non-utf8", b"Observed " + raw_serial.encode("ascii") + b"\xff\n"),
+        )
+        for label, data in evidence_variants:
+            with self.subTest(encoding=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                evidence = root / "device-metadata.bin"
+                evidence.write_bytes(data)
+                evidence_item = {
+                    "path": evidence.name,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "kind": "device-metadata",
+                }
+
+                receipt = receipt_fixture()
+                receipt["device"].update(
+                    serial_sha256=serial_digest,
+                    serial_suffix=raw_serial[-4:],
+                    serial_length=len(raw_serial),
+                )
+                receipt["tests"][0].update(
+                    status="FAIL",
+                    observed="The device metadata was rejected.",
+                    reason="The evidence encoding cannot be safely verified.",
+                    failure_class="device",
+                    evidence=[evidence_item],
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                    redaction_checked=True,
+                )
+                receipt["aggregate_status"] = "FAIL"
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                rendered = "\n".join(errors)
+                self.assertTrue(errors, label)
+                self.assertNotIn(raw_serial, rendered)
+                self.assertTrue(any("decod" in error.lower() or "encoding" in error.lower() for error in errors), errors)
+
+                receipt_path = root / "receipt.json"
+                record_receipt = receipt_fixture()
+                record_receipt["device"].update(
+                    serial_sha256=serial_digest,
+                    serial_suffix=raw_serial[-4:],
+                    serial_length=len(raw_serial),
+                )
+                receipt_path.write_text(json.dumps(record_receipt), encoding="utf-8")
+                original = receipt_path.read_text(encoding="utf-8")
+                with self.assertRaisesRegex(matrix.HarnessError, "redaction|decod|encoding") as raised:
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed="The device metadata was rejected.",
+                        reason="The evidence encoding cannot be safely verified.",
+                        failure_class="device",
+                        evidence_paths=[evidence],
+                        evidence_kinds=["device-metadata"],
+                    )
+                self.assertNotIn(raw_serial, str(raised.exception))
+                self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+
     def test_validate_receipt_rejects_deep_nested_python_receipts_without_recursion_error(self):
         receipt = receipt_fixture()
         nested = "leaf"
