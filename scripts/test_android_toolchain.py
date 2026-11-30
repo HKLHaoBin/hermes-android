@@ -419,6 +419,27 @@ class AndroidToolchainTests(unittest.TestCase):
         )
         self.assertEqual(self.user_state.read_text(encoding="utf-8"), '{"keep": true}\n')
 
+    def test_unsafe_resource_alias_failure_never_changes_active_state(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib, self.host())
+        state_path = self.root / "tools" / "state.json"
+        before = state_path.read_bytes()
+        alias = self.root / ".t" / "gawk"
+        alias.mkdir(parents=True)
+
+        with self.assertRaisesRegex(TransactionError, "resource alias"):
+            store.install("tool", tool, self.host())
+
+        self.assertEqual(state_path.read_bytes(), before)
+        self.assertFalse((self.root / "tools" / "entries" / "tool" / "1.0.0").exists())
+        self.assertTrue(alias.is_dir())
+
     def test_install_without_archive_downloads_only_the_locked_artifact(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -717,6 +738,31 @@ class AndroidToolchainTests(unittest.TestCase):
                 if label != "unknown":
                     self.assertNotIn(tool_path, exported["path"])
 
+    def test_inventory_isolates_unknown_active_state_rows(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib, self.host())
+        state_path = self.root / "tools" / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["active"]["ghost"] = {
+            "version": "9.9.9",
+            "entry": "entries/ghost/9.9.9",
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        inventory = store.inventory(self.host())
+        rows = {row["name"]: row for row in inventory["packages"]}
+
+        self.assertEqual(rows["libfoo"]["state"], "active")
+        self.assertEqual(rows["tool"]["state"], "available")
+        self.assertNotIn("ghost", rows)
+        self.assertIn("ghost", inventory["active"])
+
     def test_issue5_requested_tools_cover_inventory_install_update_remove_rollback(self):
         requested = {
             "ripgrep": "bin/rg",
@@ -996,25 +1042,26 @@ class AndroidToolchainTests(unittest.TestCase):
             self.assertIn(label + b': "' + runtime_root.as_posix().encode() + suffix + b'"\0', data)
             self.assertNotIn(label + b': "' + prefix + suffix + b'"\0', data)
 
-    def test_openssl_labeled_runtime_literal_fails_closed_when_target_is_longer(self):
+    def test_openssl_labeled_runtime_literal_uses_indirect_path_when_target_is_longer(self):
         catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
         catalog = Catalog.load(catalog_path)
         store = ToolchainStore(self.root / "tools", catalog)
         prefix = TERMUX_PREFIX.encode()
         runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / "openssl" / "version"
         original_literal = b'MODULESDIR: "' + prefix + b"/lib/ossl-modules\""
-        expected = b'MODULESDIR: "' + runtime_root.as_posix().encode() + b"/lib/ossl-modules\""
-        self.assertGreater(len(expected), len(original_literal))
+        direct = b'MODULESDIR: "' + runtime_root.as_posix().encode() + b"/lib/ossl-modules\""
+        indirect = b'MODULESDIR: "/proc/self/cwd/../.t/openssl/lib/ossl-modules\"'
+        self.assertGreater(len(direct), len(original_literal))
+        self.assertLessEqual(len(indirect), len(original_literal))
         binary = self.root / "openssl-labeled-long.elf"
-        original = b"\x7fELF\0" + original_literal + b"\0"
-        binary.write_bytes(original)
+        binary.write_bytes(b"\x7fELF\0" + original_literal + b"\0")
 
-        with self.assertRaisesRegex(TransactionError, "binary runtime literal replacement is too long"):
-            store._relocate_binary_runtime_literals(binary, runtime_root, catalog.package("openssl"))
+        store._relocate_binary_runtime_literals(binary, runtime_root, catalog.package("openssl"))
 
-        self.assertEqual(binary.read_bytes(), original)
+        self.assertIn(indirect + b"\0", binary.read_bytes())
+        self.assertNotIn(original_literal + b"\0", binary.read_bytes())
 
-    def test_binary_app_private_resource_relocation_fails_closed_when_target_is_longer(self):
+    def test_binary_app_private_resource_relocation_uses_componentwise_indirection(self):
         catalog_path = Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
         catalog = Catalog.load(catalog_path)
         store = ToolchainStore(self.root / "tools", catalog)
@@ -1029,18 +1076,22 @@ class AndroidToolchainTests(unittest.TestCase):
             with self.subTest(name=name):
                 runtime_root = self.root / ("long-" + ("x" * 32)) / "entries" / package_name / "version"
                 target = (b".:" if path_list else b"") + runtime_root.as_posix().encode() + suffix
+                indirect = (b".:" if path_list else b"") + b"/proc/self/cwd/../.t/" + package_name.encode() + suffix
                 self.assertGreater(len(target), len(literal))
+                self.assertLessEqual(len(indirect), len(literal))
                 binary = self.root / f"{name}-long.elf"
                 original = b"\x7fELF\0" + literal + b"\0"
                 binary.write_bytes(original)
 
-                with self.assertRaisesRegex(TransactionError, "binary runtime literal replacement is too long"):
-                    store._relocate_binary_runtime_literals(
-                        binary,
-                        runtime_root,
-                        catalog.package(package_name),
-                    )
-                self.assertEqual(binary.read_bytes(), original)
+                store._relocate_binary_runtime_literals(
+                    binary,
+                    runtime_root,
+                    catalog.package(package_name),
+                )
+
+                data = binary.read_bytes()
+                self.assertIn(indirect + b"\0", data)
+                self.assertNotIn(literal + b"\0", data)
 
     def test_install_ignores_unlabelled_long_binary_resource(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -1098,6 +1149,76 @@ class AndroidToolchainTests(unittest.TestCase):
         store._relocate_binary_runtime_literals(binary, runtime_root, catalog.package("gawk"))
 
         self.assertEqual(binary.read_bytes(), original)
+
+    def test_exact_locked_gawk_ncurses_openssl_closure_relocates_when_artifacts_are_available(self):
+        artifact_root = os.environ.get("HERMES_ANDROID_TOOLCHAIN_ARTIFACT_DIR")
+        if not artifact_root:
+            self.skipTest("set HERMES_ANDROID_TOOLCHAIN_ARTIFACT_DIR for exact locked artifact coverage")
+        catalog = Catalog.load(
+            Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json"
+        )
+        requested = ("gawk", "ncurses", "openssl")
+        archives = {}
+        visiting = set()
+        ordered = []
+
+        def visit(name):
+            if name in visiting:
+                self.fail(f"dependency cycle in locked catalog: {name}")
+            if name in ordered:
+                return
+            visiting.add(name)
+            for dependency in catalog.package(name).dependencies:
+                visit(dependency)
+            visiting.remove(name)
+            ordered.append(name)
+
+        for name in requested:
+            visit(name)
+        for name in ordered:
+            spec = catalog.package(name)
+            archive = Path(artifact_root) / spec.artifact.filename
+            if not archive.is_file():
+                self.fail(f"missing exact locked artifact for {name}: {archive}")
+            archives[name] = archive
+
+        store = ToolchainStore(self.root / "tools", catalog)
+        result = store.install_closure(requested, self.host(), archives)
+        rows = {row["name"]: row for row in result["packages"]}
+        for name in requested:
+            self.assertEqual(rows[name]["state"], "active", name)
+            selected = result["active"][name]
+            entry = self.root / "tools" / selected["entry"]
+            alias = self.root / ".t" / name
+            self.assertTrue(alias.is_symlink(), name)
+            self.assertEqual(alias.resolve(), entry.resolve(), name)
+
+        gawk = self.root / "tools" / result["active"]["gawk"]["entry"] / "bin/gawk"
+        ncurses = self.root / "tools" / result["active"]["ncurses"]["entry"] / "lib/libncursesw.so.6.5"
+        crypto = self.root / "tools" / result["active"]["openssl"]["entry"] / "lib/libcrypto.so.3"
+        crypto_data = crypto.read_bytes()
+        self.assertIn(b"/proc/self/cwd/../.t/gawk/share/awk", gawk.read_bytes())
+        self.assertIn(b"/proc/self/cwd/../.t/ncurses/share/terminfo", ncurses.read_bytes())
+        self.assertIn(b"/proc/self/cwd/../.t/openssl/etc/tls", crypto_data)
+        self.assertIn(b"/proc/self/cwd/../.t/openssl/lib/ossl-modules", crypto_data)
+        for suffix in (
+            b"/lib/gawk",
+            b"/share/awk",
+            b"/share/locale",
+        ):
+            self.assertNotIn(TERMUX_PREFIX.encode() + suffix, gawk.read_bytes())
+        for suffix in (
+            b"/etc/termcap",
+            b"/share/misc/termcap",
+            b"/share/terminfo",
+        ):
+            self.assertNotIn(TERMUX_PREFIX.encode() + suffix, ncurses.read_bytes())
+        for suffix in (
+            b"/etc/tls",
+            b"/lib/engines-3",
+            b"/lib/ossl-modules",
+        ):
+            self.assertNotIn(TERMUX_PREFIX.encode() + suffix, crypto_data)
 
     def test_tar_symlink_must_resolve_inside_staging_root(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")

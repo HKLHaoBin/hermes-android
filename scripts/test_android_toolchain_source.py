@@ -133,6 +133,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("_relocate_symlink", manager)
         self.assertIn("_relocate_elf_runpath", manager)
         self.assertIn("_OPENSSL_BINARY_RUNTIME_LABELS", manager)
+        self.assertIn("_BINARY_PACKAGE_RUNTIME_SUFFIXES", manager)
+        self.assertIn("_BINARY_RESOURCE_ALIAS_PREFIX", manager)
+        self.assertIn("_sync_resource_aliases", manager)
         for label in ("MODULESDIR", "ENGINESDIR", "OPENSSLDIR"):
             self.assertIn(label, manager)
         self.assertIn("TERMUX_PREFIX", manager)

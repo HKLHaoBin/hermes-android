@@ -49,10 +49,17 @@ _BINARY_SYSTEM_RUNTIME_LITERALS = {
 # entries remain opaque unless they are verified DT_RPATH/DT_RUNPATH values or
 # carry one of the explicit labels below.
 _BINARY_PACKAGE_RUNTIME_SUFFIXES = {
-    "gawk": frozenset({b"/share/awk"}),
-    "ncurses": frozenset({b"/share/terminfo"}),
+    "gawk": frozenset({b"/lib/gawk", b"/share/awk", b"/share/locale"}),
+    "ncurses": frozenset({b"/etc/termcap", b"/share/misc/termcap", b"/share/terminfo"}),
     "openssl": frozenset({b"/etc/tls", b"/lib/engines-3", b"/lib/ossl-modules"}),
 }
+# Android app-private roots are longer than the fixed literals shipped by some
+# Termux binaries. A short alias under filesDir is activated atomically for the
+# selected package; binaries refer to it through the service's stable working
+# directory without changing the literal width or rewriting opaque strings.
+_BINARY_RESOURCE_ALIAS_PREFIX = b"/proc/self/cwd/../.t/"
+_RESOURCE_ALIAS_DIRECTORY = ".t"
+_BINARY_RESOURCE_TRAILING_DELIMITERS = (b'"', b"'", b")", b"]", b"}", b",", b";")
 _OPENSSL_BINARY_RUNTIME_LABELS = (b"MODULESDIR", b"ENGINESDIR", b"OPENSSLDIR")
 _TERMUX_LITERAL_START = r"(?:(?<![A-Za-z0-9_.+/-])|(?<=-L))"
 _TERMUX_LITERAL_END = r"(?![A-Za-z0-9_.+-])"
@@ -1154,7 +1161,41 @@ class ToolchainStore:
         )
 
     @staticmethod
+    def _binary_package_resource_suffix(spec: PackageSpec | None, suffix: bytes) -> bytes | None:
+        if spec is None:
+            return None
+        roots = _BINARY_PACKAGE_RUNTIME_SUFFIXES.get(spec.name, ())
+        for root in sorted(roots, key=len, reverse=True):
+            if suffix == root or suffix.startswith(root + b"/"):
+                return suffix
+        return None
+
+    @staticmethod
+    def _binary_package_resource_parts(
+        spec: PackageSpec | None,
+        suffix: bytes,
+    ) -> tuple[bytes, bytes] | None:
+        resource = ToolchainStore._binary_package_resource_suffix(spec, suffix)
+        if resource is not None:
+            return resource, b""
+        for delimiter in _BINARY_RESOURCE_TRAILING_DELIMITERS:
+            if not suffix.endswith(delimiter):
+                continue
+            resource = ToolchainStore._binary_package_resource_suffix(spec, suffix[:-len(delimiter)])
+            if resource is not None:
+                return resource, delimiter
+        return None
+
+    @staticmethod
+    def _binary_resource_alias(spec: PackageSpec | None, suffix: bytes) -> bytes | None:
+        parts = ToolchainStore._binary_package_resource_parts(spec, suffix)
+        if spec is None or parts is None:
+            return None
+        resource, trailing = parts
+        return _BINARY_RESOURCE_ALIAS_PREFIX + spec.name.encode("ascii") + resource + trailing
+
     def _binary_runtime_replacement(
+        self,
         segment: bytes,
         runtime_root: Path,
         spec: PackageSpec | None = None,
@@ -1167,13 +1208,16 @@ class ToolchainStore:
         here; DT_RPATH/DT_RUNPATH are handled separately by the dynamic-table
         parser.
 
-        A NUL-delimited literal is fixed-width. App-private replacements that
-        do not fit are an installation error, not a truncation or a silent
-        no-op: the caller is still in disposable staging and can fail closed.
+        A NUL-delimited literal is fixed-width. Package resources first use the
+        final entry path. If that path does not fit, the same declared suffix is
+        represented through the short active-package alias. If neither
+        component-wise representation fits, the disposable staging transaction
+        fails closed instead of truncating or silently leaving a required
+        resource stale.
         """
         prefix = TERMUX_PREFIX.encode()
 
-        def replacement_for(component: bytes) -> bytes | None:
+        def replacement_for(component: bytes, indirect: bool = False) -> bytes | None:
             if not component.startswith(prefix):
                 return None
             suffix = component[len(prefix):]
@@ -1181,19 +1225,39 @@ class ToolchainStore:
                 return _BINARY_SYSTEM_RUNTIME_LITERALS[suffix]
             if suffix == b"/tmp" or suffix.startswith(b"/tmp/"):
                 return suffix
-            if spec is None or suffix not in _BINARY_PACKAGE_RUNTIME_SUFFIXES.get(spec.name, ()):
+            resource_parts = self._binary_package_resource_parts(spec, suffix)
+            if resource_parts is None:
                 return None
-            return runtime_root.as_posix().encode() + suffix
+            resource_suffix, trailing = resource_parts
+            if indirect:
+                return self._binary_resource_alias(spec, suffix)
+            return runtime_root.as_posix().encode() + resource_suffix + trailing
 
-        labeled_replacement = None
-        if spec is not None and spec.name == "openssl":
+        def path_list_candidate(indirect: bool) -> tuple[bytes | None, bool]:
+            components = segment.split(b":")
+            relocated: list[bytes] = []
+            changed = False
+            for component in components:
+                replacement = replacement_for(component, indirect)
+                if replacement is None:
+                    relocated.append(component)
+                else:
+                    relocated.append(replacement)
+                    changed = True
+            if not changed:
+                return None, False
+            return b":".join(relocated), True
+
+        def labeled_candidate(indirect: bool) -> tuple[bytes | None, bool]:
+            if spec is None or spec.name != "openssl":
+                return None, False
             for label in _OPENSSL_BINARY_RUNTIME_LABELS:
                 if not segment.startswith(label):
                     continue
                 remainder = segment[len(label):]
                 separator = next((item for item in (b"=", b":") if remainder.startswith(item)), None)
                 if separator is None:
-                    break
+                    return None, False
                 remainder = remainder[len(separator):]
                 whitespace = remainder[: len(remainder) - len(remainder.lstrip(b" \t"))]
                 remainder = remainder[len(whitespace):]
@@ -1203,38 +1267,43 @@ class ToolchainStore:
                 closing_quote = quote if quote and remainder.endswith(quote) else b""
                 if closing_quote:
                     remainder = remainder[:-1]
-                replacement = replacement_for(remainder)
-                if replacement is not None:
-                    labeled_replacement = (
-                        label + separator + whitespace + quote + replacement + closing_quote
-                    )
-                break
-
-        if labeled_replacement is not None:
-            candidate = labeled_replacement
-        elif ToolchainStore._binary_path_list(segment):
-            components = segment.split(b":")
-            relocated: list[bytes] = []
-            changed = False
-            for component in components:
-                replacement = replacement_for(component)
+                replacement = replacement_for(remainder, indirect)
                 if replacement is None:
-                    relocated.append(component)
-                else:
-                    relocated.append(replacement)
-                    changed = True
-            if not changed:
-                return None
-            candidate = b":".join(relocated)
-        else:
-            replacement = replacement_for(segment)
-            if replacement is None:
-                return None
-            candidate = replacement
+                    return None, False
+                return (
+                    label + separator + whitespace + quote + replacement + closing_quote,
+                    True,
+                )
+            return None, False
 
-        if len(candidate) > len(segment):
+        candidates: list[tuple[bytes, bool]] = []
+        labeled, changed = labeled_candidate(False)
+        if changed and labeled is not None:
+            candidates.append((labeled, True))
+            indirect_labeled, _ = labeled_candidate(True)
+            if indirect_labeled is not None and indirect_labeled != labeled:
+                candidates.append((indirect_labeled, True))
+        elif ToolchainStore._binary_path_list(segment):
+            direct, changed = path_list_candidate(False)
+            if changed and direct is not None:
+                candidates.append((direct, True))
+                indirect, _ = path_list_candidate(True)
+                if indirect is not None and indirect != direct:
+                    candidates.append((indirect, True))
+        else:
+            direct = replacement_for(segment)
+            if direct is not None:
+                candidates.append((direct, True))
+                indirect = replacement_for(segment, True)
+                if indirect is not None and indirect != direct:
+                    candidates.append((indirect, True))
+
+        for candidate, _ in candidates:
+            if len(candidate) <= len(segment):
+                return candidate
+        if candidates:
             raise TransactionError("binary runtime literal replacement is too long")
-        return candidate
+        return None
 
     def _relocate_binary_runtime_literals(
         self,
@@ -1365,6 +1434,96 @@ class ToolchainStore:
             "entrypoints": list(spec.entrypoints),
         })
 
+    @staticmethod
+    def _alias_exists(path: Path) -> bool:
+        return path.is_symlink() or path.exists()
+
+    def _resource_alias_snapshot(self) -> tuple[bool, dict[str, str | None]]:
+        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        names = tuple(sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES))
+        if not alias_root.exists():
+            if alias_root.is_symlink():
+                raise TransactionError("resource alias directory is a symlink")
+            return False, {name: None for name in names}
+        if not alias_root.is_dir() or alias_root.is_symlink():
+            raise TransactionError("resource alias directory is unsafe")
+        snapshot: dict[str, str | None] = {}
+        for name in names:
+            alias = alias_root / name
+            if not self._alias_exists(alias):
+                snapshot[name] = None
+                continue
+            if not alias.is_symlink():
+                raise TransactionError(f"resource alias is not a symlink: {name}")
+            snapshot[name] = os.readlink(alias)
+        return True, snapshot
+
+    def _restore_resource_aliases(self, snapshot: tuple[bool, dict[str, str | None]]) -> None:
+        root_existed, links = snapshot
+        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        alias_root.mkdir(parents=True, exist_ok=True)
+        for name in sorted(links):
+            alias = alias_root / name
+            if self._alias_exists(alias):
+                if not alias.is_symlink():
+                    raise TransactionError(f"resource alias is not a symlink: {name}")
+                alias.unlink()
+            target = links[name]
+            if target is not None:
+                alias.symlink_to(target, target_is_directory=True)
+        if not root_existed and alias_root.exists():
+            try:
+                alias_root.rmdir()
+            except OSError:
+                pass
+
+    def _sync_resource_aliases(self, active: dict[str, Any]) -> tuple[bool, dict[str, str | None]]:
+        snapshot = self._resource_alias_snapshot()
+        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        temporary: list[Path] = []
+        try:
+            desired: dict[str, Path] = {}
+            for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
+                selected = active.get(name)
+                if selected is None:
+                    continue
+                if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
+                    raise TransactionError(f"active resource selection is malformed: {name}")
+                entry = self._safe_path(self.root, selected["entry"])
+                expected_root = (self.entries / name).resolve()
+                if not entry.resolve().is_relative_to(expected_root) or not entry.is_dir():
+                    raise TransactionError(f"active resource selection is unsafe: {name}")
+                desired[name] = entry
+            alias_root.mkdir(parents=True, exist_ok=True)
+            for name, target in desired.items():
+                temporary_path = alias_root / f".{name}.{uuid.uuid4().hex}.tmp"
+                temporary_path.symlink_to(
+                    os.path.relpath(target, alias_root),
+                    target_is_directory=True,
+                )
+                temporary.append(temporary_path)
+            for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
+                alias = alias_root / name
+                if self._alias_exists(alias):
+                    if not alias.is_symlink():
+                        raise TransactionError(f"resource alias is not a symlink: {name}")
+                    alias.unlink()
+                if name in desired:
+                    temporary_path = next(path for path in temporary if path.name.startswith(f".{name}."))
+                    os.replace(temporary_path, alias)
+                    temporary.remove(temporary_path)
+        except Exception as exc:
+            for path in temporary:
+                path.unlink(missing_ok=True)
+            try:
+                self._restore_resource_aliases(snapshot)
+            except (OSError, TransactionError, ValueError) as restore_error:
+                raise TransactionError(f"resource alias rollback failed: {restore_error}") from exc
+            if isinstance(exc, TransactionError):
+                raise
+            raise TransactionError(f"resource alias activation failed: {exc}") from exc
+        return snapshot
+
     def _facts(self, active: dict[str, Any]) -> dict[str, Any]:
         rows = {}
         for name, selected in sorted(active.items()):
@@ -1462,12 +1621,20 @@ class ToolchainStore:
             "previous": previous,
             "facts": facts,
         }
-        _atomic_json(self.root / "active.json", active)
-        _atomic_json(self.root / "previous.json", previous)
-        _atomic_json(self.facts_path, facts)
-        # state.json is the authoritative commit point; materialized files may lag
-        # after process death and are regenerated by the next operation.
-        _atomic_json(self.state_path, state)
+        alias_snapshot = self._sync_resource_aliases(active)
+        try:
+            _atomic_json(self.root / "active.json", active)
+            _atomic_json(self.root / "previous.json", previous)
+            _atomic_json(self.facts_path, facts)
+            # state.json is the authoritative commit point; materialized files may lag
+            # after process death and are regenerated by the next operation.
+            _atomic_json(self.state_path, state)
+        except Exception as exc:
+            try:
+                self._restore_resource_aliases(alias_snapshot)
+            except (OSError, TransactionError, ValueError) as restore_error:
+                raise TransactionError(f"resource alias rollback failed: {restore_error}") from exc
+            raise
 
     def _stage_package(
         self,
@@ -1740,7 +1907,8 @@ class ToolchainStore:
                 conflicts = [
                     package_name
                     for package_name in active
-                    if package_name in spec.conflicts or name in self.catalog.package(package_name).conflicts
+                    if package_name in self.catalog.names()
+                    and (package_name in spec.conflicts or name in self.catalog.package(package_name).conflicts)
                 ]
                 status = "blocked" if missing or conflicts else "available"
                 if missing:
