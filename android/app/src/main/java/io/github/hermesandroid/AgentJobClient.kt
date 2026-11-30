@@ -25,6 +25,7 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         val journalMirrorToken: String? = null,
         val journalExecutionGeneration: String? = null,
         val journalTerminal: Boolean = false,
+        val journalNonterminal: Boolean = false,
         val journalTerminalState: String? = null,
         val pendingUserMessage: String? = null,
         val pendingGoalContinuationId: String? = null,
@@ -60,7 +61,7 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
 
     fun start(payload: AgentJobPayload): RunIdentity? {
         val session = sessionStatus(payload.sessionId)
-        check(!session.running) { "Agent session already running" }
+        check(!session.running && !session.journalNonterminal) { "Agent session already running" }
         val body = JSONObject().apply {
             put("session_id", payload.sessionId)
             put("message", payload.prompt)
@@ -69,7 +70,6 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
             put("model_provider", session.modelProvider ?: JSONObject.NULL)
             put("profile", session.profile ?: payload.profileId)
             put("goal_continuation_id", payload.goalContinuationId ?: "")
-            put("operation_token", payload.operationToken ?: JSONObject.NULL)
         }
         val result = request("POST", "/api/chat/start", body, csrf = true)
         val nested = result.optJSONObject("stream")
@@ -126,6 +126,9 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         } else {
             streamId != null || !session.isNull("pending_user_message") || session.optBoolean("busy", false)
         }
+        val snapshotTerminal = snapshot?.optBoolean("terminal", false) == true
+            || snapshot?.optJSONObject("lifecycle")?.optBoolean("terminal", false) == true
+        val journalSummaryTerminal = journal?.optBoolean("terminal", false) == true
         return SessionStatus(
             running = running,
             streamId = streamId,
@@ -137,9 +140,9 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
             journalRunId = journalRunId,
             journalMirrorToken = journalMirrorToken,
             journalExecutionGeneration = journalExecutionGeneration,
-            journalTerminal = snapshot?.optBoolean("terminal", false) == true
-                || snapshot?.optJSONObject("lifecycle")?.optBoolean("terminal", false) == true
-                || journal?.optBoolean("terminal", false) == true,
+            journalTerminal = snapshotTerminal || journalSummaryTerminal,
+            journalNonterminal = (snapshot != null && !snapshotTerminal)
+                || (journal != null && !journalSummaryTerminal),
             journalTerminalState = snapshot?.nonBlank("terminal_state")
                 ?: snapshot?.optJSONObject("lifecycle")?.nonBlank("terminal_state")
                 ?: journal?.nonBlank("terminal_state"),

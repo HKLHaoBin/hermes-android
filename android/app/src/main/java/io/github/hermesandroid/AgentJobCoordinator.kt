@@ -37,6 +37,14 @@ object AgentJobCoordinator {
     private var activeHeartbeatAt: Long? = null
     private var lastRecoveryAt = 0L
 
+    private data class ResumeCandidate(
+        val record: JobRecord,
+        val schedule: JobSchedule,
+        val payload: AgentJobPayload,
+        val runtime: HermesRuntime.Snapshot,
+        val remoteIdentity: AgentJobClient.RunIdentity?,
+    )
+
     fun initialize(context: Context) = synchronized(lock) {
         if (appContext == null) {
             appContext = context.applicationContext
@@ -200,15 +208,57 @@ object AgentJobCoordinator {
         createJob(profileId, sessionId, prompt, AgentJobMode.NATIVE,
             System.currentTimeMillis() + delayMs.coerceAtLeast(0L), intervalMs)
 
-    fun resumeJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean = synchronized(lock) {
-        val jobLedger = ledger ?: return@synchronized false
-        val record = jobLedger.get(profileId, jobId) ?: return@synchronized false
-        if (record.state !in setOf(JobState.PAUSED, JobState.FAILED)) return@synchronized false
-        val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return@synchronized false
-        val payload = loadPayloadLocked(record, schedule) ?: return@synchronized false
-        // Explicit Resume retries on an idle session; never wait on an expired UI stream.
-        val resetPayload = when {
-            payload.mode == AgentJobMode.UI_HANDOFF -> payload.copy(
+    fun resumeJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean {
+        val candidate = synchronized(lock) {
+            val jobLedger = ledger ?: return@synchronized null
+            val record = jobLedger.get(profileId, jobId) ?: return@synchronized null
+            if (record.state !in setOf(JobState.PAUSED, JobState.FAILED)) return@synchronized null
+            val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return@synchronized null
+            val payload = loadPayloadLocked(record, schedule) ?: return@synchronized null
+            val remoteIdentity = payload.runIdentity()
+            // A UI handoff with an unresolved stream/admission is still owned by
+            // the server. Explicit resume cannot turn that uncertainty into a
+            // fresh native admission.
+            if (payload.mode == AgentJobMode.UI_HANDOFF &&
+                (payload.admissionPending || (payload.streamId != null && remoteIdentity == null))) {
+                return@synchronized null
+            }
+            ResumeCandidate(record, schedule, payload, runtime, remoteIdentity)
+        } ?: return false
+
+        // HTTP must not hold the shared mutation gate. Keep the original owner
+        // in durable custody until cancel or an exact terminal journal proves it
+        // is safe to release.
+        val remoteIdentity = candidate.remoteIdentity.takeIf {
+            candidate.payload.mode == AgentJobMode.UI_HANDOFF
+        }
+        val remoteSettled = if (remoteIdentity == null) {
+            true
+        } else {
+            val client = AgentJobClient { candidate.runtime }
+            when (client.cancel(remoteIdentity)) {
+                AgentJobClient.CancelResult.CONFIRMED,
+                AgentJobClient.CancelResult.NOT_ACTIVE -> true
+                AgentJobClient.CancelResult.DELIVERY_UNCERTAIN -> runCatching {
+                    client.streamStatus(candidate.payload.sessionId, remoteIdentity).terminal
+                }.getOrDefault(false)
+            }
+        }
+        if (!remoteSettled) return false
+
+        return synchronized(lock) {
+            val jobLedger = ledger ?: return@synchronized false
+            val latest = jobLedger.get(profileId, jobId) ?: return@synchronized false
+            if (latest.state != candidate.record.state || latest.updatedAt != candidate.record.updatedAt) {
+                return@synchronized false
+            }
+            val latestSchedule = jobLedger.scheduleForJob(profileId, jobId) ?: return@synchronized false
+            val latestPayload = loadPayloadLocked(latest, latestSchedule) ?: return@synchronized false
+            if (latestPayload.runIdentity()?.ownerTuple != candidate.remoteIdentity?.ownerTuple) {
+                return@synchronized false
+            }
+            val resetPayload = when {
+                latestPayload.mode == AgentJobMode.UI_HANDOFF -> latestPayload.copy(
                     mode = AgentJobMode.NATIVE,
                     streamId = null,
                     runId = null,
@@ -217,30 +267,31 @@ object AgentJobCoordinator {
                     pendingAction = null,
                     admissionPending = false,
                 )
-            payload.pendingAction != null || payload.admissionPending -> payload.copy(
+                latestPayload.pendingAction != null || latestPayload.admissionPending -> latestPayload.copy(
                     pendingAction = null,
                     admissionPending = false,
                 )
-            else -> null
+                else -> null
+            }
+            if (resetPayload != null) {
+                runCatching { payloadStore!!.save(latestSchedule.payloadRef, resetPayload) }
+                    .getOrElse { return@synchronized false }
+            }
+            val resumed = runCatching { jobLedger.resumeWithSchedule(profileId, jobId) }.getOrNull()
+            if (resumed == null) {
+                if (resetPayload != null) restorePayloadLocked(latestSchedule.payloadRef, latestPayload)
+                return@synchronized false
+            }
+            if (resumed.job.state != JobState.QUEUED) {
+                if (resetPayload != null) restorePayloadLocked(latestSchedule.payloadRef, latestPayload)
+                return@synchronized false
+            }
+            actions.remove(jobId)
+            publishJobLocked(resumed.job)
+            runCatching { scheduleAlarm(resumed.schedule) }
+            wakeService()
+            true
         }
-        if (resetPayload != null) {
-            runCatching { payloadStore!!.save(schedule.payloadRef, resetPayload) }
-                .getOrElse { return@synchronized false }
-        }
-        val resumed = runCatching { jobLedger.resumeWithSchedule(profileId, jobId) }.getOrNull()
-        if (resumed == null) {
-            if (resetPayload != null) restorePayloadLocked(schedule.payloadRef, payload)
-            return@synchronized false
-        }
-        if (resumed.job.state != JobState.QUEUED) {
-            if (resetPayload != null) restorePayloadLocked(schedule.payloadRef, payload)
-            return@synchronized false
-        }
-        actions.remove(jobId)
-        publishJobLocked(resumed.job)
-        runCatching { scheduleAlarm(resumed.schedule) }
-        wakeService()
-        true
     }
 
     fun pauseJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean = synchronized(lock) {
@@ -864,8 +915,12 @@ object AgentJobCoordinator {
             recoveredGoal == admission.goalContinuationId
         val recoveredOperationToken = session.pendingOperationToken ?:
             session.composerDraftOperationToken.takeIf { session.composerDraftText == admission.prompt }
-        if (!promptMatches || admission.operationToken.isNullOrBlank() ||
-            recoveredOperationToken != admission.operationToken) return null
+        // The pinned WebUI does not persist operation_token. If the server
+        // exposes one, a mismatch is still stale; when it omits the field,
+        // prompt/continuation plus the safe journal owner is the real contract
+        // fallback rather than an invented echo requirement.
+        if (!promptMatches || (recoveredOperationToken != null &&
+            recoveredOperationToken != admission.operationToken)) return null
         val expected = AgentJobClient.RunIdentity(
             streamId = recoveredStream,
             runId = session.journalRunId,
@@ -893,8 +948,11 @@ object AgentJobCoordinator {
             continuationMatches
         val recoveredOperationToken = session.pendingOperationToken ?:
             session.composerDraftOperationToken.takeIf { session.composerDraftText == binding.prompt }
-        val operationMatches = binding.operationToken != null &&
-            recoveredOperationToken == binding.operationToken
+        // operation_token is Android-local custody. The pinned draft/start
+        // contracts omit it, so absence is allowed only after the exact
+        // prompt/continuation and journal owner checks above.
+        val operationMatches = recoveredOperationToken == null ||
+            binding.operationToken == null || recoveredOperationToken == binding.operationToken
         // A terminal journal without the authoritative prompt/draft proof is
         // not enough to bind a UI handoff: it may belong to a later turn.
         // Leave the durable row recoverable instead of adopting the wrong run.

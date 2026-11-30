@@ -872,6 +872,41 @@ test('transient prompt answer send failure keeps correlation and exposes recover
   assert.equal(failed.length, 0);
 });
 
+test('session resume makes an uncertain prompt answerable again without a new admission', () => {
+  const start = source.indexOf('  function refreshAsk(');
+  const end = source.indexOf('  // Questions belong to the reply that asked them', start);
+  assert.ok(start >= 0 && end > start);
+  const buttons = [{disabled: true, classList: {contains() { return false; }}},
+    {disabled: true, classList: {contains() { return false; }}}];
+  const classes = new Set(['submitting']);
+  const card = {
+    dataset: {submitting: '1'},
+    isConnected: true,
+    parentNode: {},
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return buttons; },
+  };
+  const ctx = {
+    asks: new Map([['prompt-1', card]]),
+    addPromptRecoveryControl() {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(source.slice(start, end) + '\nthis.refreshAsk = refreshAsk;', ctx);
+  const request = {id: 'prompt-1', params: {
+    session_id: 'sid-1', stream_id: 'stream-1', run_id: 'run-1',
+    _gateway_recovery: true,
+  }};
+  assert.equal(ctx.refreshAsk(request), true);
+  assert.equal(card.dataset.submitting, '');
+  assert.equal(classes.has('submitting'), false);
+  assert.deepEqual(buttons.map(button => button.disabled), [false, false]);
+});
+
 test('numeric zero execution generations remain prompt owner metadata', () => {
   const start = source.indexOf('  function askCard(');
   const end = source.indexOf('  function finishAsk(', start);

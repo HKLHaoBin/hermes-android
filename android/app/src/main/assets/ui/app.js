@@ -1163,6 +1163,17 @@
       return false;
     }
     if (card.dataset.submitting === '1') {
+      // A resumed prompt is still pending on the server. The previous answer
+      // may have reached the bridge, so keep the same request correlation but
+      // make the exact prompt answerable again; do not create a new admission.
+      if (req.params && (req.params._gateway_inflight === true
+        || req.params._gateway_recovery === true)) {
+        card.dataset.submitting = '';
+        card.dataset.responseLabel = '';
+        card.classList.remove('submitting');
+        card.querySelectorAll('button').forEach(button => { button.disabled = false; });
+        return true;
+      }
       card.querySelectorAll('button').forEach(button => {
         button.disabled = !button.classList.contains('prompt-recovery-retry');
       });
@@ -2228,11 +2239,20 @@
             // reconciliation instead of cancelling it on a false negative.
             bound = null;
           } else {
-            bound = r.status === 'streaming' && typeof streamId === 'string' && !!streamId &&
-              await native('bindAgentJob', localJobId, streamId,
-                r.run_id ?? r.runId ?? '',
-                r.mirror_token ?? r.mirrorToken ?? '',
-                r.execution_generation ?? r.generation ?? '');
+            const runId = r.run_id ?? r.runId ?? '';
+            const ownerTupleReady = typeof runId === 'string' && !!runId.trim();
+            if (r.status === 'streaming' && typeof streamId === 'string' && !!streamId && !ownerTupleReady) {
+              // stream_id alone is not a safe owner tuple. The gateway can
+              // fill run_id from journal status on recovery; until then the
+              // admitted remote turn retains durable custody.
+              bound = null;
+            } else {
+              bound = r.status === 'streaming' && typeof streamId === 'string' && !!streamId &&
+                await native('bindAgentJob', localJobId, streamId,
+                  runId,
+                  r.mirror_token ?? r.mirrorToken ?? '',
+                  r.execution_generation ?? r.generation ?? '');
+            }
           }
         } catch (_) {
           bound = null;

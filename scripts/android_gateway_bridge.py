@@ -32,6 +32,10 @@ _STREAM_EPOCHS: dict[str, str] = {}
 _STREAM_OPERATION_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 _OWNER_KEYS = ("run_id", "mirror_token", "stream_id", "execution_generation")
 _SAFE_OWNER_KEYS = ("run_id", "stream_id")
+_RETRYABLE_PROMPT_409_CODES = frozenset({
+    "gateway_run_unavailable",
+    "gateway_approval_in_progress",
+})
 
 
 class BridgeHttpError(RuntimeError):
@@ -131,7 +135,27 @@ def _session_projection(raw: Any) -> dict[str, Any]:
     }
 
 
-def _admission_matches_session(session: dict[str, Any], body: dict[str, Any]) -> bool:
+def _session_was_idle(session: dict[str, Any] | None) -> bool:
+    if not isinstance(session, dict):
+        return False
+    if session.get("active_stream_id") not in (None, ""):
+        return False
+    if session.get("pending_user_message") not in (None, ""):
+        return False
+    if session.get("busy") is True:
+        return False
+    for key in ("runtime_journal", "runtime_journal_snapshot"):
+        journal = session.get(key)
+        if isinstance(journal, dict) and journal.get("terminal") is not True:
+            return False
+    return True
+
+
+def _admission_matches_session(
+    session: dict[str, Any],
+    body: dict[str, Any],
+    previous_session: dict[str, Any] | None = None,
+) -> bool:
     pending = session.get("pending_user_message")
     pending_text = (
         pending.get("text") or pending.get("message")
@@ -154,8 +178,18 @@ def _admission_matches_session(session: dict[str, Any], body: dict[str, Any]) ->
     if operation_token is not None:
         observed_token = _operation_token(pending) or _operation_token(draft) \
             or _operation_token(session)
-        return observed_token == operation_token and _owner_is_safe(observed)
-    return _owner_matches(_prompt_owner_tuple(body), observed)
+        if observed_token is not None:
+            return observed_token == operation_token and _owner_is_safe(observed)
+        # The pinned /api/session/draft and /api/chat/start contracts do not
+        # persist or echo operation_token.  When the pre-POST snapshot was
+        # idle, the exact pending text/continuation plus a safe journal owner
+        # is the strongest real recovery proof available; never invent a
+        # server-side token in the recovery fixture.
+        return _session_was_idle(previous_session) and _owner_is_safe(observed)
+    expected = _prompt_owner_tuple(body)
+    if _owner_is_safe(expected):
+        return _owner_matches(expected, observed)
+    return _session_was_idle(previous_session) and _owner_is_safe(observed)
 
 
 def _owner_is_safe(owner: dict[str, Any]) -> bool:
@@ -1196,10 +1230,15 @@ class _GatewayBridge:
             if isinstance(payload, dict):
                 payload = dict(payload)
                 payload.setdefault("session_id", session_id)
+                payload["_gateway_recovery"] = True
                 self._emit_prompt(kind, payload, force=True, stream_id=stream_id)
 
     def _recover_uncertain_admission(
-        self, session_id: str, body: dict[str, Any], error: Exception,
+        self,
+        session_id: str,
+        body: dict[str, Any],
+        error: Exception,
+        previous_session: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Reconcile an admission whose HTTP response was not authoritative."""
         try:
@@ -1209,7 +1248,7 @@ class _GatewayBridge:
             recovered_session = recovered.get("session", recovered) if isinstance(recovered, dict) else {}
             active = recovered_session.get("active_stream_id") if isinstance(recovered_session, dict) else None
             if active and isinstance(recovered_session, dict) \
-                    and _admission_matches_session(recovered_session, body):
+                    and _admission_matches_session(recovered_session, body, previous_session):
                 owner = _recovered_owner(recovered_session, str(active))
                 if _owner_is_safe(owner):
                     self._start_stream(session_id, str(active), reset=True)
@@ -1247,12 +1286,17 @@ class _GatewayBridge:
         if params.get("attachments"):
             body["attachments"] = params["attachments"]
         try:
-            result = self._request("POST", "/api/chat/start", body)
+            # operation_token is Android-local idempotency custody. The pinned
+            # WebUI start contract ignores it and does not persist it, so do
+            # not pretend it is a server field at this boundary.
+            start_body = dict(body)
+            start_body.pop("operation_token", None)
+            result = self._request("POST", "/api/chat/start", start_body)
         except (OSError, http.client.HTTPException) as error:
-            return self._recover_uncertain_admission(sid, body, error)
+            return self._recover_uncertain_admission(sid, body, error, session)
         except BridgeHttpError as exc:
             if exc.status >= 500:
-                return self._recover_uncertain_admission(sid, body, exc)
+                return self._recover_uncertain_admission(sid, body, exc, session)
             active = exc.data.get("active_stream_id")
             if (exc.status != 409 or not active or params.get("attachments")
                     or exc.data.get("error") != "session already has an active stream"
@@ -1672,8 +1716,14 @@ class _GatewayBridge:
         except Exception as exc:
             error_data = getattr(exc, "data", {}) if isinstance(exc, BridgeHttpError) else {}
             stale_cancel_state = error_data.get("cancel_state")
+            retryable_gateway_conflict = (
+                isinstance(exc, BridgeHttpError)
+                and exc.status == 409
+                and error_data.get("code") in _RETRYABLE_PROMPT_409_CODES
+            )
             terminal = isinstance(exc, BridgeHttpError) and exc.status == 409 \
-                and stale_cancel_state != "unknown"
+                and stale_cancel_state != "unknown" \
+                and not retryable_gateway_conflict
             with self.server_request_lock:
                 self.server_request_inflight.discard(request_id)
                 if terminal:

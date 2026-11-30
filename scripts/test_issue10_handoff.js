@@ -86,6 +86,15 @@ test('only this admitted streaming response can bind its unique stream', async (
   assert.deepEqual(f.calls.errors, []);
 });
 
+test('a streaming response with only stream_id keeps custody until run_id recovery', async () => {
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream' });
+  await f.run();
+  assert.deepEqual(f.calls.bind, []);
+  assert.deepEqual(f.calls.cancel, []);
+  assert.deepEqual(f.calls.errors, []);
+  assert.ok(f.calls.messages.some(text => text.includes('关联结果尚未确认')));
+});
+
 test('goal continuation and idempotent registration token survive native handoff', async () => {
   const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
     mirror_token: 'mirror-1', execution_generation: 'generation-1' });

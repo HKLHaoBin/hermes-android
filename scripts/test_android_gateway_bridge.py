@@ -463,6 +463,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         bridge._resume_pending_questions("sid-a", stream_id="stream-a")
         prompt = next(frame for frame in sent if frame.get("method") == "approval")
         self.assertEqual(prompt["params"]["stream_id"], "stream-a")
+        self.assertTrue(prompt["params"]["_gateway_recovery"])
 
     def test_recovered_prompt_remains_answerable_until_delivery_is_started(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -1003,10 +1004,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
     def test_pinned_admission_recovery_accepts_stream_and_run_without_optional_tokens(self):
         session = {
             "active_stream_id": "stream-pinned",
-            "pending_user_message": {
-                "text": "possibly admitted",
-                "operation_token": "op-pinned",
-            },
+            "pending_user_message": "possibly admitted",
             "runtime_journal": {
                 "session_id": "sid-1",
                 "run_id": "run-pinned",
@@ -1015,8 +1013,48 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertTrue(_admission_matches_session(session, {
             "message": "possibly admitted",
             "goal_continuation_id": "",
-            "operation_token": "op-pinned",
-        }))
+        }, {"active_stream_id": None, "pending_user_message": None}))
+
+    def test_submit_does_not_send_local_operation_token_to_pinned_start(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bodies = []
+
+        def request(method, path, body=None):
+            bodies.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"session_id": "sid-1", "model": "test"}}
+            return {"stream_id": "stream-local-token"}
+
+        bridge._request = request
+        bridge._start_stream = Mock()
+        bridge._submit({"session_id": "sid-1", "text": "hello", "operation_token": "op-local"})
+        start = next(body for method, path, body in bodies if path == "/api/chat/start")
+        self.assertNotIn("operation_token", start)
+
+    def test_gateway_prompt_conflicts_keep_correlation_for_retry_and_reconcile(self):
+        for code in ("gateway_run_unavailable", "gateway_approval_in_progress"):
+            with self.subTest(code=code):
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123),
+                    headers={"Cookie": "hermes_session=[REDACTED]"},
+                ))
+                events = []
+                bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+                    (event_type, session_id, payload)
+                )
+                request_id = bridge._register_prompt(
+                    "approval", {"session_id": "sid-1", "approval_id": "approval-1"}
+                )
+                bridge._request = Mock(side_effect=BridgeHttpError(409, code, {
+                    "code": code, "error": code,
+                }))
+                bridge._handle_server_response({"id": request_id, "result": {"choice": "once"}})
+                self.assertIn(request_id, bridge.server_requests)
+                self.assertEqual(events[-1][0], "prompt.error")
+                self.assertTrue(events[-1][2]["retryable"])
+                self.assertTrue(events[-1][2]["delivery_uncertain"])
 
     def test_stale_prompt_response_cancels_exact_stream_and_resolves_correlation(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -1097,9 +1135,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             {"session": {"session_id": "sid-1", "model": "test"}},
             OSError("response socket closed after POST"),
             {"session": {"session_id": "sid-1", "active_stream_id": "stream-1",
-                           "pending_user_message": {
-                               "text": "possibly admitted", "operation_token": "op-1",
-                           },
+                           "pending_user_message": "possibly admitted",
                            "runtime_journal": {"identity": {
                                "run_id": "run-1", "mirror_token": "mirror-1",
                                "stream_id": "stream-1", "execution_generation": "generation-1",
@@ -1119,9 +1155,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             {"session": {"session_id": "sid-1", "model": "test"}},
             BridgeHttpError(503, "admission response unavailable"),
             {"session": {"session_id": "sid-1", "active_stream_id": "stream-2",
-                           "pending_user_message": {
-                               "text": "possibly admitted", "operation_token": "op-2",
-                           },
+                           "pending_user_message": "possibly admitted",
                            "runtime_journal_snapshot": {"identity": {
                                "run_id": "run-2", "mirror_token": "mirror-2",
                                "stream_id": "stream-2", "execution_generation": "generation-2",

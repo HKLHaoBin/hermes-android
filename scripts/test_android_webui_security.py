@@ -295,6 +295,7 @@ class AndroidWebUISecurityContractTests(unittest.TestCase):
 
     def test_session_event_recovery_and_prompt_retry_contracts_are_explicit(self):
         self.assertIn("_gateway_inflight", UI)
+        self.assertIn("_gateway_recovery", UI)
         self.assertIn("重新检查原提交", UI)
         self.assertIn("delivery_uncertain === true", UI)
         self.assertIn("addPromptRecoveryControl(req, card)", UI)
