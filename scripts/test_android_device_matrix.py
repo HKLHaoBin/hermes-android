@@ -504,6 +504,166 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         with patch.object(matrix.hashlib, "sha256", side_effect=AssertionError("unbounded serial scan")):
             self.assertTrue(matrix._serial_digest_matches("z" * 100_000, serial_digest))
 
+    def test_public_record_and_validate_paths_fail_closed_when_serial_digest_cannot_verify_evidence(self):
+        raw_serial = "R58M1234567"
+        wrong_digest = hashlib.sha256(b"not-the-device-serial").hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_path = root / "receipt.json"
+            receipt = receipt_fixture()
+            receipt["device"].update(
+                serial_sha256=wrong_digest,
+                serial_suffix=raw_serial[-4:],
+                serial_length=len(raw_serial),
+            )
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            evidence = root / "device-metadata.txt"
+            evidence.write_text(f"Observed {raw_serial} in the device metadata.\n", encoding="utf-8")
+            original = receipt_path.read_text(encoding="utf-8")
+            with self.assertRaisesRegex(matrix.HarnessError, "serial|redaction") as raised:
+                matrix.record_test(
+                    receipt_path,
+                    "RD-ID-01",
+                    status="FAIL",
+                    observed="The device metadata was exposed.",
+                    reason="The diagnostic evidence contains an unredacted serial.",
+                    failure_class="device",
+                    evidence_paths=[evidence],
+                    evidence_kinds=["device-metadata"],
+                )
+            self.assertNotIn(raw_serial, str(raised.exception))
+            self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+
+            receipt["tests"][0].update(
+                status="FAIL",
+                observed="The device metadata was exposed.",
+                reason="The diagnostic evidence contains an unredacted serial.",
+                failure_class="device",
+                evidence=[{
+                    "path": evidence.name,
+                    "sha256": hashlib.sha256(evidence.read_bytes()).hexdigest(),
+                    "kind": "device-metadata",
+                }],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+                redaction_checked=True,
+            )
+            receipt["aggregate_status"] = "FAIL"
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            self.assertTrue(any("serial" in error.lower() or "redaction" in error.lower() for error in errors), errors)
+
+    def test_unverifiable_serial_diagnostics_use_a_safe_placeholder(self):
+        raw_serial = "R58M1234567"
+        wrong_digest = hashlib.sha256(b"not-the-device-serial").hexdigest()
+        diagnostic = f"device_id contains {raw_serial}"
+        rendered = matrix._redact_serial_diagnostic(
+            diagnostic,
+            wrong_digest,
+            raw_serial[-4:],
+            len(raw_serial),
+        )
+        self.assertNotIn(raw_serial, rendered)
+        self.assertIn("<unknown-serial>", rendered)
+
+    def test_validate_receipt_never_echoes_serial_when_structural_diagnostics_cannot_verify_it(self):
+        raw_serial = "R58M1234567"
+        receipt = receipt_fixture()
+        receipt["device"].update(
+            serial_sha256=hashlib.sha256(b"not-the-device-serial").hexdigest(),
+            serial_suffix=raw_serial[-4:],
+            serial_length=len(raw_serial),
+            model=raw_serial + "\n",
+        )
+        errors = matrix.validate_receipt(receipt)
+        rendered = "\n".join(errors)
+        self.assertTrue(errors)
+        self.assertNotIn(raw_serial, rendered)
+        self.assertIn("<unknown-serial>", rendered)
+
+    def test_validate_receipt_rejects_deep_nested_python_receipts_without_recursion_error(self):
+        receipt = receipt_fixture()
+        nested = "leaf"
+        for _ in range(matrix._MAX_JSON_DEPTH + 2):
+            nested = {"nested": nested}
+        receipt["nested"] = nested
+        errors = matrix.validate_receipt(receipt)
+        self.assertTrue(errors)
+        self.assertTrue(any("nesting" in error.lower() or "depth" in error.lower() for error in errors), errors)
+
+    def test_record_and_load_paths_reject_bounded_json_depth_without_recursion_error(self):
+        nested = "{}"
+        for _ in range(matrix._MAX_JSON_DEPTH + 2):
+            nested = "{\"nested\":" + nested + "}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deep_path = root / "deep.json"
+            deep_path.write_text(nested, encoding="utf-8")
+            with self.assertRaises(matrix.HarnessError) as raised:
+                matrix.load_json(deep_path)
+            self.assertNotIsInstance(raised.exception, RecursionError)
+            self.assertIn("depth", str(raised.exception).lower())
+
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+            evidence = root / "proof.json"
+            evidence.write_text(nested, encoding="utf-8")
+            with self.assertRaises(matrix.HarnessError) as raised:
+                matrix.record_test(
+                    receipt_path,
+                    "RD-ID-01",
+                    status="FAIL",
+                    observed="Deep evidence was rejected.",
+                    reason="The evidence is too deeply nested.",
+                    failure_class="operator",
+                    evidence_paths=[evidence],
+                    evidence_kinds=["device-metadata"],
+                )
+            self.assertNotIsInstance(raised.exception, RecursionError)
+            self.assertIn("depth", str(raised.exception).lower())
+
+            structured_receipt = receipt_fixture()
+            structured_test = structured_receipt["tests"][0]
+            structured_test.update(
+                status="FAIL",
+                observed="Deep evidence was rejected.",
+                reason="The evidence is too deeply nested.",
+                failure_class="operator",
+                evidence=[{
+                    "path": evidence.name,
+                    "sha256": hashlib.sha256(evidence.read_bytes()).hexdigest(),
+                    "kind": "json",
+                }],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            structured_receipt["aggregate_status"] = "FAIL"
+            errors = matrix.validate_receipt(structured_receipt, receipt_root=root, check_evidence=True)
+            self.assertTrue(errors)
+            self.assertTrue(any("depth" in error.lower() for error in errors), errors)
+
+    def test_load_and_record_paths_reject_oversized_json_inputs(self):
+        payload = b'{"payload":"' + b"x" * matrix._MAX_JSON_INPUT_BYTES + b'"}'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oversized = root / "oversized.json"
+            oversized.write_bytes(payload)
+            with self.assertRaisesRegex(matrix.HarnessError, "bounded"):
+                matrix.load_json(oversized)
+
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+            with self.assertRaisesRegex(matrix.HarnessError, "bounded|redaction"):
+                matrix.record_test(
+                    receipt_path,
+                    "RD-ID-01",
+                    status="FAIL",
+                    observed="Oversized evidence was rejected.",
+                    reason="The evidence exceeds the bounded parser input.",
+                    failure_class="operator",
+                    evidence_paths=[oversized],
+                    evidence_kinds=["device-metadata"],
+                )
+
     def test_validate_receipt_redacts_raw_serial_from_structural_diagnostics(self):
         raw_serial = "R58M1234567"
         receipt = receipt_fixture()

@@ -175,6 +175,8 @@ _SERIAL_SCAN_CANDIDATE_MAX = 1024
 _SERIAL_SCAN_TOKEN_MAX = 4096
 _SERIAL_SCAN_INPUT_MAX = 64 * 1024
 _SERIAL_SCAN_HASH_BUDGET = 250_000
+_MAX_JSON_INPUT_BYTES = 4 * 1024 * 1024
+_MAX_JSON_DEPTH = 64
 _SERIAL_SUFFIX_PATTERN = r"^[^\s\x00-\x1f\x7f-\x9f]{1,8}(?![\s\S])"
 _SERIAL_SUFFIX = re.compile(_SERIAL_SUFFIX_PATTERN)
 _DEVICE_IDLE_POLICY = re.compile(r"device(?:[^\w]|_)*idle", re.IGNORECASE)
@@ -422,6 +424,61 @@ def _timestamp(value: Any, name: str, errors: list[str]) -> None:
         errors.append(f"{name} is not a valid timestamp")
 
 
+def _json_structure_error(value: Any, name: str) -> str | None:
+    """Return a bounded-depth error without recursively walking untrusted data."""
+    pending: list[tuple[Any, int]] = [(value, 1)]
+    seen: set[int] = set()
+    while pending:
+        current, depth = pending.pop()
+        if depth > _MAX_JSON_DEPTH:
+            return f"{name} exceeds the maximum JSON nesting depth of {_MAX_JSON_DEPTH}"
+        if not isinstance(current, (dict, list)):
+            continue
+        marker = id(current)
+        if marker in seen:
+            return f"{name} contains cyclic data, which is not valid JSON"
+        seen.add(marker)
+        children = current.values() if isinstance(current, dict) else current
+        pending.extend((child, depth + 1) for child in children)
+    return None
+
+
+def _serial_candidate_has_declared_suffix(
+    value: str,
+    serial_suffix: str | None,
+    serial_length: int | None,
+) -> bool:
+    """Find a bounded, delimiter-bounded serial candidate for fail-closed checks."""
+    if (
+        not isinstance(serial_suffix, str)
+        or not _SERIAL_SUFFIX.fullmatch(serial_suffix)
+        or type(serial_length) is not int
+        or not 9 <= serial_length <= _MAX_SERIAL_LENGTH
+        or len(value) > _SERIAL_SCAN_INPUT_MAX
+    ):
+        return False
+    tokens = [value] if not any(char.isspace() for char in value) else _SERIAL_TOKEN.findall(value)
+    for token in tokens:
+        if len(token) > _SERIAL_SCAN_TOKEN_MAX:
+            continue
+        search_from = 0
+        while True:
+            suffix_start = token.find(serial_suffix, search_from)
+            if suffix_start < 0:
+                break
+            end = suffix_start + len(serial_suffix)
+            start = end - serial_length
+            if start >= 0:
+                before = token[start - 1] if start else ""
+                after = token[end] if end < len(token) else ""
+                if (not before or not (before.isalnum() or before == "_")) and (
+                    not after or not (after.isalnum() or after == "_")
+                ):
+                    return True
+            search_from = suffix_start + 1
+    return False
+
+
 def _redaction_findings(
     value: Any,
     path: str = "$",
@@ -483,8 +540,13 @@ def _evidence_content_findings(
         serial_suffix=serial_suffix,
         serial_length=serial_length,
     )
+    if len(data) > _MAX_JSON_INPUT_BYTES:
+        findings.append(f"redaction: {path}: evidence exceeds the bounded JSON input limit")
+        return findings
     if serial_sha256 and _serial_digest_matches(text, serial_sha256, serial_suffix, serial_length):
         findings.append(f"redaction: {path}: unredacted device serial matches receipt identity")
+    elif serial_sha256 and _serial_candidate_has_declared_suffix(text, serial_suffix, serial_length):
+        findings.append(f"redaction: {path}: serial evidence could not be verified against serial_sha256")
     duplicate_keys: list[str] = []
 
     def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -497,7 +559,14 @@ def _evidence_content_findings(
 
     try:
         parsed = json.loads(text, object_pairs_hook=object_pairs)
+    except RecursionError:
+        findings.append(f"redaction: {path}: JSON exceeds the maximum nesting depth of {_MAX_JSON_DEPTH}")
+        return findings
     except json.JSONDecodeError:
+        return findings
+    structure_error = _json_structure_error(parsed, path)
+    if structure_error:
+        findings.append(f"redaction: {path}: {structure_error}")
         return findings
     findings.extend(f"redaction: {path}: JSON contains duplicate key" for _ in duplicate_keys)
     findings.extend(
@@ -523,20 +592,29 @@ def _serial_value_findings(
     serial_sha256: str,
     serial_suffix: str | None = None,
     serial_length: int | None = None,
+    *,
+    _depth: int = 0,
 ) -> list[str]:
     findings: list[str] = []
+    if _depth > _MAX_JSON_DEPTH:
+        return [f"redaction: {path}: JSON exceeds the maximum nesting depth of {_MAX_JSON_DEPTH}"]
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = str(key)
             child_path = _serial_path(path, key_text, serial_sha256, serial_suffix, serial_length)
             if _serial_digest_matches(key_text, serial_sha256, serial_suffix, serial_length):
                 findings.append(f"redaction: {child_path}: decoded JSON key contains the raw device serial represented by serial_sha256")
-            findings.extend(_serial_value_findings(child, child_path, serial_sha256, serial_suffix, serial_length))
+            elif _serial_candidate_has_declared_suffix(key_text, serial_suffix, serial_length):
+                findings.append(f"redaction: {child_path}: serial evidence could not be verified against serial_sha256")
+            findings.extend(_serial_value_findings(child, child_path, serial_sha256, serial_suffix, serial_length, _depth=_depth + 1))
     elif isinstance(value, list):
         for index, child in enumerate(value):
-            findings.extend(_serial_value_findings(child, f"{path}[{index}]", serial_sha256, serial_suffix, serial_length))
-    elif isinstance(value, str) and _serial_digest_matches(value, serial_sha256, serial_suffix, serial_length):
-        findings.append(f"redaction: {path}: decoded JSON value contains the raw device serial represented by serial_sha256")
+            findings.extend(_serial_value_findings(child, f"{path}[{index}]", serial_sha256, serial_suffix, serial_length, _depth=_depth + 1))
+    elif isinstance(value, str):
+        if _serial_digest_matches(value, serial_sha256, serial_suffix, serial_length):
+            findings.append(f"redaction: {path}: decoded JSON value contains the raw device serial represented by serial_sha256")
+        elif _serial_candidate_has_declared_suffix(value, serial_suffix, serial_length):
+            findings.append(f"redaction: {path}: serial evidence could not be verified against serial_sha256")
     return findings
 
 
@@ -655,14 +733,21 @@ def _redact_serial_diagnostic(
     serial_suffix: str | None = None,
     serial_length: int | None = None,
 ) -> str:
-    if not isinstance(serial_sha256, str) or not _SHA256.fullmatch(serial_sha256):
-        return text
-
     def replace_token(match: re.Match[str]) -> str:
         token = match.group(0)
-        return "<redacted-serial>" if _serial_digest_matches(token, serial_sha256, serial_suffix, serial_length) else token
+        if isinstance(serial_sha256, str) and _SHA256.fullmatch(serial_sha256):
+            if _serial_digest_matches(token, serial_sha256, serial_suffix, serial_length):
+                return "<redacted-serial>"
+        if _serial_candidate_has_declared_suffix(token, serial_suffix, serial_length):
+            return "<unknown-serial>"
+        return token
 
-    return re.sub(r"\S+", replace_token, text)
+    rendered = re.sub(r"\S+", replace_token, text)
+    if rendered != text:
+        return rendered
+    if _RAW_SERIAL_VALUE.search(text):
+        return _RAW_SERIAL_VALUE.sub("<redacted-serial-evidence>", text)
+    return rendered
 
 
 def _redact_diagnostics(errors: Iterable[str], receipt: Any) -> list[str]:
@@ -693,6 +778,8 @@ def _serial_path(
         and _serial_digest_matches(key, serial_sha256, serial_suffix, serial_length)
     ):
         return f"{path}.<redacted-serial>"
+    if _serial_candidate_has_declared_suffix(key, serial_suffix, serial_length):
+        return f"{path}.<unknown-serial>"
     return f"{path}.{key}"
 
 
@@ -749,6 +836,9 @@ def _evidence_errors(
             elif not evidence_path.is_file():
                 errors.append(f"{prefix}.path does not exist: {item['path']}")
             else:
+                if evidence_path.stat().st_size > _MAX_JSON_INPUT_BYTES:
+                    errors.append(f"{prefix}.bytes exceeds the bounded JSON input limit")
+                    continue
                 data = evidence_path.read_bytes()
                 if not data:
                     errors.append(f"{prefix}.path must reference non-empty evidence: {item['path']}")
@@ -989,10 +1079,17 @@ def _structured_evidence_errors(
     receipt: dict[str, Any],
 ) -> list[str]:
     errors: list[str] = []
+    if len(data) > _MAX_JSON_INPUT_BYTES:
+        return [f"{test.get('id')}.evidence JSON exceeds the bounded input limit: {path}"]
     try:
         envelope = json.loads(data.decode("utf-8"))
+    except RecursionError:
+        return [f"{test.get('id')}.evidence JSON exceeds the maximum nesting depth of {_MAX_JSON_DEPTH}: {path}"]
     except (UnicodeDecodeError, json.JSONDecodeError):
         return [f"{test.get('id')}.evidence must contain a structured JSON proof envelope: {path}"]
+    structure_error = _json_structure_error(envelope, f"{test.get('id')}.structured_evidence")
+    if structure_error:
+        return [f"{structure_error}: {path}"]
     if not isinstance(envelope, dict):
         return [f"{test.get('id')}.evidence JSON proof envelope must be an object: {path}"]
     required = {
@@ -1387,6 +1484,9 @@ def validate_receipt(
     receipt_root: Path | None = None,
     check_evidence: bool = False,
 ) -> list[str]:
+    structure_error = _json_structure_error(receipt, "receipt")
+    if structure_error:
+        return _redact_diagnostics([structure_error], receipt)
     serial_sha256 = None
     serial_suffix = None
     serial_length = None
@@ -1595,9 +1695,24 @@ def load_json(path: Path) -> dict[str, Any]:
         return result
 
     try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=object_pairs)
-    except (OSError, json.JSONDecodeError) as exc:
+        if path.stat().st_size > _MAX_JSON_INPUT_BYTES:
+            raise HarnessError(f"cannot read JSON {path}: input exceeds the bounded limit")
+        raw = path.read_bytes()
+    except HarnessError:
+        raise
+    except OSError as exc:
         raise HarnessError(f"cannot read JSON {path}: {exc}") from exc
+    if len(raw) > _MAX_JSON_INPUT_BYTES:
+        raise HarnessError(f"cannot read JSON {path}: input exceeds the bounded limit")
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=object_pairs)
+    except RecursionError as exc:
+        raise HarnessError(f"cannot read JSON {path}: nesting exceeds the maximum depth of {_MAX_JSON_DEPTH}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HarnessError(f"cannot read JSON {path}: {exc}") from exc
+    structure_error = _json_structure_error(value, f"JSON {path}")
+    if structure_error:
+        raise HarnessError(structure_error)
     if duplicate_keys:
         duplicate_count = len(set(duplicate_keys))
         raise HarnessError(f"JSON contains duplicate keys in {path} ({duplicate_count} duplicate key(s))")
@@ -2213,6 +2328,9 @@ def record_test(
             raise HarnessError(f"evidence must be under the receipt directory: {path}") from exc
         if not resolved.is_file():
             raise HarnessError(f"evidence does not exist: {path}")
+        if resolved.stat().st_size > _MAX_JSON_INPUT_BYTES:
+            evidence_redaction_errors.append(f"redaction: evidence exceeds the bounded JSON input limit: {resolved}")
+            continue
         data = resolved.read_bytes()
         evidence_redaction_errors.extend(
             _evidence_content_findings(
@@ -2229,7 +2347,8 @@ def record_test(
             "kind": kind,
         })
     if evidence_redaction_errors:
-        raise HarnessError("redaction: evidence contains secret-like content:\n- " + "\n- ".join(evidence_redaction_errors))
+        safe_errors = _redact_diagnostics(evidence_redaction_errors, receipt)
+        raise HarnessError("redaction: evidence contains secret-like content:\n- " + "\n- ".join(safe_errors))
     if invalid_kinds:
         raise HarnessError(f"evidence kinds {invalid_kinds!r} are not allowed for {test_id}; expected one of {allowed_kinds}")
     test = next((item for item in receipt.get("tests", []) if item.get("id") == test_id), None)
