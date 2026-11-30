@@ -79,7 +79,7 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
             executionGeneration = result.nonBlank("execution_generation") ?: result.nonBlank("generation"),
         )
         val status = runCatching { streamStatus(payload.sessionId, responseIdentity) }.getOrNull()
-        return status?.identity ?: responseIdentity.takeIf { it.hasCompleteOwnerTuple }
+        return (status?.identity ?: responseIdentity).takeIf { it.hasCompleteOwnerTuple }
     }
 
     fun sessionStatus(sessionId: String): SessionStatus {
@@ -93,7 +93,8 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
             ?: snapshot?.optJSONObject("anchor_activity_scene")?.optJSONObject("identity")
         val journalIdentity = journal?.optJSONObject("identity")
             ?: journal?.optJSONObject("anchor_activity_scene")?.optJSONObject("identity")
-        val journalStreamId = snapshot?.nonBlank("stream_id") ?: snapshotIdentity?.nonBlank("stream_id")
+        val journalStreamId = snapshot?.nonBlank("stream_id") ?: snapshot?.nonBlank("run_id")
+            ?: snapshotIdentity?.nonBlank("stream_id")
             ?: journal?.nonBlank("stream_id") ?: journalIdentity?.nonBlank("stream_id")
             ?: journal?.nonBlank("run_id") ?: journalIdentity?.nonBlank("run_id")
         val journalRunId = snapshot?.nonBlank("run_id") ?: snapshotIdentity?.nonBlank("run_id")
@@ -153,22 +154,32 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         streamStatus(sessionId, RunIdentity(requireNotNull(streamId) { "Agent stream identity unavailable" }))
 
     fun streamStatus(sessionId: String, expected: RunIdentity): StreamStatus {
-        require(expected.hasCompleteOwnerTuple) { "Agent owner tuple unavailable" }
+        // /api/chat/start returns only stream_id/session_id on the pinned WebUI.
+        // The follow-up journal status is the authority that fills the owner tuple.
+        require(expected.streamId.isNotBlank()) { "Agent stream identity unavailable" }
         val encoded = URLEncoder.encode(expected.streamId, StandardCharsets.UTF_8.name())
         val result = request("GET", "/api/chat/stream/status?stream_id=$encoded")
         check(result.nonBlank("stream_id") == expected.streamId) { "Agent stream identity changed" }
         val journal = result.optJSONObject("journal")
-        val observedRunId = journal?.nonBlank("run_id") ?: result.nonBlank("run_id")
-        val observedMirrorToken = journal?.nonBlank("mirror_token") ?: result.nonBlank("mirror_token")
+        val journalIdentity = journal?.optJSONObject("identity")
+            ?: journal?.optJSONObject("anchor_activity_scene")?.optJSONObject("identity")
+        val observedRunId = journal?.nonBlank("run_id") ?: journalIdentity?.nonBlank("run_id")
+            ?: result.nonBlank("run_id")
+        val observedMirrorToken = journal?.nonBlank("mirror_token")
+            ?: journalIdentity?.nonBlank("mirror_token") ?: result.nonBlank("mirror_token")
         val observedExecutionGeneration = journal?.nonBlank("execution_generation")
-            ?: result.nonBlank("execution_generation") ?: result.nonBlank("generation")
-        if (observedRunId != null) check(observedRunId == expected.runId) {
+            ?: journal?.nonBlank("generation") ?: journalIdentity?.nonBlank("execution_generation")
+            ?: journalIdentity?.nonBlank("generation") ?: result.nonBlank("execution_generation")
+            ?: result.nonBlank("generation")
+        if (observedRunId != null && expected.runId != null) check(observedRunId == expected.runId) {
             "Agent journal run identity changed"
         }
-        if (observedMirrorToken != null) check(observedMirrorToken == expected.mirrorToken) {
+        if (observedMirrorToken != null && expected.mirrorToken != null) check(observedMirrorToken == expected.mirrorToken) {
             "Agent journal mirror identity changed"
         }
-        if (observedExecutionGeneration != null) check(observedExecutionGeneration == expected.executionGeneration) {
+        if (observedExecutionGeneration != null && expected.executionGeneration != null) check(
+            observedExecutionGeneration == expected.executionGeneration,
+        ) {
             "Agent execution generation changed"
         }
         val identity = RunIdentity(
@@ -178,7 +189,7 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
             executionGeneration = observedExecutionGeneration ?: expected.executionGeneration,
         )
         if (journal != null) {
-            check(journal.nonBlank("session_id") == sessionId) {
+            check((journal.nonBlank("session_id") ?: journalIdentity?.nonBlank("session_id")) == sessionId) {
                 "Agent journal identity changed"
             }
         }

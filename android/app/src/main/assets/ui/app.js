@@ -56,9 +56,14 @@
     const sessionId = String(value.session_id || '').trim();
     const text = String(value.text || '').trim();
     if (!sessionId || !text) return null;
+    const attachments = Array.isArray(value.attachments)
+      ? value.attachments.filter(item => item && typeof item === 'object').map(item => Object.assign({}, item))
+      : [];
     return {
       session_id: sessionId,
       text,
+      submitted_text: String(value.submitted_text || '').trim() || text,
+      attachments,
       goal_continuation_id: String(value.goal_continuation_id || '').trim(),
       operation_token: String(value.operation_token || '').trim(),
       delivery_uncertain: value.delivery_uncertain === true,
@@ -313,7 +318,12 @@
     }
 
     fail(id, code, message) {
-      try { this.send({ jsonrpc: '2.0', id, error: { code, message } }); } catch (_) { /* socket gone */ }
+      try {
+        if (!this.open) return false;
+        this.send({ jsonrpc: '2.0', id, error: { code, message } });
+        return true;
+      } catch (_) { /* socket gone */ }
+      return false;
     }
 
     onFrame(data) {
@@ -458,6 +468,7 @@
     turn: null,
     attachments: [],
     queuedMessages: loadQueuedMessages(),
+    pendingPromptRecoveries: new Map(),
     queueDraining: false,
     queueDrainPending: null,
   };
@@ -1079,6 +1090,7 @@
 
   const asks = new Map();
 
+
   function cancelAsk(id) {
     const card = asks.get(id);
     if (card) {
@@ -1090,6 +1102,7 @@
   function resolveAsk(payload) {
     const id = payload && payload.request_id;
     const card = asks.get(id);
+    dropPromptCorrelation(id);
     if (!card) return;
     card.classList.remove('submitting');
     card.classList.add('done');
@@ -1130,6 +1143,7 @@
       return;
     }
     if (payload.retryable === false) {
+      dropPromptCorrelation(id);
       card.classList.add('done');
       asks.delete(id);
       return;
@@ -1191,8 +1205,8 @@
     retry.onclick = async () => {
       retry.disabled = true;
       if (!promptOwnerMatches(req.params)) {
-        gw.fail(req.id, -32001, '当前会话已切换，拒绝恢复旧会话请求');
-        card.classList.add('done');
+        if (rejectStalePrompt(req, card)) return;
+        retry.disabled = false;
         return;
       }
       const sid = String(req.params.session_id || card.dataset.sessionId || '');
@@ -1229,8 +1243,7 @@
   function finishAsk(req, card, result, label) {
     if (card.dataset.submitting === '1') return;
     if (!promptOwnerMatches(req.params)) {
-      gw.fail(req.id, -32001, '当前会话已切换，拒绝处理旧会话请求');
-      card.classList.add('done');
+      rejectStalePrompt(req, card);
       return;
     }
     card.dataset.submitting = '1';
@@ -1238,6 +1251,7 @@
     card.classList.add('submitting');
     card.querySelectorAll('button').forEach(button => { button.disabled = true; });
     if (gw.respond(req.id, result) === false) {
+      retainPromptCorrelation(req);
       req.params = Object.assign({}, req.params || {}, { _gateway_inflight: true });
       card._promptRequest = req;
       let error = card.querySelector('.ask-error');
@@ -1440,6 +1454,44 @@
     if (owner.executionGeneration != null) chat.executionGeneration = owner.executionGeneration;
   }
 
+  function retainPromptCorrelation(req) {
+    if (!req || req.id == null || !chat || !(chat.pendingPromptRecoveries instanceof Map)) return;
+    chat.pendingPromptRecoveries.set(String(req.id), {
+      id: req.id,
+      method: req.method,
+      params: Object.assign({}, req.params || {}),
+    });
+  }
+
+  function dropPromptCorrelation(id) {
+    if (chat && chat.pendingPromptRecoveries instanceof Map) {
+      chat.pendingPromptRecoveries.delete(String(id));
+    }
+  }
+
+  function rejectStalePrompt(req, card) {
+    const sent = gw.fail(req.id, -32001, '当前会话已切换，拒绝处理旧会话请求');
+    if (sent) {
+      dropPromptCorrelation(req.id);
+      if (card) {
+        card.classList.add('done');
+        asks.delete(req.id);
+      }
+      return true;
+    }
+    retainPromptCorrelation(req);
+    if (card) {
+      card.dataset.submitting = '1';
+      card.classList.add('submitting');
+      card._promptRequest = req;
+      addPromptRecoveryControl(req, card, true);
+      card.querySelectorAll('button').forEach(button => {
+        button.disabled = !button.classList.contains('prompt-recovery-retry');
+      });
+    }
+    return false;
+  }
+
   const SESSION_BOUND_PROMPTS = new Set([
     'approval', 'clarify', 'secret', 'vault.unlock_prompt', 'vault.code', 'vault.save_login',
   ]);
@@ -1447,7 +1499,7 @@
     const p = req.params || {};
     if (SESSION_BOUND_PROMPTS.has(req.method)) {
       if (!promptOwnerMatches(p)) {
-        gw.fail(req.id, -32001, '当前会话已切换，拒绝处理旧会话请求');
+        rejectStalePrompt(req);
         return true;
       }
       adoptPromptOwner(p);
@@ -1558,16 +1610,34 @@
     try {
       const streamId = chat.storedId === storedId && !recoverStreamId ? chat.streamId : null;
       const received = streamId && gw.received.get(streamId);
-      const pendingPrompts = Array.from(asks.entries())
-        .filter(([, card]) => card.dataset.sessionId === String(storedId))
-        .map(([id, card]) => ({
+      const promptRows = new Map();
+      for (const [id, card] of asks.entries()) {
+        if (card.dataset.sessionId !== String(storedId)) continue;
+        promptRows.set(String(id), {
           id,
           kind: card.dataset.promptKind || '',
           run_id: card.dataset.runId || undefined,
           mirror_token: card.dataset.mirrorToken || undefined,
           stream_id: card.dataset.streamId || undefined,
           execution_generation: card.dataset.executionGeneration || undefined,
-        }));
+        });
+      }
+      if (chat.pendingPromptRecoveries instanceof Map) {
+        for (const [id, req] of chat.pendingPromptRecoveries.entries()) {
+          const params = req.params || {};
+          if (String(params.session_id || '') !== String(storedId)) continue;
+          if (promptRows.has(String(id))) continue;
+          promptRows.set(String(id), {
+            id: req.id,
+            kind: req.method || '',
+            run_id: params.run_id ?? params.runId,
+            mirror_token: params.mirror_token ?? params.mirrorToken,
+            stream_id: params.stream_id ?? params.streamId,
+            execution_generation: params.execution_generation ?? params.generation,
+          });
+        }
+      }
+      const pendingPrompts = Array.from(promptRows.values());
       const r = await gw.request('session.resume', {
         session_id: storedId, stream_id: streamId,
         after_event_id: received && received.lastId,
@@ -1679,8 +1749,8 @@
     if (!sid || typeof gw === 'undefined' || !gw.open) return;
     const draft = item ? {
       session_id: sid,
-      text: item.text,
-      files: [],
+      text: item.submitted_text || item.text,
+      files: Array.isArray(item.attachments) ? item.attachments : [],
       goal_continuation_id: String(item.goal_continuation_id || ''),
     } : {
       session_id: sid,
@@ -1704,9 +1774,14 @@
     const sessionId = String(storedId || '');
     if (!sessionId || chat.queuedMessages.some(item => item.text === text
         && item.goal_continuation_id === continuationId)) return;
+    const attachments = Array.isArray(draft && draft.files)
+      ? draft.files.filter(item => item && typeof item === 'object').map(item => Object.assign({}, item))
+      : [];
     chat.queuedMessages.push({
       session_id: sessionId,
       text,
+      submitted_text: text,
+      attachments,
       goal_continuation_id: continuationId,
     });
     saveQueuedMessages(chat.queuedMessages);
@@ -1898,9 +1973,12 @@
     return { refs, attachments };
   }
 
-  function queueUncertainSubmission(sessionId, text, goalContinuationId, operationToken) {
+  function queueUncertainSubmission(
+    sessionId, text, goalContinuationId, operationToken, submittedText, attachments,
+  ) {
     const sid = String(sessionId || '').trim();
     const value = String(text || '').trim();
+    const exactText = String(submittedText || value).trim();
     if (!sid || !value) return null;
     if (!Array.isArray(chat.queuedMessages)) chat.queuedMessages = [];
     const token = String(operationToken || '').trim() || ('ui-' + (
@@ -1915,6 +1993,9 @@
       item = {
         session_id: sid,
         text: value,
+        submitted_text: exactText,
+        attachments: Array.isArray(attachments)
+          ? attachments.map(entry => Object.assign({}, entry)) : [],
         goal_continuation_id: String(goalContinuationId || '').trim(),
         operation_token: token,
         delivery_uncertain: true,
@@ -1922,6 +2003,10 @@
       chat.queuedMessages.push(item);
     } else {
       item.operation_token = item.operation_token || token;
+      item.submitted_text = exactText || item.submitted_text || item.text;
+      if (Array.isArray(attachments)) {
+        item.attachments = attachments.map(entry => Object.assign({}, entry));
+      }
       item.delivery_uncertain = true;
     }
     if (typeof saveQueuedMessages === 'function') saveQueuedMessages(chat.queuedMessages);
@@ -1956,10 +2041,12 @@
     const submitOptions = options || {};
     const goalContinuationId = String(submitOptions.goal_continuation_id || '');
     const queueItem = submitOptions.queueItem || null;
-    const text = (textOverride != null ? textOverride : ui.input.value).trim();
-    const unresolved = !queueItem && text && Array.isArray(chat.queuedMessages)
+    const requestedText = (textOverride != null ? textOverride : ui.input.value).trim();
+    const text = queueItem && queueItem.submitted_text
+      ? String(queueItem.submitted_text).trim() : requestedText;
+    const unresolved = !queueItem && requestedText && Array.isArray(chat.queuedMessages)
       ? chat.queuedMessages.find(item => item.session_id === String(chat.storedId || chat.sid || '')
-        && item.text === text && item.goal_continuation_id === goalContinuationId
+        && item.text === requestedText && item.goal_continuation_id === goalContinuationId
         && item.delivery_uncertain === true)
       : null;
     if (unresolved) {
@@ -1968,6 +2055,8 @@
     }
     const inputSnapshot = ui.input.value;
     const files = queueItem ? [] : chat.attachments.slice();
+    const savedAttachments = queueItem && Array.isArray(queueItem.attachments)
+      ? queueItem.attachments.map(entry => Object.assign({}, entry)) : [];
     if (!text && !files.length) {
       if (chat.running && chat.sid) {
         const interruptSession = chat.sid;
@@ -2029,6 +2118,8 @@
     let operationToken = '';
     let promptAttempted = false;
     let activationUncertain = false;
+    let submittedText = text;
+    let submittedAttachments = savedAttachments;
     const ownsSubmission = () => chat.activeSubmissionToken === submissionToken && chat.sid === sid;
     const discardLocalTracking = async () => {
       if (!localJobId) return;
@@ -2044,9 +2135,16 @@
         throw new Error('上下文压缩后的继续会话未能打开，草稿已保留');
       }
       sid = await ensureSession();
-      const upload = files.length ? await uploadAttachments(sid, files) : { refs: [], attachments: [] };
+      const upload = queueItem
+        ? { refs: [], attachments: savedAttachments }
+        : files.length ? await uploadAttachments(sid, files) : { refs: [], attachments: [] };
       if (!ownsSubmission()) throw new Error('会话已经切换，草稿未发送');
-      const finalText = [text].concat(upload.refs).filter(Boolean).join('\n\n') || '请查看附件';
+      const savedRefs = savedAttachments.map(entry => entry && entry.ref_text).filter(Boolean);
+      const finalText = queueItem && !queueItem.submitted_text
+        ? [text].concat(savedRefs).filter(Boolean).join('\n\n') || '请查看附件'
+        : [text].concat(upload.refs).filter(Boolean).join('\n\n') || '请查看附件';
+      submittedText = finalText;
+      submittedAttachments = upload.attachments;
       userMessage = addUser(shown);
       wasRunning = chat.running;
       setRunning(true);
@@ -2194,11 +2292,15 @@
         let unresolvedItem = queueItem;
         if (unresolvedItem) {
           unresolvedItem.delivery_uncertain = true;
+          unresolvedItem.submitted_text = submittedText || unresolvedItem.submitted_text || unresolvedItem.text;
+          unresolvedItem.attachments = Array.isArray(submittedAttachments)
+            ? submittedAttachments.map(entry => Object.assign({}, entry)) : [];
           saveQueuedMessages(chat.queuedMessages);
           persistQueuedDraft(unresolvedItem.session_id, unresolvedItem);
         } else {
           unresolvedItem = queueUncertainSubmission(
-            sid, text, goalContinuationId, operationToken,
+            sid, requestedText, goalContinuationId, operationToken,
+            submittedText, submittedAttachments,
           );
         }
         if (ownsSubmission() && unresolvedItem) showUncertainSubmission(unresolvedItem);

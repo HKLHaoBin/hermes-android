@@ -415,6 +415,24 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertTrue(any(event[0] == "session.recovery" for event in events))
         self.assertFalse(any(event[0] == "message.complete" for event in events))
 
+    def test_unsupported_credential_prompt_keeps_recovery_when_cancel_is_explicitly_not_cancelled(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        bridge._request = Mock(return_value={"ok": True, "cancelled": False})
+        self.assertTrue(bridge._dispatch_sse(
+            "vault.code", json.dumps({"session_id": "sid-1"}), "sid-1", "stream-1",
+        ))
+        error = next(event[2] for event in events if event[0] == "prompt.error")
+        self.assertEqual(error["cancel_state"], "unknown")
+        self.assertTrue(error["delivery_uncertain"])
+        self.assertTrue(any(event[0] == "session.recovery" for event in events))
+        self.assertFalse(any(event[0] == "message.complete" for event in events))
+
     def test_pending_prompt_is_reemitted_after_returning_to_a_session(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
@@ -446,7 +464,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         prompt = next(frame for frame in sent if frame.get("method") == "approval")
         self.assertEqual(prompt["params"]["stream_id"], "stream-a")
 
-    def test_recovered_prompt_remains_disabled_until_delivery_is_reconciled(self):
+    def test_recovered_prompt_remains_answerable_until_delivery_is_started(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
         ))
@@ -456,9 +474,24 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         bridge._request = Mock(return_value={"pending": [pending]})
         bridge._resume_pending_questions("sid-a")
         prompt = next(frame for frame in sent if frame.get("method") == "approval")
-        self.assertTrue(prompt["params"].get("_gateway_inflight"))
+        self.assertNotIn("_gateway_inflight", prompt["params"])
         self.assertEqual(prompt["params"]["run_id"], "run-a")
         self.assertIsNone(prompt["params"]["mirror_token"])
+
+    def test_inflight_prompt_reemit_stays_disabled_after_an_answer_was_started(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        sent = []
+        bridge._send = sent.append
+        pending = {"session_id": "sid-a", "approval_id": "approval-a", "run_id": "run-a"}
+        request_id = bridge._register_prompt("approval", pending)
+        assert request_id is not None
+        bridge.server_request_inflight.add(request_id)
+        bridge._request = Mock(return_value={"pending": [pending]})
+        bridge._resume_pending_questions("sid-a")
+        prompt = next(frame for frame in sent if frame.get("method") == "approval")
+        self.assertTrue(prompt["params"].get("_gateway_inflight"))
 
     def test_forced_prompt_reemit_preserves_inflight_correlation(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -947,6 +980,32 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(result["status"], "streaming")
         start = next(body for method, path, body in bodies if path == "/api/chat/start")
         self.assertEqual(start["goal_continuation_id"], "")
+
+    def test_submit_projects_complete_owner_tuple_from_nested_stream_status(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            {"stream_id": "stream-1"},
+            {"stream_id": "stream-1", "journal": {"identity": {
+                "run_id": "run-1", "mirror_token": "mirror-1",
+                "stream_id": "stream-1", "execution_generation": "generation-1",
+            }}},
+        ])
+        bridge._start_stream = Mock()
+        result = bridge._submit({"session_id": "sid-1", "text": "hello"})
+        self.assertEqual(result["stream_id"], "stream-1")
+        self.assertEqual(result["run_id"], "run-1")
+        self.assertEqual(result["mirror_token"], "mirror-1")
+        self.assertEqual(result["execution_generation"], "generation-1")
+
+    def test_cancel_false_without_explicit_no_active_contract_is_delivery_uncertain(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"ok": True, "cancelled": False})
+        self.assertEqual(bridge._cancel_stream("stream-1"), "unknown")
 
     def test_session_projection_prefers_server_visible_message_count(self):
         result = _session_projection({"session": {

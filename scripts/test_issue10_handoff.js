@@ -28,7 +28,10 @@ function fixture(result, overrides = {}) {
     },
     activateAgentJob: () => true,
     reconcileAgentJob(operationToken) { calls.reconcile.push(operationToken); return ''; },
-    bindAgentJob(id, stream) { calls.bind.push([id, stream]); return true; },
+    bindAgentJob(...args) {
+      calls.bind.push(args);
+      return args.length === 5 && args.slice(2).every(value => typeof value === 'string' && value);
+    },
     cancelAgentJob(id) { calls.cancel.push(id); return true; },
     ...overrides,
   };
@@ -75,15 +78,17 @@ function fixture(result, overrides = {}) {
 }
 
 test('only this admitted streaming response can bind its unique stream', async () => {
-  const f = fixture({ status: 'streaming', stream_id: 'new-stream' });
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
   await f.run();
-  assert.deepEqual(f.calls.bind, [['local-job', 'new-stream']]);
+  assert.deepEqual(f.calls.bind, [['local-job', 'new-stream', 'run-1', 'mirror-1', 'generation-1']]);
   assert.deepEqual(f.calls.cancel, []);
   assert.deepEqual(f.calls.errors, []);
 });
 
 test('goal continuation and idempotent registration token survive native handoff', async () => {
-  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1' });
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
   await f.run({goal_continuation_id: 'goal-1'});
   assert.equal(f.calls.registration.goalContinuationId, 'goal-1');
   assert.match(f.calls.registration.operationToken, /^ui-/);
@@ -92,7 +97,8 @@ test('goal continuation and idempotent registration token survive native handoff
 });
 
 test('ordinary turns explicitly clear a server-side pending continuation', async () => {
-  const f = fixture({ status: 'streaming', stream_id: 'new-stream' });
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
   await f.run();
   const submit = f.calls.requests.find(([method]) => method === 'prompt.submit');
   assert.equal(submit[1].goal_continuation_id, '');
@@ -127,7 +133,8 @@ for (const extra of [{}, { stream_id: null }, { stream_id: '' }, { stream_id: 42
 }
 
 test('uncertain native binding after admission does not cancel an already admitted remote turn', async () => {
-  const f = fixture({ status: 'streaming', stream_id: 'new-stream' }, {
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' }, {
     bindAgentJob() { throw new Error('native unavailable'); },
   });
   await f.run();

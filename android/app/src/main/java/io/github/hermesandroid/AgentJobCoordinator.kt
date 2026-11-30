@@ -144,12 +144,6 @@ object AgentJobCoordinator {
     ): Boolean = synchronized(lock) {
         if (streamId.isBlank() || streamId == "null") return@synchronized false
         val record = ledger?.get(profileId, jobId) ?: return@synchronized false
-        // The worker may win the admission race before the UI receives the
-        // stream response. Binding that same local job must be idempotent;
-        // otherwise the UI treats a valid RUNNING/terminal result as a failed
-        // bind and cancels the remote turn it just submitted.
-        if (record.state.isTerminal) return@synchronized true
-        if (record.state != JobState.QUEUED && record.state != JobState.RUNNING) return@synchronized false
         val schedule = ledger?.scheduleForJob(profileId, jobId) ?: return@synchronized false
         val payload = loadPayloadLocked(record, schedule) ?: return@synchronized false
         if (payload.mode != AgentJobMode.UI_HANDOFF || (payload.streamId != null && payload.streamId != streamId)) return@synchronized false
@@ -166,6 +160,27 @@ object AgentJobCoordinator {
         if (payload.runId != null && boundRunId != payload.runId) return@synchronized false
         if (payload.mirrorToken != null && boundMirror != payload.mirrorToken) return@synchronized false
         if (payload.executionGeneration != null && boundGeneration != payload.executionGeneration) return@synchronized false
+        if (record.state.isTerminal) {
+            // A terminal local row may have raced an admitted UI turn. It is
+            // not a successful bind until the stored payload proves the same
+            // owner tuple; a CANCELLED row must still drive remote cancel.
+            if (payload.streamId != null && payload.streamId != streamId) return@synchronized false
+            if (record.state == JobState.CANCELLED) {
+                val boundPayload = payload.copy(
+                    streamId = streamId,
+                    runId = boundRunId,
+                    mirrorToken = boundMirror,
+                    executionGeneration = boundGeneration,
+                    pendingAction = "cancel",
+                    admissionPending = false,
+                )
+                payloadStore!!.save(schedule.payloadRef, boundPayload)
+                requestTerminalBoundCancellationLocked(record, schedule, boundPayload, boundIdentity)
+                return@synchronized false
+            }
+            return@synchronized true
+        }
+        if (record.state != JobState.QUEUED && record.state != JobState.RUNNING) return@synchronized false
         val boundPayload = payload.copy(
             streamId = streamId,
             runId = boundRunId,
@@ -209,8 +224,13 @@ object AgentJobCoordinator {
                     admissionPending = false,
                 ))
             }.getOrElse { return@synchronized false }
-        } else if (payload.pendingAction != null) {
-            runCatching { payloadStore!!.save(schedule.payloadRef, payload.copy(pendingAction = null)) }
+        } else if (payload.pendingAction != null || payload.admissionPending) {
+            runCatching {
+                payloadStore!!.save(schedule.payloadRef, payload.copy(
+                    pendingAction = null,
+                    admissionPending = false,
+                ))
+            }
                 .getOrElse { return@synchronized false }
         }
         runCatching { scheduleAlarm(resumed.schedule) }
@@ -272,6 +292,44 @@ object AgentJobCoordinator {
         }
         if (!JobLedger.canTransition(current.state, JobState.CANCELLED)) return@synchronized false
         finishLocked(current, JobState.CANCELLED, null) != null
+    }
+
+    /** Finish a late CANCELLED bind by cancelling its exact admitted stream. */
+    private fun requestTerminalBoundCancellationLocked(
+        record: JobRecord,
+        schedule: JobSchedule,
+        payload: AgentJobPayload,
+        identity: AgentJobClient.RunIdentity,
+    ) {
+        val controlId = "terminal-cancel:${record.jobId}"
+        if (!controlJobs.add(controlId)) return
+        val snapshot = runtime
+        Thread({
+            val result = runCatching {
+                AgentJobClient { snapshot }.cancel(identity)
+            }.getOrDefault(AgentJobClient.CancelResult.DELIVERY_UNCERTAIN)
+            synchronized(lock) {
+                val latest = ledger?.get(record.profileId, record.jobId)
+                if (latest == null || latest.state != JobState.CANCELLED ||
+                    latest.updatedAt != record.updatedAt) return@synchronized
+                if (result == AgentJobClient.CancelResult.CONFIRMED ||
+                    result == AgentJobClient.CancelResult.NOT_ACTIVE) {
+                    payloadStore?.delete(schedule.payloadRef)
+                } else {
+                    payloadStore?.save(schedule.payloadRef, payload.copy(pendingAction = "cancel"))
+                    ledger?.markRecoveryNeeded(
+                        latest.profileId,
+                        latest.jobId,
+                        JobState.CANCELLED,
+                        latest.updatedAt,
+                        "late bind cancellation delivery uncertain; journal recovery required",
+                    )?.also { publishJobLocked(it) }
+                    enableScheduleLocked(latest.profileId, latest.jobId, System.currentTimeMillis())
+                    wakeService()
+                }
+            }
+            synchronized(lock) { controlJobs.remove(controlId) }
+        }, "hermes-agent-terminal-cancel").apply { isDaemon = true; start() }
     }
 
     /** Bound jobs already own a server run, unlike discarded unbound UI tracking. */
@@ -392,6 +450,8 @@ object AgentJobCoordinator {
         val jobLedger = ledger ?: error("AgentJobCoordinator is not initialized")
         val store = payloadStore!!
         var jobId = jobIdOverride ?: UUID.randomUUID().toString()
+        val admissionToken = operationToken?.takeIf { it.isNotBlank() }
+            ?: if (mode == AgentJobMode.NATIVE) "agent:$jobId" else null
         var existing = jobLedger.get(profileId, jobId)
         if (existing != null) {
             val existingSchedule = jobLedger.scheduleForJob(profileId, jobId)
@@ -407,7 +467,7 @@ object AgentJobCoordinator {
                 }
                 require(existingPayload.sessionId == sessionId && existingPayload.prompt == prompt &&
                     existingPayload.mode == mode && existingPayload.goalContinuationId == goalContinuationId &&
-                    existingPayload.operationToken == operationToken) {
+                    existingPayload.operationToken == admissionToken) {
                     "operation token already belongs to another Agent job"
                 }
                 return@synchronized jobId
@@ -420,7 +480,7 @@ object AgentJobCoordinator {
             mode = mode,
             createdAt = System.currentTimeMillis(),
             goalContinuationId = goalContinuationId,
-            operationToken = operationToken,
+            operationToken = admissionToken,
             admissionPending = false,
         ))
         val created = try {
@@ -457,6 +517,15 @@ object AgentJobCoordinator {
             it.profileId == record.profileId && it.sessionId == record.sessionId
         }
     }
+
+    private fun retainLateUiBinding(
+        record: JobRecord,
+        schedule: JobSchedule,
+        payload: AgentJobPayload,
+    ): Boolean = record.state == JobState.CANCELLED &&
+        schedule.payloadRef == record.jobId &&
+        payload.mode == AgentJobMode.UI_HANDOFF && payload.streamId == null &&
+        System.currentTimeMillis() - payload.createdAt < UI_HANDOFF_TIMEOUT_MS
 
     private fun tick(generation: Long, owner: String, snapshot: HermesRuntime.Snapshot) = synchronized(lock) {
         if (!isGenerationActive(generation) || activeJobId != null) return@synchronized
@@ -543,8 +612,15 @@ object AgentJobCoordinator {
                     } else advanceCompletedLocked(record, schedule, payload)
                 }
                 record.state.isTerminal -> {
-                    disableScheduleLocked(record.profileId, record.jobId)
-                    store.delete(record.jobId)
+                    val lateBinding = schedule?.let { currentSchedule ->
+                        loadPayloadLocked(record, currentSchedule)?.let { payload ->
+                            retainLateUiBinding(record, currentSchedule, payload)
+                        }
+                    } == true
+                    if (!lateBinding) {
+                        disableScheduleLocked(record.profileId, record.jobId)
+                        store.delete(record.jobId)
+                    }
                 }
                 record.state == JobState.PAUSED || record.state == JobState.FAILED -> disableScheduleLocked(record.profileId, record.jobId)
                 record.state == JobState.QUEUED -> {
@@ -562,8 +638,16 @@ object AgentJobCoordinator {
         // File publication precedes SQLite commit. Sweep process-death orphans too.
         store.references().forEach { ref ->
             val record = jobLedger.payloadOwner(ref)
-            if (record == null || (record.state.isTerminal &&
-                jobLedger.scheduleForJob(record.profileId, record.jobId)?.enabled != true)) store.delete(ref)
+            if (record == null) {
+                store.delete(ref)
+            } else if (record.state.isTerminal) {
+                val currentSchedule = jobLedger.scheduleForJob(record.profileId, record.jobId)
+                val payload = currentSchedule?.let { loadPayloadLocked(record, it) }
+                if (currentSchedule == null || currentSchedule.enabled != true &&
+                    (payload == null || !retainLateUiBinding(record, currentSchedule, payload))) {
+                    store.delete(ref)
+                }
+            }
         }
     }
 
@@ -581,6 +665,7 @@ object AgentJobCoordinator {
             runId = null,
             mirrorToken = null,
             executionGeneration = null,
+            operationToken = "agent:$nextJobId",
             pendingAction = null,
             admissionPending = false,
             createdAt = System.currentTimeMillis(),
@@ -648,14 +733,17 @@ object AgentJobCoordinator {
                     JobState.RUNNING, workerId = owner)?.also { publishJobLocked(it) } ?: return
             }
             if (payload.mode == AgentJobMode.NATIVE && payload.admissionPending && identity == null) {
-                // A prompt/continuation match is not proof that this worker
-                // admitted the currently visible stream: ordinary turns may
-                // legitimately reuse the same text and an empty continuation.
-                // Without the complete persisted owner tuple, refuse both
-                // binding and duplicate start; the durable recovery marker lets
-                // a later generation reconcile it without guessing ownership.
-                markRecovery(generation, current, "Agent admission identity unavailable; refusing duplicate start")
-                return
+                val recovered = recoverNativeAdmissionIdentity(client, boundPayload)
+                if (recovered != null) {
+                    boundPayload = recovered.first
+                    identity = recovered.second
+                } else {
+                    // Never clear this marker on a mere prompt match: an
+                    // ordinary turn may reuse the same text. Explicit resume
+                    // is the only path that authorizes a fresh admission.
+                    markRecovery(generation, current, "Agent admission identity unavailable; refusing duplicate start")
+                    return
+                }
             }
             if (boundPayload.pendingAction == "cancel" && identity == null) {
                 markRecovery(generation, current, "cancel requested before exact stream identity was recovered")
@@ -739,6 +827,34 @@ object AgentJobCoordinator {
                 finish(generation, current, JobState.FAILED, "Agent execution unavailable", honorActions = false)
             }
         }
+    }
+
+    private fun recoverNativeAdmissionIdentity(
+        client: AgentJobClient,
+        admission: AgentJobPayload,
+    ): Pair<AgentJobPayload, AgentJobClient.RunIdentity>? {
+        val session = runCatching { client.sessionStatus(admission.sessionId) }.getOrNull() ?: return null
+        val recoveredStream = session.streamId ?: session.journalStreamId ?: return null
+        val recoveredGoal = session.pendingGoalContinuationId ?:
+            session.composerDraftGoalContinuationId.takeIf { session.composerDraftText == admission.prompt }
+        val promptMatches = session.pendingUserMessage == admission.prompt &&
+            recoveredGoal == admission.goalContinuationId
+        val recoveredOperationToken = session.pendingOperationToken ?:
+            session.composerDraftOperationToken.takeIf { session.composerDraftText == admission.prompt }
+        if (!promptMatches || admission.operationToken.isNullOrBlank() ||
+            recoveredOperationToken != admission.operationToken) return null
+        val expected = AgentJobClient.RunIdentity(
+            streamId = recoveredStream,
+            runId = session.journalRunId,
+            mirrorToken = session.journalMirrorToken,
+            executionGeneration = session.journalExecutionGeneration,
+        )
+        if (!expected.hasCompleteOwnerTuple) return null
+        val recovered = runCatching { client.streamStatus(admission.sessionId, expected) }.getOrNull() ?: return null
+        if (!recovered.active && !recovered.terminal) return null
+        val identity = recovered.identity
+        if (!identity.hasCompleteOwnerTuple) return null
+        return admission.withIdentity(identity) to identity
     }
 
     private fun recoverUiHandoffIdentity(
@@ -842,9 +958,13 @@ object AgentJobCoordinator {
 
     private fun finishLocked(current: JobRecord, next: JobState, error: String?): JobRecord? {
         val finished = ledger?.transition(current.profileId, current.jobId, current.state, current.updatedAt, next, error = error) ?: return null
-        val periodic = next == JobState.SUCCEEDED && ledger?.scheduleForJob(current.profileId, current.jobId)?.intervalMs != null
+        val finishedSchedule = ledger?.scheduleForJob(current.profileId, current.jobId)
+        val finishedPayload = finishedSchedule?.let { loadPayloadLocked(finished, it) }
+        val periodic = next == JobState.SUCCEEDED && finishedSchedule?.intervalMs != null
+        val retainLateBinding = finishedSchedule != null && finishedPayload != null &&
+            retainLateUiBinding(finished, finishedSchedule, finishedPayload)
         if (!periodic) disableScheduleLocked(current.profileId, current.jobId)
-        if (finished.state.isTerminal && !periodic) payloadStore?.delete(current.jobId)
+        if (finished.state.isTerminal && !periodic && !retainLateBinding) payloadStore?.delete(current.jobId)
         publishJobLocked(finished)
         return finished
     }

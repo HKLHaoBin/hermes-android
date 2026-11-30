@@ -146,7 +146,7 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
 
     def test_agent_outcome_comes_from_the_bound_journal_not_session_idleness(self):
         for value in ('/api/chat/stream/status?stream_id=', 'result.nonBlank("stream_id") == expected.streamId',
-                      'observedRunId = journal?.nonBlank("run_id")', 'journal.nonBlank("session_id") == sessionId',
+                      'observedRunId = journal?.nonBlank("run_id")', 'journal.nonBlank("session_id")',
                       'journal?.optBoolean("terminal", false)', 'journal?.nonBlank("terminal_state")',
                       'Agent journal run identity changed'):
             self.assertIn(value, CLIENT)
@@ -206,9 +206,13 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
 
     def test_uncertain_admission_requires_prompt_match_and_runtime_recovery_cancels_queued_rows(self):
         execute = operation(COORDINATOR, "execute")
-        self.assertNotIn("pendingUserMessage == payload.prompt", execute)
+        self.assertIn("recoverNativeAdmissionIdentity(client, boundPayload)", execute)
         self.assertIn("Agent admission identity unavailable; refusing duplicate start", execute)
         self.assertIn("recoverUiHandoffIdentity(client, binding)", execute)
+        native = operation(COORDINATOR, "recoverNativeAdmissionIdentity")
+        self.assertIn("pendingUserMessage", native)
+        self.assertIn("journalStreamId", native)
+        self.assertIn("operationToken", native)
         handoff = operation(COORDINATOR, "recoverUiHandoffIdentity")
         self.assertIn("promptMatches", handoff)
         self.assertIn("session.composerDraftGoalContinuationId", handoff)
@@ -223,9 +227,10 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn('journal?.nonBlank("stream_id")', CLIENT)
         self.assertIn('journal?.nonBlank("run_id")', CLIENT)
         self.assertIn("hasCompleteOwnerTuple", CLIENT)
-        self.assertIn("require(expected.hasCompleteOwnerTuple)", CLIENT)
+        self.assertIn('require(expected.streamId.isNotBlank())', CLIENT)
         self.assertIn("!identity.hasCompleteOwnerTuple", CLIENT)
         self.assertIn("observedMirrorToken", CLIENT)
+        self.assertIn('snapshot?.nonBlank("run_id")', CLIENT)
         stream_start = CLIENT.index("fun streamStatus(sessionId: String, expected: RunIdentity)")
         stream_end = CLIENT.index("    fun cancel(", stream_start)
         stream_status = CLIENT[stream_start:stream_end]
@@ -270,6 +275,31 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         recovered = _recovered_owner(session, "stream-1")
         self.assertEqual(recovered["run_id"], "run-1")
         self.assertEqual(recovered["execution_generation"], "generation-1")
+
+    def test_agent_client_accepts_stream_only_start_response_until_status_fills_owner_tuple(self):
+        start = operation(CLIENT, "start")
+        self.assertIn("streamStatus(payload.sessionId, responseIdentity)", start)
+        self.assertIn("status?.identity", start)
+        stream_start = CLIENT.index("fun streamStatus(sessionId: String, expected: RunIdentity)")
+        stream_end = CLIENT.index("    fun cancel(", stream_start)
+        stream = CLIENT[stream_start:stream_end]
+        self.assertIn('require(expected.streamId.isNotBlank())', stream)
+        self.assertNotIn('require(expected.hasCompleteOwnerTuple)', stream)
+        self.assertIn("observedRunId != null", stream)
+        self.assertIn("expected.runId != null", stream)
+
+    def test_native_admission_pending_is_cleared_for_an_explicit_resume_retry(self):
+        resume = operation(COORDINATOR, "resumeJob")
+        self.assertIn("admissionPending = false", resume)
+        self.assertIn("pendingAction = null", resume)
+
+    def test_terminal_bind_validates_the_payload_owner_before_short_circuiting(self):
+        bind = operation(COORDINATOR, "bindUiStream")
+        self.assertLess(bind.index("val schedule ="), bind.index("if (record.state.isTerminal)"))
+        self.assertLess(bind.index("val payload ="), bind.index("if (record.state.isTerminal)"))
+        self.assertIn("boundIdentity.hasCompleteOwnerTuple", bind)
+        self.assertIn("payload.runId", bind)
+        self.assertIn("payload.mirrorToken", bind)
 
     def test_agent_client_identity_parser_preserves_numeric_zero(self):
         start = CLIENT.index("private fun JSONObject.nonBlank")

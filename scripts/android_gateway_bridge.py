@@ -186,7 +186,7 @@ def _owner_sources(payload: Any) -> list[dict[str, Any]]:
         source = sources[index]
         index += 1
         for key in (
-            "runtime_journal", "runtime_journal_snapshot",
+            "runtime_journal", "runtime_journal_snapshot", "journal",
             "identity", "owner", "run_identity", "runIdentity",
             "anchor_activity_scene", "lifecycle",
         ):
@@ -596,10 +596,10 @@ class _GatewayBridge:
         if request_id is not None:
             with self.server_request_lock:
                 in_flight = request_id in self.server_request_inflight
-            if force:
-                payload["_gateway_inflight"] = True
             if in_flight:
                 payload["_gateway_inflight"] = True
+            else:
+                payload.pop("_gateway_inflight", None)
             self._send({"jsonrpc": "2.0", "id": request_id, "method": kind, "params": payload})
 
     def _response(self, request_id: Any, result: Any = None, error: Exception | None = None) -> None:
@@ -1284,12 +1284,7 @@ class _GatewayBridge:
                 status_payload = self._request(
                     "GET", "/api/chat/stream/status?stream_id=" + urllib.parse.quote(str(stream_id)),
                 )
-                journal = status_payload.get("journal") if isinstance(status_payload, dict) else None
-                for source in (status_payload, journal):
-                    if isinstance(source, dict):
-                        for key in ("run_id", "mirror_token", "execution_generation", "generation"):
-                            if source.get(key) not in (None, ""):
-                                projected["execution_generation" if key == "generation" else key] = source[key]
+                projected.update(_recovered_owner(status_payload, str(stream_id)))
             except Exception:
                 # Admission remains usable with stream_id; the durable native
                 # worker retries the exact journal lookup before a new attempt.
@@ -1448,7 +1443,11 @@ class _GatewayBridge:
             return "unknown"
         if not isinstance(result, dict) or result.get("ok") is not True:
             return "unknown"
-        return "cancelled" if result.get("cancelled") is True else "no_active"
+        if result.get("cancelled") is True:
+            return "cancelled"
+        if result.get("no_active_stream") is True or result.get("status") == "no_active_stream":
+            return "no_active"
+        return "unknown"
 
     def _dispatch_sse(self, event_name: str, raw: str, session_id: str, stream_id: str | None = None) -> bool:
         try:

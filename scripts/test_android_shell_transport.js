@@ -81,6 +81,36 @@ test('successful submission uploads captured files and preserves edits/new files
   assert.deepEqual(h.chat.attachments, [newer]);
 });
 
+test('uncertain attachment submission preserves the uploaded turn for an exact retry', async () => {
+  let attempts = 0;
+  const h = composer(async (method) => {
+    if (method === 'file.attach') return {
+      path: '/ws/note.md', ref_text: 'file: /ws/note.md', upload_id: 'upload-1',
+    };
+    attempts += 1;
+    if (attempts === 1) {
+      const error = new Error('response lost after admission');
+      error.data = {delivery_uncertain: true, active_stream_id: 'stream-1'};
+      throw error;
+    }
+    return {status: 'streaming', stream_id: 'stream-retry'};
+  });
+  await h.ctx.submit();
+  const item = h.chat.queuedMessages[0];
+  assert.equal(item.delivery_uncertain, true);
+  assert.equal(item.submitted_text, 'keep this\n\nfile: /ws/note.md');
+  assert.equal(item.attachments[0].upload_id, 'upload-1');
+
+  item.delivery_uncertain = false;
+  h.chat.running = false;
+  await h.ctx.submit(item.text, {queueItem: item});
+  const submissions = h.calls.filter(call => call.method === 'prompt.submit');
+  assert.equal(submissions.length, 2);
+  assert.equal(submissions[1].params.text, 'keep this\n\nfile: /ws/note.md');
+  assert.equal(submissions[1].params.attachments[0].upload_id, 'upload-1');
+  assert.equal(h.calls.filter(call => call.method === 'file.attach').length, 1);
+});
+
 test('successful admission retains the complete owner tuple for later prompts', async () => {
   const h = composer(async method => method === 'file.attach'
     ? {path: '/ws/note.md', ref_text: 'file: /ws/note.md'}
@@ -386,7 +416,8 @@ test('session resume restores a server-persisted goal continuation into the queu
     text: 'continue the goal', goal_continuation_id: 'goal-1',
   }}, 'sid-a');
   assert.equal(JSON.stringify(ctx.chat.queuedMessages), JSON.stringify([{
-    session_id: 'sid-a', text: 'continue the goal', goal_continuation_id: 'goal-1',
+    session_id: 'sid-a', text: 'continue the goal', submitted_text: 'continue the goal',
+    attachments: [], goal_continuation_id: 'goal-1',
   }]));
 });
 
@@ -726,6 +757,29 @@ test('prompt answers and recovery reject a stale full owner tuple', async () => 
   assert.ok(retryButton);
   await retryButton.onclick();
   assert.equal(failed.at(-1)[0], 'stale-recovery');
+});
+
+test('stale prompt denial retains correlation when the scoped denial cannot be sent', () => {
+  const ownerStart = source.indexOf('  function ownerValue(');
+  const ownerEnd = source.indexOf('  // ───────────────────────────── sessions', ownerStart);
+  assert.ok(ownerStart >= 0 && ownerEnd > ownerStart);
+  const ctx = {
+    chat: {sid: 'sid-1', streamId: 'stream-live', runId: 'run-2',
+      mirrorToken: 'mirror-2', executionGeneration: 'generation-2',
+      pendingPromptRecoveries: null},
+    asks: new Map(),
+    gw: {fail: () => false},
+    isRetiredStream() { return false; },
+  };
+  vm.createContext(ctx);
+  vm.runInContext('chat.pendingPromptRecoveries = new Map();', ctx);
+  vm.runInContext(source.slice(ownerStart, ownerEnd)
+    + '\nthis.requestHandler = gw.requestHandler;', ctx);
+  ctx.requestHandler({id: 'old-prompt', method: 'approval', params: {
+    session_id: 'sid-1', stream_id: 'stream-live', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1',
+  }});
+  assert.equal(ctx.chat.pendingPromptRecoveries.get('old-prompt').params.run_id, 'run-1');
 });
 
 test('transient prompt answer send failure keeps correlation and exposes recovery', () => {
@@ -1119,6 +1173,12 @@ test('close rejects and clears pending RPCs, marking prompt delivery uncertain',
   await assert.rejects(pending, error => error && error.data && error.data.delivery_uncertain === true);
   assert.equal(gw.pending.size, 0);
   assert.equal(closed, 1);
+});
+
+test('scoped prompt denial reports a disconnected transport to retain correlation', () => {
+  const {gw} = gateway();
+  gw.ws = null;
+  assert.equal(gw.fail('prompt-1', -32001, 'stale owner'), false);
 });
 
 test('teardown isolates uncertain delivery metadata per pending RPC', async () => {
