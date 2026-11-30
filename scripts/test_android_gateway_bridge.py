@@ -477,7 +477,91 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         prompt = next(frame for frame in sent if frame.get("method") == "approval")
         self.assertNotIn("_gateway_inflight", prompt["params"])
         self.assertEqual(prompt["params"]["run_id"], "run-a")
-        self.assertIsNone(prompt["params"]["mirror_token"])
+        self.assertNotIn("mirror_token", prompt["params"])
+
+    def test_pinned_local_prompts_keep_stream_scope_without_synthetic_run_id(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        sent = []
+        bridge._send = sent.append
+        bridge._dispatch_sse(
+            "approval",
+            json.dumps({"session_id": "sid-local", "approval_id": "approval-local", "command": "echo hi"}),
+            "sid-local", "stream-local",
+        )
+        bridge._dispatch_sse(
+            "clarify",
+            json.dumps({"session_id": "sid-local", "clarify_id": "clarify-local", "question": "which?"}),
+            "sid-local", "stream-local",
+        )
+        prompts = [frame for frame in sent if frame.get("method") in {"approval", "clarify"}]
+        self.assertEqual({frame["method"] for frame in prompts}, {"approval", "clarify"})
+        for frame in prompts:
+            self.assertEqual(frame["params"]["stream_id"], "stream-local")
+            self.assertNotIn("run_id", frame["params"])
+            self.assertNotIn("mirror_token", frame["params"])
+            self.assertTrue(frame["params"]["_gateway_stream_scoped_prompt"])
+
+    def test_pinned_local_approval_and_clarify_answers_use_only_the_local_contract(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        sent = []
+        bridge._send = sent.append
+        bridge._dispatch_sse(
+            "approval",
+            json.dumps({"session_id": "sid-local", "approval_id": "approval-local", "run_id": "local-run"}),
+            "sid-local", "stream-local",
+        )
+        bridge._dispatch_sse(
+            "clarify",
+            json.dumps({"session_id": "sid-local", "clarify_id": "clarify-local"}),
+            "sid-local", "stream-local",
+        )
+        approval = next(frame for frame in sent if frame.get("method") == "approval")
+        clarify = next(frame for frame in sent if frame.get("method") == "clarify")
+        calls = []
+
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": "stream-local"}}
+            if path.startswith("/api/clarify/pending?"):
+                return {"pending": {"session_id": "sid-local", "clarify_id": "clarify-local"}}
+            return {"ok": True}
+
+        bridge._request = request
+        bridge._handle_server_response({"id": approval["id"], "result": {"choice": "once"}})
+        bridge._handle_server_response({"id": clarify["id"], "result": {"answer": "first"}})
+        approval_body = next(body for _method, path, body in calls if path == "/api/approval/respond")
+        clarify_body = next(body for _method, path, body in calls if path == "/api/clarify/respond")
+        self.assertEqual(approval_body, {
+            "session_id": "sid-local", "approval_id": "approval-local", "choice": "once",
+        })
+        self.assertEqual(clarify_body, {
+            "session_id": "sid-local", "clarify_id": "clarify-local",
+            "answer": "first", "response": "first",
+        })
+
+    def test_remote_approval_owner_metadata_is_forwarded_only_as_a_complete_pair(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        request_id = bridge._register_prompt("approval", {
+            "session_id": "sid-remote", "approval_id": "approval-remote",
+            "run_id": "run-remote", "mirror_token": "mirror-remote",
+            "stream_id": "stream-remote", "execution_generation": "generation-remote",
+        })
+        calls = []
+        bridge._request = lambda method, path, body=None: calls.append((method, path, body)) or {"ok": True}
+        bridge._event = lambda *_args, **_kwargs: None
+        bridge._handle_server_response({"id": request_id, "result": {"choice": "once"}})
+        body = calls[-1][2]
+        self.assertEqual(body["run_id"], "run-remote")
+        self.assertEqual(body["mirror_token"], "mirror-remote")
+        self.assertNotIn("stream_id", body)
+        self.assertNotIn("execution_generation", body)
 
     def test_inflight_prompt_reemit_stays_disabled_after_an_answer_was_started(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -653,8 +737,8 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(calls[2][2]["answer"], calls[2][2]["response"])
         self.assertEqual(calls[2][2]["run_id"], "run-1")
         self.assertEqual(calls[2][2]["mirror_token"], "mirror-1")
-        self.assertEqual(calls[2][2]["stream_id"], "stream-1")
-        self.assertEqual(calls[2][2]["execution_generation"], "generation-1")
+        self.assertNotIn("stream_id", calls[2][2])
+        self.assertNotIn("execution_generation", calls[2][2])
         self.assertNotIn(request_id, bridge.server_requests)
         self.assertEqual(events[-1][0], "prompt.resolved")
 

@@ -29,6 +29,18 @@ class AgentJobPayloadStore(context: Context) {
             put("executionGeneration", payload.executionGeneration ?: JSONObject.NULL)
             put("goalContinuationId", payload.goalContinuationId ?: JSONObject.NULL)
             put("operationToken", payload.operationToken ?: JSONObject.NULL)
+            put("preAdmissionSnapshot", payload.preAdmissionSnapshot?.let { snapshot ->
+                JSONObject().apply {
+                    put("running", snapshot.running)
+                    put("activeStreamId", snapshot.activeStreamId ?: JSONObject.NULL)
+                    put("pendingUserMessage", snapshot.pendingUserMessage ?: JSONObject.NULL)
+                    put("pendingGoalContinuationId", snapshot.pendingGoalContinuationId ?: JSONObject.NULL)
+                    put("journalStreamId", snapshot.journalStreamId ?: JSONObject.NULL)
+                    put("journalRunId", snapshot.journalRunId ?: JSONObject.NULL)
+                    put("journalTerminal", snapshot.journalTerminal)
+                    put("journalNonterminal", snapshot.journalNonterminal)
+                }
+            } ?: JSONObject.NULL)
             put("pendingAction", payload.pendingAction ?: JSONObject.NULL)
             put("admissionPending", payload.admissionPending)
             put("createdAt", payload.createdAt)
@@ -56,6 +68,23 @@ class AgentJobPayloadStore(context: Context) {
             executionGeneration = json.optString("executionGeneration").takeUnless { it.isBlank() || it == "null" },
             goalContinuationId = json.optString("goalContinuationId").takeUnless { it.isBlank() || it == "null" },
             operationToken = json.optString("operationToken").takeUnless { it.isBlank() || it == "null" },
+            preAdmissionSnapshot = json.optJSONObject("preAdmissionSnapshot")?.let { snapshot ->
+                AgentAdmissionSnapshot(
+                    running = snapshot.optBoolean("running", false),
+                    activeStreamId = snapshot.optString("activeStreamId")
+                        .takeUnless { it.isBlank() || it == "null" },
+                    pendingUserMessage = snapshot.optString("pendingUserMessage")
+                        .takeUnless { it.isBlank() || it == "null" },
+                    pendingGoalContinuationId = snapshot.optString("pendingGoalContinuationId")
+                        .takeUnless { it.isBlank() || it == "null" },
+                    journalStreamId = snapshot.optString("journalStreamId")
+                        .takeUnless { it.isBlank() || it == "null" },
+                    journalRunId = snapshot.optString("journalRunId")
+                        .takeUnless { it.isBlank() || it == "null" },
+                    journalTerminal = snapshot.optBoolean("journalTerminal", false),
+                    journalNonterminal = snapshot.optBoolean("journalNonterminal", false),
+                )
+            },
             pendingAction = json.optString("pendingAction").takeUnless { it.isBlank() || it == "null" },
             admissionPending = json.optBoolean("admissionPending", false),
             createdAt = json.optLong("createdAt", 0L),
@@ -108,6 +137,20 @@ enum class AgentJobMode(val value: String) {
     }
 }
 
+data class AgentAdmissionSnapshot(
+    val running: Boolean,
+    val activeStreamId: String? = null,
+    val pendingUserMessage: String? = null,
+    val pendingGoalContinuationId: String? = null,
+    val journalStreamId: String? = null,
+    val journalRunId: String? = null,
+    val journalTerminal: Boolean = false,
+    val journalNonterminal: Boolean = false,
+) {
+    fun isIdle(): Boolean = !running && activeStreamId.isNullOrBlank()
+        && pendingUserMessage.isNullOrBlank() && !journalNonterminal
+}
+
 data class AgentJobPayload(
     val profileId: String,
     val sessionId: String,
@@ -120,6 +163,7 @@ data class AgentJobPayload(
     val executionGeneration: String? = null,
     val goalContinuationId: String? = null,
     val operationToken: String? = null,
+    val preAdmissionSnapshot: AgentAdmissionSnapshot? = null,
     val pendingAction: String? = null,
     val admissionPending: Boolean = false,
 )

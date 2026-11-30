@@ -1435,11 +1435,12 @@
 
   function promptOwnerMatches(payload) {
     const owner = promptOwnerTuple(payload);
+    const streamScopedPrompt = payload && payload._gateway_stream_scoped_prompt === true;
     if (!owner.sessionId || owner.sessionId !== String(chat.sid || '')) return false;
-    // The pinned stream-status projection guarantees stream_id + run_id. The
-    // mirror/generation fields are optional extensions and may be absent on a
-    // prompt re-emitted from durable recovery.
-    if (owner.streamId == null || owner.runId == null) return false;
+    // Pinned local approval/clarify requests carry the active stream scope but
+    // no gateway run owner.  Accept that exact bridge-marked shape without
+    // inventing a run_id; all other prompts still require stream_id + run_id.
+    if (owner.streamId == null || (!streamScopedPrompt && owner.runId == null)) return false;
     if (owner.streamId && (
       isRetiredStream(owner.streamId)
       || (chat.streamId && owner.streamId !== chat.streamId)

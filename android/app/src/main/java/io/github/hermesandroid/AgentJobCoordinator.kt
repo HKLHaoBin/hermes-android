@@ -219,8 +219,11 @@ object AgentJobCoordinator {
             // A UI handoff with an unresolved stream/admission is still owned by
             // the server. Explicit resume cannot turn that uncertainty into a
             // fresh native admission.
-            if (payload.mode == AgentJobMode.UI_HANDOFF &&
-                (payload.admissionPending || (payload.streamId != null && remoteIdentity == null))) {
+            if (payload.admissionPending && remoteIdentity == null) {
+                return@synchronized null
+            }
+            if ((payload.admissionPending || payload.mode == AgentJobMode.UI_HANDOFF) &&
+                remoteIdentity != null && !remoteIdentity.hasSafeOwnerTuple) {
                 return@synchronized null
             }
             ResumeCandidate(record, schedule, payload, runtime, remoteIdentity)
@@ -230,7 +233,7 @@ object AgentJobCoordinator {
         // in durable custody until cancel or an exact terminal journal proves it
         // is safe to release.
         val remoteIdentity = candidate.remoteIdentity.takeIf {
-            candidate.payload.mode == AgentJobMode.UI_HANDOFF
+            candidate.payload.admissionPending || candidate.payload.mode == AgentJobMode.UI_HANDOFF
         }
         val remoteSettled = if (remoteIdentity == null) {
             true
@@ -266,10 +269,12 @@ object AgentJobCoordinator {
                     executionGeneration = null,
                     pendingAction = null,
                     admissionPending = false,
+                    preAdmissionSnapshot = null,
                 )
                 latestPayload.pendingAction != null || latestPayload.admissionPending -> latestPayload.copy(
                     pendingAction = null,
                     admissionPending = false,
+                    preAdmissionSnapshot = null,
                 )
                 else -> null
             }
@@ -599,7 +604,7 @@ object AgentJobCoordinator {
     ): Boolean = record.state in setOf(JobState.CANCELLED, JobState.PAUSED, JobState.FAILED) &&
         schedule.payloadRef == record.jobId &&
         payload.mode == AgentJobMode.UI_HANDOFF && payload.streamId == null &&
-        System.currentTimeMillis() - payload.createdAt < UI_HANDOFF_TIMEOUT_MS
+        payload.admissionPending
 
     private fun tick(generation: Long, owner: String, snapshot: HermesRuntime.Snapshot) = synchronized(lock) {
         if (!isGenerationActive(generation) || activeJobId != null) return@synchronized
@@ -740,6 +745,7 @@ object AgentJobCoordinator {
             mirrorToken = null,
             executionGeneration = null,
             operationToken = "agent:$nextJobId",
+            preAdmissionSnapshot = null,
             pendingAction = null,
             admissionPending = false,
             createdAt = System.currentTimeMillis(),
@@ -768,6 +774,16 @@ object AgentJobCoordinator {
         var identity = payload.runIdentity()
         var admissionMarked = payload.admissionPending
         try {
+            if (payload.mode == AgentJobMode.UI_HANDOFF && payload.streamId == null && !admissionMarked) {
+                boundPayload = synchronized(lock) {
+                    val latest = jobLedger.get(initial.profileId, initial.jobId) ?: return
+                    if (latest.state != JobState.QUEUED || latest.updatedAt != initial.updatedAt) return
+                    val marked = boundPayload.copy(admissionPending = true)
+                    payloadStore?.save(schedule.payloadRef, marked)
+                    admissionMarked = true
+                    marked
+                }
+            }
             if (payload.mode == AgentJobMode.UI_HANDOFF) {
                 val deadline = System.currentTimeMillis() + UI_HANDOFF_TIMEOUT_MS
                 while (System.currentTimeMillis() < deadline) {
@@ -780,7 +796,8 @@ object AgentJobCoordinator {
                     val expected = binding.runIdentity()
                     if (expected != null) {
                         val status = runCatching { client.streamStatus(binding.sessionId, expected) }.getOrNull()
-                        if (status != null && (status.active || status.terminal)) {
+                        if (status != null && (status.active || status.terminal) &&
+                            status.identity.hasSafeOwnerTuple) {
                             identity = status.identity
                             boundPayload = binding.withIdentity(identity)
                             break
@@ -806,7 +823,7 @@ object AgentJobCoordinator {
                 jobLedger.transition(current.profileId, current.jobId, JobState.QUEUED, current.updatedAt,
                     JobState.RUNNING, workerId = owner)?.also { publishJobLocked(it) } ?: return
             }
-            if (payload.mode == AgentJobMode.NATIVE && payload.admissionPending && identity == null) {
+            if (boundPayload.mode == AgentJobMode.NATIVE && boundPayload.admissionPending && identity == null) {
                 val recovered = recoverNativeAdmissionIdentity(client, boundPayload)
                 if (recovered != null) {
                     boundPayload = recovered.first
@@ -823,16 +840,25 @@ object AgentJobCoordinator {
                 markRecovery(generation, current, "cancel requested before exact stream identity was recovered")
                 return
             }
-            if (payload.mode == AgentJobMode.NATIVE && identity == null) {
+            if (boundPayload.mode == AgentJobMode.NATIVE && identity == null) {
+                val preAdmission = client.sessionStatus(boundPayload.sessionId)
+                val preAdmissionSnapshot = client.admissionSnapshot(preAdmission)
+                if (!preAdmissionSnapshot.isIdle()) {
+                    markRecovery(generation, current, "Agent admission precondition is not idle; refusing duplicate start")
+                    return
+                }
                 boundPayload = synchronized(lock) {
                     val latest = jobLedger.get(current.profileId, current.jobId) ?: return@synchronized boundPayload
                     if (latest.state != JobState.RUNNING || latest.updatedAt != current.updatedAt) return@synchronized boundPayload
                     admissionMarked = true
-                    boundPayload.copy(admissionPending = true).also {
+                    boundPayload.copy(
+                        admissionPending = true,
+                        preAdmissionSnapshot = preAdmissionSnapshot,
+                    ).also {
                         payloadStore?.save(schedule.payloadRef, it)
                     }
                 }
-                val admitted = client.start(boundPayload)
+                val admitted = client.start(boundPayload, preAdmission)
                     ?: throw IllegalStateException("Agent submission identity unavailable")
                 identity = admitted
                 boundPayload = persistIdentity(current, schedule, boundPayload, identity) ?: return
@@ -907,6 +933,8 @@ object AgentJobCoordinator {
         client: AgentJobClient,
         admission: AgentJobPayload,
     ): Pair<AgentJobPayload, AgentJobClient.RunIdentity>? {
+        val snapshot = admission.preAdmissionSnapshot ?: return null
+        if (!snapshot.isIdle()) return null
         val session = runCatching { client.sessionStatus(admission.sessionId) }.getOrNull() ?: return null
         val recoveredStream = session.streamId ?: session.journalStreamId ?: return null
         val recoveredGoal = session.pendingGoalContinuationId ?:
@@ -970,6 +998,7 @@ object AgentJobCoordinator {
         }.getOrNull() ?: return null
         if (!recovered.active && !recovered.terminal) return null
         val identity = recovered.identity
+        if (!identity.hasSafeOwnerTuple) return null
         return binding.withIdentity(identity) to identity
     }
 
@@ -983,6 +1012,7 @@ object AgentJobCoordinator {
         runId = identity.runId ?: runId,
         mirrorToken = identity.mirrorToken ?: mirrorToken,
         executionGeneration = identity.executionGeneration ?: executionGeneration,
+        preAdmissionSnapshot = null,
         admissionPending = false,
     )
 
@@ -992,6 +1022,7 @@ object AgentJobCoordinator {
         payload: AgentJobPayload,
         identity: AgentJobClient.RunIdentity,
     ): AgentJobPayload? = synchronized(lock) {
+        if (!identity.hasSafeOwnerTuple) return@synchronized null
         val latest = ledger?.get(current.profileId, current.jobId) ?: return@synchronized null
         if (latest.state != JobState.RUNNING || latest.updatedAt != current.updatedAt) return@synchronized null
         val updated = payload.withIdentity(identity)

@@ -59,8 +59,8 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
 
     enum class CancelResult { CONFIRMED, NOT_ACTIVE, DELIVERY_UNCERTAIN }
 
-    fun start(payload: AgentJobPayload): RunIdentity? {
-        val session = sessionStatus(payload.sessionId)
+    fun start(payload: AgentJobPayload, captured: SessionStatus? = null): RunIdentity? {
+        val session = captured ?: sessionStatus(payload.sessionId)
         check(!session.running && !session.journalNonterminal) { "Agent session already running" }
         val body = JSONObject().apply {
             put("session_id", payload.sessionId)
@@ -84,6 +84,17 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         val status = runCatching { streamStatus(payload.sessionId, responseIdentity) }.getOrNull()
         return (status?.identity ?: responseIdentity).takeIf { it.hasSafeOwnerTuple }
     }
+
+    fun admissionSnapshot(session: SessionStatus): AgentAdmissionSnapshot = AgentAdmissionSnapshot(
+        running = session.running,
+        activeStreamId = session.streamId,
+        pendingUserMessage = session.pendingUserMessage,
+        pendingGoalContinuationId = session.pendingGoalContinuationId,
+        journalStreamId = session.journalStreamId,
+        journalRunId = session.journalRunId,
+        journalTerminal = session.journalTerminal,
+        journalNonterminal = session.journalNonterminal,
+    )
 
     fun sessionStatus(sessionId: String): SessionStatus {
         val encoded = URLEncoder.encode(sessionId, StandardCharsets.UTF_8.name())

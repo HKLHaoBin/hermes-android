@@ -751,6 +751,21 @@ test('recovered prompt with the pinned stream/run owner does not require optiona
   assert.deepEqual(f.failed, []);
 });
 
+test('pinned local prompts remain answerable with stream scope and no synthetic run id', () => {
+  const f = fencedRecoveryFixture();
+  f.chat.streamId = 'stream-local';
+  f.chat.retiredStreamId = null;
+  f.chat.runId = null;
+  f.chat.mirrorToken = null;
+  f.chat.executionGeneration = null;
+  f.gw.requestHandler({id: 'local-prompt', method: 'approval', params: {
+    session_id: 'sid-1', stream_id: 'stream-local', _gateway_stream_scoped_prompt: true,
+  }});
+  assert.equal(f.approvals, 1);
+  assert.deepEqual(f.failed, []);
+  assert.equal(f.chat.runId, null);
+});
+
 test('prompt answers and recovery reject a stale full owner tuple', async () => {
   const promptStart = source.indexOf('  function addPromptRecoveryControl(');
   const promptEnd = source.indexOf('  const APPROVAL_LABELS', promptStart);

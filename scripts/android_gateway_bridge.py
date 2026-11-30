@@ -216,6 +216,13 @@ def _owner_matches(expected: dict[str, Any], observed: dict[str, Any]) -> bool:
     )
 
 
+def _remote_owner_fields(owner: dict[str, Any]) -> dict[str, Any]:
+    """Return only the pinned approval/clarify relay owner pair."""
+    if owner["run_id"] in (None, "") or owner["mirror_token"] in (None, ""):
+        return {}
+    return {"run_id": owner["run_id"], "mirror_token": owner["mirror_token"]}
+
+
 def _operation_token(payload: Any) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -345,11 +352,25 @@ def _prompt_owner_tuple(payload: dict[str, Any], stream_id: str | None = None) -
 def _normalize_prompt_owner(payload: dict[str, Any], stream_id: str | None = None) -> dict[str, Any]:
     normalized = dict(payload)
     owner = _prompt_owner_tuple(normalized, stream_id)
-    normalized["run_id"] = owner["run_id"]
-    normalized["mirror_token"] = owner["mirror_token"]
-    normalized["stream_id"] = owner["stream_id"]
-    normalized["execution_generation"] = owner["execution_generation"]
+    for key in _OWNER_KEYS:
+        value = owner[key]
+        if value not in (None, ""):
+            normalized[key] = value
+        else:
+            # Keep the pinned local prompt shape intact.  A missing run_id is
+            # not an invitation to manufacture one from stream_id.
+            normalized.pop(key, None)
     return normalized
+
+
+def _is_stream_scoped_prompt(kind: str, payload: dict[str, Any]) -> bool:
+    owner = _prompt_owner_tuple(payload)
+    return (
+        kind in {"approval", "clarify"}
+        and owner["stream_id"] not in (None, "")
+        and owner["run_id"] in (None, "")
+        and owner["mirror_token"] in (None, "")
+    )
 
 
 def _prompt_identity(kind: str, payload: dict[str, Any], stream_id: str | None = None) -> str:
@@ -404,7 +425,10 @@ def _validate_clarify_owner(requester, payload: dict[str, Any]) -> None:
     clarify_id = str(payload.get("clarify_id") or payload.get("id") or "")
     if not session_id or not clarify_id:
         raise BridgeHttpError(409, "clarify owner is incomplete", {"stale_owner": True})
-    if not _owner_is_safe(owner):
+    stream_scoped = payload.get("_gateway_stream_scoped_prompt") is True
+    if not _owner_is_safe(owner) and not (
+        stream_scoped and owner["stream_id"] not in (None, "") and owner["run_id"] in (None, "")
+    ):
         raise BridgeHttpError(409, "clarify owner is incomplete", {"stale_owner": True})
     session_data = requester._request(
         "GET", "/api/session?session_id=" + urllib.parse.quote(session_id) + "&messages=0",
@@ -434,6 +458,12 @@ def _validate_clarify_owner(requester, payload: dict[str, Any]) -> None:
     if not matches:
         raise BridgeHttpError(409, "clarify is no longer pending", {"stale_owner": True})
     observed = _prompt_owner_tuple(matches[0])
+    if stream_scoped:
+        if observed["run_id"] not in (None, "") or observed["mirror_token"] not in (None, ""):
+            raise BridgeHttpError(409, "clarify owner changed", {"stale_owner": True})
+        if observed["stream_id"] not in (None, "", owner["stream_id"]):
+            raise BridgeHttpError(409, "clarify owner changed", {"stale_owner": True})
+        return
     for key in _SAFE_OWNER_KEYS:
         expected = owner[key]
         actual = observed[key]
@@ -642,6 +672,10 @@ class _GatewayBridge:
         payload = _normalize_prompt_owner(payload, stream_id)
         if stream_id:
             payload.setdefault("stream_id", stream_id)
+        if _is_stream_scoped_prompt(kind, payload):
+            payload["_gateway_stream_scoped_prompt"] = True
+        else:
+            payload.pop("_gateway_stream_scoped_prompt", None)
         prompt_key = _prompt_identity(kind, payload, stream_id)
         with self.server_request_lock:
             existing_request = self.prompt_keys.get(prompt_key)
@@ -1691,9 +1725,7 @@ class _GatewayBridge:
                     "approval_id": payload.get("approval_id") or payload.get("id") or "",
                     "choice": result.get("choice", "deny"),
                 }
-                for key in _OWNER_KEYS:
-                    if owner[key] not in (None, ""):
-                        body[key] = owner[key]
+                body.update(_remote_owner_fields(owner))
                 response = self._request("POST", "/api/approval/respond", body)
             elif kind == "clarify":
                 answer = _clarify_answer(result)
@@ -1705,9 +1737,7 @@ class _GatewayBridge:
                     "answer": answer,
                     "response": answer,
                 }
-                for key in _OWNER_KEYS:
-                    if owner[key] not in (None, ""):
-                        body[key] = owner[key]
+                body.update(_remote_owner_fields(owner))
                 response = self._request("POST", "/api/clarify/respond", body)
             else:
                 raise RuntimeError(f"Unsupported prompt type: {kind}")

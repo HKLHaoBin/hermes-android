@@ -182,6 +182,40 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("latest.updatedAt != candidate.record.updatedAt", resume)
         self.assertIn("restorePayloadLocked", resume)
 
+    def test_resume_does_not_turn_native_admission_uncertainty_into_a_fresh_start(self):
+        resume = operation(COORDINATOR, "resumeJob")
+        self.assertIn("payload.admissionPending && remoteIdentity == null", resume)
+        self.assertIn("candidate.payload.admissionPending", resume)
+        self.assertIn("preAdmissionSnapshot = null", resume)
+
+    def test_native_admission_persists_an_idle_snapshot_before_start_and_requires_it_for_recovery(self):
+        execute = operation(COORDINATOR, "execute")
+        self.assertIn("val preAdmission = client.sessionStatus(boundPayload.sessionId)", execute)
+        self.assertIn("preAdmissionSnapshot", execute)
+        self.assertIn("client.start(boundPayload, preAdmission)", execute)
+        native = operation(COORDINATOR, "recoverNativeAdmissionIdentity")
+        self.assertIn("admission.preAdmissionSnapshot ?: return null", native)
+        self.assertIn("snapshot.isIdle()", native)
+        store = PAYLOAD
+        self.assertIn("preAdmissionSnapshot", store)
+        self.assertIn("JSONObject", store)
+
+    def test_ui_recovery_never_persists_a_stream_only_owner(self):
+        execute = operation(COORDINATOR, "execute")
+        self.assertIn("status.identity.hasSafeOwnerTuple", execute)
+        handoff = operation(COORDINATOR, "recoverUiHandoffIdentity")
+        self.assertIn("if (!identity.hasSafeOwnerTuple) return null", handoff)
+        persist = operation(COORDINATOR, "persistIdentity")
+        self.assertIn("if (!identity.hasSafeOwnerTuple) return@synchronized null", persist)
+
+    def test_uncertain_ui_handoff_keeps_durable_custody_past_the_initial_wait(self):
+        execute = operation(COORDINATOR, "execute")
+        self.assertIn("mode == AgentJobMode.UI_HANDOFF", execute)
+        self.assertIn("admissionPending = true", execute)
+        retain = operation(COORDINATOR, "retainLateUiBinding")
+        self.assertIn("payload.admissionPending", retain)
+        self.assertNotIn("System.currentTimeMillis() - payload.createdAt", retain)
+
     def test_bound_queued_controls_cancel_the_exact_stream_off_the_shared_mutation_gate(self):
         for name in ("cancelJob", "pauseJob"):
             self.assertIn("requestQueuedBoundActionLocked(current, JobAction.", operation(COORDINATOR, name))
