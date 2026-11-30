@@ -44,6 +44,13 @@ class HermesService : Service() {
         val ownerToken: String,
         val generation: Long,
     )
+    /** Exact handle to a shell that has not been allowed to execute the runtime. */
+    private data class PendingProcessLaunch(
+        val process: java.lang.Process,
+        val root: String,
+        val ownerToken: String,
+        val generation: Long,
+    )
     private data class ProcessOwnerRecord(
         val root: String,
         val ownerToken: String,
@@ -75,6 +82,7 @@ class HermesService : Service() {
     private var worker: Thread? = null
     @Volatile private var process: java.lang.Process? = null
     @Volatile private var processOwner: ProcessOwner? = null
+    @Volatile private var pendingProcessLaunch: PendingProcessLaunch? = null
     @Volatile private var processGeneration: Long? = null
     @Volatile private var processRoot: String? = null
     @Volatile private var pid: Int = 0
@@ -852,7 +860,7 @@ class HermesService : Service() {
             }
             val includedManifest = installer.manifest()
             if (installer.activeSlotId() == null) quiescePayload(installer.root.absolutePath)
-            val legacyResult = installer.migrateLegacy { !isGenerationCurrent(generation) }
+            val legacyResult = installer.migrateLegacy({ !isGenerationCurrent(generation) }, ::quiescePayload)
             if (legacyResult == PayloadInstaller.LegacyMigrationResult.NO_TRUSTED_MANIFEST) {
                 log("旧版运行环境缺少可信 manifest/sidecar；本次升级不提供 previous-good fallback")
             }
@@ -941,7 +949,7 @@ class HermesService : Service() {
             acquireWakeLock()
 
             val cmd = RuntimeEnv.command(installer.root, manifest, port)
-            val pb = ProcessBuilder(cmd)
+            val pb = ProcessBuilder(ProcUtil.gatedCommand(cmd))
                 .directory(RuntimeEnv.home(this))
                 .redirectErrorStream(true)
             val env = pb.environment()
@@ -963,22 +971,16 @@ class HermesService : Service() {
                 if (generation != commandGeneration || stopping || !isProcessCommandCurrent(processCommandGeneration)) {
                     throw PayloadInstaller.InstallCancelledException()
                 }
-                writeProcessOwnerRecord(launchRoot, ownerToken)
-                proc = try {
-                    pb.start()
-                } catch (error: Throwable) {
-                    try {
-                        clearProcessOwnerRecord(launchRoot, ownerToken)
-                    } catch (cleanupFailure: Throwable) {
-                        error.addSuppressed(cleanupFailure)
-                    }
-                    throw error
-                }
+                // A failed start leaves no durable empty owner. Until the gate
+                // opens, the exact Process handle is sufficient to cancel the
+                // blocked shell, which cannot yet have payload descendants.
+                proc = pb.start()
+                launchedProcess = proc
                 process = proc
                 processGeneration = generation
                 processRoot = launchRoot
+                pendingProcessLaunch = PendingProcessLaunch(proc, launchRoot, ownerToken, generation)
             }
-            launchedProcess = proc
             val child = ProcUtil.findOwnedChild(ownerToken)
                 ?: throw IOException("Hermes runtime child owner was not observed before timeout")
             if (child.pid <= 0 || child.startTime <= 0L) {
@@ -986,23 +988,35 @@ class HermesService : Service() {
             }
             val childPid = child.pid
             val childStartTime = child.startTime
-            // Make the launched identity durable before publishing it only in
-            // memory. App death after this point must retain the exact lineage.
-            writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))
             synchronized(lifecycleLock) {
-                if (generation != commandGeneration || stopping || !isProcessCommandCurrent(processCommandGeneration)) {
-                    proc.destroy()
-                    throw PayloadInstaller.InstallCancelledException()
+                synchronized(processWidePublicationLock) {
+                    val pending = pendingProcessLaunch
+                    if (generation != commandGeneration || stopping || !isProcessCommandCurrent(processCommandGeneration) ||
+                        pending == null || !pendingLaunchIsCurrentLocked(pending) || pending.ownerToken != ownerToken) {
+                        throw PayloadInstaller.InstallCancelledException()
+                    }
+                    if (!ProcUtil.isCurrent(childPid, childStartTime, ownerToken, launchRoot)) {
+                        throw IOException("pending process identity changed before launch publication")
+                    }
+                    // No runtime code executes before this complete, nonempty
+                    // identity is durable. Discovery/persistence failures retain
+                    // the blocked launch handle for normal cleanup and STOP.
+                    writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))
+                    pid = childPid
+                    processOwner = ProcessOwner(
+                        proc,
+                        childPid,
+                        childStartTime,
+                        launchRoot,
+                        ownerToken,
+                        generation,
+                    )
+                    pendingProcessLaunch = null
+                    proc.outputStream.use { gate ->
+                        gate.write((ownerToken + "\n").toByteArray(Charsets.UTF_8))
+                        gate.flush()
+                    }
                 }
-                pid = childPid
-                processOwner = ProcessOwner(
-                    proc,
-                    childPid,
-                    childStartTime,
-                    launchRoot,
-                    ownerToken,
-                    generation,
-                )
             }
             HermesRuntime.update { it.copy(pid = pid) }
             pump = thread(name = "hermes-log") { pumpLog(proc) }
@@ -1241,6 +1255,31 @@ class HermesService : Service() {
         }
     }
 
+    private fun pendingLaunchIsCurrentLocked(launch: PendingProcessLaunch): Boolean {
+        return pendingProcessLaunch === launch && process === launch.process && processOwner == null &&
+            processRoot == launch.root && processGeneration == launch.generation
+    }
+
+    /** Only a blocked, never-released launch may use exact-handle cancellation. */
+    private fun cancelPendingLaunch(launch: PendingProcessLaunch) {
+        synchronized(lifecycleLock) {
+            if (!pendingLaunchIsCurrentLocked(launch)) {
+                throw IOException("pending process launch changed during cleanup")
+            }
+            launch.process.destroy()
+        }
+        var interrupted = false
+        while (true) {
+            try {
+                launch.process.waitFor()
+                break
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+    }
+
     /** Stop the process before changing the slot it was executing from. */
     private fun stopOwnedProcess(
         root: String?,
@@ -1286,11 +1325,13 @@ class HermesService : Service() {
             }
             val proc: java.lang.Process?
             val owner: ProcessOwner?
+            val pending: PendingProcessLaunch?
             val target: Int
             val ownerMatches: Boolean
             synchronized(lifecycleLock) {
                 owner = processOwner
                 proc = process
+                pending = pendingProcessLaunch
                 val processMatches = proc != null && proc === requestedProcess &&
                     (root == null || processRoot == root) &&
                     (generation == null || processGeneration == generation)
@@ -1309,8 +1350,14 @@ class HermesService : Service() {
                 return
             }
             if (ownerMatches) {
+                if (owner == null && pending != null) {
+                    // Join the blocked shell before the unrecorded-root scan;
+                    // it has not executed any payload and has no descendants.
+                    cancelPendingLaunch(pending)
+                }
                 val identityCurrent = synchronized(lifecycleLock) {
-                    owner == null || proc == null || !proc.isAliveCompat() || ownerIsCurrentLocked(owner)
+                    proc == null || !proc.isAliveCompat() ||
+                        (owner != null && ownerIsCurrentLocked(owner))
                 }
                 if (!identityCurrent) {
                     throw IOException("owned process identity changed during cleanup")
@@ -1327,8 +1374,15 @@ class HermesService : Service() {
                         )
                     }
                 }
-                if (proc?.isAliveCompat() == true) proc.destroy()
-                val cleanupRoot = root ?: owner?.root
+                synchronized(lifecycleLock) {
+                    if (proc?.isAliveCompat() == true) {
+                        if (owner == null || !ownerIsCurrentLocked(owner)) {
+                            throw IOException("owned process identity changed before destroy")
+                        }
+                        proc.destroy()
+                    }
+                }
+                val cleanupRoot = root ?: owner?.root ?: pending?.root
                 if (proc != null && cleanupRoot == null) {
                     throw IOException("owned process has no trusted payload root")
                 }
@@ -1356,6 +1410,7 @@ class HermesService : Service() {
                         throw IOException("owned process changed before cleanup could be committed")
                     }
                     process = null
+                    pendingProcessLaunch = null
                     processGeneration = null
                     processRoot = null
                     if (owner == null || processOwner === owner) processOwner = null
@@ -1393,10 +1448,10 @@ class HermesService : Service() {
     private fun writeProcessOwnerRecord(
         root: String,
         ownerToken: String,
-        lineage: Map<Int, Long> = emptyMap(),
+        lineage: Map<Int, Long>,
     ) {
         synchronized(processWidePublicationLock) {
-            if (root.isBlank() || ownerToken.isBlank() || lineage.any { it.key <= 0 || it.value <= 0L }) {
+            if (root.isBlank() || ownerToken.isBlank() || lineage.isEmpty() || lineage.any { it.key <= 0 || it.value <= 0L }) {
                 throw IOException("process owner record identity is invalid")
             }
             filesDir.mkdirs()
@@ -1600,19 +1655,22 @@ class HermesService : Service() {
         try {
             val proc: java.lang.Process?
             val owner: ProcessOwner?
+            val pending: PendingProcessLaunch?
             val target: Int
             synchronized(lifecycleLock) {
                 if (!teardownGenerationOwns(generation)) return false
                 stopping = true
                 proc = process
                 owner = processOwner
+                pending = pendingProcessLaunch
                 target = owner?.pid ?: 0
                 if (proc != null || target > 0 || worker?.isAlive == true) {
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
                 }
                 val processAlive = proc?.isAliveCompat() == true
                 val ownerVerified = owner != null && processAlive && ownerIsCurrentLocked(owner)
-                if (processAlive && !ownerVerified) {
+                val pendingVerified = pending != null && processAlive && pendingLaunchIsCurrentLocked(pending)
+                if (processAlive && !ownerVerified && !pendingVerified) {
                     throw IOException("owned process identity unresolved during teardown")
                 }
                 if (ownerVerified && target > 0 && teardownGenerationOwns(generation)) {
@@ -1627,7 +1685,9 @@ class HermesService : Service() {
                     return false
                 }
                 if (proc?.isAliveCompat() == true) {
-                    if (owner == null || !ownerIsCurrentLocked(owner) || !teardownGenerationOwns(generation)) {
+                    val currentIdentity = if (pending != null) pendingLaunchIsCurrentLocked(pending)
+                        else owner != null && ownerIsCurrentLocked(owner)
+                    if (!currentIdentity || !teardownGenerationOwns(generation)) {
                         throw IOException("owned process identity changed during teardown")
                     }
                     proc.destroy()
@@ -1646,7 +1706,7 @@ class HermesService : Service() {
             processWideTeardownFence.lock()
             fenceHeld = true
             if (!teardownGenerationOwns(generation)) return false
-            val cleanupRoot = owner?.root ?: runCatching { PayloadInstaller(this).root.absolutePath }.getOrNull()
+            val cleanupRoot = owner?.root ?: pending?.root ?: runCatching { PayloadInstaller(this).root.absolutePath }.getOrNull()
             if (cleanupRoot == null) throw IOException("无法确定 payload root，拒绝发布 STOPPED")
             quiescePayload(cleanupRoot) { teardownGenerationOwns(generation) }
             if (!teardownGenerationOwns(generation)) return false
@@ -1654,6 +1714,7 @@ class HermesService : Service() {
                 if (!teardownGenerationOwns(generation)) return false
                 process = null
                 processOwner = null
+                pendingProcessLaunch = null
                 processGeneration = null
                 processRoot = null
                 pid = 0

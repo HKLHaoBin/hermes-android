@@ -1,9 +1,12 @@
-"""Focused source contracts for the maintainer findings in this repair stage."""
-import importlib.util
+"""Source/static seam contracts; these do not execute Android or Kotlin."""
 from pathlib import Path
 import re
-import tempfile
 import unittest
+
+try:
+    from scripts.kotlin_source_contract import require_body
+except ModuleNotFoundError:
+    from kotlin_source_contract import require_body
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = ROOT / "android/app/src/main/java/io/github/hermesandroid"
@@ -17,6 +20,124 @@ def method(source: str, name: str) -> str:
     following = re.search(r"(?m)^    (?:private )?fun \w+\(", source[start.end():])
     end = start.end() + following.start() if following else len(source)
     return source[start.start():end]
+
+
+# Complete production bodies, not an executable Python copy of the rewrite.
+# Keeping UTF-8 conversion, byte matching, replacement dataflow, no-follow IO,
+# fsync/mode preservation and rename in this one contract makes a Kotlin-only
+# regression fail the permitted static gate. Native/Kotlin execution is pending.
+LEGACY_REWRITE_BODIES = {
+    "replaceByteSequence": '''
+        if (old.isEmpty()) return source
+        val output = ByteArrayOutputStream(source.size)
+        var index = 0
+        while (index < source.size) {
+            val matches = index + old.size <= source.size && old.indices.all { source[index + it] == old[it] }
+            if (matches) {
+                output.write(replacement)
+                index += old.size
+            } else {
+                output.write(source[index].toInt())
+                index += 1
+            }
+        }
+        return output.toByteArray()
+    ''',
+    "rewriteBytes": '''
+        var result = source
+        for ((old, replacement) in replacements) {
+            if (old.isNotEmpty()) {
+                result = replaceByteSequence(
+                    result,
+                    old.toByteArray(Charsets.UTF_8),
+                    replacement.toByteArray(Charsets.UTF_8),
+                )
+            }
+        }
+        return result
+    ''',
+    "readNoFollowBytes": '''
+        val file = safeChild(root, relative)
+        if (!FileTools.exists(file)) return null
+        if (!isRegularNonSymlinkFile(file)) throw IOException("payload metadata is not a regular file")
+        return file.readBytes()
+    ''',
+    "writeAtomicNoFollowBytes": '''
+        val file = safeChild(root, relative)
+        if (FileTools.isSymlink(file)) throw IOException("refusing to replace symlink metadata")
+        if (FileTools.exists(file) && !isRegularNonSymlinkFile(file)) {
+            throw IOException("refusing to replace special metadata")
+        }
+        val parent = file.parentFile ?: throw IOException("metadata path has no parent")
+        parent.mkdirs()
+        val existingMode = if (FileTools.exists(file)) Os.lstat(file.absolutePath).st_mode and MODE_MASK else null
+        val temp = File(parent, ".${file.name}.tmp-${UUID.randomUUID()}")
+        if (FileTools.exists(temp)) throw IOException("metadata temp path already exists")
+        FileOutputStream(temp).use { output ->
+            output.write(content)
+            output.fd.sync()
+        }
+        existingMode?.let {
+            try {
+                Os.chmod(temp.absolutePath, it)
+            } catch (error: ErrnoException) {
+                throw IOException("无法保留 payload metadata mode", error)
+            }
+        }
+        if (FileTools.isSymlink(temp)) throw IOException("metadata temp path became symlink")
+        if (FileTools.isSymlink(file)) throw IOException("metadata path became symlink")
+        if (!temp.renameTo(file)) throw IOException("无法原子写入 payload metadata")
+    ''',
+    "rewriteLegacyPaths": '''
+        ensureCanonicalInside(filesDir, destination)
+        val placeholders = manifest.getJSONObject("placeholders")
+        val rootPh = placeholders.optString("root")
+        val prefixPh = placeholders.optString("prefix")
+        val prefixDir = "$destination/" + placeholders.optString("prefix_dir", "prefix")
+        fun resolve(value: String): String {
+            var result = value.replace(legacyPath, destination.absolutePath)
+            if (rootPh.isNotEmpty()) result = result.replace(rootPh, destination.absolutePath)
+            if (prefixPh.isNotEmpty()) result = result.replace(prefixPh, prefixDir)
+            return result
+        }
+        val rewrite = manifest.optJSONArray("rewrite")
+        if (rewrite != null) {
+            for (i in 0 until rewrite.length()) {
+                val relative = rewrite.getString(i)
+                val oldBytes = readNoFollowBytes(destination, relative) ?: continue
+                val fixedBytes = rewriteBytes(
+                    oldBytes,
+                    listOf(
+                        legacyPath to destination.absolutePath,
+                        rootPh to destination.absolutePath,
+                        prefixPh to prefixDir,
+                    ),
+                )
+                if (!fixedBytes.contentEquals(oldBytes)) {
+                    writeAtomicNoFollowBytes(destination, relative, fixedBytes)
+                }
+            }
+        }
+        val links = manifest.optJSONArray("symlinks")
+        if (links != null) {
+            for (i in 0 until links.length()) {
+                val pair = links.getJSONArray(i)
+                val link = safeLink(destination, pair.getString(0))
+                val expected = resolve(pair.getString(1))
+                val current = try { Os.readlink(link.absolutePath) } catch (_: Throwable) { null }
+                if (current != expected) {
+                    if (!validateSymlinkTarget(destination, pair.getString(0), expected)) {
+                        throw IOException("legacy symlink target escapes payload destination")
+                    }
+                    if (FileTools.exists(link)) FileTools.deleteTree(link)
+                    link.parentFile?.mkdirs()
+                    ensureCanonicalInside(filesDir, link.parentFile ?: destination)
+                    Os.symlink(expected, link.absolutePath)
+                }
+            }
+        }
+    ''',
+}
 
 
 class SecurityRepairContracts(unittest.TestCase):
@@ -229,40 +350,48 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("migration-marker-pending-delete", self.installer)
 
     def test_legacy_rewrite_uses_the_production_byte_and_file_seams(self):
-        replace = method(self.installer, "replaceByteSequence")
-        rewrite = method(self.installer, "rewriteBytes")
-        paths = method(self.installer, "rewriteLegacyPaths")
-        installer_script = ROOT / "scripts/install_payload.py"
-        script = installer_script.read_text(encoding="utf-8")
-        self.assertIn("old.indices.all", replace)
-        self.assertIn("ByteArrayOutputStream", replace)
-        self.assertIn("replaceByteSequence(", rewrite)
-        self.assertIn("old.toByteArray(Charsets.UTF_8)", rewrite)
-        self.assertIn("readNoFollowBytes(destination, relative)", paths)
-        self.assertIn("rewriteBytes(", paths)
-        self.assertIn("writeAtomicNoFollowBytes(destination, relative, fixedBytes)", paths)
-        self.assertIn("legacyPath to destination.absolutePath", paths)
-        self.assertIn("rootPh to destination.absolutePath", paths)
-        self.assertIn("prefixPh to prefixDir", paths)
-        self.assertNotIn("String(oldBytes, Charsets.ISO_8859_1)", self.installer)
-        self.assertIn("def rewrite_bytes", script)
-        self.assertIn("def rewrite_file", script)
+        # This checks the complete Android implementation and its file-write
+        # path, not the portable smoke installer or a Python byte-replace copy.
+        for name, expected in LEGACY_REWRITE_BODIES.items():
+            with self.subTest(seam=name):
+                require_body(self.installer, name, expected)
 
-        spec = importlib.util.spec_from_file_location("issue7_install_payload", installer_script)
-        if spec is None or spec.loader is None:
-            self.fail("could not load install_payload.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "legacy-内容-π.bin"
-            original = b"prefix:\xff @@ROOT@@/app \x80\n"
-            final_root = str(Path(tmp) / "最终-路径")
-            path.write_bytes(original)
-            module.rewrite_file(path, [("@@ROOT@@", final_root)])
-            self.assertEqual(
-                path.read_bytes(),
-                b"prefix:\xff " + final_root.encode("utf-8") + b"/app \x80\n",
-            )
+    def test_legacy_rewrite_contract_rejects_kotlin_only_regressions(self):
+        mutations = (
+            ("replaceByteSequence", "output.write(replacement)", "output.write(old)"),
+            ("replaceByteSequence", "index += old.size", "index += 1"),
+            ("replaceByteSequence", "output.write(source[index].toInt())", "output.write(0)"),
+            ("rewriteBytes", "old.toByteArray(Charsets.UTF_8)", "old.toByteArray(Charsets.ISO_8859_1)"),
+            ("rewriteBytes", "replacement.toByteArray(Charsets.UTF_8)", "replacement.toByteArray(Charsets.ISO_8859_1)"),
+            ("rewriteBytes", "result = replaceByteSequence(", "replaceByteSequence("),
+            ("readNoFollowBytes", "return file.readBytes()", "return file.readText().toByteArray()"),
+            ("readNoFollowBytes", "safeChild(root, relative)", "File(root, relative)"),
+            ("rewriteLegacyPaths", "rootPh to destination.absolutePath", "rootPh to legacyPath"),
+            ("rewriteLegacyPaths", "prefixPh to prefixDir", "prefixPh to legacyPath"),
+            ("rewriteLegacyPaths", "writeAtomicNoFollowBytes(destination, relative, fixedBytes)",
+             "writeAtomicNoFollowBytes(destination, relative, oldBytes)"),
+            ("rewriteLegacyPaths", "writeAtomicNoFollowBytes(destination, relative, fixedBytes)",
+             "File(destination, relative).writeBytes(fixedBytes)"),
+            ("writeAtomicNoFollowBytes", "output.write(content)", "output.write(content.toString().toByteArray())"),
+            ("writeAtomicNoFollowBytes", "output.fd.sync()", ""),
+            ("writeAtomicNoFollowBytes", "Os.chmod(temp.absolutePath, it)", ""),
+            ("writeAtomicNoFollowBytes", "if (!temp.renameTo(file))", "if (temp.renameTo(file))"),
+        )
+        for name, before, after in mutations:
+            with self.subTest(seam=name, mutation=before):
+                actual = method(self.installer, name)
+                self.assertIn(before, actual)
+                with self.assertRaisesRegex(AssertionError, "production token contract changed"):
+                    require_body(actual.replace(before, after, 1), name, LEGACY_REWRITE_BODIES[name])
+
+    def test_full_body_contract_ignores_only_whitespace_and_comments(self):
+        fixture = 'fun bytes() { val x = "内容-π } // not a comment"; emit(x) }'
+        require_body(fixture, "bytes", 'val x = "内容-π } // not a comment"; emit(x)')
+        require_body(fixture.replace("emit(x)", "/* ignored } */ emit( x ) // ignored\n"),
+                     "bytes", 'val x = "内容-π } // not a comment"; emit(x)')
+        with self.assertRaisesRegex(AssertionError, "production token contract changed"):
+            require_body(fixture.replace("内容-π", "内容-?"), "bytes",
+                         'val x = "内容-π } // not a comment"; emit(x)')
 
     def test_workflow_keeps_contract_command_continuation_intact(self):
         continuation = "scripts.test_issue7_smoke_contract " + "\\" + "\n" + "            scripts.test_issue7_parent_gate"

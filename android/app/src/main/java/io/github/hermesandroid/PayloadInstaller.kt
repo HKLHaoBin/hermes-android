@@ -455,11 +455,14 @@ class PayloadInstaller(private val context: Context) {
     }
 
     /** Convert only a legacy install carrying its own real manifest. */
-    fun migrateLegacy(cancelled: () -> Boolean = { false }): LegacyMigrationResult {
+    fun migrateLegacy(
+        cancelled: () -> Boolean = { false },
+        beforeMigrate: ((String) -> Unit)? = null,
+    ): LegacyMigrationResult {
         checkCancelled(cancelled)
         retryPendingLegacyStatusCleanup()
         if (FileTools.exists(legacyMarker)) {
-            finishLegacyMigration(cancelled)
+            finishLegacyMigration(cancelled, beforeMigrate)
             return LegacyMigrationResult.MIGRATED
         }
         if (activeSlotId() != null || !legacyRoot.isDirectory || FileTools.isSymlink(legacyRoot)) {
@@ -483,7 +486,7 @@ class PayloadInstaller(private val context: Context) {
         if (FileTools.exists(destination)) throw IOException("旧运行环境 slot 已存在，拒绝覆盖")
         writeLegacyMarker(id, legacyManifest)
         checkCancelled(cancelled)
-        finishLegacyMigration(cancelled)
+        finishLegacyMigration(cancelled, beforeMigrate)
         return LegacyMigrationResult.MIGRATED
     }
 
@@ -547,7 +550,7 @@ class PayloadInstaller(private val context: Context) {
         )
     }
 
-    private fun finishLegacyMigration(cancelled: () -> Boolean) {
+    private fun finishLegacyMigration(cancelled: () -> Boolean, beforeMigrate: ((String) -> Unit)?) {
         checkCancelled(cancelled)
         val marker = try {
             JSONObject(readNoFollowText(filesDir, legacyMarker.name) ?: throw IOException("迁移标记不存在"))
@@ -581,6 +584,11 @@ class PayloadInstaller(private val context: Context) {
         if (FileTools.exists(legacyRoot) && FileTools.exists(destination)) {
             throw IOException("旧运行环境迁移同时存在两个源目录")
         }
+        // The callback belongs to the mutation seam, including marker retries
+        // after the rename. Neither direct install nor retry may bypass it.
+        val quiesce = beforeMigrate ?: throw IOException("quiescence callback required before legacy migration")
+        quiesce(legacyPath)
+        quiesce(destination.absolutePath)
         checkCancelled(cancelled)
         if (!FileTools.exists(destination) && !legacyRoot.renameTo(destination)) {
             throw IOException("无法迁移旧运行环境到 slot")
@@ -785,7 +793,7 @@ class PayloadInstaller(private val context: Context) {
         validateSlotId(payloadId)
         if (payloadId == rejectedPayloadId()) throw IOException("refusing rejected payload: $payloadId")
         checkCancelled(cancelled)
-        migrateLegacy(cancelled)
+        migrateLegacy(cancelled, beforeDiscard)
         verifyAssetDigest(manifest, cancelled)
         if (FileTools.isSymlink(slotsDir)) throw IOException("payload slots root is symlink")
         slotsDir.mkdirs()

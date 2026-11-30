@@ -76,6 +76,16 @@ object ProcUtil {
         return out
     }
 
+    /**
+     * The shell cannot spawn the runtime until its parent acknowledges a durable
+     * PID/start-time record on stdin. Parent death closes the pipe: read fails
+     * and the blocked shell exits without ever executing the payload.
+     */
+    fun gatedCommand(command: List<String>): List<String> {
+        if (command.isEmpty()) throw IOException("runtime command is empty")
+        return listOf("/system/bin/sh", "-c", LAUNCH_GATE, "hermes-launch-gate") + command
+    }
+
     /** Find the direct child carrying the unique owner token assigned at launch. */
     fun findOwnedChild(ownerToken: String): Proc? {
         repeat(30) {
@@ -180,6 +190,12 @@ object ProcUtil {
         return lineage
     }
 
+    private fun referencesRoot(proc: Proc, rootPath: String): Boolean {
+        val root = rootPath.trimEnd('/')
+        if (root.isBlank()) throw IOException("payload root is blank")
+        return proc.cmdline.split(' ').any { it == root || it.startsWith("$root/") }
+    }
+
     /**
      * Return only processes that can belong to [rootPath]/[ownerToken]. With a
      * durable owner token, descendants of an exact-token process are candidates
@@ -201,6 +217,12 @@ object ProcUtil {
         if (ownerToken.isNullOrBlank()) {
             if (lineage?.identities?.isNotEmpty() == true) {
                 throw IOException("process owner token is missing")
+            }
+            // Pre-slot runtimes have no token. Root argv alone is not authority
+            // to kill them (or unrelated helpers). It is evidence that the root
+            // is NOT quiescent: refuse migration/discard until they have exited.
+            if (snapshot.any { referencesRoot(it, rootPath) }) {
+                throw IOException("unrecorded payload process may still be running; refusing legacy mutation")
             }
             return emptyList()
         }
@@ -268,5 +290,7 @@ object ProcUtil {
         return killed
     }
 
+    private const val LAUNCH_GATE = "IFS= read -r owner || exit 125; " +
+        "[ \"\$owner\" = \"\$HERMES_ANDROID_PROCESS_OWNER\" ] || exit 125; exec \"\$@\""
     const val OWNER_ENV = "HERMES_ANDROID_PROCESS_OWNER"
 }

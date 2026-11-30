@@ -7,6 +7,11 @@ from pathlib import Path
 import re
 import unittest
 
+try:
+    from scripts.kotlin_source_contract import block_after, body, launch_gate, position, require_body, require_order, require_tokens
+except ModuleNotFoundError:
+    from kotlin_source_contract import block_after, body, launch_gate, position, require_body, require_order, require_tokens
+
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = ROOT / "android/app/src/main/java/io/github/hermesandroid"
 
@@ -27,6 +32,135 @@ class ReviewedSourceTests(unittest.TestCase):
         cls.service = (JAVA / "HermesService.kt").read_text(encoding="utf-8")
         cls.installer = (JAVA / "PayloadInstaller.kt").read_text(encoding="utf-8")
         cls.procutil = (JAVA / "ProcUtil.kt").read_text(encoding="utf-8")
+
+    def test_unrecorded_legacy_root_is_not_reported_quiescent(self):
+        candidates = body(self.procutil, "ownedCandidates")
+        expected = '''
+            if (lineage?.identities?.isNotEmpty() == true) {
+                throw IOException("process owner token is missing")
+            }
+            if (snapshot.any { referencesRoot(it, rootPath) }) {
+                throw IOException("unrecorded payload process may still be running; refusing legacy mutation")
+            }
+            return emptyList()
+        '''
+        require_tokens(block_after(candidates, "if (ownerToken.isNullOrBlank())"), expected,
+                       "legacy owner absence is not quiescence")
+        require_body(self.procutil, "referencesRoot", '''
+            val root = rootPath.trimEnd('/')
+            if (root.isBlank()) throw IOException("payload root is blank")
+            return proc.cmdline.split(' ').any { it == root || it.startsWith("$root/") }
+        ''')
+        # Reinstate the real old branch in a source-only mutation control.
+        guard = '''            if (snapshot.any { referencesRoot(it, rootPath) }) {
+                throw IOException("unrecorded payload process may still be running; refusing legacy mutation")
+            }
+'''
+        self.assertIn(guard, self.procutil)
+        mutant = body(self.procutil.replace(guard, "", 1), "ownedCandidates")
+        with self.assertRaisesRegex(AssertionError, "legacy owner absence"):
+            require_tokens(block_after(mutant, "if (ownerToken.isNullOrBlank())"), expected,
+                           "legacy owner absence is not quiescence")
+
+    def test_every_legacy_migration_entry_requires_quiescence_at_the_mutation_seam(self):
+        finish = body(self.installer, "finishLegacyMigration")
+        require_order(finish,
+                      'val quiesce = beforeMigrate ?: throw IOException("quiescence callback required before legacy migration")',
+                      "quiesce(legacyPath)", "quiesce(destination.absolutePath)",
+                      "legacyRoot.renameTo(destination)", "rewriteLegacyPaths(destination, legacyPath, legacyManifest)",
+                      "writeState(id, null, pending = false")
+        migration = body(self.installer, "migrateLegacy")
+        self.assertEqual(migration.count("finishLegacyMigration"), 2)
+        for index, item in enumerate(migration):
+            if item == "finishLegacyMigration":
+                require_tokens(migration[index:index + 6], "finishLegacyMigration(cancelled, beforeMigrate)", "legacy retry callback")
+        position(body(self.installer, "install"), "migrateLegacy(cancelled, beforeDiscard)")
+        position(body(self.service, "runRuntime"),
+                 "installer.migrateLegacy({ !isGenerationCurrent(generation) }, ::quiescePayload)")
+
+    def test_runtime_cannot_execute_before_its_launch_identity_is_durable(self):
+        run = body(self.service, "runRuntime")
+        position(run, "ProcessBuilder(ProcUtil.gatedCommand(cmd))")
+        # No durable, empty owner record may precede the actual launch.
+        self.assertGreater(position(run, "writeProcessOwnerRecord("), position(run, "pb.start()"))
+        require_order(run, "pb.start()", "launchedProcess = proc",
+                      "pendingProcessLaunch = PendingProcessLaunch(proc, launchRoot, ownerToken, generation)",
+                      "ProcUtil.findOwnedChild(ownerToken)",
+                      "writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))",
+                      "processOwner = ProcessOwner(", "pendingProcessLaunch = null",
+                      'gate.write((ownerToken + "\\n").toByteArray(Charsets.UTF_8))')
+        persist = method(self.service, "writeProcessOwnerRecord")
+        self.assertNotIn("= emptyMap()", persist)
+        position(body(self.service, "writeProcessOwnerRecord"), "lineage.isEmpty()")
+        require_body(self.procutil, "gatedCommand", '''
+            if (command.isEmpty()) throw IOException("runtime command is empty")
+            return listOf("/system/bin/sh", "-c", LAUNCH_GATE, "hermes-launch-gate") + command
+        ''')
+
+    def test_launch_acknowledgement_and_cleanup_are_fenced_as_one_publication(self):
+        run = body(self.service, "runRuntime")
+        position(run, "synchronized(lifecycleLock) { synchronized(processWidePublicationLock) {")
+        require_tokens(block_after(run, "synchronized(processWidePublicationLock)"), r'''
+            val pending = pendingProcessLaunch
+            if (generation != commandGeneration || stopping || !isProcessCommandCurrent(processCommandGeneration) ||
+                pending == null || !pendingLaunchIsCurrentLocked(pending) || pending.ownerToken != ownerToken) {
+                throw PayloadInstaller.InstallCancelledException()
+            }
+            if (!ProcUtil.isCurrent(childPid, childStartTime, ownerToken, launchRoot)) {
+                throw IOException("pending process identity changed before launch publication")
+            }
+            writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))
+            pid = childPid
+            processOwner = ProcessOwner(proc, childPid, childStartTime, launchRoot, ownerToken, generation,)
+            pendingProcessLaunch = null
+            proc.outputStream.use { gate ->
+                gate.write((ownerToken + "\n").toByteArray(Charsets.UTF_8))
+                gate.flush()
+            }
+        ''', "durable launch publication")
+        script = launch_gate(self.procutil)
+        self.assertEqual(script, 'IFS= read -r owner || exit 125; '
+                         '[ "$owner" = "$HERMES_ANDROID_PROCESS_OWNER" ] || exit 125; exec "$@"')
+        # Parent EOF, a bad acknowledgement or unquoted argv must not turn into
+        # an unconditional exec. These are static script-contract controls.
+        for before, after in (("read -r owner || exit 125", "read -r owner"),
+                              ('exec \\"\\$@\\"', 'exec \\$@')):
+            with self.subTest(mutation=before):
+                self.assertIn(before, self.procutil)
+                self.assertNotEqual(launch_gate(self.procutil.replace(before, after, 1)), script)
+
+    def test_pre_owner_launch_cleanup_uses_only_the_exact_blocked_handle(self):
+        require_body(self.service, "pendingLaunchIsCurrentLocked", '''
+            return pendingProcessLaunch === launch && process === launch.process && processOwner == null &&
+                processRoot == launch.root && processGeneration == launch.generation
+        ''')
+        require_body(self.service, "cancelPendingLaunch", '''
+            synchronized(lifecycleLock) {
+                if (!pendingLaunchIsCurrentLocked(launch)) {
+                    throw IOException("pending process launch changed during cleanup")
+                }
+                launch.process.destroy()
+            }
+            var interrupted = false
+            while (true) {
+                try {
+                    launch.process.waitFor()
+                    break
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+        ''')
+        cleanup = body(self.service, "stopOwnedProcess")
+        require_order(cleanup, "if (!ownerMatches)", "if (owner == null && pending != null)",
+                      "cancelPendingLaunch(pending)", "quiescePayload(it)", "process = null",
+                      "pendingProcessLaunch = null")
+        teardown = body(self.service, "stopRuntime")
+        position(teardown, "pendingLaunchIsCurrentLocked(pending)")
+        position(teardown, "if (processAlive && !ownerVerified && !pendingVerified)")
+        require_order(teardown, "proc.destroy()", "worker?.join()", "quiescePayload(cleanupRoot)",
+                      "pendingProcessLaunch = null")
 
     def test_recovery_requires_quiescence_before_state_change(self):
         recovery = method(self.installer, "recoverPending")
@@ -84,9 +218,10 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("rootPh.isNotEmpty()", rewrite)
         self.assertIn("Os.symlink(expected, link.absolutePath)", rewrite)
         service = method(self.service, "runRuntime")
+        migration_call = "installer.migrateLegacy({ !isGenerationCurrent(generation) }, ::quiescePayload)"
         self.assertLess(service.index("quiescePayload(installer.root.absolutePath)"),
-                        service.index("installer.migrateLegacy {"))
-        self.assertLess(service.index("installer.migrateLegacy {"),
+                        service.index(migration_call))
+        self.assertLess(service.index(migration_call),
                         service.index("installer.selectedManifest(includedManifest)"))
 
     def test_install_cancellation_cannot_commit_a_candidate_after_stop(self):
@@ -242,7 +377,10 @@ class ReviewedSourceTests(unittest.TestCase):
         persist = "writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))"
         self.assertIn(persist, run)
         self.assertLess(run.index(persist), run.index("processOwner = ProcessOwner("))
-        self.assertIn("clearProcessOwnerRecord(launchRoot, ownerToken)", run)
+        # A failed pb.start now creates no record at all. A successful launch
+        # cannot execute before the complete identity is durable.
+        self.assertNotIn("writeProcessOwnerRecord(launchRoot, ownerToken)", run)
+        self.assertLess(run.index(persist), run.index("gate.write("))
         self.assertIn("process owner lineage is unavailable", lineage)
 
     def test_unexpected_running_publication_failure_is_not_command_cancellation(self):
@@ -313,7 +451,8 @@ class ReviewedSourceTests(unittest.TestCase):
     def test_teardown_refuses_to_destroy_an_unverified_live_owner(self):
         stop = method(self.service, "stopRuntime")
         self.assertIn("val ownerVerified", stop)
-        self.assertIn("if (processAlive && !ownerVerified)", stop)
+        self.assertIn("if (processAlive && !ownerVerified && !pendingVerified)", stop)
+        self.assertIn("pendingLaunchIsCurrentLocked(pending)", stop)
         self.assertIn('throw IOException("owned process identity unresolved during teardown")', stop)
         destroy = stop[stop.index("if (proc?.isAliveCompat() == true)"):]
         self.assertIn("ownerIsCurrentLocked(owner)", destroy)
