@@ -72,7 +72,9 @@ def main() -> int:
             "from hermes_cli.main import main; sys.exit(main())")
     lines = ["#!/system/bin/sh", "unset PYTHONHOME PYTHONSTARTUP LD_PRELOAD"]
     lines += [f"export {k}={shlex.quote(v)}" for k, v in env.items()]
-    lines.append('exec 3< "$HERMES_ANDROID_TOOLCHAIN_ROOT/.."')
+    # filesDir already exists with the freshly installed payload; tools/ may not exist until
+    # the first toolchain install, so do not open tools/.. as the alias anchor.
+    lines.append(f'exec 3< {shlex.quote(args.files)}')
     lines += [f"mkdir -p {shlex.quote(env['HERMES_HOME'])} {shlex.quote(env['TMPDIR'])}", f"cd {shlex.quote(home)}"]
     if "HERMES_ANDROID_TOOLCHAIN_SCRIPT" in env and "HERMES_ANDROID_TOOLCHAIN_CATALOG" in env:
         lines.extend([

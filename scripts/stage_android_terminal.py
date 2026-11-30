@@ -58,23 +58,45 @@ source = terminal.read_text(encoding='utf-8')
 openpty_anchor = '        master_fd, slave_fd = os.openpty()\n'
 if source.count(openpty_anchor) != 1:
     raise SystemExit('Embedded terminal PTY setup contract changed')
-source = source.replace(openpty_anchor, '''        # Keep descriptor 3 occupied before openpty so repair cannot overwrite a PTY master.
+source = source.replace(openpty_anchor, '''        # Reserve fd 3 only when it is free or already the expected filesDir anchor.
         _toolchain_anchor_fd = 3
         _toolchain_anchor_reserved = False
+        _toolchain_anchor_owned = False
+        _toolchain_anchor_guard = None
         _anchor_root = os.path.dirname(os.environ.get("HERMES_ANDROID_TOOLCHAIN_ROOT", ""))
         if _anchor_root:
             try:
-                os.fstat(_toolchain_anchor_fd)
-                _toolchain_anchor_reserved = True
-            except OSError:
+                _expected_anchor = os.stat(_anchor_root)
+                _expected_identity = (_expected_anchor.st_dev, _expected_anchor.st_ino)
                 try:
-                    _reserved_anchor_fd = os.open(os.devnull, os.O_RDONLY)
-                    if _reserved_anchor_fd != _toolchain_anchor_fd:
-                        os.dup2(_reserved_anchor_fd, _toolchain_anchor_fd)
-                        os.close(_reserved_anchor_fd)
-                    _toolchain_anchor_reserved = True
+                    _actual_anchor = os.fstat(_toolchain_anchor_fd)
                 except OSError:
-                    _toolchain_anchor_reserved = False
+                    _actual_anchor = None
+                if _actual_anchor is not None:
+                    _actual_identity = (_actual_anchor.st_dev, _actual_anchor.st_ino)
+                    if _actual_identity == _expected_identity:
+                        _toolchain_anchor_reserved = True
+                        _toolchain_anchor_guard = _actual_identity
+                else:
+                    _reserved_anchor_fd = os.open(os.devnull, os.O_RDONLY)
+                    if _reserved_anchor_fd == _toolchain_anchor_fd:
+                        _toolchain_anchor_owned = True
+                    else:
+                        try:
+                            os.fstat(_toolchain_anchor_fd)
+                        except OSError:
+                            os.dup2(_reserved_anchor_fd, _toolchain_anchor_fd)
+                            _toolchain_anchor_owned = True
+                        finally:
+                            os.close(_reserved_anchor_fd)
+                    if _toolchain_anchor_owned:
+                        _toolchain_anchor_reserved = True
+                        _anchor_guard = os.fstat(_toolchain_anchor_fd)
+                        _toolchain_anchor_guard = (_anchor_guard.st_dev, _anchor_guard.st_ino)
+            except OSError:
+                _toolchain_anchor_reserved = False
+                _toolchain_anchor_owned = False
+                _toolchain_anchor_guard = None
         master_fd, slave_fd = os.openpty()
 ''')
 anchor = '        env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}'
@@ -97,20 +119,26 @@ source = source.replace(anchor, '        # Build an isolated environment for thi
     '            try:\n'
     '                _expected_anchor = os.stat(_anchor_root)\n'
     '                _actual_anchor = os.fstat(_toolchain_anchor_fd)\n'
-    '                if (_actual_anchor.st_dev, _actual_anchor.st_ino) != (_expected_anchor.st_dev, _expected_anchor.st_ino):\n'
-    '                    raise OSError("toolchain alias fd points outside filesDir")\n'
+    '                _expected_identity = (_expected_anchor.st_dev, _expected_anchor.st_ino)\n'
+    '                _actual_identity = (_actual_anchor.st_dev, _actual_anchor.st_ino)\n'
+    '                if _actual_identity != _expected_identity:\n'
+    '                    if not _toolchain_anchor_owned or _toolchain_anchor_guard != _actual_identity:\n'
+    '                        raise OSError("toolchain alias fd is occupied by another resource")\n'
+    '                    _opened_anchor = os.open(_anchor_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))\n'
+    '                    try:\n'
+    '                        _current_anchor = os.fstat(_toolchain_anchor_fd)\n'
+    '                        _current_identity = (_current_anchor.st_dev, _current_anchor.st_ino)\n'
+    '                        if _current_identity != _toolchain_anchor_guard:\n'
+    '                            raise OSError("toolchain alias fd was reused before repair")\n'
+    '                        if _opened_anchor != _toolchain_anchor_fd:\n'
+    '                            os.dup2(_opened_anchor, _toolchain_anchor_fd)\n'
+    '                    finally:\n'
+    '                        if _opened_anchor != _toolchain_anchor_fd:\n'
+    '                            os.close(_opened_anchor)\n'
     '                os.set_inheritable(_toolchain_anchor_fd, True)\n'
     '                _toolchain_anchor_ready = True\n'
     '            except OSError:\n'
-    '                try:\n'
-    '                    _opened_anchor = os.open(_anchor_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))\n'
-    '                    if _opened_anchor != _toolchain_anchor_fd:\n'
-    '                        os.dup2(_opened_anchor, _toolchain_anchor_fd)\n'
-    '                        os.close(_opened_anchor)\n'
-    '                    os.set_inheritable(_toolchain_anchor_fd, True)\n'
-    '                    _toolchain_anchor_ready = True\n'
-    '                except OSError:\n'
-    '                    _toolchain_anchor_ready = False\n'
+    '                _toolchain_anchor_ready = False\n'
     '        if _toolchain_script and os.path.isfile(_toolchain_script):\n'
     '            try:\n'
     '                _runner = _base_env.get("HERMES_PYTHON") or __import__("sys").executable\n'

@@ -184,7 +184,12 @@ object ToolchainManager {
             } catch (_: IOException) {
                 continue
             }
-            if (!isWithin(toolchainRoot, selectedEntry)) continue
+            val packageRoot = try {
+                File(toolchainRoot, "entries/$name").canonicalFile
+            } catch (_: IOException) {
+                continue
+            }
+            if (!isWithin(toolchainRoot, selectedEntry) || !isWithin(packageRoot, selectedEntry)) continue
             val entries = record.optJSONObject("exports")?.optJSONArray(field) ?: continue
             for (i in 0 until entries.length()) {
                 val relative = entries.optString(i)

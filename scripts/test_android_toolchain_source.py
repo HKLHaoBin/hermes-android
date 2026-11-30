@@ -1,8 +1,12 @@
 """Source-bound Android integration contracts for Issue #5."""
 import json
+import os
 import re
+import tempfile
 import unittest
 from pathlib import Path
+
+from android_runtime_fixes import patch_agent_launcher
 
 ROOT = Path(__file__).resolve().parents[1]
 KOTLIN = ROOT / "android/app/src/main/java/io/github/hermesandroid"
@@ -16,6 +20,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         cls.runtime_env = (KOTLIN / "RuntimeEnv.kt").read_text(encoding="utf-8")
         cls.relocator = (ROOT / "scripts/relocate_payload.py").read_text(encoding="utf-8")
         cls.terminal_stage = (ROOT / "scripts/stage_android_terminal.py").read_text(encoding="utf-8")
+        cls.runtime_fixes = (ROOT / "scripts/android_runtime_fixes.py").read_text(encoding="utf-8")
         cls.smoke_env = (ROOT / "scripts/smoke_env.py").read_text(encoding="utf-8")
         cls.smoke = (ROOT / "scripts/smoke.sh").read_text(encoding="utf-8")
         cls.smoke_webui = (ROOT / "scripts/smoke_webui.py").read_text(encoding="utf-8")
@@ -121,10 +126,15 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("_toolchain_script", self.terminal_stage)
         self.assertIn("_toolchain_anchor_fd = 3", self.terminal_stage)
         self.assertIn("_toolchain_anchor_reserved", self.terminal_stage)
-        self.assertIn("Keep descriptor 3 occupied before openpty", self.terminal_stage)
+        self.assertIn("_toolchain_anchor_owned", self.terminal_stage)
+        self.assertIn("Reserve fd 3 only when it is free", self.terminal_stage)
+        self.assertIn("_expected_identity", self.terminal_stage)
+        self.assertIn("_toolchain_anchor_guard", self.terminal_stage)
+        self.assertIn("fd is occupied by another resource", self.terminal_stage)
+        self.assertIn("fd was reused before repair", self.terminal_stage)
         self.assertLess(
-            self.terminal_stage.index("Keep descriptor 3 occupied before openpty"),
-            self.terminal_stage.index("master_fd, slave_fd = os.openpty()", self.terminal_stage.index("Keep descriptor 3 occupied before openpty")),
+            self.terminal_stage.index("Reserve fd 3 only when it is free"),
+            self.terminal_stage.index("master_fd, slave_fd = os.openpty()", self.terminal_stage.index("Reserve fd 3 only when it is free")),
         )
         self.assertIn("if _anchor_root and _toolchain_anchor_reserved", self.terminal_stage)
         self.assertIn('"pass_fds": (3,) if _toolchain_anchor_ready else ()', self.terminal_stage)
@@ -135,6 +145,42 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertNotIn('os.environ["PATH"]', self.terminal_stage)
         self.assertNotIn('os.environ["LD_LIBRARY_PATH"]', self.terminal_stage)
         self.assertNotIn("+ anchor)", self.terminal_stage)
+
+    def test_direct_agent_launcher_propagates_resource_alias_fd(self):
+        self.assertIn("tools/environments/local.py", self.runtime_fixes)
+        self.assertIn("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD", self.runtime_fixes)
+        self.assertIn("_toolchain_alias_pass_fds", self.runtime_fixes)
+        self.assertIn("os.fstat(3)", self.runtime_fixes)
+        self.assertIn("os.set_inheritable(3, True)", self.runtime_fixes)
+        self.assertIn("pass_fds=_toolchain_alias_pass_fds", self.runtime_fixes)
+
+    def test_direct_agent_launcher_patch_applies_to_pinned_popen_contract(self):
+        source = '''import os
+import subprocess
+_IS_WINDOWS = False
+
+class LocalEnvironment:
+    def _spawn_cwd(self):
+        return "."
+
+    def _run_bash(self, args, run_env, stdin_data=None):
+        proc = subprocess.Popen(
+            args, text=True, env=run_env, encoding="utf-8", errors="replace",
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            # detached-spawn: ok — owned via own_process_groups right below
+            start_new_session=True, cwd=self._spawn_cwd(),
+            **({"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}))
+'''
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            stage = Path(temp)
+            target = stage / "app/tools/environments/local.py"
+            target.parent.mkdir(parents=True)
+            target.write_text(source, encoding="utf-8")
+            patch_agent_launcher(stage)
+            patched = target.read_text(encoding="utf-8")
+            self.assertIn("pass_fds=_toolchain_alias_pass_fds", patched)
+            self.assertIn("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD", patched)
 
     def test_package_relocation_rewrites_runtime_paths(self):
         manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
@@ -149,6 +195,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("_sync_resource_aliases", manager)
         self.assertIn("_reconcile_resource_aliases", manager)
         self.assertIn("_resource_alias_generation", manager)
+        self.assertIn("_resource_alias_reserved_entries", manager)
         self.assertIn("generation resource alias target changed", manager)
         self.assertIn("_state_locked", manager)
         for label in ("MODULESDIR", "ENGINESDIR", "OPENSSLDIR"):
@@ -159,7 +206,8 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn('"HERMES_ANDROID_TOOLCHAIN_ALIAS_FD" to "3"', self.runtime_env)
         self.assertIn(r'exec 3< \"$anchor\"', self.runtime_env)
         self.assertIn('"HERMES_ANDROID_TOOLCHAIN_ALIAS_FD": "3"', self.smoke_env)
-        self.assertIn('exec 3< "$HERMES_ANDROID_TOOLCHAIN_ROOT/.."', self.smoke_env)
+        self.assertIn("shlex.quote(args.files)", self.smoke_env)
+        self.assertNotIn('HERMES_ANDROID_TOOLCHAIN_ROOT/..', self.smoke_env)
         self.assertIn("pass_fds", self.terminal_stage)
 
     def test_native_inventory_validates_authoritative_selection(self):
@@ -216,6 +264,8 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         exports = manager[exports_start:exports_end]
         self.assertIn("root(context).canonicalFile", exports)
         self.assertIn("val selectedEntry = try", exports)
+        self.assertIn("val packageRoot = try", exports)
+        self.assertIn("isWithin(packageRoot, selectedEntry)", exports)
         self.assertIn("val exported = canonicalExportPath(toolchainRoot, selectedEntry, relative)", exports)
         helper_start = manager.index("    private fun canonicalExportPath")
         helper_end = manager.index("    /** Canonical File paths", helper_start)
@@ -255,6 +305,8 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
         self.assertIn("_host_tree_valid", manager)
         self.assertIn("_validated_facts", manager)
+        self.assertIn("_canonical_export_path", manager)
+        self.assertIn("is_relative_to(selected_entry)", manager)
         self.assertIn('"catalog_id": self.catalog.catalog_id', manager)
         self.assertIn("def rollback(self, host: HostFacts)", manager)
         self.assertIn("def _facts_tree_valid", manager)

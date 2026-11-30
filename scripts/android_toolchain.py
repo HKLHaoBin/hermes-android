@@ -1514,6 +1514,31 @@ class ToolchainStore:
             snapshot[alias.name] = os.readlink(alias)
         return True, snapshot
 
+    def _resource_alias_reserved_entries(self) -> set[str]:
+        """Return package-generation roots retained by any historical alias."""
+        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        if not alias_root.exists():
+            if alias_root.is_symlink():
+                raise TransactionError("resource alias directory is a symlink")
+            return set()
+        if not alias_root.is_dir() or alias_root.is_symlink():
+            raise TransactionError("resource alias directory is unsafe")
+        entries_root = self.entries.resolve()
+        reserved: set[str] = set()
+        for alias in alias_root.iterdir():
+            if not alias.is_symlink():
+                raise TransactionError(f"resource alias is not a symlink: {alias.name}")
+            try:
+                target = alias.resolve(strict=False)
+                relative = target.relative_to(entries_root)
+                if len(relative.parts) < 2:
+                    raise ValueError("alias target is not a package generation")
+                generation = entries_root / relative.parts[0] / relative.parts[1]
+                reserved.add(generation.relative_to(self.root).as_posix())
+            except (OSError, ValueError) as exc:
+                raise TransactionError(f"resource alias target is unsafe: {alias.name}") from exc
+        return reserved
+
     def _restore_resource_aliases(self, snapshot: tuple[bool, dict[str, str | None]]) -> None:
         root_existed, links = snapshot
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
@@ -1539,11 +1564,15 @@ class ToolchainStore:
             if selected is None:
                 continue
             if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
-                raise TransactionError(f"active resource selection is malformed: {name}")
-            entry = self._safe_path(self.root, selected["entry"])
-            expected_root = (self.entries / name).resolve()
-            if not entry.resolve().is_relative_to(expected_root) or not entry.is_dir():
-                raise TransactionError(f"active resource selection is unsafe: {name}")
+                continue
+            try:
+                entry = self._safe_path(self.root, selected["entry"])
+                expected_root = (self.entries / name).resolve()
+                resolved = entry.resolve()
+            except (OSError, TransactionError, ValueError):
+                continue
+            if not resolved.is_relative_to(expected_root) or not entry.is_dir():
+                continue
             desired[name] = entry
         return desired
 
@@ -1788,15 +1817,21 @@ class ToolchainStore:
             self._verify_artifact(spec, Path(archive))
         package_transaction = transaction / spec.name
         stage = package_transaction / "package"
-        entry = self.entries / spec.name / _storage_version(spec.version)
         reserved = {
             selected.get("entry")
             for selection in (active, previous)
             for selected in selection.values()
             if isinstance(selected, dict)
         }
-        if entry.exists() and entry.relative_to(self.root).as_posix() in reserved:
-            entry = self.entries / spec.name / f"{_storage_version(spec.version)}-{uuid.uuid4().hex[:12]}"
+        reserved.update(self._resource_alias_reserved_entries())
+        entry = self.entries / spec.name / _storage_version(spec.version)
+        if entry.relative_to(self.root).as_posix() in reserved:
+            while True:
+                candidate = self.entries / spec.name / f"{_storage_version(spec.version)}-{uuid.uuid4().hex[:12]}"
+                candidate_name = candidate.relative_to(self.root).as_posix()
+                if candidate_name not in reserved and not candidate.exists():
+                    entry = candidate
+                    break
         try:
             stage.mkdir(parents=True)
             source = Path(archive) if archive is not None else package_transaction / spec.artifact.filename
@@ -1969,11 +2004,31 @@ class ToolchainStore:
                 for relative in values:
                     if not isinstance(relative, str) or not relative:
                         continue
-                    try:
-                        output.append(str(self._safe_path(self.root, relative)))
-                    except TransactionError:
-                        continue
+                    exported = self._canonical_export_path(name, state["active"].get(name), relative)
+                    if exported is not None:
+                        output.append(exported)
         return {"path": list(dict.fromkeys(path_entries)), "ld_library_path": list(dict.fromkeys(ld_entries))}
+
+    def _canonical_export_path(self, name: str, selected: Any, relative: str) -> str | None:
+        """Return an export only when it stays inside its selected generation."""
+        if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
+            return None
+        try:
+            entry = self._safe_path(self.root, selected["entry"])
+            selected_entry = entry.resolve()
+            package_root = (self.entries / name).resolve()
+            if (
+                not entry.is_dir()
+                or not selected_entry.is_relative_to(self.root)
+                or not selected_entry.is_relative_to(package_root)
+            ):
+                return None
+            exported = self._safe_path(self.root, relative).resolve()
+            if not exported.is_relative_to(self.root) or not exported.is_relative_to(selected_entry):
+                return None
+            return str(exported)
+        except (OSError, TransactionError, ValueError):
+            return None
 
     def remove(self, name: str) -> dict[str, Any]:
         with self._lock:

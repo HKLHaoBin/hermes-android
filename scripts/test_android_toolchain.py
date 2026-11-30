@@ -167,6 +167,30 @@ class AndroidToolchainTests(unittest.TestCase):
             "packages": packages,
         })
 
+    def single_package_catalog(self, name: str, artifact_hash: str, artifact_size: int, entrypoint: str) -> Catalog:
+        base = self.catalog({"libfoo": ("a" * 64, 1), "tool": ("b" * 64, 1)}).to_dict()
+        base["catalog_id"] = f"test-{name}"
+        base["packages"] = [{
+            "name": name,
+            "version": "1.0.0",
+            "architecture": "aarch64",
+            "min_sdk": 24,
+            "dependencies": [],
+            "conflicts": [],
+            "source": {"package": name, "homepage": f"https://packages.invalid/{name}"},
+            "license": "MIT",
+            "entrypoints": [entrypoint],
+            "exports": {"path": ["lib"], "ld_library_path": ["lib"]},
+            "install_bytes": 128,
+            "artifact": {
+                "url": f"https://packages.invalid/{name}_1.0.0.zip",
+                "filename": f"{name}_1.0.0.zip",
+                "sha256": artifact_hash,
+                "size": artifact_size,
+            },
+        }]
+        return Catalog.from_dict(base)
+
     def host(self, free_bytes=100_000_000) -> HostFacts:
         return HostFacts(
             abi="arm64-v8a",
@@ -503,6 +527,64 @@ class AndroidToolchainTests(unittest.TestCase):
             f"/proc/self/fd/3/.t/{first_alias_name}/share/awk".encode(),
             binary.read_bytes(),
         )
+
+    def test_historical_resource_aliases_reserve_repeated_same_version_generations(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            first = store.install("gawk", archive, self.host())["active"]["gawk"]["entry"]
+            for _ in range(3):
+                store.install("gawk", archive, self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        first_entry = self.root / "tools" / first
+        first_alias = self.root / ".t" / store._resource_alias_name("gawk", first_entry)
+        self.assertTrue(first_alias.is_symlink())
+        self.assertEqual(first_alias.resolve(), first_entry.resolve())
+        self.assertTrue(first_entry.is_dir())
+        self.assertNotEqual(store.inventory(self.host())["active"]["gawk"]["entry"], first)
+
+    def test_missing_active_resource_entry_isolated_for_inventory_environment_and_repair(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            store.install("gawk", archive, self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+        entry = self.root / "tools" / "entries" / "gawk" / "1.0.0"
+        shutil.rmtree(entry)
+
+        row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "gawk")
+        self.assertEqual(row["state"], "corrupt")
+        self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
+
+        removed = store.remove("gawk")
+        self.assertEqual(removed["active"], {})
+        repaired = store.install("gawk", archive, self.host())
+        self.assertEqual(repaired["packages"][0]["state"], "active")
+        self.assertTrue((self.root / "tools" / repaired["active"]["gawk"]["entry"]).is_dir())
+
+    def test_python_environment_rejects_export_symlink_into_another_generation(self):
+        archive, digest, size = self.archive("libfoo", "1.0.0")
+        catalog = self.single_package_catalog("libfoo", digest, size, "bin/libfoo")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            store.install("libfoo", archive, self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+        selected = self.root / "tools" / "entries" / "libfoo" / "1.0.0"
+        other = self.root / "tools" / "entries" / "libfoo" / "1.0.0-other" / "lib"
+        other.mkdir(parents=True)
+        exported = selected / "lib"
+        try:
+            exported.symlink_to(other, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        self.assertNotIn(str(exported), store.environment(self.host())["path"])
 
     def test_install_without_archive_downloads_only_the_locked_artifact(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
