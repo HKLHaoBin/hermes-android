@@ -320,7 +320,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("writeProcessOwnerRecord", self.service)
         self.assertIn("readProcessOwnerRecord", self.service)
         self.assertIn("ProcUtil.sweep(root, ownerToken = ownerToken", self.service)
-        self.assertIn("proc.ownerToken == ownerToken", self.procutil)
+        self.assertIn("current.ownerToken != ownerToken", self.procutil)
         self.assertIn("ownerToken = ownerToken", self.service)
 
 

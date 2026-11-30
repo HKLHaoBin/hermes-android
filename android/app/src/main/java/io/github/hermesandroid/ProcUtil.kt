@@ -15,6 +15,17 @@ object ProcUtil {
         val ownerTokenKnown: Boolean,
     )
 
+    /**
+     * Process identities observed during one cleanup attempt. The map is kept
+     * across fresh /proc snapshots so a descendant cannot disappear merely
+     * because its parent exited or its token became unreadable.
+     */
+    data class OwnedLineage(
+        val rootPath: String,
+        val ownerToken: String?,
+        val identities: MutableMap<Int, Long> = linkedMapOf(),
+    )
+
     data class Proc(
         val pid: Int,
         val ppid: Int,
@@ -153,6 +164,20 @@ object ProcUtil {
         if (permit() && still(root)) signal(pid, OsConstants.SIGKILL)
     }
 
+    fun captureOwnedLineage(
+        rootPath: String,
+        ownerToken: String?,
+        procs: List<Proc> = list(),
+        existing: OwnedLineage? = null,
+    ): OwnedLineage {
+        val lineage = existing ?: OwnedLineage(rootPath, ownerToken)
+        if (lineage.rootPath != rootPath || lineage.ownerToken != ownerToken) {
+            throw IOException("process owner lineage does not match owner record")
+        }
+        ownedCandidates(rootPath, ownerToken, procs, lineage)
+        return lineage
+    }
+
     /**
      * Return only processes that can belong to [rootPath]/[ownerToken]. With a
      * durable owner token, descendants of an exact-token process are candidates
@@ -163,32 +188,67 @@ object ProcUtil {
         rootPath: String,
         ownerToken: String?,
         procs: List<Proc> = list(),
+        lineage: OwnedLineage? = null,
     ): List<Proc> {
         val snapshot = procs
-        if (ownerToken == null) return snapshot.filter { it.cmdline.contains(rootPath) }
-        val lineage = snapshot
-            .filter { it.ownerTokenKnown && it.ownerToken == ownerToken }
-            .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
+        lineage?.let {
+            if (it.rootPath != rootPath || it.ownerToken != ownerToken) {
+                throw IOException("process owner lineage does not match owner record")
+            }
+        }
+        val currentLineage = if (ownerToken == null) {
+            emptySet()
+        } else {
+            snapshot
+                .filter { it.ownerTokenKnown && it.ownerToken == ownerToken }
+                .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
+        }
             .toSet()
-        return snapshot.filter { proc ->
-            val candidate = proc.cmdline.contains(rootPath) || proc.pid in lineage
+        val tracked = ArrayList<Proc>()
+        lineage?.identities?.toMap()?.forEach { (pid, expectedStartTime) ->
+            val current = snapshot.firstOrNull { it.pid == pid }
+            if (current == null) {
+                if (File("/proc/$pid").exists()) {
+                    throw IOException("tracked process identity is unresolved")
+                }
+                return@forEach
+            }
+            if (current.startTime != expectedStartTime) {
+                throw IOException("tracked process identity changed")
+            }
+            if (ownerToken != null && (!current.ownerTokenKnown || current.ownerToken != ownerToken)) {
+                throw IOException("tracked process owner identity is unresolved")
+            }
+            tracked += current
+        }
+        val currentCandidates = snapshot.filter { proc ->
+            val candidate = proc.cmdline.contains(rootPath) || proc.pid in currentLineage
             if (!candidate) return@filter false
-            if (!proc.ownerTokenKnown) {
+            if (ownerToken != null && (!proc.ownerTokenKnown || proc.ownerToken != ownerToken)) {
                 throw IOException("process owner identity is unresolved")
             }
-            proc.ownerToken == ownerToken
+            lineage?.identities?.put(proc.pid, proc.startTime)
+            true
         }
+        tracked += currentCandidates
+        return tracked.distinctBy { it.pid }
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
     fun sweep(
         rootPath: String,
         ownerToken: String? = null,
+        lineage: OwnedLineage? = null,
         permit: () -> Boolean = { true },
     ): Int {
         var killed = 0
         val snapshot = list()
-        for (p in ownedCandidates(rootPath, ownerToken, snapshot)) {
+        val candidates = if (lineage == null) {
+            ownedCandidates(rootPath, ownerToken, snapshot)
+        } else {
+            ownedCandidates(rootPath, ownerToken, snapshot, lineage)
+        }
+        for (p in candidates) {
             if (permit() && isCurrent(
                     p.pid,
                     p.startTime,

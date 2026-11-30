@@ -253,7 +253,7 @@ class ReviewedSourceTests(unittest.TestCase):
         candidates = method(self.procutil, "ownedCandidates")
         sweep = method(self.procutil, "sweep")
         self.assertIn("proc.cmdline.contains(rootPath)", candidates)
-        self.assertIn("proc.pid in lineage", candidates)
+        self.assertIn("proc.pid in currentLineage", candidates)
         self.assertIn("if (!candidate)", candidates)
         self.assertIn("ownerTokenKnown", candidates)
         self.assertIn("throw IOException", candidates)
@@ -262,6 +262,30 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("val ownerToken = readProcessOwnerRecord(root)", quiesce)
         self.assertIn("ProcUtil.ownedCandidates(root, ownerToken", quiesce)
         self.assertNotIn("ownerToken != null && (!p.ownerTokenKnown", quiesce)
+
+    def test_post_sweep_cleanup_reuses_persisted_process_lineage(self):
+        proc_lineage = method(self.procutil, "captureOwnedLineage")
+        candidates = method(self.procutil, "ownedCandidates")
+        quiesce = self.service[self.service.index("private fun quiescePayload(root: String, permit"):self.service.index("    private fun waitHealthy")]
+        self.assertIn("data class OwnedLineage", self.procutil)
+        self.assertIn("lineage?.identities", candidates)
+        self.assertIn('File("/proc/$pid").exists()', candidates)
+        self.assertIn("tracked process identity is unresolved", candidates)
+        self.assertIn("captureOwnedLineage(root, ownerToken, initialSnapshot, persistedLineage)", quiesce)
+        self.assertIn("persistProcessOwnerLineage(root, ownerToken, lineage)", quiesce)
+        self.assertIn("ProcUtil.sweep(root, ownerToken = ownerToken, lineage = lineage", quiesce)
+        self.assertIn("ProcUtil.ownedCandidates(root, ownerToken, lineage = lineage)", quiesce)
+        self.assertIn("ownedCandidates(rootPath, ownerToken, procs, lineage)", proc_lineage)
+
+    def test_teardown_refuses_to_destroy_an_unverified_live_owner(self):
+        stop = method(self.service, "stopRuntime")
+        self.assertIn("val ownerVerified", stop)
+        self.assertIn("if (processAlive && !ownerVerified)", stop)
+        self.assertIn('throw IOException("owned process identity unresolved during teardown")', stop)
+        destroy = stop[stop.index("if (proc?.isAliveCompat() == true)"):]
+        self.assertIn("ownerIsCurrentLocked(owner)", destroy)
+        self.assertIn("teardownGenerationOwns(generation)", destroy)
+        self.assertNotIn("else if (teardownGenerationOwns(generation)) {\n                    proc?.destroy()", stop)
 
     def test_stop_owned_cleanup_rechecks_teardown_without_joining_under_the_fence(self):
         stop_owned = method(self.service, "stopOwnedProcess")
@@ -326,6 +350,17 @@ class ReviewedSourceTests(unittest.TestCase):
         clear = method(self.installer, "clearLegacyStatus")
         self.assertIn("clearLegacyStatus()", delete)
         self.assertIn("LEGACY_STATUS_FILE", clear)
+        self.assertLess(delete.index("legacyMarker.delete()"), delete.index("clearLegacyStatus()"))
+
+    def test_legacy_status_cleanup_retries_after_marker_unlink_without_marker_gate(self):
+        migration = method(self.installer, "migrateLegacy")
+        retry = method(self.installer, "retryPendingLegacyStatusCleanup")
+        delete = method(self.installer, "deleteLegacyMarkerOrRecord")
+        self.assertLess(migration.index("retryPendingLegacyStatusCleanup()"), migration.index("if (activeSlotId() != null"))
+        self.assertIn("migration-marker-pending-delete", retry)
+        self.assertIn("migration-status-pending-clear", retry)
+        self.assertIn("if (FileTools.exists(legacyMarker)) return", retry)
+        self.assertLess(delete.index('put("status", "migration-status-pending-clear")'), delete.index("legacyMarker.delete()"))
         self.assertLess(delete.index("legacyMarker.delete()"), delete.index("clearLegacyStatus()"))
 
 

@@ -457,6 +457,7 @@ class PayloadInstaller(private val context: Context) {
     /** Convert only a legacy install carrying its own real manifest. */
     fun migrateLegacy(cancelled: () -> Boolean = { false }): LegacyMigrationResult {
         checkCancelled(cancelled)
+        retryPendingLegacyStatusCleanup()
         if (FileTools.exists(legacyMarker)) {
             finishLegacyMigration(cancelled)
             return LegacyMigrationResult.MIGRATED
@@ -496,6 +497,21 @@ class PayloadInstaller(private val context: Context) {
                 .put("source", "files/hermes-agent")
                 .put("reason", "legacy install has no verifiable manifest or sidecar; current APK manifest is not used"),
         )
+    }
+
+    private fun retryPendingLegacyStatusCleanup() {
+        val status = File(filesDir, LEGACY_STATUS_FILE)
+        if (!FileTools.exists(status)) return
+        if (FileTools.isSymlink(status) || !status.isFile) {
+            throw IOException("迁移状态文件不是普通文件")
+        }
+        val value = JSONObject(readNoFollowText(filesDir, status.name) ?: return)
+        if (value.optString("status") !in setOf(
+                "migration-marker-pending-delete",
+                "migration-status-pending-clear",
+            )) return
+        if (FileTools.exists(legacyMarker)) return
+        clearLegacyStatus()
     }
 
     private fun legacyManifestOrNull(): JSONObject? {
@@ -596,6 +612,18 @@ class PayloadInstaller(private val context: Context) {
 
     private fun deleteLegacyMarkerOrRecord(id: String) {
         if (FileTools.isSymlink(legacyMarker)) throw IOException("迁移标记是 symlink")
+        // Persist the cleanup intent before unlinking the marker. If the
+        // status unlink fails after the marker is gone, the next startup can
+        // retry it even though the marker no longer exists.
+        writeAtomicNoFollow(
+            filesDir,
+            LEGACY_STATUS_FILE,
+            JSONObject()
+                .put("format", 1)
+                .put("status", "migration-status-pending-clear")
+                .put("slot", id)
+                .put("reason", "migration committed; marker and status cleanup are pending"),
+        )
         if (FileTools.exists(legacyMarker) && !legacyMarker.delete() && FileTools.exists(legacyMarker)) {
             writeAtomicNoFollow(
                 filesDir,
@@ -608,7 +636,7 @@ class PayloadInstaller(private val context: Context) {
             )
             return
         }
-        // unlink is atomic; only clear the status after the marker is gone.
+        // unlink is atomic and idempotent; only clear the status after the marker is gone.
         clearLegacyStatus()
     }
 
