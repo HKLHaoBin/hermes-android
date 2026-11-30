@@ -80,6 +80,7 @@ class HermesService : Service() {
     private val lifecycleLock = Any()
     private val serviceOwnerToken = Any()
     private var worker: Thread? = null
+    private var workerRetiring = false
     @Volatile private var process: java.lang.Process? = null
     @Volatile private var processOwner: ProcessOwner? = null
     @Volatile private var pendingProcessLaunch: PendingProcessLaunch? = null
@@ -122,7 +123,8 @@ class HermesService : Service() {
         }
         startForeground(NOTIFICATION_ID, notification())
         val liveWorkerStart = command == Command.START && !syntheticHandoff && synchronized(lifecycleLock) {
-            worker?.isAlive == true && !stopping && !teardownInProgress &&
+            worker?.isAlive == true && !workerRetiring && process?.isAliveCompat() != false &&
+                !stopping && !teardownInProgress &&
                 !processWideTeardownRequested.get() && !processWideTeardownFence.isLocked
         }
         if (!syntheticHandoff && !liveWorkerStart) recordProcessCommand(command)
@@ -214,6 +216,18 @@ class HermesService : Service() {
                         latestCommand = Command.START
                         commandGeneration += 1L
                         launchLocked()
+                    } else if (worker?.isAlive == true &&
+                        (workerRetiring || process?.isAliveCompat() == false)) {
+                        clearAutoRestartLocked()
+                        latestCommand = Command.START
+                        commandGeneration += 1L
+                        invalidateTeardownLeaseLocked()
+                        pendingStart = true
+                        pendingRestart = false
+                        pendingRestartGeneration = null
+                        activeTeardownGeneration = commandGeneration
+                        activeTeardownProcessGeneration = currentProcessCommandGeneration()
+                        stopping = false
                     }
                 }
             }
@@ -265,6 +279,7 @@ class HermesService : Service() {
             return
         }
         stopping = false
+        workerRetiring = false
         pendingStart = false
         pendingRestart = false
         pendingRestartGeneration = null
@@ -988,6 +1003,10 @@ class HermesService : Service() {
             }
             val childPid = child.pid
             val childStartTime = child.startTime
+            val launchedLineage = ProcUtil.captureOwnedLineage(launchRoot, ownerToken, ProcUtil.list())
+            if (launchedLineage.identities.isEmpty() || !launchedLineage.identities.containsKey(childPid)) {
+                throw IOException("Hermes runtime owner lineage was not observed before launch publication")
+            }
             synchronized(lifecycleLock) {
                 synchronized(processWidePublicationLock) {
                     val pending = pendingProcessLaunch
@@ -1001,7 +1020,7 @@ class HermesService : Service() {
                     // No runtime code executes before this complete, nonempty
                     // identity is durable. Discovery/persistence failures retain
                     // the blocked launch handle for normal cleanup and STOP.
-                    writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))
+                    writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)
                     pid = childPid
                     processOwner = ProcessOwner(
                         proc,
@@ -1021,7 +1040,16 @@ class HermesService : Service() {
             HermesRuntime.update { it.copy(pid = pid) }
             pump = thread(name = "hermes-log") { pumpLog(proc) }
 
-            if (waitHealthy(port, proc, ready, generation, processCommandGeneration)) {
+            if (waitHealthy(
+                    port,
+                    proc,
+                    ready,
+                    generation,
+                    processCommandGeneration,
+                    launchRoot,
+                    ownerToken,
+                    launchedLineage,
+                )) {
                 val cookie = ready.readText()
                 ready.delete()
                 when (publishRunningIfCurrent(
@@ -1042,7 +1070,8 @@ class HermesService : Service() {
             } else {
                 throw IOException("运行环境未通过启动健康检查")
             }
-            val code = proc.waitFor()
+            val code = waitForProcessExit(proc, launchRoot, ownerToken, launchedLineage)
+            markWorkerRetiring()
             stopOwnedProcess(attemptedRoot, generation, proc)
             pump?.join(2000)
             if (!isGenerationCurrent(generation) || !isProcessCommandCurrent(processCommandGeneration)) {
@@ -1069,6 +1098,7 @@ class HermesService : Service() {
                 if (cancellation != null && cancellation.expectedPendingGeneration != null) {
                     expectedPendingGeneration = cancellation.expectedPendingGeneration
                 }
+                markWorkerRetiring()
                 stopOwnedProcess(attemptedRoot, generation, launchedProcess)
                 pump?.join(2000)
                 val cancelled = !isGenerationCurrent(generation) ||
@@ -1179,16 +1209,25 @@ class HermesService : Service() {
         }
     }
 
+    private fun markWorkerRetiring() {
+        synchronized(lifecycleLock) {
+            if (worker === Thread.currentThread()) workerRetiring = true
+        }
+    }
+
     private fun finishRuntimeWorker() {
         val retiredWorker = Thread.currentThread()
         var scheduleReplacement = false
         synchronized(lifecycleLock) {
             if (worker !== retiredWorker) return
             scheduleReplacement = pendingStart &&
-                latestCommand in setOf(Command.START, Command.RESTART) &&
+                latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART) &&
                 !stopping && !teardownInProgress &&
                 isProcessCommandCurrent(currentProcessCommandGeneration())
-            if (!scheduleReplacement) worker = null
+            if (!scheduleReplacement) {
+                worker = null
+                workerRetiring = false
+            }
         }
         if (scheduleReplacement) scheduleLaunchAfterWorkerExit(retiredWorker)
     }
@@ -1207,7 +1246,8 @@ class HermesService : Service() {
             synchronized(lifecycleLock) {
                 if (worker !== retiredWorker) return@synchronized
                 worker = null
-                if (pendingStart && latestCommand in setOf(Command.START, Command.RESTART) && !stopping && !teardownInProgress &&
+                workerRetiring = false
+                if (pendingStart && latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART) && !stopping && !teardownInProgress &&
                     isProcessCommandCurrent(currentProcessCommandGeneration()) &&
                     (!processWideStartHandoffPending() || processWideStartHandoffClaimedByThisService())) {
                     pendingStart = false
@@ -1589,17 +1629,45 @@ class HermesService : Service() {
         clearProcessOwnerRecord(root, ownerToken)
     }
 
+    /** Capture lineage while the owner is alive, before forked children can orphan. */
+    private fun refreshOwnedLineage(
+        root: String,
+        ownerToken: String,
+        lineage: ProcUtil.OwnedLineage,
+    ) {
+        val snapshot = ProcUtil.list()
+        ProcUtil.captureOwnedLineage(root, ownerToken, snapshot, lineage)
+        persistProcessOwnerLineage(root, ownerToken, lineage)
+    }
+
+    private fun waitForProcessExit(
+        proc: java.lang.Process,
+        root: String,
+        ownerToken: String,
+        lineage: ProcUtil.OwnedLineage,
+    ): Int {
+        while (proc.isAliveCompat()) {
+            refreshOwnedLineage(root, ownerToken, lineage)
+            Thread.sleep(100)
+        }
+        return proc.waitFor()
+    }
+
     private fun waitHealthy(
         port: Int,
         proc: java.lang.Process,
         ready: File,
         generation: Long,
         processCommandGeneration: Long,
+        root: String,
+        ownerToken: String,
+        lineage: ProcUtil.OwnedLineage,
     ): Boolean {
         val deadline = System.currentTimeMillis() + 10 * 60 * 1000L
         while (System.currentTimeMillis() < deadline) {
             if (!isGenerationCurrent(generation) || !isProcessCommandCurrent(processCommandGeneration) ||
                 !proc.isAliveCompat()) return false
+            refreshOwnedLineage(root, ownerToken, lineage)
             try {
                 if (!ready.isFile) { Thread.sleep(500); continue }
                 val conn = URL("http://127.0.0.1:$port/health").openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection

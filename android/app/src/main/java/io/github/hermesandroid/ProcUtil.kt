@@ -38,28 +38,41 @@ object ProcUtil {
     fun list(): List<Proc> {
         val me = Process.myPid()
         val result = ArrayList<Proc>()
-        val entries = File("/proc").list() ?: return result
+        val entries = File("/proc").list() ?: throw IOException("无法读取 /proc")
         for (name in entries) {
             val pid = name.toIntOrNull() ?: continue
             if (pid == me) continue
-            val stat = try {
-                File("/proc/$pid/stat").readText()
-            } catch (_: Exception) {
-                continue
-            }
+            val stat = readProcBytes(pid, "stat")?.toString(Charsets.UTF_8) ?: continue
             // The comm field may contain spaces/parens; ppid is the 2nd field after the last ')'.
             val tail = stat.substringAfterLast(')').trim().split(Regex("\\s+"))
-            val ppid = tail.getOrNull(1)?.toIntOrNull() ?: continue
-            val startTime = tail.getOrNull(19)?.toLongOrNull() ?: continue
-            val cmd = try {
-                File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).replace('\u0000', ' ').trim()
-            } catch (_: Exception) {
-                ""
-            }
+            val ppid = tail.getOrNull(1)?.toIntOrNull()
+                ?: throw IOException("/proc/$pid/stat 缺少有效的 parent pid")
+            val startTime = tail.getOrNull(19)?.toLongOrNull()
+                ?: throw IOException("/proc/$pid/stat 缺少有效的 start time")
+            val cmdline = readProcBytes(pid, "cmdline")?.toString(Charsets.UTF_8)?.trimEnd('\u0000') ?: continue
             val owner = readOwnerToken(pid)
-            result.add(Proc(pid, ppid, cmd, startTime, owner.token, owner.ownerTokenKnown))
+            result.add(Proc(pid, ppid, cmdline, startTime, owner.token, owner.ownerTokenKnown))
         }
         return result
+    }
+
+    private fun readProcBytes(pid: Int, name: String): ByteArray? {
+        return try {
+            File("/proc/$pid/$name").readBytes()
+        } catch (error: Throwable) {
+            if (procEntryGone(pid)) null
+            else throw IOException("无法读取 /proc/$pid/$name", error)
+        }
+    }
+
+    private fun procEntryGone(pid: Int): Boolean {
+        return try {
+            Os.stat("/proc/$pid")
+            false
+        } catch (error: ErrnoException) {
+            if (error.errno == OsConstants.ENOENT || error.errno == OsConstants.ESRCH) true
+            else throw IOException("无法确认 /proc/$pid 是否仍存在", error)
+        }
     }
 
     fun descendants(root: Int, procs: List<Proc> = list()): List<Int> {
@@ -114,7 +127,7 @@ object ProcUtil {
     ): Boolean {
         if (proc.pid <= 0 || proc.startTime <= 0L) return false
         if (expectedStartTime != null && (expectedStartTime <= 0L || proc.startTime != expectedStartTime)) return false
-        if (rootPath != null && !proc.cmdline.contains(rootPath)) return false
+        if (rootPath != null && !referencesRoot(proc, rootPath)) return false
         if (ownerToken != null && (ownerToken.isBlank() || !proc.ownerTokenKnown || proc.ownerToken != ownerToken)) return false
         return true
     }
@@ -193,7 +206,13 @@ object ProcUtil {
     private fun referencesRoot(proc: Proc, rootPath: String): Boolean {
         val root = rootPath.trimEnd('/')
         if (root.isBlank()) throw IOException("payload root is blank")
-        return proc.cmdline.split(' ').any { it == root || it.startsWith("$root/") }
+        return proc.cmdline.split(Regex("[\\u0000\\s]+")).any { argument ->
+            val value = when {
+                argument.startsWith("--payload-root=") -> argument.removePrefix("--payload-root=")
+                else -> argument
+            }
+            value == root || value.startsWith("$root/")
+        }
     }
 
     /**
@@ -227,14 +246,14 @@ object ProcUtil {
             return emptyList()
         }
         val currentLineage = snapshot
-            .filter { it.ownerTokenKnown && it.ownerToken == ownerToken && it.cmdline.contains(rootPath) }
+            .filter { it.ownerTokenKnown && it.ownerToken == ownerToken }
             .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
             .toSet()
         val tracked = ArrayList<Proc>()
         lineage?.identities?.toMap()?.forEach { (pid, expectedStartTime) ->
             val current = snapshot.firstOrNull { it.pid == pid }
             if (current == null) {
-                if (File("/proc/$pid").exists()) {
+                if (!procEntryGone(pid)) {
                     throw IOException("tracked process identity is unresolved")
                 }
                 return@forEach
@@ -248,9 +267,13 @@ object ProcUtil {
             tracked += current
         }
         val currentCandidates = snapshot.filter { proc ->
-            val rootMatch = proc.cmdline.contains(rootPath) &&
-                proc.ownerTokenKnown && proc.ownerToken == ownerToken
-            val candidate = rootMatch || proc.pid in currentLineage
+            // With a durable owner token, only an exact-token process or a
+            // descendant of one is in scope. Ambient tokenless processes that
+            // merely mention the same root are not kill authority; a tokenless
+            // process inside this exact lineage remains unresolved and fails
+            // closed below.
+            val tokenMatch = proc.ownerTokenKnown && proc.ownerToken == ownerToken
+            val candidate = tokenMatch || proc.pid in currentLineage
             if (!candidate) return@filter false
             if (proc.pid <= 0 || proc.startTime <= 0L || !proc.ownerTokenKnown || proc.ownerToken != ownerToken) {
                 throw IOException("process owner identity is unresolved")

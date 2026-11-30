@@ -49,8 +49,14 @@ class ReviewedSourceTests(unittest.TestCase):
         require_body(self.procutil, "referencesRoot", '''
             val root = rootPath.trimEnd('/')
             if (root.isBlank()) throw IOException("payload root is blank")
-            return proc.cmdline.split(' ').any { it == root || it.startsWith("$root/") }
-        ''')
+            return proc.cmdline.split(Regex("[\\\\u0000\\\\s]+" )).any { argument ->
+                val value = when {
+                    argument.startsWith("--payload-root=") -> argument.removePrefix("--payload-root=")
+                    else -> argument
+                }
+                value == root || value.startsWith("$root/")
+            }
+        '''.replace('Regex("[\\\\u0000\\\\s]+" )', 'Regex("[\\\\u0000\\\\s]+" )'))
         # Reinstate the real old branch in a source-only mutation control.
         guard = '''            if (snapshot.any { referencesRoot(it, rootPath) }) {
                 throw IOException("unrecorded payload process may still be running; refusing legacy mutation")
@@ -86,7 +92,7 @@ class ReviewedSourceTests(unittest.TestCase):
         require_order(run, "pb.start()", "launchedProcess = proc",
                       "pendingProcessLaunch = PendingProcessLaunch(proc, launchRoot, ownerToken, generation)",
                       "ProcUtil.findOwnedChild(ownerToken)",
-                      "writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))",
+                      "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)",
                       "processOwner = ProcessOwner(", "pendingProcessLaunch = null",
                       'gate.write((ownerToken + "\\n").toByteArray(Charsets.UTF_8))')
         persist = method(self.service, "writeProcessOwnerRecord")
@@ -109,7 +115,7 @@ class ReviewedSourceTests(unittest.TestCase):
             if (!ProcUtil.isCurrent(childPid, childStartTime, ownerToken, launchRoot)) {
                 throw IOException("pending process identity changed before launch publication")
             }
-            writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))
+            writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)
             pid = childPid
             processOwner = ProcessOwner(proc, childPid, childStartTime, launchRoot, ownerToken, generation,)
             pendingProcessLaunch = null
@@ -374,13 +380,17 @@ class ReviewedSourceTests(unittest.TestCase):
     def test_launched_owner_lineage_is_durable_before_process_publication(self):
         run = method(self.service, "runRuntime")
         lineage = method(self.service, "readProcessOwnerLineage")
-        persist = "writeProcessOwnerRecord(launchRoot, ownerToken, mapOf(childPid to childStartTime))"
+        persist = "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)"
         self.assertIn(persist, run)
+        self.assertIn("ProcUtil.captureOwnedLineage(launchRoot, ownerToken, ProcUtil.list())", run)
         self.assertLess(run.index(persist), run.index("processOwner = ProcessOwner("))
         # A failed pb.start now creates no record at all. A successful launch
         # cannot execute before the complete identity is durable.
         self.assertNotIn("writeProcessOwnerRecord(launchRoot, ownerToken)", run)
         self.assertLess(run.index(persist), run.index("gate.write("))
+        wait = method(self.service, "waitForProcessExit")
+        self.assertIn("refreshOwnedLineage(root, ownerToken, lineage)", wait)
+        self.assertIn("return proc.waitFor()", wait)
         self.assertIn("process owner lineage is unavailable", lineage)
 
     def test_unexpected_running_publication_failure_is_not_command_cancellation(self):
@@ -412,7 +422,7 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("ownerTokenKnown = token != null", self.procutil)
         candidates = method(self.procutil, "ownedCandidates")
         sweep = method(self.procutil, "sweep")
-        self.assertIn("proc.cmdline.contains(rootPath)", candidates)
+        self.assertIn("referencesRoot(proc, rootPath)", self.procutil)
         self.assertIn("proc.pid in currentLineage", candidates)
         self.assertIn("if (!candidate)", candidates)
         self.assertIn("ownerTokenKnown", candidates)
@@ -420,7 +430,8 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("ownedCandidates(rootPath, ownerToken, snapshot)", sweep)
         self.assertIn("if (ownerToken.isNullOrBlank())", candidates)
         self.assertIn("return emptyList()", candidates)
-        self.assertIn("ownerTokenKnown && it.ownerToken == ownerToken && it.cmdline.contains(rootPath)", candidates)
+        self.assertIn("filter { it.ownerTokenKnown && it.ownerToken == ownerToken }", candidates)
+        self.assertIn("Ambient tokenless processes", self.procutil)
         quiesce = self.service[self.service.index("private fun quiescePayload(root: String, permit"):self.service.index("    private fun waitHealthy")]
         self.assertIn("val ownerToken = readProcessOwnerRecord(root)", quiesce)
         self.assertIn("ProcUtil.ownedCandidates(root, ownerToken", quiesce)
@@ -440,7 +451,7 @@ class ReviewedSourceTests(unittest.TestCase):
         quiesce = self.service[self.service.index("private fun quiescePayload(root: String, permit"):self.service.index("    private fun waitHealthy")]
         self.assertIn("data class OwnedLineage", self.procutil)
         self.assertIn("lineage?.identities", candidates)
-        self.assertIn('File("/proc/$pid").exists()', candidates)
+        self.assertIn("if (!procEntryGone(pid))", candidates)
         self.assertIn("tracked process identity is unresolved", candidates)
         self.assertIn("captureOwnedLineage(root, ownerToken, initialSnapshot, persistedLineage)", quiesce)
         self.assertIn("persistProcessOwnerLineage(root, ownerToken, lineage)", quiesce)
@@ -547,7 +558,161 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("pruneSlots(beforeDiscard)", rollback)
         self.assertIn("pruneSlots(beforeDiscard)", healthy)
         self.assertIn("beforeDiscard: ((String) -> Unit)? = null", install)
-        self.assertIn("installer.markHealthy(expectedPendingGeneration, ::quiescePayload)", publish)
+
+    def test_launch_persists_a_forked_reparented_lineage_before_gate_release(self):
+        run = body(self.service, "runRuntime")
+        require_order(
+            run,
+            "ProcUtil.findOwnedChild(ownerToken)",
+            "val launchedLineage = ProcUtil.captureOwnedLineage(launchRoot, ownerToken, ProcUtil.list())",
+            "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)",
+            "processOwner = ProcessOwner(",
+            'gate.write((ownerToken + "\\n").toByteArray(Charsets.UTF_8))',
+        )
+        self.assertNotIn("mapOf", run)
+        position(run, "launchedLineage.identities.isEmpty()")
+
+    def test_owned_candidates_retain_exact_token_descendants_after_reparenting(self):
+        candidates = body(self.procutil, "ownedCandidates")
+        for fragment in (
+            "filter { it.ownerTokenKnown && it.ownerToken == ownerToken }",
+            "listOf(owner.pid) + descendants(owner.pid, snapshot)",
+            "lineage?.identities?.toMap()?.forEach",
+            "lineage?.identities?.put(proc.pid, proc.startTime)",
+            "val tokenMatch = proc.ownerTokenKnown && proc.ownerToken == ownerToken",
+        ):
+            position(candidates, fragment)
+        mutant = self.procutil.replace(
+            "listOf(owner.pid) + descendants(owner.pid, snapshot)",
+            "listOf(owner.pid)",
+            1,
+        )
+        with self.assertRaisesRegex(AssertionError, "missing production tokens"):
+            mutated = body(mutant, "ownedCandidates")
+            position(mutated, "listOf(owner.pid) + descendants(owner.pid, snapshot)")
+
+    def test_orphan_lineage_fixture_keeps_identity_after_parent_exit(self):
+        # Source-only fixture: the child was observed under the exact owner,
+        # then reparented and lost both root argv and readable token metadata.
+        # The persisted PID/start-time pair is the only safe identity left.
+        observed = {"pid": 4102, "ppid": 4101, "start_time": 77}
+        orphaned = {"pid": 4102, "ppid": 1, "start_time": 77,
+                    "cmdline": "/system/bin/orphan", "owner_token_known": False}
+        self.assertEqual(observed["pid"], orphaned["pid"])
+        self.assertEqual(observed["start_time"], orphaned["start_time"])
+        self.assertNotEqual(observed["ppid"], orphaned["ppid"])
+        self.assertNotIn("/files/hermes-agent-slots/payload-a", orphaned["cmdline"])
+
+        candidates = body(self.procutil, "ownedCandidates")
+        require_order(
+            candidates,
+            "lineage?.identities?.toMap()?.forEach",
+            "if (current.startTime != expectedStartTime)",
+            "if (expectedStartTime <= 0L || !current.ownerTokenKnown || current.ownerToken != ownerToken)",
+            "throw IOException(\"tracked process owner identity is unresolved\")",
+        )
+        self.assertNotIn("current.ppid", candidates)
+        self.assertNotIn("referencesRoot(current", candidates)
+
+        mutant = self.procutil.replace("lineage?.identities?.toMap()?.forEach", "emptyList<Int>().forEach", 1)
+        with self.assertRaisesRegex(AssertionError, "missing production tokens"):
+            mutated = body(mutant, "ownedCandidates")
+            position(mutated, "lineage?.identities?.toMap()?.forEach")
+
+    def test_proc_discovery_failures_are_unresolved_instead_of_absent(self):
+        listing = body(self.procutil, "list")
+        position(listing, 'File("/proc").list() ?: throw IOException')
+        position(listing, 'readProcBytes(pid, "stat")')
+        position(listing, 'readProcBytes(pid, "cmdline")')
+        self.assertNotIn("readBytes", listing)
+        self.assertNotIn('""', listing)
+        require_body(self.procutil, "readProcBytes", '''
+            return try {
+                File("/proc/$pid/$name").readBytes()
+            } catch (error: Throwable) {
+                if (procEntryGone(pid)) null
+                else throw IOException("无法读取 /proc/$pid/$name", error)
+            }
+        ''')
+        require_body(self.procutil, "procEntryGone", '''
+            return
+            try {
+                Os.stat("/proc/$pid")
+                false
+            } catch (error: ErrnoException) {
+                if (error.errno == OsConstants.ENOENT || error.errno == OsConstants.ESRCH) true
+                else throw IOException("无法确认 /proc/$pid 是否仍存在", error)
+            }
+        ''')
+
+    def test_embedded_payload_root_references_use_safe_argument_boundaries(self):
+        require_body(self.procutil, "referencesRoot", '''
+            val root = rootPath.trimEnd('/')
+            if (root.isBlank()) throw IOException("payload root is blank")
+            return proc.cmdline.split(Regex("[\\\\u0000\\\\s]+")) .any { argument ->
+                val value = when {
+                    argument.startsWith("--payload-root=") -> argument.removePrefix("--payload-root=")
+                    else -> argument
+                }
+                value == root || value.startsWith("$root/")
+            }
+        '''.replace(") .any", ").any"))
+        matches = body(self.procutil, "matches")
+        position(matches, "referencesRoot(proc, rootPath)")
+        mutant = self.procutil.replace('argument.startsWith("--payload-root=")', 'false', 1)
+        with self.assertRaisesRegex(AssertionError, "referencesRoot"):
+            require_body(mutant, "referencesRoot", '''
+                val root = rootPath.trimEnd('/')
+                if (root.isBlank()) throw IOException("payload root is blank")
+                return proc.cmdline.split(Regex("[\\\\u0000\\\\s]+")) .any { argument ->
+                    val value = when {
+                        argument.startsWith("--payload-root=") -> argument.removePrefix("--payload-root=")
+                        else -> argument
+                    }
+                    value == root || value.startsWith("$root/")
+                }
+            '''.replace(") .any", ").any"))
+
+    def test_no_trusted_manifest_migration_quiesces_before_status_or_install(self):
+        migration = body(self.installer, "migrateLegacy")
+        no_manifest = block_after(migration, "if (legacyManifest == null)")
+        invalid_id = block_after(migration, "if (id == null)")
+        require_order(no_manifest, "quiesceLegacyRoot(beforeMigrate)", "checkCancelled(cancelled)",
+                      "recordLegacyNoFallback()")
+        require_order(invalid_id, "quiesceLegacyRoot(beforeMigrate)", "checkCancelled(cancelled)",
+                      "recordLegacyNoFallback()")
+        require_body(self.installer, "quiesceLegacyRoot", '''
+            val quiesce = beforeMigrate ?: throw IOException("quiescence callback required before legacy migration")
+            quiesce(legacyRoot.absolutePath)
+        ''')
+        install = body(self.installer, "install")
+        position(install, "migrateLegacy(cancelled, beforeDiscard)")
+        self.assertLess(position(install, "migrateLegacy(cancelled, beforeDiscard)"),
+                        position(install, "slotsDir.mkdirs()"))
+
+    def test_start_during_natural_exit_is_queued_until_the_retiring_worker_is_gone(self):
+        start = body(self.service, "onStartCommand")
+        live_start = start[position(start, "val liveWorkerStart"):position(start, "if (!syntheticHandoff && !liveWorkerStart)")]
+        position(live_start, "!workerRetiring")
+        position(live_start, "process?.isAliveCompat() != false")
+        retiring = start[position(start, "else if (worker?.isAlive == true") :]
+        require_order(
+            retiring,
+            "process?.isAliveCompat() == false",
+            "pendingStart = true",
+            "activeTeardownGeneration = commandGeneration",
+            "activeTeardownProcessGeneration = currentProcessCommandGeneration()",
+        )
+        run = body(self.service, "runRuntime")
+        require_order(run, "waitForProcessExit(proc, launchRoot, ownerToken, launchedLineage)",
+                      "markWorkerRetiring()", "stopOwnedProcess(attemptedRoot, generation, proc)")
+        finish = body(self.service, "finishRuntimeWorker")
+        for fragment in (
+            "latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART)",
+        ):
+            position(finish, fragment)
+        replacement = body(self.service, "scheduleLaunchAfterWorkerExit")
+        position(replacement, "latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART)")
 
 
 if __name__ == "__main__":

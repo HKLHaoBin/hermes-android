@@ -470,11 +470,15 @@ class PayloadInstaller(private val context: Context) {
         }
         val legacyManifest = legacyManifestOrNull()
         if (legacyManifest == null) {
+            quiesceLegacyRoot(beforeMigrate)
+            checkCancelled(cancelled)
             recordLegacyNoFallback()
             return LegacyMigrationResult.NO_TRUSTED_MANIFEST
         }
         val id = legacyManifest.optString("payload_id").takeIf { isSafeSlotId(it) }
         if (id == null) {
+            quiesceLegacyRoot(beforeMigrate)
+            checkCancelled(cancelled)
             recordLegacyNoFallback()
             return LegacyMigrationResult.NO_TRUSTED_MANIFEST
         }
@@ -488,6 +492,11 @@ class PayloadInstaller(private val context: Context) {
         checkCancelled(cancelled)
         finishLegacyMigration(cancelled, beforeMigrate)
         return LegacyMigrationResult.MIGRATED
+    }
+
+    private fun quiesceLegacyRoot(beforeMigrate: ((String) -> Unit)?) {
+        val quiesce = beforeMigrate ?: throw IOException("quiescence callback required before legacy migration")
+        quiesce(legacyRoot.absolutePath)
     }
 
     private fun recordLegacyNoFallback() {
