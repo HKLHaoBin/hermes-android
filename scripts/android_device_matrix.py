@@ -16,9 +16,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+from collections import OrderedDict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -175,8 +177,13 @@ _SERIAL_SCAN_CANDIDATE_MAX = 1024
 _SERIAL_SCAN_TOKEN_MAX = 4096
 _SERIAL_SCAN_INPUT_MAX = 64 * 1024
 _SERIAL_SCAN_HASH_BUDGET = 250_000
+_SERIAL_SCAN_CACHE_MAX = 4096
+_MAX_EVIDENCE_FILES = 256
+_MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
 _MAX_JSON_INPUT_BYTES = 4 * 1024 * 1024
 _MAX_JSON_DEPTH = 64
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
 _SERIAL_SUFFIX_PATTERN = r"^[^\s\x00-\x1f\x7f-\x9f]{1,8}(?![\s\S])"
 _SERIAL_SUFFIX = re.compile(_SERIAL_SUFFIX_PATTERN)
 _DEVICE_IDLE_POLICY = re.compile(r"device(?:[^\w]|_)*idle", re.IGNORECASE)
@@ -247,6 +254,14 @@ _RAW_SERIAL_VALUE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
+_SAFE_DIAGNOSTIC_TOKENS = (
+    frozenset(TEST_IDS)
+    | frozenset(STATUSES)
+    | frozenset(FAILURE_CLASSES)
+    | frozenset(item["slot_id"] for item in REQUIRED_SLOTS)
+    | frozenset(kind for contract in TEST_CONTRACT.values() for kind in contract["evidence_kinds"])
+    | frozenset({"<redacted-serial>", "<unknown-serial>", "<redacted-secret>", "<redacted-serial-evidence>"})
+)
 _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
@@ -283,15 +298,40 @@ class _SerialScanBudget:
         self.limit = _SERIAL_SCAN_HASH_BUDGET if limit is None else max(0, limit)
         self.attempts = 0
         self.exhausted = False
-        self.cache: dict[tuple[str, str, str | None, int | None, bool], bool] = {}
+        self.cache: OrderedDict[tuple[str, str, str | None, int | None, bool], bool] = OrderedDict()
         self.shared = shared
 
     def take(self) -> bool:
         if self.attempts >= self.limit:
             self.exhausted = True
+            self.cache.clear()
             return False
         self.attempts += 1
         return True
+
+
+class _EvidenceScanBudget:
+    """Bound evidence-file count and bytes across one public operation."""
+
+    __slots__ = ("max_files", "max_bytes", "files", "bytes")
+
+    def __init__(self, max_files: int | None = None, max_bytes: int | None = None) -> None:
+        self.max_files = _MAX_EVIDENCE_FILES if max_files is None else max(0, max_files)
+        self.max_bytes = _MAX_EVIDENCE_BYTES if max_bytes is None else max(0, max_bytes)
+        self.files = 0
+        self.bytes = 0
+
+    def reserve_file(self) -> str | None:
+        if self.files >= self.max_files:
+            return f"evidence exceeds aggregate file limit of {self.max_files}"
+        self.files += 1
+        return None
+
+    def reserve_bytes(self, size: int) -> str | None:
+        if size < 0 or self.bytes > self.max_bytes - size:
+            return f"evidence exceeds aggregate byte limit of {self.max_bytes}"
+        self.bytes += size
+        return None
 
 
 _SAFE_EVIDENCE_PATH = "<redacted-evidence-path>"
@@ -318,37 +358,78 @@ def _same_file_identity(first: os.stat_result, second: os.stat_result) -> bool:
     return True
 
 
-def _read_bounded_evidence(path: Path) -> tuple[bytes | None, str | None]:
-    """Read evidence through one descriptor and reject size or identity races."""
+def _read_bounded_evidence(path: Path, *, root: Path | None = None) -> tuple[bytes | None, str | None]:
+    """Read one descriptor and reject containment, size, and identity races."""
+    root_real: Path | None = None
+    root_path = root
     try:
-        with path.open("rb") as stream:
-            before = os.fstat(stream.fileno())
-            if before.st_size > _MAX_JSON_INPUT_BYTES:
+        if root_path is not None:
+            root_real = root_path.resolve(strict=True)
+            if not path.resolve(strict=True).is_relative_to(root_real):
+                return None, "evidence path escaped the receipt directory"
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        descriptor = os.open(os.fspath(path), flags)
+    except (OSError, RuntimeError, ValueError):
+        return None, "evidence could not be read safely"
+
+    def verify_location(observed: os.stat_result) -> str | None:
+        if root_real is None or root_path is None:
+            return None
+        try:
+            current_root = root_path.resolve(strict=True)
+            current_path = path.resolve(strict=True)
+            if current_root != root_real or not current_path.is_relative_to(root_real):
+                return "evidence path escaped the receipt directory during the bounded read"
+            current = path.stat()
+        except (OSError, RuntimeError, ValueError):
+            return "evidence changed during the bounded read"
+        if not _same_file_identity(observed, current):
+            return "evidence changed during the bounded read"
+        return None
+
+    try:
+        before = os.fstat(descriptor)
+        before_mode = getattr(before, "st_mode", None)
+        if before_mode is not None and not stat.S_ISREG(before_mode):
+            return None, "evidence is not a regular file"
+        before_size = getattr(before, "st_size", None)
+        if not isinstance(before_size, int) or before_size > _MAX_JSON_INPUT_BYTES:
+            return None, "evidence exceeds the bounded JSON input limit"
+        location_error = verify_location(before)
+        if location_error is not None:
+            return None, location_error
+
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_JSON_INPUT_BYTES:
+            chunk = os.read(descriptor, min(1024 * 1024, _MAX_JSON_INPUT_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_JSON_INPUT_BYTES:
                 return None, "evidence exceeds the bounded JSON input limit"
-            chunks: list[bytes] = []
-            total = 0
-            while total <= _MAX_JSON_INPUT_BYTES:
-                chunk = stream.read(min(1024 * 1024, _MAX_JSON_INPUT_BYTES + 1 - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-                if total > _MAX_JSON_INPUT_BYTES:
-                    return None, "evidence exceeds the bounded JSON input limit"
-            after = os.fstat(stream.fileno())
-            if after.st_size > _MAX_JSON_INPUT_BYTES:
-                return None, "evidence exceeds the bounded JSON input limit"
-            if before.st_size != after.st_size or total != after.st_size:
-                return None, "evidence changed during the bounded read"
-            try:
-                current = path.stat()
-            except OSError:
-                return None, "evidence changed during the bounded read"
-            if not _same_file_identity(after, current):
-                return None, "evidence changed during the bounded read"
-            return b"".join(chunks), None
+
+        after = os.fstat(descriptor)
+        after_mode = getattr(after, "st_mode", None)
+        if after_mode is not None and not stat.S_ISREG(after_mode):
+            return None, "evidence changed during the bounded read"
+        after_size = getattr(after, "st_size", None)
+        if not isinstance(after_size, int) or after_size > _MAX_JSON_INPUT_BYTES:
+            return None, "evidence exceeds the bounded JSON input limit"
+        if before_size != after_size or total != after_size:
+            return None, "evidence changed during the bounded read"
+        location_error = verify_location(after)
+        if location_error is not None:
+            return None, location_error
+        return b"".join(chunks), None
     except (OSError, ValueError):
         return None, "evidence could not be read safely"
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
 
 
 def _non_empty(value: Any, name: str, errors: list[str]) -> None:
@@ -463,6 +544,50 @@ def _object_shape(
     return True
 
 
+def _secret_like_diagnostic_token(value: str) -> bool:
+    token = value.strip("[](){}<>,\"'")
+    if not token or token in _SAFE_DIAGNOSTIC_TOKENS or "." in token:
+        return False
+    lowered = token.lower()
+    return len(token) >= 9 and any(
+        marker in lowered
+        for marker in ("bearer", "token", "secret", "password", "authorization", "cookie", "api_key", "access_token", "refresh_token")
+    )
+
+
+def _unknown_sensitive_diagnostic_token(value: str) -> bool:
+    token = value.strip("[](){}<>,\"'")
+    if not token or token in _SAFE_DIAGNOSTIC_TOKENS:
+        return False
+    if any(marker in token for marker in ("<redacted-serial>", "<unknown-serial>", "<redacted-secret>")):
+        return False
+    if any(token.startswith(f"{known}.") for known in TEST_IDS):
+        return False
+    lowered = token.lower()
+    if "." in token:
+        return False
+    if "serial" in lowered:
+        return True
+    if token.isdigit() and len(token) >= 9:
+        return True
+    if not _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(token):
+        return False
+    return any(char.isalpha() for char in token) and sum(char.isdigit() for char in token) >= 2
+
+
+def _redact_unknown_diagnostic_text(text: str) -> str:
+    sanitized = _SECRET_VALUE.sub("<redacted-secret>", text)
+
+    def replace_token(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if _secret_like_diagnostic_token(token):
+            return "<redacted-secret>"
+        return "<unknown-serial>" if _unknown_sensitive_diagnostic_token(token) else token
+
+    sanitized = re.sub(r"\S+", replace_token, sanitized)
+    return _RAW_SERIAL_VALUE.sub("<redacted-serial-evidence>", sanitized)
+
+
 def _diagnostic_field_name(value: Any) -> str:
     text = str(value)
     normalized = text.lower().replace("-", "_").replace(".", "_")
@@ -474,8 +599,10 @@ def _diagnostic_field_name(value: Any) -> str:
         "serialno",
         "ro_serialno",
         "ro_boot_serialno",
-    } or _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(text):
+    } or _unknown_sensitive_diagnostic_token(text):
         return "<redacted-serial>"
+    if _SECRET_KEY.search(text):
+        return "<redacted-secret-field>"
     return text
 
 
@@ -614,11 +741,16 @@ def _evidence_content_findings(
     serial_suffix: str | None = None,
     serial_length: int | None = None,
     *,
+    kind: str | None = None,
     serial_scan_budget: _SerialScanBudget | None = None,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget()
     if len(data) > _MAX_JSON_INPUT_BYTES:
         return [f"redaction: {path}: evidence exceeds the bounded JSON input limit"]
+    if kind == "screenshot":
+        if data.startswith(_PNG_SIGNATURE) or data.startswith(_JPEG_SIGNATURE):
+            return []
+        return [f"evidence: {path}: screenshot must be PNG or JPEG binary data"]
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -875,7 +1007,9 @@ def _serial_digest_matches(
     if serial_scan_budget is not None:
         cache_key = (value, serial_sha256, serial_suffix, serial_length, serial_scan_budget.shared)
         if cache_key in serial_scan_budget.cache:
-            return serial_scan_budget.cache[cache_key]
+            result = serial_scan_budget.cache.pop(cache_key)
+            serial_scan_budget.cache[cache_key] = result
+            return result
         result = _serial_digest_matches_uncached(
             value,
             serial_sha256,
@@ -883,7 +1017,10 @@ def _serial_digest_matches(
             serial_length,
             serial_scan_budget=serial_scan_budget,
         )
-        serial_scan_budget.cache[cache_key] = result
+        if not serial_scan_budget.exhausted and _SERIAL_SCAN_CACHE_MAX > 0:
+            while len(serial_scan_budget.cache) >= _SERIAL_SCAN_CACHE_MAX:
+                serial_scan_budget.cache.popitem(last=False)
+            serial_scan_budget.cache[cache_key] = result
         return result
     if (
         not isinstance(serial_sha256, str)
@@ -920,11 +1057,7 @@ def _redact_serial_diagnostic(
         return token
 
     rendered = re.sub(r"\S+", replace_token, text)
-    if rendered != text:
-        return rendered
-    if _RAW_SERIAL_VALUE.search(text):
-        return _RAW_SERIAL_VALUE.sub("<redacted-serial-evidence>", text)
-    return rendered
+    return _redact_unknown_diagnostic_text(rendered)
 
 
 def _redact_diagnostics(
@@ -951,6 +1084,10 @@ def _redact_diagnostics(
         )
         for error in errors
     ]
+
+
+def _safe_diagnostic_value(value: Any) -> str:
+    return _redact_unknown_diagnostic_text(str(value))
 
 
 def _serial_path(
@@ -1015,14 +1152,20 @@ def _evidence_errors(
     receipt_root: Path | None = None,
     receipt: dict[str, Any] | None = None,
     serial_scan_budget: _SerialScanBudget | None = None,
+    evidence_scan_budget: _EvidenceScanBudget | None = None,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget()
+    evidence_budget = evidence_scan_budget or _EvidenceScanBudget()
     errors: list[str] = []
     evidence = test.get("evidence")
     if not isinstance(evidence, list):
         return [f"{test.get('id', '<unknown>')}.evidence must be an array"]
     for index, item in enumerate(evidence):
         prefix = f"{test.get('id', '<unknown>')}.evidence[{index}]"
+        evidence_limit_error = evidence_budget.reserve_file()
+        if evidence_limit_error is not None:
+            errors.append(f"{test.get('id', '<unknown>')}.evidence {evidence_limit_error}")
+            return errors
         if not _object_shape(
             item,
             prefix,
@@ -1045,16 +1188,20 @@ def _evidence_errors(
                 if not evidence_path.resolve().is_relative_to(receipt_root.resolve()):
                     errors.append(f"{prefix}.path must stay under the receipt directory after resolving links")
                     continue
-            except OSError:
+            except (OSError, RuntimeError):
                 errors.append(f"{prefix}.path could not be resolved safely")
                 continue
             if not evidence_path.is_file():
                 errors.append(f"{prefix}.path does not exist: {_SAFE_EVIDENCE_PATH}")
                 continue
-            data, read_error = _read_bounded_evidence(evidence_path)
+            data, read_error = _read_bounded_evidence(evidence_path, root=receipt_root)
             if read_error is not None or data is None:
                 errors.append(f"{prefix}.bytes {read_error or 'could not be read safely'}")
                 continue
+            evidence_bytes_error = evidence_budget.reserve_bytes(len(data))
+            if evidence_bytes_error is not None:
+                errors.append(f"{prefix}.bytes {evidence_bytes_error}")
+                return errors
             if not data:
                 errors.append(f"{prefix}.path must reference non-empty evidence: {_SAFE_EVIDENCE_PATH}")
             if hashlib.sha256(data).hexdigest() != item.get("sha256"):
@@ -1070,6 +1217,7 @@ def _evidence_errors(
                     serial_sha256,
                     serial_suffix,
                     serial_length,
+                    kind=item.get("kind"),
                     serial_scan_budget=budget,
                 )
             )
@@ -1645,6 +1793,7 @@ def _validate_test(
     receipt_root: Path | None = None,
     receipt: dict[str, Any] | None = None,
     serial_scan_budget: _SerialScanBudget | None = None,
+    evidence_scan_budget: _EvidenceScanBudget | None = None,
 ) -> list[str]:
     errors: list[str] = []
     required = {
@@ -1702,6 +1851,7 @@ def _validate_test(
             receipt_root=receipt_root,
             receipt=receipt,
             serial_scan_budget=serial_scan_budget,
+            evidence_scan_budget=evidence_scan_budget,
         )
     )
     if status in {"PASS", "FAIL"} and not test.get("evidence"):
@@ -1731,6 +1881,7 @@ def validate_receipt(
     serial_scan_budget: _SerialScanBudget | None = None,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget(shared=True)
+    evidence_budget = _EvidenceScanBudget()
     structure_error = _json_structure_error(receipt, "receipt")
     if structure_error:
         return _redact_diagnostics([structure_error], receipt, serial_scan_budget=budget)
@@ -1867,6 +2018,7 @@ def validate_receipt(
                     receipt_root=receipt_root if check_evidence else None,
                     receipt=receipt,
                     serial_scan_budget=budget,
+                    evidence_scan_budget=evidence_budget,
                 )
             )
             installed = by_id[test_id].get("installed_apk")
@@ -1895,7 +2047,7 @@ def validate_matrix(matrix: Any) -> list[str]:
         errors.append("matrix test_ids must exactly match the harness test catalog")
     slots = matrix.get("slots")
     if not isinstance(slots, list):
-        return errors + ["matrix slots must be an array"]
+        return _redact_diagnostics(errors + ["matrix slots must be an array"], matrix)
     seen: set[str] = set()
     for index, slot in enumerate(slots):
         if not isinstance(slot, dict):
@@ -1925,18 +2077,27 @@ def validate_matrix(matrix: Any) -> list[str]:
         errors.append(f"matrix slots must be exactly {sorted(expected_slots)}")
     expected_by_id = {slot["slot_id"]: slot for slot in REQUIRED_SLOTS}
     for slot in slots:
-        expected = expected_by_id.get(slot.get("slot_id"))
+        if not isinstance(slot, dict):
+            continue
+        slot_id = slot.get("slot_id")
+        if not isinstance(slot_id, str):
+            continue
+        expected = expected_by_id.get(slot_id)
         if expected is None:
             continue
         for field in ("api_level", "oem", "abi", "tier", "required"):
             if slot.get(field) != expected[field]:
                 errors.append(
-                    f"matrix slot {slot['slot_id']}.{field} must be {expected[field]!r}, got {slot.get(field)!r}"
+                    f"matrix slot {slot_id}.{field} must be {expected[field]!r}, got {_safe_diagnostic_value(slot.get(field))}"
                 )
-    required_api = {slot["api_level"] for slot in slots if slot.get("required") and slot.get("api_level")}
+    required_api = {
+        slot["api_level"]
+        for slot in slots
+        if isinstance(slot, dict) and slot.get("required") and slot.get("api_level")
+    }
     if required_api != {33, 34, 35, 36}:
         errors.append("required matrix slots must cover API 33, 34, 35, and 36")
-    return errors
+    return _redact_diagnostics(errors, matrix)
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -2560,9 +2721,9 @@ def record_test(
     evidence_kinds: list[str] | None = None,
 ) -> dict[str, Any]:
     if test_id not in TEST_IDS:
-        raise HarnessError(f"unknown test id: {test_id}")
+        raise HarnessError(f"unknown test id: {_safe_diagnostic_value(test_id)}")
     if status not in STATUSES:
-        raise HarnessError(f"invalid status: {status}")
+        raise HarnessError(f"invalid status: {_safe_diagnostic_value(status)}")
     receipt = load_json(receipt_path)
     device = receipt.get("device")
     if not isinstance(device, dict) or device.get("authorized") is not True:
@@ -2572,15 +2733,21 @@ def record_test(
     except (OSError, RuntimeError) as exc:
         raise HarnessError("receipt directory could not be resolved safely") from exc
     serial_scan_budget = _SerialScanBudget(shared=True)
+    evidence_budget = _EvidenceScanBudget()
     evidence: list[dict[str, str]] = []
-    evidence_data: dict[Path, bytes] = {}
+    proof_data: bytes | None = None
     evidence_redaction_errors: list[str] = []
+    if len(evidence_paths) > evidence_budget.max_files:
+        raise HarnessError(f"evidence exceeds aggregate file limit of {evidence_budget.max_files}")
     if evidence_kinds is not None and len(evidence_kinds) != len(evidence_paths):
         raise HarnessError("evidence-kind count must match evidence count")
     kinds = evidence_kinds or [path.suffix.lstrip(".") or "file" for path in evidence_paths]
     allowed_kinds = TEST_CONTRACT[test_id]["evidence_kinds"]
-    invalid_kinds: list[str] = []
+    invalid_kinds: list[Any] = []
     for index, (path, kind) in enumerate(zip(evidence_paths, kinds)):
+        evidence_limit_error = evidence_budget.reserve_file()
+        if evidence_limit_error is not None:
+            raise HarnessError(evidence_limit_error)
         if kind not in allowed_kinds:
             invalid_kinds.append(kind)
         try:
@@ -2591,13 +2758,17 @@ def record_test(
             relative = resolved.relative_to(root)
         except ValueError as exc:
             raise HarnessError("evidence must be under the receipt directory") from exc
-        if not resolved.is_file():
+        if not path.is_file():
             raise HarnessError(f"evidence does not exist: {_SAFE_EVIDENCE_PATH}")
-        data, read_error = _read_bounded_evidence(resolved)
+        data, read_error = _read_bounded_evidence(path, root=root)
         if read_error is not None or data is None:
             evidence_redaction_errors.append(f"redaction: {read_error or 'evidence could not be read safely'}")
             continue
-        evidence_data[resolved] = data
+        evidence_bytes_error = evidence_budget.reserve_bytes(len(data))
+        if evidence_bytes_error is not None:
+            raise HarnessError(evidence_bytes_error)
+        if kind == "json" and proof_data is None:
+            proof_data = data
         evidence_redaction_errors.extend(
             _evidence_content_findings(
                 data,
@@ -2605,6 +2776,7 @@ def record_test(
                 device.get("serial_sha256"),
                 device.get("serial_suffix"),
                 device.get("serial_length"),
+                kind=kind,
                 serial_scan_budget=serial_scan_budget,
             )
         )
@@ -2621,13 +2793,17 @@ def record_test(
         )
         raise HarnessError("redaction: evidence contains secret-like content:\n- " + "\n- ".join(safe_errors))
     if invalid_kinds:
-        raise HarnessError(f"evidence kinds {invalid_kinds!r} are not allowed for {test_id}; expected one of {allowed_kinds}")
+        safe_kinds = [_safe_diagnostic_value(kind) for kind in invalid_kinds]
+        raise HarnessError(
+            f"evidence kinds {safe_kinds!r} are not allowed for {_safe_diagnostic_value(test_id)}; "
+            f"expected one of {allowed_kinds}"
+        )
     tests = receipt.get("tests")
     if not isinstance(tests, list):
         raise HarnessError("receipt tests must be an array")
     test = next((item for item in tests if isinstance(item, dict) and item.get("id") == test_id), None)
     if test is None:
-        raise HarnessError(f"receipt has no test id: {test_id}")
+        raise HarnessError(f"receipt has no test id: {_safe_diagnostic_value(test_id)}")
     test.update(
         {
             "status": status,
@@ -2640,10 +2816,8 @@ def record_test(
         }
     )
     if status == "PASS":
-        proofs = [path.resolve() for path, kind in zip(evidence_paths, kinds) if kind == "json"]
-        if not proofs:
+        if not any(kind == "json" for kind in kinds):
             raise HarnessError(f"{test_id}.PASS requires a structured JSON evidence proof")
-        proof_data = evidence_data.get(proofs[0])
         if proof_data is None:
             raise HarnessError(f"{test_id}.PASS proof could not be read safely")
         try:
