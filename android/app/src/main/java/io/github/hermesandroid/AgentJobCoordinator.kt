@@ -603,8 +603,8 @@ object AgentJobCoordinator {
         payload: AgentJobPayload,
     ): Boolean = record.state in setOf(JobState.CANCELLED, JobState.PAUSED, JobState.FAILED) &&
         schedule.payloadRef == record.jobId &&
-        payload.mode == AgentJobMode.UI_HANDOFF && payload.streamId == null &&
-        payload.admissionPending
+        payload.mode == AgentJobMode.UI_HANDOFF &&
+        (payload.admissionPending || payload.pendingAction == "cancel")
 
     private fun tick(generation: Long, owner: String, snapshot: HermesRuntime.Snapshot) = synchronized(lock) {
         if (!isGenerationActive(generation) || activeJobId != null) return@synchronized
@@ -936,6 +936,8 @@ object AgentJobCoordinator {
         val snapshot = admission.preAdmissionSnapshot ?: return null
         if (!snapshot.isIdle()) return null
         val session = runCatching { client.sessionStatus(admission.sessionId) }.getOrNull() ?: return null
+        if (session.streamId != null && session.journalStreamId != null &&
+            session.streamId != session.journalStreamId) return null
         val recoveredStream = session.streamId ?: session.journalStreamId ?: return null
         val recoveredGoal = session.pendingGoalContinuationId ?:
             session.composerDraftGoalContinuationId.takeIf { session.composerDraftText == admission.prompt }
@@ -968,6 +970,8 @@ object AgentJobCoordinator {
         binding: AgentJobPayload,
     ): Pair<AgentJobPayload, AgentJobClient.RunIdentity>? {
         val session = runCatching { client.sessionStatus(binding.sessionId) }.getOrNull() ?: return null
+        if (session.streamId != null && session.journalStreamId != null &&
+            session.streamId != session.journalStreamId) return null
         val recoveredStream = session.streamId ?: session.journalStreamId ?: return null
         val recoveredGoal = session.pendingGoalContinuationId ?:
             session.composerDraftGoalContinuationId.takeIf { session.composerDraftText == binding.prompt }

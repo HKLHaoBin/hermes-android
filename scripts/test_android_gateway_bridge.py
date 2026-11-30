@@ -25,6 +25,7 @@ from android_gateway_bridge import (
     _STREAM_OPERATION_LOCKS,
     _admission_matches_session,
     _prompt_identity,
+    _recovered_owner,
     _session_projection,
     _stream_operation_lock,
     install,
@@ -511,7 +512,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         bridge._send = sent.append
         bridge._dispatch_sse(
             "approval",
-            json.dumps({"session_id": "sid-local", "approval_id": "approval-local", "run_id": "local-run"}),
+            json.dumps({"session_id": "sid-local", "approval_id": "approval-local", "command": "echo hi"}),
             "sid-local", "stream-local",
         )
         bridge._dispatch_sse(
@@ -562,6 +563,22 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(body["mirror_token"], "mirror-remote")
         self.assertNotIn("stream_id", body)
         self.assertNotIn("execution_generation", body)
+
+    def test_remote_approval_run_without_mirror_is_not_forwarded_as_a_partial_pair(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        request_id = bridge._register_prompt("approval", {
+            "session_id": "sid-remote", "approval_id": "approval-no-mirror",
+            "run_id": "run-remote", "stream_id": "stream-remote",
+        })
+        calls = []
+        bridge._request = lambda method, path, body=None: calls.append((method, path, body)) or {"ok": True}
+        bridge._event = lambda *_args, **_kwargs: None
+        bridge._handle_server_response({"id": request_id, "result": {"choice": "once"}})
+        body = calls[-1][2]
+        self.assertNotIn("run_id", body)
+        self.assertNotIn("mirror_token", body)
 
     def test_inflight_prompt_reemit_stays_disabled_after_an_answer_was_started(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -1092,12 +1109,44 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             "runtime_journal": {
                 "session_id": "sid-1",
                 "run_id": "run-pinned",
+                "stream_id": "stream-pinned",
             },
+        }
+        previous = {
+            "session_id": "sid-1",
+            "active_stream_id": None,
+            "pending_user_message": None,
+            "message_count": 0,
+            "transcript_generation": 0,
+            "composer_draft": {},
         }
         self.assertTrue(_admission_matches_session(session, {
             "message": "possibly admitted",
             "goal_continuation_id": "",
-        }, {"active_stream_id": None, "pending_user_message": None}))
+        }, previous))
+
+    def test_admission_recovery_does_not_pair_a_run_only_journal_with_a_new_stream(self):
+        session = {
+            "session_id": "sid-1",
+            "active_stream_id": "stream-new",
+            "pending_user_message": "same text",
+            "runtime_journal": {"run_id": "run-old", "terminal": False},
+        }
+        previous = {
+            "session_id": "sid-1",
+            "active_stream_id": None,
+            "pending_user_message": None,
+            "message_count": 2,
+            "transcript_generation": 2,
+            "composer_draft": {},
+        }
+        self.assertFalse(_admission_matches_session(session, {
+            "message": "same text",
+            "goal_continuation_id": "",
+        }, previous))
+        owner = _recovered_owner(session, "stream-new")
+        self.assertNotEqual((owner.get("stream_id"), owner.get("run_id")),
+                            ("stream-new", "run-old"))
 
     def test_submit_does_not_send_local_operation_token_to_pinned_start(self):
         bridge = _GatewayBridge(types.SimpleNamespace(

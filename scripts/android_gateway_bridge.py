@@ -255,8 +255,14 @@ def _owner_sources(payload: Any) -> list[dict[str, Any]]:
 def _recovered_owner(session: dict[str, Any], stream_id: str) -> dict[str, Any]:
     recovered = {"stream_id": str(stream_id)}
     partial = dict(recovered)
+    root_stream_id = _prompt_owner_tuple(session).get("stream_id")
     for source in _owner_sources(session):
-        owner = _prompt_owner_tuple(source, stream_id)
+        # A pinned run-journal summary may expose only run_id; its journal
+        # filename is the stream identity. A top-level stream_id from a stream
+        # status response is authoritative and may pair with its nested run_id.
+        owner = _prompt_owner_tuple(source)
+        if owner["stream_id"] in (None, "") and owner["run_id"] not in (None, ""):
+            owner["stream_id"] = str(stream_id) if root_stream_id == str(stream_id) else owner["run_id"]
         if owner["stream_id"] not in (None, "", str(stream_id)):
             continue
         if _owner_is_safe(owner):

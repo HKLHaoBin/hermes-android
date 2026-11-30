@@ -208,6 +208,12 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         persist = operation(COORDINATOR, "persistIdentity")
         self.assertIn("if (!identity.hasSafeOwnerTuple) return@synchronized null", persist)
 
+    def test_recovery_rejects_a_journal_owner_from_a_different_active_stream(self):
+        for name in ("recoverNativeAdmissionIdentity", "recoverUiHandoffIdentity"):
+            recovery = operation(COORDINATOR, name)
+            self.assertIn("session.streamId != null && session.journalStreamId != null", recovery)
+            self.assertIn("session.streamId != session.journalStreamId", recovery)
+
     def test_uncertain_ui_handoff_keeps_durable_custody_past_the_initial_wait(self):
         execute = operation(COORDINATOR, "execute")
         self.assertIn("mode == AgentJobMode.UI_HANDOFF", execute)
@@ -215,6 +221,12 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         retain = operation(COORDINATOR, "retainLateUiBinding")
         self.assertIn("payload.admissionPending", retain)
         self.assertNotIn("System.currentTimeMillis() - payload.createdAt", retain)
+
+    def test_late_bound_ui_owner_is_retained_until_exact_cancel_proof(self):
+        retain = operation(COORDINATOR, "retainLateUiBinding")
+        self.assertIn('payload.pendingAction == "cancel"', retain)
+        self.assertIn("payload.admissionPending", retain)
+        self.assertIn("requestLateBoundCancellationLocked", COORDINATOR)
 
     def test_bound_queued_controls_cancel_the_exact_stream_off_the_shared_mutation_gate(self):
         for name in ("cancelJob", "pauseJob"):
@@ -308,9 +320,18 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
                 "stream_id": "stream-1", "execution_generation": "generation-1",
             }},
         }
+        pre_admission_idle = {
+            "session_id": "sid-1",
+            "active_stream_id": None,
+            "pending_user_message": None,
+            "message_count": 2,
+            "visible_message_count": 2,
+            "transcript_generation": 2,
+            "composer_draft": {},
+        }
         self.assertTrue(_admission_matches_session(session, {
             "message": "same text", "goal_continuation_id": "goal-1",
-        }, {"active_stream_id": None, "pending_user_message": None}))
+        }, pre_admission_idle))
         expected_owner = {
             "message": "same text", "goal_continuation_id": "goal-1",
             "run_id": "run-1", "mirror_token": "mirror-1",
@@ -325,25 +346,34 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         }))
         self.assertFalse(_admission_matches_session(session, {
             "message": "same text", "goal_continuation_id": "goal-1",
-        }, {"active_stream_id": "older-stream"}))
+        }, {**pre_admission_idle, "active_stream_id": "older-stream"}))
         recovered = _recovered_owner(session, "stream-1")
         self.assertEqual(recovered["run_id"], "run-1")
         self.assertEqual(recovered["execution_generation"], "generation-1")
 
         pinned_session = {
-            "active_stream_id": "stream-pinned",
+            "active_stream_id": "run-pinned",
             "pending_user_message": "pinned response",
             "runtime_journal": {
                 "session_id": "sid-pinned",
                 "run_id": "run-pinned",
+                "stream_id": "run-pinned",
             },
         }
         self.assertTrue(_admission_matches_session(pinned_session, {
             "message": "pinned response",
             "goal_continuation_id": "",
-        }, {"active_stream_id": None, "pending_user_message": None}))
-        recovered_pinned = _recovered_owner(pinned_session, "stream-pinned")
-        self.assertEqual(recovered_pinned["stream_id"], "stream-pinned")
+        }, {
+            "session_id": "sid-pinned",
+            "active_stream_id": None,
+            "pending_user_message": None,
+            "message_count": 0,
+            "visible_message_count": 0,
+            "transcript_generation": 0,
+            "composer_draft": {},
+        }))
+        recovered_pinned = _recovered_owner(pinned_session, "run-pinned")
+        self.assertEqual(recovered_pinned["stream_id"], "run-pinned")
         self.assertEqual(recovered_pinned["run_id"], "run-pinned")
         self.assertIsNone(recovered_pinned["mirror_token"])
         self.assertIsNone(recovered_pinned["execution_generation"])

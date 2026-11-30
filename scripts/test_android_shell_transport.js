@@ -766,6 +766,29 @@ test('pinned local prompts remain answerable with stream scope and no synthetic 
   assert.equal(f.chat.runId, null);
 });
 
+test('session resume does not pair a new active stream with an older journal run', () => {
+  const ownerStart = source.indexOf('  function ownerValue(');
+  const ownerEnd = source.indexOf('  function promptOwnerMatches', ownerStart);
+  assert.ok(ownerStart >= 0 && ownerEnd > ownerStart);
+  const ctx = {};
+  vm.createContext(ctx);
+  vm.runInContext(source.slice(ownerStart, ownerEnd) + '\nthis.sessionResumeOwner = sessionResumeOwner;', ctx);
+  const stale = ctx.sessionResumeOwner({
+    session_id: 'sid-1',
+    active_stream_id: 'stream-new',
+    runtime_journal: {stream_id: 'run-old', run_id: 'run-old'},
+  });
+  assert.equal(stale.stream_id, 'stream-new');
+  assert.equal(stale.run_id, null);
+  const current = ctx.sessionResumeOwner({
+    session_id: 'sid-1',
+    active_stream_id: 'run-current',
+    runtime_journal: {stream_id: 'run-current', run_id: 'run-current'},
+  });
+  assert.equal(current.stream_id, 'run-current');
+  assert.equal(current.run_id, 'run-current');
+});
+
 test('prompt answers and recovery reject a stale full owner tuple', async () => {
   const promptStart = source.indexOf('  function addPromptRecoveryControl(');
   const promptEnd = source.indexOf('  const APPROVAL_LABELS', promptStart);

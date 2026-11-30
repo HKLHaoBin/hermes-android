@@ -1414,20 +1414,43 @@
       r, journal, journal.identity, journalScene, journalScene.identity,
       snapshot, snapshot.identity, scene, scene.identity,
     ];
+    const activeStreamId = ownerValue(r.active_stream_id);
+    const sourceValue = (source, ...keys) => {
+      if (!source || typeof source !== 'object') return null;
+      for (const key of keys) {
+        const value = ownerValue(source[key]);
+        if (value != null) return value;
+      }
+      return null;
+    };
+    const compatible = source => {
+      if (!source || typeof source !== 'object') return false;
+      if (source === r) return true;
+      const sourceStreamId = sourceValue(source, 'stream_id', 'streamId');
+      const sourceRunId = sourceValue(source, 'run_id', 'runId');
+      if (activeStreamId && sourceStreamId && sourceStreamId !== activeStreamId) return false;
+      // A journal summary that exposes only run_id uses its run filename as the
+      // stream identity. Never pair that older run with a newer active stream.
+      if (activeStreamId && sourceRunId && !sourceStreamId && sourceRunId !== activeStreamId) return false;
+      return true;
+    };
+    const matchingSources = sources.filter(compatible);
+    const runSource = matchingSources.find(source => sourceValue(source, 'run_id', 'runId') != null);
+    const runId = runSource ? sourceValue(runSource, 'run_id', 'runId') : null;
+    const streamId = activeStreamId
+      || matchingSources.map(source => sourceValue(source, 'stream_id', 'streamId')).find(Boolean)
+      || (runId && !activeStreamId ? runId : null);
     const first = (...keys) => {
-      for (const source of sources) {
-        if (!source || typeof source !== 'object') continue;
-        for (const key of keys) {
-          const value = ownerValue(source[key]);
-          if (value != null) return value;
-        }
+      for (const source of matchingSources) {
+        const value = sourceValue(source, ...keys);
+        if (value != null) return value;
       }
       return null;
     };
     return {
       session_id: ownerValue(r.session_id),
-      stream_id: ownerValue(r.active_stream_id) || first('stream_id', 'streamId'),
-      run_id: first('run_id', 'runId'),
+      stream_id: streamId,
+      run_id: runId,
       mirror_token: first('mirror_token', 'mirrorToken'),
       execution_generation: first('execution_generation', 'generation'),
     };
