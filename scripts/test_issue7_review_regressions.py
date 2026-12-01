@@ -171,7 +171,7 @@ class ReviewedSourceTests(unittest.TestCase):
         teardown = body(self.service, "stopRuntime")
         position(teardown, "pendingLaunchIsCurrentLocked(pending)")
         position(teardown, "if (processAlive && !ownerVerified && !pendingVerified)")
-        require_order(teardown, "proc.destroy()", "worker?.join()", "quiescePayload(cleanupRoot)",
+        require_order(teardown, "proc.destroy()", "worker?.join()", "quiescePayload(cleanupRoot, { teardownGenerationOwns(generation) }, owner)",
                       "pendingProcessLaunch = null")
 
     def test_recovery_requires_quiescence_before_state_change(self):
@@ -510,8 +510,8 @@ class ReviewedSourceTests(unittest.TestCase):
         stop = method(self.service, "stopOwnedProcess")
         self.assertLess(stop.index("if (stopping && teardownInProgress)"), stop.index("processOwner = null"))
         teardown = method(self.service, "stopRuntime")
-        self.assertLess(teardown.index("readDurableProcessOwnerRoot()"), teardown.index("quiescePayload(cleanupRoot)"))
-        self.assertLess(teardown.index("quiescePayload(cleanupRoot)"), teardown.index("releaseProcessWideTeardown(teardownLease.epoch, success"))
+        self.assertLess(teardown.index("readDurableProcessOwnerRoot()"), teardown.index("quiescePayload(cleanupRoot, { teardownGenerationOwns(generation) }, owner)"))
+        self.assertLess(teardown.index("quiescePayload(cleanupRoot, { teardownGenerationOwns(generation) }, owner)"), teardown.index("releaseProcessWideTeardown(teardownLease.epoch, success"))
         rollback_guard = method(self.service, "rollbackIfTeardownFree")
         self.assertIn("synchronized(lifecycleLock)", rollback_guard)
         self.assertIn("synchronized(processWidePublicationLock)", rollback_guard)
@@ -713,6 +713,39 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("!localState", rejected)
         self.assertIn("processWideHandoffClaimedOwner.get() !== serviceOwnerToken", rejected)
         self.assertIn("if (canStopRejectedHandoff && stopSelfResult(startId)) stopForegroundCompat()", rejected)
+
+    def test_clean_startup_quiescence_accepts_confirmed_no_owner_state(self):
+        quiesce = self.service[self.service.index("private fun quiescePayload(\n        root: String,\n        permit"):self.service.index("    /** Capture lineage")]
+        self.assertIn("durableOwnerToken == null && capturedOwner == null", quiesce)
+        self.assertIn("ProcUtil.ownedCandidates(root, null, ProcUtil.list())", quiesce)
+        self.assertIn("return", quiesce[quiesce.index("durableOwnerToken == null"):])
+
+    def test_owner_publication_failure_cancels_the_exact_pending_launch_handle(self):
+        run = method(self.service, "runRuntime")
+        self.assertLess(run.index("pb.start()"), run.index("pendingProcessLaunch = PendingProcessLaunch"))
+        self.assertLess(run.index("pendingProcessLaunch = PendingProcessLaunch"), run.index("writeProcessOwnerRecord("))
+        self.assertLess(run.index("writeProcessOwnerRecord("), run.index("processOwner = ProcessOwner("))
+        stop = method(self.service, "stopOwnedProcess")
+        self.assertIn("processOwner?.root ?: pendingProcessLaunch?.root", stop)
+        self.assertIn("if (owner == null && pending != null)", stop)
+        self.assertIn("cancelPendingLaunch(pending)", stop)
+
+    def test_prelease_cleanup_failure_keeps_preserved_start_behind_failed_teardown(self):
+        run = method(self.service, "runRuntime")
+        recovery = run[run.index("} catch (recoveryFailure"):run.rindex("        } finally {")]
+        retain = method(self.service, "retainFailedTeardownForRetry")
+        self.assertIn("stopping = true", recovery)
+        self.assertIn("teardownInProgress = true", recovery)
+        self.assertIn("retainFailedTeardownForRetry(generation)", recovery)
+        self.assertIn("markProcessWideTeardownRequested", retain)
+        self.assertIn("processWideTeardownFailed = true", retain)
+
+    def test_lineage_finally_repersists_unresolved_provenance_until_explicit_clear(self):
+        quiesce = self.service[self.service.index("private fun quiescePayload(\n        root: String,\n        permit"):self.service.index("    /** Capture lineage")]
+        self.assertIn("var ownerRecordCleared = false", quiesce)
+        self.assertIn("ownerRecordCleared = true", quiesce)
+        self.assertIn("!ownerRecordCleared", quiesce)
+        self.assertIn("persistProcessOwnerLineage(root, ownerToken, lineage, allowMissingRecord)", quiesce)
 
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
@@ -921,9 +954,9 @@ class ReviewedSourceTests(unittest.TestCase):
     def test_recovery_failure_reconciles_a_preserved_pending_start(self):
         run = method(self.service, "runRuntime")
         recovery = run[run.index("} catch (recoveryFailure"):run.rindex("        } finally {")]
-        self.assertIn("if (preservedStart && !failedTeardown)", recovery)
-        self.assertIn("stopping = false", recovery)
-        self.assertIn("teardownInProgress = false", recovery)
+        self.assertIn("stopping = true", recovery)
+        self.assertIn("teardownInProgress = true", recovery)
+        self.assertIn("retainFailedTeardownForRetry(generation)", recovery)
         start = self.service[self.service.index("override fun onStartCommand") : self.service.index("override fun onDestroy")]
         self.assertIn("worker?.isAlive != true", start)
         self.assertIn("launchLocked()", start)
@@ -1215,7 +1248,7 @@ class ReviewedSourceTests(unittest.TestCase):
         ]
         self.assertTrue(persist_positions)
         self.assertGreater(persist_positions[-1], finally_pos)
-        self.assertIn("if (ownerToken != null && permit() && readProcessOwnerRecord(root) != null)", quiesce_source)
+        self.assertIn("if (ownerToken != null && !ownerRecordCleared && permit())", quiesce_source)
 
     def test_unresolved_lineage_allows_verified_owner_cleanup_after_unknown_exit(self):
         candidates = method(self.procutil, "ownedCandidates")
@@ -1240,15 +1273,15 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("val processRootSnapshot: String?", stop)
         self.assertIn("val durableRoot = readDurableProcessOwnerRoot()", stop)
         self.assertIn("durable process owner root changed during teardown", stop)
-        self.assertIn("pending?.takeIf { owner == null }?.root", stop)
+        self.assertIn("durableRoot ?: owner?.root ?: pending?.root", stop)
         self.assertNotIn("PayloadInstaller(this).root", stop)
         require_order(
             tokens(stop),
             "val durableRoot = readDurableProcessOwnerRoot()",
-            "if (owner != null && durableRoot != owner.root)",
-            "val cleanupRoot = durableRoot ?: pending?.takeIf { owner == null }?.root",
+            "if (owner != null && durableRoot != null && durableRoot != owner.root)",
+            "val cleanupRoot = durableRoot ?: owner?.root ?: pending?.root",
             "if (cleanupRoot == null",
-            "quiescePayload(cleanupRoot)",
+            "quiescePayload(cleanupRoot, { teardownGenerationOwns(generation) }, owner)",
         )
 
     def test_prune_fails_closed_when_slot_enumeration_is_unavailable(self):

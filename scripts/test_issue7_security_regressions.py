@@ -205,7 +205,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("generation: Long", stop)
         self.assertIn("stopSelfWhenDone: Boolean", stop)
         self.assertIn("processWideTeardownFence.lock()", stop)
-        self.assertIn("quiescePayload(cleanupRoot)", stop)
+        self.assertIn("quiescePayload(cleanupRoot, { teardownGenerationOwns(generation) }, owner)", stop)
         self.assertIn("releaseProcessWideTeardown(teardownLease.epoch, success, stopSelfWhenDone", stop)
         self.assertLess(stop.index("ownerIsCurrentLocked(owner)"), stop.index("ProcUtil.stopTree"))
         self.assertNotIn("stopSelf()", self.service)
@@ -308,8 +308,8 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("markProcessWideTeardownRequested()", self.service)
         self.assertIn("finishRuntimeWorker()", self.service)
         stop = method(self.service, "stopRuntime")
-        self.assertLess(stop.index("worker?.join()"), stop.index("quiescePayload(cleanupRoot)"))
-        self.assertLess(stop.index("quiescePayload(cleanupRoot)"), stop.index("phase = HermesRuntime.Phase.STOPPED"))
+        self.assertLess(stop.index("worker?.join()"), stop.index("quiescePayload(cleanupRoot, { teardownGenerationOwns(generation) }, owner)"))
+        self.assertLess(stop.index("quiescePayload(cleanupRoot, { teardownGenerationOwns(generation) }, owner)"), stop.index("phase = HermesRuntime.Phase.STOPPED"))
         self.assertIn("payload-stop-failed", self.service)
 
     def test_teardown_handoff_is_atomic_and_failed_cleanup_can_be_retried(self):

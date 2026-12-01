@@ -910,6 +910,15 @@ class HermesService : Service() {
     private fun retainFailedTeardownForRetry(generation: Long?) {
         val retryGeneration = generation ?: synchronized(lifecycleLock) { commandGeneration }
         val retryProcessGeneration = currentProcessCommandGeneration()
+        val lease = markProcessWideTeardownRequested(retryGeneration)
+        if (lease.owner) {
+            synchronized(processWideCommandLock) {
+                if (processWideTeardownOwner === serviceOwnerToken) {
+                    processWideTeardownFailed = true
+                    processWideTeardownRequested.set(true)
+                }
+            }
+        }
         synchronized(lifecycleLock) {
             activeTeardownGeneration = retryGeneration
             activeTeardownProcessGeneration = retryProcessGeneration
@@ -1406,25 +1415,20 @@ class HermesService : Service() {
                     }
                 }
                 val preservedStart = preservePendingStart(processCommandGeneration, generation)
-                val failedTeardown = processWideTeardownFailedForThisService()
                 synchronized(lifecycleLock) {
                     if (!preservedStart) {
                         pendingStart = false
                         pendingRestart = false
                         pendingRestartGeneration = null
                     }
-                    if (preservedStart && !failedTeardown) {
-                        // Cleanup completed, but rollback did not. Retire this
-                        // worker and let its preserved START launch a fresh
-                        // worker that retries durable recovery.
-                        stopping = false
-                        teardownInProgress = false
-                    } else {
-                        stopping = true
-                        teardownInProgress = failedTeardown
-                    }
+                    // This branch means cleanup or rollback failed. Keep the
+                    // service blocked even when a newer START was preserved;
+                    // only a process-wide retry may admit its replacement.
+                    stopping = true
+                    teardownInProgress = true
                 }
                 if (!preservedStart) fenceTerminalFailure(generation)
+                retainFailedTeardownForRetry(generation)
                 failIfCurrent(
                     "运行环境清理或回滚未完成，请查看日志",
                     generation,
@@ -1842,7 +1846,7 @@ class HermesService : Service() {
         val durableOwnerAdmission = if (expectedOwnerToken == null) {
             true
         } else {
-            val ownerRoot = synchronized(lifecycleLock) { processOwner?.root }
+            val ownerRoot = synchronized(lifecycleLock) { processOwner?.root ?: pendingProcessLaunch?.root }
             if (ownerRoot == null) {
                 throw IOException("in-memory process owner has no trusted root")
             }
@@ -2233,12 +2237,18 @@ class HermesService : Service() {
         if (durableOwnerToken != null && capturedOwner != null && durableOwnerToken != capturedOwner.ownerToken) {
             throw IOException("process owner record changed during cleanup")
         }
+        if (durableOwnerToken == null && capturedOwner == null) {
+            if (!permit()) return
+            ProcUtil.ownedCandidates(root, null, ProcUtil.list())
+            return
+        }
         val ownerToken = durableOwnerToken ?: capturedOwner?.ownerToken
             ?: throw IOException("process owner record missing during cleanup")
         val persistedLineage = readProcessOwnerLineage(root, ownerToken)
         val initialSnapshot = ProcUtil.list()
         val lineage = persistedLineage ?: capturedOwner?.lineage ?: ProcUtil.OwnedLineage(root, ownerToken)
-        val allowMissingRecord = capturedOwner != null && durableOwnerToken == null
+        val allowMissingRecord = capturedOwner != null || persistedLineage != null
+        var ownerRecordCleared = false
         try {
             ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)
             val owners = ProcUtil.ownedCandidates(root, ownerToken, initialSnapshot, lineage)
@@ -2267,11 +2277,12 @@ class HermesService : Service() {
             }
             if (!permit()) return
             clearProcessOwnerRecord(root, ownerToken)
+            ownerRecordCleared = true
         } finally {
             // Persist every lineage mutation, including mutations made by a
             // later sweep or reconciliation scan before it fails closed. Do
             // not recreate a record after successful quiescence cleared it.
-            if (ownerToken != null && permit() && readProcessOwnerRecord(root) != null) {
+            if (ownerToken != null && !ownerRecordCleared && permit()) {
                 persistProcessOwnerLineage(root, ownerToken, lineage, allowMissingRecord)
             }
         }
@@ -2433,20 +2444,20 @@ class HermesService : Service() {
             fenceHeld = true
             if (!teardownGenerationOwns(generation)) return false
             val durableRoot = readDurableProcessOwnerRoot()
-            if (owner != null && durableRoot != owner.root) {
+            if (owner != null && durableRoot != null && durableRoot != owner.root) {
                 throw IOException("durable process owner root changed during teardown")
             }
             if (pending != null && durableRoot != null && durableRoot != pending.root) {
                 throw IOException("durable process owner root changed during pending teardown")
             }
-            val cleanupRoot = durableRoot ?: pending?.takeIf { owner == null }?.root
+            val cleanupRoot = durableRoot ?: owner?.root ?: pending?.root
             val noProcessToClean = proc == null && owner == null && pending == null &&
                 processRootSnapshot == null && processPidSnapshot == 0 && durableRoot == null
             if (!noProcessToClean) {
                 if (cleanupRoot == null || (processRootSnapshot != null && cleanupRoot != processRootSnapshot)) {
                     throw IOException("无法确定 durable payload root，拒绝发布 STOPPED")
                 }
-                quiescePayload(cleanupRoot) { teardownGenerationOwns(generation) }
+                quiescePayload(cleanupRoot, { teardownGenerationOwns(generation) }, owner)
             }
             if (!teardownGenerationOwns(generation)) return false
             synchronized(lifecycleLock) {
