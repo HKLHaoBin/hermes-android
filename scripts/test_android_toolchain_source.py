@@ -232,6 +232,8 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("legacyRootPath: String? = null", self.proc_util)
         self.assertIn("val legacyEvidence", self.proc_util)
         self.assertIn("val evidencePids = HashSet<Int>()", self.proc_util)
+        self.assertIn("else if (expected != proc.startTime) {", self.proc_util)
+        self.assertIn("return emptyList<Proc>() to false", self.proc_util)
         self.assertIn("private fun launchMarkerValue", self.proc_util)
         self.assertIn("val expectedStarts = linkedMapOf<Int, String>()", self.proc_util)
         self.assertIn("descendants(seed.proc.pid, initial.processes)", self.proc_util)

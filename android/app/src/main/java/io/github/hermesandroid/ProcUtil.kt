@@ -329,9 +329,8 @@ object ProcUtil {
                         if (expected == null) {
                             expectedStarts[proc.pid] = proc.startTime
                             changed = true
-                        } else if (expected != proc.startTime && !seedByPid.containsKey(proc.pid)) {
-                            expectedStarts[proc.pid] = proc.startTime
-                            changed = true
+                        } else if (expected != proc.startTime) {
+                            return emptyList<Proc>() to false
                         }
                     }
                     val parent = byPid[proc.ppid] ?: continue
@@ -342,9 +341,8 @@ object ProcUtil {
                     if (expected == null) {
                         expectedStarts[proc.pid] = proc.startTime
                         changed = true
-                    } else if (expected != proc.startTime && !seedByPid.containsKey(proc.pid)) {
-                        expectedStarts[proc.pid] = proc.startTime
-                        changed = true
+                    } else if (expected != proc.startTime) {
+                        return emptyList<Proc>() to false
                     }
                 }
             } while (changed)
