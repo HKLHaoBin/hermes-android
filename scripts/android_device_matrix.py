@@ -269,6 +269,15 @@ _SAFE_DIAGNOSTIC_TOKENS = (
     | frozenset(kind for contract in TEST_CONTRACT.values() for kind in contract["evidence_kinds"])
     | frozenset({"<redacted-serial>", "<unknown-serial>", "<redacted-secret>", "<redacted-serial-evidence>"})
 )
+_SAFE_DIAGNOSTIC_WORDS = frozenset({
+    "aggregate", "alphabetic", "application", "assigned", "authorized", "authorization",
+    "capability", "coherence", "compressed", "concrete", "decodable", "decompressed",
+    "dimension", "directory", "fingerprint", "installed", "identifier", "integrated",
+    "lowercase", "malformed", "manufacturer", "notification", "optimization", "payload",
+    "permission", "placeholder", "precondition", "provenance", "redaction", "repository",
+    "screenshot", "structured", "transport", "unredacted", "undeclared", "unsupported", "validation",
+    "whitelist",
+})
 _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
@@ -308,7 +317,7 @@ class _SerialScanBudget:
         self.limit = _SERIAL_SCAN_HASH_BUDGET if limit is None else max(0, limit)
         self.attempts = 0
         self.exhausted = False
-        self.cache: OrderedDict[tuple[str, str, str | None, int | None, bool], bool] = OrderedDict()
+        self.cache: OrderedDict[tuple[str, str | None, str | None, int | None, bool], bool] = OrderedDict()
         self.shared = shared
         self.aggregate = aggregate
 
@@ -679,6 +688,8 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return True
     if not _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(token):
         return False
+    if token.isalpha() and len(token) >= 9:
+        return token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
     components = [part for part in re.split(r"[^A-Za-z0-9]+", token) if part]
     if any(part.isalpha() and part.isupper() and len(part) >= 9 for part in components):
         return True
@@ -1117,6 +1128,24 @@ def _binary_printable_runs(data: bytes) -> Iterable[bytes]:
         yield data[start:]
 
 
+def _binary_utf16_text_runs(data: bytes, byteorder: str) -> Iterable[str]:
+    """Yield bounded printable UTF-16 runs from opaque image bytes."""
+    order = "little" if byteorder == "little" else "big"
+    for alignment in (0, 1):
+        chars: list[str] = []
+        for offset in range(alignment, len(data) - 1, 2):
+            codepoint = int.from_bytes(data[offset:offset + 2], order)
+            character = chr(codepoint)
+            if character.isprintable() and not character.isspace():
+                chars.append(character)
+                continue
+            if len(chars) >= 9:
+                yield "".join(chars)
+            chars = []
+        if len(chars) >= 9:
+            yield "".join(chars)
+
+
 def _binary_archive_serial_match(
     data: bytes,
     serial_sha256: str | None,
@@ -1173,6 +1202,21 @@ def _binary_archive_serial_match(
             return True
         if budget.exhausted:
             return True
+    # JPEG APP/COM and PNG ancillary chunks may carry UTF-16 metadata with
+    # interleaved NUL bytes, so printable-byte runs do not cover them.
+    for byteorder in ("little", "big"):
+        for run in _binary_utf16_text_runs(data, byteorder):
+            if _serial_digest_matches_uncached(
+                run,
+                serial_sha256,
+                serial_suffix,
+                serial_length,
+                serial_scan_budget=budget,
+                force_fallback=True,
+            ):
+                return True
+            if budget.exhausted:
+                return True
     return False
 
 
@@ -1700,7 +1744,7 @@ def _serial_value_findings(
 
 def _serial_digest_matches_uncached(
     value: str,
-    serial_sha256: str,
+    serial_sha256: str | None,
     serial_suffix: str | None = None,
     serial_length: int | None = None,
     *,
@@ -1776,13 +1820,16 @@ def _serial_digest_matches_uncached(
     def aggregate_fallback_candidate(token: str) -> bool:
         if token in _SAFE_DIAGNOSTIC_TOKENS or _SHA256.fullmatch(token) or _SHA1.fullmatch(token):
             return False
-        if "_" in token and token.casefold() == token:
-            return False
-        if not 9 <= len(token) <= _SERIAL_SCAN_TOKEN_MAX or "/" in token or "." in token:
+        if not 9 <= len(token) <= _SERIAL_SCAN_TOKEN_MAX or "/" in token:
             return False
         letters = sum(char.isalpha() for char in token)
         digits = sum(char.isdigit() for char in token)
-        return (letters >= 2 and digits >= 2) or (digits == 0 and token.isalpha() and token.isupper())
+        if letters >= 2 and digits >= 2:
+            return True
+        if digits == 0 and token.isalpha():
+            return True
+        components = [part for part in re.split(r"[^A-Za-z0-9]+", token) if part]
+        return any(part.isalpha() and len(part) >= 9 for part in components)
 
     def scan_token(token: str) -> bool:
         if len(token) > _SERIAL_SCAN_TOKEN_MAX:
@@ -1841,17 +1888,20 @@ def _serial_digest_matches(
 ) -> bool:
     if len(value) > _SERIAL_SCAN_INPUT_MAX:
         return True
+    cache_sha256 = serial_sha256 if isinstance(serial_sha256, str) else None
+    cache_suffix = serial_suffix if isinstance(serial_suffix, str) else None
+    cache_length = serial_length if type(serial_length) is int else None
     if serial_scan_budget is not None:
-        cache_key = (value, serial_sha256, serial_suffix, serial_length, serial_scan_budget.shared)
+        cache_key = (value, cache_sha256, cache_suffix, cache_length, serial_scan_budget.shared)
         if cache_key in serial_scan_budget.cache:
             result = serial_scan_budget.cache.pop(cache_key)
             serial_scan_budget.cache[cache_key] = result
             return result
         result = _serial_digest_matches_uncached(
             value,
-            serial_sha256,
-            serial_suffix,
-            serial_length,
+            cache_sha256,
+            cache_suffix,
+            cache_length,
             serial_scan_budget=serial_scan_budget,
         )
         if not serial_scan_budget.exhausted and _SERIAL_SCAN_CACHE_MAX > 0:
@@ -1864,10 +1914,10 @@ def _serial_digest_matches(
         or not isinstance(serial_suffix, (str, type(None)))
         or (serial_length is not None and type(serial_length) is not int)
     ):
-        return _serial_digest_matches_uncached(value, serial_sha256, serial_suffix, serial_length)
+        return _serial_digest_matches_uncached(value, cache_sha256, cache_suffix, cache_length)
     if len(value) > _SERIAL_SCAN_TOKEN_MAX:
-        return _serial_digest_matches_uncached(value, serial_sha256, serial_suffix, serial_length)
-    return _serial_digest_matches_cached(value, serial_sha256, serial_suffix, serial_length)
+        return _serial_digest_matches_uncached(value, cache_sha256, cache_suffix, cache_length)
+    return _serial_digest_matches_cached(value, cache_sha256, cache_suffix, cache_length)
 
 
 def _redact_serial_diagnostic(
@@ -1924,7 +1974,10 @@ def _redact_diagnostics(
 
 
 def _safe_diagnostic_value(value: Any) -> str:
-    return _redact_unknown_diagnostic_text(str(value))
+    text = str(value)
+    if _unknown_sensitive_diagnostic_token(text):
+        return "<unknown-serial>"
+    return _redact_unknown_diagnostic_text(text)
 
 
 def _serial_path(
@@ -2577,7 +2630,7 @@ def validate_device(
     if device.get("is_emulator") is not False:
         errors.append("device.is_emulator must be false for real hardware")
     transport = device.get("transport")
-    if transport not in {"usb", "tcpip"}:
+    if not isinstance(transport, str) or transport not in {"usb", "tcpip"}:
         errors.append("device.transport must be usb or tcpip")
     elif transport.lower() in _EMULATOR_TRANSPORTS or "emulator" in transport.lower():
         errors.append("device.transport identifies an emulator/test endpoint")
@@ -2637,7 +2690,7 @@ def validate_device(
             errors.append("device.battery.optimization_evidence must prove an authoritative whitelist exemption")
         _oem_policy_value(battery.get("oem_policy"), "device.battery.oem_policy", errors)
         _oem_policy_evidence(battery.get("oem_policy_evidence"), "device.battery.oem_policy_evidence", errors)
-    if device.get("notification_permission") not in {"allow", "deny", "default"}:
+    if not isinstance(device.get("notification_permission"), str) or device.get("notification_permission") not in {"allow", "deny", "default"}:
         errors.append("device.notification_permission has an invalid value")
     network = device.get("network")
     if _object_shape(
@@ -2962,7 +3015,8 @@ def validate_matrix(matrix: Any) -> list[str]:
             errors.append(f"slots[{index}].oem must be non-empty")
         if not isinstance(slot.get("required"), bool):
             errors.append(f"slots[{index}].required must be boolean")
-        if slot.get("tier") not in {"M0", "M1"}:
+        tier = slot.get("tier")
+        if not isinstance(tier, str) or tier not in {"M0", "M1"}:
             errors.append(f"slots[{index}].tier must be M0 or M1")
         forbidden = {"model", "serial", "build_fingerprint", "result", "status"} & set(slot)
         errors.extend(f"slots[{index}] must not contain device/result field {field}" for field in sorted(forbidden))
@@ -2987,7 +3041,7 @@ def validate_matrix(matrix: Any) -> list[str]:
     required_api = {
         slot["api_level"]
         for slot in slots
-        if isinstance(slot, dict) and slot.get("required") and slot.get("api_level")
+        if isinstance(slot, dict) and slot.get("required") is True and type(slot.get("api_level")) is int and slot.get("api_level")
     }
     if required_api != {33, 34, 35, 36}:
         errors.append("required matrix slots must cover API 33, 34, 35, and 36")
