@@ -369,6 +369,22 @@ class LocalEnvironment:
         resource_end = manager.index("    def _resource_generation_alias_targets", resource_start)
         self.assertIn("_selection_entry_identity", manager[resource_start:resource_end])
 
+    def test_python_resource_aliases_validate_subpaths_and_full_selection_status(self):
+        manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        resource_start = manager.index("    def _resource_alias_targets")
+        resource_end = manager.index("    def _resource_generation_alias_targets", resource_start)
+        resource_targets = manager[resource_start:resource_end]
+        self.assertIn("_selection_status", resource_targets)
+        self.assertIn("_validate_resource_subpaths", resource_targets)
+        self.assertLess(resource_targets.index("_selection_status"), resource_targets.index("_selection_entry_identity"))
+        self.assertLess(resource_targets.index("_validate_resource_subpaths"), resource_targets.index("desired[name]"))
+        validation_start = manager.index("    def _validate_resource_subpaths")
+        validation_end = manager.index("    def _resource_alias_target_parts", validation_start)
+        validation = manager[validation_start:validation_end]
+        self.assertIn("_reject_symlink_components", validation)
+        self.assertIn("resolve(strict=False)", validation)
+        self.assertIn("is_relative_to", validation)
+
     def test_native_host_validation_enforces_package_min_sdk(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
         host_start = manager.index("    private fun hostCompatible")

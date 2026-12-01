@@ -192,6 +192,18 @@ class AndroidToolchainTests(unittest.TestCase):
         }]
         return Catalog.from_dict(base)
 
+    @staticmethod
+    def materialize_selection_entry(store: ToolchainStore, name: str, entry: Path) -> None:
+        spec = store.catalog.package(name)
+        entry.mkdir(parents=True, exist_ok=True)
+        for relative in spec.entrypoints:
+            path = entry / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/system/bin/sh\\n", encoding="utf-8")
+            if os.name != "nt":
+                path.chmod(path.stat().st_mode | 0o100)
+        store._write_manifest(spec, entry)
+
     def host(self, free_bytes=100_000_000) -> HostFacts:
         return HostFacts(
             abi="arm64-v8a",
@@ -470,7 +482,7 @@ class AndroidToolchainTests(unittest.TestCase):
         catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
         store = ToolchainStore(self.root / "tools", catalog)
         entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
-        entry.mkdir(parents=True)
+        self.materialize_selection_entry(store, "gawk", entry)
         active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
         state_path = self.root / "tools" / "state.json"
         state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -502,7 +514,7 @@ class AndroidToolchainTests(unittest.TestCase):
         catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
         store = ToolchainStore(self.root / "tools", catalog)
         entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
-        entry.mkdir(parents=True)
+        self.materialize_selection_entry(store, "gawk", entry)
         active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
         state_path = self.root / "tools" / "state.json"
         state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -641,6 +653,49 @@ class AndroidToolchainTests(unittest.TestCase):
                 store._sync_resource_aliases({})
         self.assertTrue(marker.exists())
 
+    def test_resource_alias_rejects_symlinked_resource_subpath_before_publication(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        self.materialize_selection_entry(store, "gawk", entry)
+        resource = entry / "share" / "awk"
+        resource.parent.mkdir(parents=True)
+        outside = self.root / "outside-resource"
+        outside.mkdir()
+        try:
+            resource.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
+        with self.assertRaisesRegex(TransactionError, "resource subpath"):
+            store._sync_resource_aliases(active)
+        alias = self.root / ".t" / "gawk"
+        self.assertFalse(alias.exists() or alias.is_symlink())
+
+    def test_resource_alias_rejects_junction_shaped_resource_subpath_before_publication(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        self.materialize_selection_entry(store, "gawk", entry)
+        resource = entry / "share" / "awk"
+        resource.mkdir(parents=True)
+        module = __import__("android_toolchain")
+        real_check = module._is_reparse_or_symlink
+
+        def reparse_check(path, metadata=None):
+            if Path(path) == resource:
+                return True
+            return real_check(path, metadata)
+
+        active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
+        with patch("android_toolchain._is_reparse_or_symlink", side_effect=reparse_check), self.assertRaisesRegex(
+            TransactionError, "resource subpath"
+        ):
+            store._sync_resource_aliases(active)
+        alias = self.root / ".t" / "gawk"
+        self.assertFalse(alias.exists() or alias.is_symlink())
+
     def test_transaction_lock_rejects_hard_link_without_writing_external_file(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -683,8 +738,8 @@ class AndroidToolchainTests(unittest.TestCase):
         first_name, second_name = collision
         first_entry = self.root / "tools" / "entries" / "gawk" / first_name
         second_entry = self.root / "tools" / "entries" / "gawk" / second_name
-        first_entry.mkdir(parents=True)
-        second_entry.mkdir(parents=True)
+        self.materialize_selection_entry(store, "gawk", first_entry)
+        self.materialize_selection_entry(store, "gawk", second_entry)
         first_active = {"gawk": {"entry": f"entries/gawk/{first_name}", "version": "5.4.2"}}
         second_active = {"gawk": {"entry": f"entries/gawk/{second_name}", "version": "5.4.2"}}
         try:
@@ -705,8 +760,8 @@ class AndroidToolchainTests(unittest.TestCase):
         spec = catalog.package("gawk")
         first_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
         second_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2-000000000001"
-        first_entry.mkdir(parents=True)
-        second_entry.mkdir(parents=True)
+        self.materialize_selection_entry(store, "gawk", first_entry)
+        self.materialize_selection_entry(store, "gawk", second_entry)
         first_active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
         second_active = {"gawk": {"entry": "entries/gawk/5.4.2-000000000001", "version": "5.4.2"}}
         try:
@@ -1400,6 +1455,62 @@ class AndroidToolchainTests(unittest.TestCase):
                 self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
                 alias = self.root / ".t" / "gawk"
                 self.assertFalse(alias.exists() or alias.is_symlink())
+
+    def test_invalid_manifest_selection_removes_current_alias_but_retains_generation_alias(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            store.install("gawk", archive, self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        entry = self.root / "tools" / "entries" / "gawk" / "1.0.0"
+        current_alias = self.root / ".t" / "gawk"
+        generation_alias = self.root / ".t" / store._resource_alias_name("gawk", entry)
+        self.assertTrue(current_alias.is_symlink())
+        self.assertTrue(generation_alias.is_symlink())
+        manifest_path = entry / ".hermes-package.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["entrypoints"] = []
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "gawk")
+        self.assertEqual(row["state"], "corrupt")
+        self.assertFalse(current_alias.exists() or current_alias.is_symlink())
+        self.assertTrue(generation_alias.is_symlink())
+        self.assertEqual(generation_alias.resolve(), entry.resolve())
+
+    def test_outdated_selection_removes_current_alias_but_retains_generation_alias(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            store.install("gawk", archive, self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        entry = self.root / "tools" / "entries" / "gawk" / "1.0.0"
+        stale_entry = self.root / "tools" / "entries" / "gawk" / "0.9.0"
+        shutil.copytree(entry, stale_entry)
+        stale_manifest = json.loads((stale_entry / ".hermes-package.json").read_text(encoding="utf-8"))
+        stale_manifest["version"] = "0.9.0"
+        (stale_entry / ".hermes-package.json").write_text(json.dumps(stale_manifest), encoding="utf-8")
+        current_alias = self.root / ".t" / "gawk"
+        generation_alias = self.root / ".t" / store._resource_alias_name("gawk", entry)
+        state_path = self.root / "tools" / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["active"]["gawk"] = {
+            "entry": "entries/gawk/0.9.0",
+            "version": "0.9.0",
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "gawk")
+        self.assertEqual(row["state"], "outdated")
+        self.assertFalse(current_alias.exists() or current_alias.is_symlink())
+        self.assertTrue(generation_alias.is_symlink())
+        self.assertEqual(generation_alias.resolve(), entry.resolve())
 
     def test_path_traversal_archive_is_rejected_without_execution(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")

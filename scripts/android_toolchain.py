@@ -1643,6 +1643,35 @@ class ToolchainStore:
             "resource alias directory",
         )
 
+    def _validate_resource_subpaths(self, package: str, entry: Path) -> None:
+        """Reject reparse resource paths that could escape a generation alias."""
+        suffixes = _BINARY_PACKAGE_RUNTIME_SUFFIXES.get(package, ())
+        if not suffixes:
+            return
+        try:
+            canonical_entry = entry.resolve(strict=True)
+        except (OSError, ValueError) as exc:
+            raise TransactionError(f"resource subpath root is unsafe: {package}") from exc
+        for suffix in sorted(suffixes):
+            relative = PurePosixPath(suffix.decode("ascii").lstrip("/"))
+            try:
+                candidate = self._safe_path(entry, relative.as_posix())
+            except (OSError, TransactionError, ValueError) as exc:
+                raise TransactionError(
+                    f"resource subpath is unsafe: {package}/{relative.as_posix()}"
+                ) from exc
+            _reject_symlink_components(candidate, f"resource subpath {package}/{relative.as_posix()}")
+            try:
+                canonical = candidate.resolve(strict=False)
+            except (OSError, ValueError) as exc:
+                raise TransactionError(
+                    f"resource subpath cannot be canonicalized: {package}/{relative.as_posix()}"
+                ) from exc
+            if not canonical.is_relative_to(canonical_entry):
+                raise TransactionError(
+                    f"resource subpath escapes selected entry: {package}/{relative.as_posix()}"
+                )
+
     def _resource_alias_target_parts(self, alias: Path) -> tuple[Path, str]:
         """Return a safe entry target and package for an alias or temp alias."""
         alias_root = self._resource_alias_root()
@@ -2058,12 +2087,16 @@ class ToolchainStore:
                 continue
             if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
                 continue
+            valid, _ = self._selection_status(name, selected)
+            if not valid:
+                continue
             entry, _ = self._selection_entry_identity(
                 name,
                 selected.get("version"),
                 selected.get("entry"),
             )
             if entry is not None:
+                self._validate_resource_subpaths(name, entry)
                 desired[name] = entry
         return desired
 
