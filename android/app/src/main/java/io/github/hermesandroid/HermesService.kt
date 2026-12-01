@@ -100,6 +100,7 @@ class HermesService : Service() {
     private var pendingStart = false
     private var pendingRestart = false
     private var pendingRestartGeneration: Long? = null
+    private var terminalFailureGeneration: Long? = null
     private var latestCommand = Command.START
     private var autoRestartLease: AutoRestartLease? = null
     private var autoRestartOwnerGeneration: Long? = null
@@ -222,7 +223,7 @@ class HermesService : Service() {
                         commandGeneration += 1L
                         launchLocked()
                     } else if (worker?.isAlive == true &&
-                        (workerRetiring || process?.isAliveCompat() != true)) {
+                        (workerRetiring || process?.isAliveCompat() == false)) {
                         clearAutoRestartLocked()
                         latestCommand = Command.START
                         commandGeneration += 1L
@@ -233,11 +234,6 @@ class HermesService : Service() {
                         activeTeardownGeneration = commandGeneration
                         activeTeardownProcessGeneration = currentProcessCommandGeneration()
                         stopping = false
-                    } else if (worker?.isAlive == true) {
-                        // Preserve a repeated START after the liveness check.
-                        // If the process exits before the next lifecycle turn,
-                        // finishRuntimeWorker will still launch a replacement.
-                        pendingStart = true
                     }
                 }
             }
@@ -293,6 +289,7 @@ class HermesService : Service() {
         pendingStart = false
         pendingRestart = false
         pendingRestartGeneration = null
+        terminalFailureGeneration = null
         val generation = commandGeneration
         worker = thread(name = "hermes-runtime") { runRuntime(generation, processCommandGeneration) }
     }
@@ -483,6 +480,15 @@ class HermesService : Service() {
         autoRestartLease = null
         autoRestartOwnerGeneration = null
         autoRestartOwner = null
+    }
+
+    private fun fenceTerminalFailure(generation: Long) {
+        synchronized(lifecycleLock) {
+            if (commandGeneration == generation) {
+                terminalFailureGeneration = generation
+                pendingStart = false
+            }
+        }
     }
 
     private fun recordProcessCommand(command: Command): Long {
@@ -924,6 +930,7 @@ class HermesService : Service() {
                 val free = filesDir.usableSpace
                 if (free < need) {
                     if (!isGenerationCurrent(generation)) return
+                    fenceTerminalFailure(generation)
                     fail("存储空间不足：需要约 ${need / 1_000_000} MB，当前可用 ${free / 1_000_000} MB")
                     return
                 }
@@ -1106,6 +1113,7 @@ class HermesService : Service() {
                     scheduleAutoRestart(generation, processCommandGeneration, 2000L * crashTimes.size)
                     return
                 }
+                fenceTerminalFailure(generation)
                 fail("Hermes 进程意外退出（代码 $code$hint），请查看日志", code)
             }
         } catch (t: Throwable) {
@@ -1171,9 +1179,11 @@ class HermesService : Service() {
                         teardownInProgress = failedTeardown
                     }
                 }
+                if (!preservedStart) fenceTerminalFailure(generation)
                 fail("运行环境清理或回滚未完成，请查看日志", updateError = "payload-recovery-failed")
                 return
             }
+            fenceTerminalFailure(generation)
             fail(t.message ?: t.toString(), updateError = "payload-activation-failed")
         } finally {
             readyFile?.let { it.delete(); File(it.parentFile, "${it.nameWithoutExtension}.tmp").delete() }
@@ -1237,7 +1247,9 @@ class HermesService : Service() {
         var scheduleReplacement = false
         synchronized(lifecycleLock) {
             if (worker !== retiredWorker) return
+            val terminalFailure = terminalFailureGeneration == commandGeneration
             scheduleReplacement = pendingStart &&
+                !terminalFailure &&
                 latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART) &&
                 !stopping && !teardownInProgress &&
                 autoRestartLease == null &&
@@ -1265,7 +1277,8 @@ class HermesService : Service() {
                 if (worker !== retiredWorker) return@synchronized
                 worker = null
                 workerRetiring = false
-                if (pendingStart && latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART) && !stopping && !teardownInProgress &&
+                val terminalFailure = terminalFailureGeneration == commandGeneration
+                if (pendingStart && !terminalFailure && latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART) && !stopping && !teardownInProgress &&
                     isProcessCommandCurrent(currentProcessCommandGeneration()) &&
                     (!processWideStartHandoffPending() || processWideStartHandoffClaimedByThisService())) {
                     pendingStart = false

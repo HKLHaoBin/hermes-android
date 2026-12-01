@@ -703,7 +703,7 @@ class ReviewedSourceTests(unittest.TestCase):
         retiring = start[position(start, "else if (worker?.isAlive == true") :]
         require_order(
             retiring,
-            "process?.isAliveCompat() != true",
+            "process?.isAliveCompat() == false",
             "pendingStart = true",
             "activeTeardownGeneration = commandGeneration",
             "activeTeardownProcessGeneration = currentProcessCommandGeneration()",
@@ -764,14 +764,33 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertNotIn("startForeground", rejected_body)
         self.assertNotIn("stopForegroundCompat()", rejected_body)
 
-    def test_idempotent_start_preserves_a_replacement_intent_across_liveness_race(self):
+    def test_idempotent_start_does_not_cancel_startup_or_queue_healthy_replacement(self):
         start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]
         self.assertIn("process?.isAliveCompat() != false", start)
-        self.assertIn("process?.isAliveCompat() != true", start)
-        self.assertIn("} else if (worker?.isAlive == true) {", start)
-        self.assertIn("pendingStart = true", start)
+        self.assertIn("process?.isAliveCompat() == false", start)
+        self.assertNotIn("process?.isAliveCompat() != true", start)
+        # A duplicate START while the worker is still installing/starting
+        # (null process) or already healthy must be a no-op. Only the explicit
+        # worker-retiring/dead-process race may queue a replacement.
+        self.assertNotIn("// Preserve a repeated START after the liveness check.", start)
+        race = start[start.index("else if (worker?.isAlive == true &&"):]
+        self.assertIn("pendingStart = true", race)
         finish = method(self.service, "finishRuntimeWorker")
         self.assertIn("autoRestartLease == null", finish)
+
+    def test_terminal_failure_fences_pending_start_before_worker_replacement(self):
+        fence = method(self.service, "fenceTerminalFailure")
+        self.assertIn("if (commandGeneration == generation)", fence)
+        self.assertIn("terminalFailureGeneration = generation", fence)
+        self.assertIn("pendingStart = false", fence)
+        finish = method(self.service, "finishRuntimeWorker")
+        self.assertIn("val terminalFailure = terminalFailureGeneration == commandGeneration", finish)
+        self.assertIn("!terminalFailure", finish)
+        run = method(self.service, "runRuntime")
+        self.assertGreaterEqual(run.count("fenceTerminalFailure(generation)"), 3)
+        budget = run[run.index("if (crashTimes.size <= MAX_AUTO_RESTARTS"):]
+        self.assertIn("fenceTerminalFailure(generation)", budget)
+        self.assertLess(budget.index("fenceTerminalFailure(generation)"), budget.index("fail("))
 
 
 if __name__ == "__main__":
