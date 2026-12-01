@@ -275,6 +275,8 @@ _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
     "name", "kind", "test_id", "receipt_id", "passed", "evidence_schema_version", "started_at", "finished_at", "preconditions_sha256",
     "capability", "identity_sha256", "sha256", "filename", "version", "version_name", "version_code", "size_bytes",
     "device", "operator", "tests", "test", "receipt", "webview", "input", "screen_capability", "display", "network", "structured_evidence", "proof",
+    "aggregate_status", "receipt_kind", "schema_version", "redaction_checked", "raw_serial_stored", "secrets_stored", "patterns_checked",
+    "install_mode", "screen_state", "network_mode", "battery_optimization", "backend_id", "notification_permission",
 })
 _SAFE_EVIDENCE_SUFFIXES = frozenset({"log", "json", "txt", "bin", "png", "jpg", "jpeg"})
 _SAFE_DIAGNOSTIC_TOKENS = (
@@ -316,8 +318,57 @@ _SAFE_STABLE_DIAGNOSTIC_TOKENS = frozenset({
 }) | frozenset(_PRECONDITION_SOURCES.values())
 _SAFE_STABLE_NUMERIC_ID = re.compile(r"^(?:job|profile|notification|session)-[0-9]{1,6}$")
 _CANONICAL_RECEIPT_ID = re.compile(
-    r"^(?:A13-Google|A14-Samsung|A15-Xiaomi|A16-Google|Large-screen)-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$"
+    r"^(?:A13-Google|A14-Samsung|A15-Xiaomi|A16-Google|Large-screen|OEM-stress)-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$"
 )
+_SAFE_RECEIPT_DIAGNOSTIC_PATHS = frozenset({
+    ("device", "slot_id"), ("device", "device_id"), ("device", "manufacturer"), ("device", "model"),
+    ("device", "oem"), ("device", "oem_skin"), ("device", "abi"), ("device", "android_release"),
+    ("device", "api_level"), ("device", "build_fingerprint"), ("device", "security_patch_level"),
+    ("device", "serial_sha256"), ("device", "serial_suffix"), ("device", "serial_length"),
+    ("device", "authorized"), ("device", "authorization_ref"), ("device", "is_emulator"), ("device", "transport"),
+    ("device", "notification_permission"), ("device", "battery"), ("device", "screen_capability"),
+    ("device", "webview", "package"), ("device", "webview", "provider"), ("device", "input", "ime"),
+    ("device", "display", "width"), ("device", "display", "height"), ("device", "display", "density"),
+    ("device", "network", "mode"), ("device", "network", "backend_id"),
+    ("artifact", "apk", "filename"), ("artifact", "apk", "sha256"), ("artifact", "apk", "application_id"),
+    ("artifact", "apk", "version_name"), ("artifact", "apk", "version_code"),
+    ("artifact", "build", "repository"), ("artifact", "build", "workflow"), ("artifact", "build", "artifact_name"),
+    ("artifact", "build", "run_id"), ("artifact", "build", "head_sha"),
+    ("artifact", "runtime", "version"), ("artifact", "runtime", "sha256"), ("artifact", "runtime", "source_commit"),
+    ("artifact", "runtime", "payload_id"), ("preconditions", "install_mode", "value"),
+    ("preconditions", "install_mode", "source"), ("preconditions", "install_mode", "evidence"),
+    ("preconditions", "notification_permission", "value"), ("preconditions", "network_mode", "value"),
+    ("tests", "evidence", "path"), ("tests", "evidence", "sha256"), ("tests", "evidence", "kind"),
+    ("tests", "installed_apk", "package_path"), ("tests", "installed_apk", "sha256"),
+    ("tests", "installed_apk", "size_bytes"), ("tests", "installed_apk", "application_id"),
+    ("tests", "installed_apk", "version_name"), ("tests", "installed_apk", "version_code"),
+    ("tests", "id"), ("tests", "status"), ("tests", "expected"), ("tests", "observed"),
+    ("tests", "reason"), ("tests", "failure_class"), ("tests", "redaction_checked"),
+    ("preconditions", "install_mode"), ("preconditions", "notification_permission"),
+    ("preconditions", "battery_optimization"), ("preconditions", "network_mode"),
+    ("preconditions", "screen_state"), ("preconditions", "backend_id"),
+    ("operator", "id"), ("operator", "authorization_ref"),
+})
+_SAFE_PROOF_DIAGNOSTIC_PATHS = frozenset({
+    ("test_id",), ("receipt_id",), ("expected",), ("observed",), ("started_at",), ("finished_at",),
+    ("status",), ("reason",), ("failure_class",), ("redaction_checked",),
+    ("preconditions_sha256",), ("device", "slot_id"), ("device", "device_id"), ("device", "serial_sha256"),
+    ("device", "identity_sha256"), ("artifact", "filename"), ("artifact", "sha256"), ("artifact", "identity_sha256"),
+    ("installed_apk", "package_path"), ("installed_apk", "sha256"), ("installed_apk", "size_bytes"),
+    ("installed_apk", "application_id"), ("installed_apk", "version_name"), ("installed_apk", "version_code"),
+    ("scenario", "name"), ("capability", "kind"), ("capability", "minimum_dimension_dp"), ("capability", "source"),
+    ("assertions", "name"), ("assertions", "expected"), ("assertions", "observed"), ("assertions", "passed"),
+    ("measurements", "schema_before"), ("measurements", "schema_after"), ("measurements", "records_before"),
+    ("measurements", "records_after"), ("measurements", "data_before_sha256"), ("measurements", "data_after_sha256"),
+    ("measurements", "job_id"), ("measurements", "profile_id"), ("measurements", "ledger_state"),
+    ("measurements", "ledger_rows"), ("measurements", "notification_id"), ("measurements", "notification_state"),
+    ("measurements", "retry_count"), ("measurements", "retry_limit"), ("measurements", "terminal_state"),
+    ("measurements", "recovery_state"), ("measurements", "pressure_event"), ("measurements", "pressure_at"),
+    ("measurements", "ledger_preserved"), ("measurements", "pid_before"), ("measurements", "pid_after"),
+    ("measurements", "recreated_at"), ("measurements", "session_before"), ("measurements", "session_after"),
+    ("measurements", "service_state"), ("measurements", "minimum_dimension_dp"), ("measurements", "surfaces"),
+    ("measurements", "observed_state"),
+})
 _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
@@ -800,8 +851,8 @@ def _public_serial_like_token(
         if field in _SAFE_DIAGNOSTIC_PATH_FIELDS or field in _SAFE_EVIDENCE_SUFFIXES:
             return False
         return True
-    if any(token.startswith(prefix) for prefix in _SAFE_PACKAGE_PREFIXES):
-        return not allow_package_identifier
+    if allow_package_identifier and any(token.startswith(prefix) for prefix in _SAFE_PACKAGE_PREFIXES):
+        return False
     if _looks_like_lowercase_serial_token(token, allow_package_identifier=allow_package_identifier):
         return True
     if len(token) > _MAX_SERIAL_LENGTH:
@@ -831,14 +882,35 @@ def _is_safe_diagnostic_path_token(value: str) -> bool:
     if len(segments) < 2:
         return False
     root = segments[0]
-    if root not in _SAFE_DIAGNOSTIC_PATH_ROOTS and root not in TEST_IDS:
-        return False
-    return all(segment in _SAFE_DIAGNOSTIC_PATH_FIELDS or segment in TEST_IDS for segment in segments[1:])
+    suffix = segments[1:]
+    if root in TEST_IDS:
+        if len(suffix) >= 2 and tuple(suffix[:2]) == ("evidence", "bytes"):
+            return len(suffix) == 2 or tuple(suffix[2:]) in _SAFE_PROOF_DIAGNOSTIC_PATHS
+        if suffix[:1] == ("structured_evidence",):
+            tail = tuple(suffix[1:])
+            return not tail or tail in _SAFE_PROOF_DIAGNOSTIC_PATHS or any(
+                path[:len(tail)] == tail for path in _SAFE_PROOF_DIAGNOSTIC_PATHS
+            )
+        if suffix[:1] == ("measurements",):
+            tail = tuple(suffix[1:])
+            return not tail or tail in _SAFE_PROOF_DIAGNOSTIC_PATHS or tail in {
+                ("schema_before",), ("schema_after",), ("records_before",), ("records_after",),
+                ("data_before_sha256",), ("data_after_sha256",), ("job_id",), ("profile_id",),
+                ("ledger_state",), ("ledger_rows",), ("notification_id",), ("notification_state",),
+                ("retry_count",), ("retry_limit",), ("terminal_state",), ("recovery_state",),
+                ("pressure_event",), ("pressure_at",), ("ledger_preserved",), ("pid_before",),
+                ("pid_after",), ("recreated_at",), ("session_before",), ("session_after",),
+                ("service_state",), ("minimum_dimension_dp",), ("surfaces",), ("observed_state",),
+            }
+        return tuple(suffix) in _SAFE_PROOF_DIAGNOSTIC_PATHS
+    if root in {"receipt", "operator", "payload", "runtime", "build", "apk"}:
+        return tuple(segments) in _SAFE_RECEIPT_DIAGNOSTIC_PATHS
+    return tuple(segments) in _SAFE_RECEIPT_DIAGNOSTIC_PATHS
 
 
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     token = value.strip("[](){}<>,\"'")
-    if not token or token in _SAFE_DIAGNOSTIC_TOKENS:
+    if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     normalized = token.casefold()
     if normalized in {"redacted-serial", "unknown-serial", "redacted-secret", "redacted-serial-evidence"}:
@@ -849,6 +921,8 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if _is_safe_diagnostic_path_token(token):
         return False
+    if re.fullmatch(r"(?:evidence/)?[A-Za-z0-9_-]+\.(?:log|json|txt|bin|png|jpg|jpeg)", token):
+        return False
     lowered = token.lower()
     if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}", token):
         return True
@@ -856,11 +930,13 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if "serial" in lowered:
         return True
-    if _looks_like_lowercase_serial_token(token, allow_package_identifier=True, allow_diagnostic_path=False):
+    if _looks_like_lowercase_serial_token(token, allow_package_identifier=False, allow_diagnostic_path=False):
         return True
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", token) and _is_safe_diagnostic_path_token(token):
         return False
     if token.isdigit() and len(token) >= 9:
+        return True
+    if ("." in token or "_" in token) and not _known_safe_stable_identifier(token, allow_receipt_id=False):
         return True
     if not _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(token):
         return False
@@ -899,7 +975,7 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
         token = match.group(0)
         return "<unknown-serial>" if _unknown_sensitive_diagnostic_token(token) else token
 
-    return re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9._:-]{9,}(?![A-Za-z0-9])", replace_serial_fragment, sanitized)
+    return re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9._:\-\[\]]{9,}(?![A-Za-z0-9])", replace_serial_fragment, sanitized)
 
 
 def _diagnostic_field_name(value: Any) -> str:

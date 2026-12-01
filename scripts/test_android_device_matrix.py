@@ -554,6 +554,15 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
             self.assertEqual(matrix.validate_receipt(valid_receipt, receipt_root=root, check_evidence=True), [])
 
+            optional_root = Path(tmp) / "optional-valid"
+            optional = self._materialize_pass_receipt(optional_root, "OEM-stress")
+            optional["receipt_id"] = "OEM-stress-bbbbbbbbbbbb-20261126T000000Z"
+            for test in optional["tests"]:
+                evidence_path = optional_root / test["evidence"][0]["path"]
+                evidence_path.write_text(json.dumps(proof_fixture(optional, test)), encoding="utf-8")
+                test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            self.assertEqual(matrix.validate_receipt(optional, receipt_root=optional_root, check_evidence=True), [])
+
             malicious_id = "A13-Google-R58M1234567"
             malicious_root = Path(tmp) / "malicious"
             malicious = self._materialize_pass_receipt(malicious_root)
@@ -655,6 +664,45 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertIn("<redacted-serial>", rendered)
         self.assertEqual(matrix._diagnostic_field_name("device.device_id"), "device.device_id")
         self.assertNotEqual(matrix._diagnostic_field_name(raw_token), raw_token)
+        for malformed in ("RD-ID-01.device_id", "device.receipt_id", "receipt.device_id"):
+            with self.subTest(malformed=malformed):
+                malformed_receipt = receipt_fixture()
+                malformed_receipt[malformed] = "undeclared value"
+                malformed_rendered = "\n".join(matrix.validate_receipt(malformed_receipt))
+                self.assertNotIn(malformed, malformed_rendered)
+        for exact_path in ("device.device_id", "RD-ID-01.evidence[0].bytes"):
+            self.assertIn(exact_path, matrix._redact_unknown_diagnostic_text(f"exact path: {exact_path}"))
+
+    def test_public_package_prefixes_are_denied_outside_canonical_paths_and_evidence(self):
+        for raw_value in ("io.abcdefghijk", "com.R58M1234567"):
+            with self.subTest(raw_value=raw_value), tempfile.TemporaryDirectory() as tmp:
+                receipt = receipt_fixture()
+                receipt[raw_value] = "undeclared value"
+                rendered = "\n".join(matrix.validate_receipt(receipt))
+                self.assertNotIn(raw_value, rendered)
+                root = Path(tmp)
+                evidence_path = root / "raw.log"
+                evidence_path.write_text(raw_value, encoding="utf-8")
+                test = receipt["tests"][0]
+                test.update(
+                    status="FAIL",
+                    observed="The evidence was rejected.",
+                    reason="Free-text package-like values are not canonical package identifiers.",
+                    failure_class="device",
+                    evidence=[{"path": evidence_path.name, "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(), "kind": "log"}],
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                )
+                receipt["aggregate_status"] = "FAIL"
+                evidence_errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                evidence_rendered = "\n".join(evidence_errors)
+                self.assertTrue(evidence_errors)
+                self.assertNotIn(raw_value, evidence_rendered)
+                canonical = receipt_fixture()
+                canonical["device"]["webview"]["package"] = raw_value
+                canonical["device"]["webview"]["provider"] = raw_value
+                canonical["device"]["input"]["ime"] = raw_value
+                self.assertFalse(any("redaction" in error.lower() for error in matrix.validate_receipt(canonical)), raw_value)
 
     def test_public_diagnostics_redact_lowercase_dotted_and_underscore_serial_like_keys_but_keep_packages(self):
         for raw_token in ("abc.defghijkl", "abc_defghijkl"):
@@ -2363,40 +2411,46 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
 
     def test_gate_checks_evidence_files_and_hashes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "A13-Google"
-            receipt = self._materialize_pass_receipt(root)
             artifact = artifact_fixture()
-            clean_errors = matrix.validate_receipt(
-                receipt,
-                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
-                receipt_root=root,
-                check_evidence=True,
-            )
-            self.assertEqual(clean_errors, [])
-            clean_gate = matrix.evaluate_gate(
-                [receipt],
-                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
-                receipt_roots=[root],
-                expected_artifact=artifact,
-                expected_run_id="12345",
-            )
-            self.assertEqual(clean_gate["status"], "BLOCKED")
-            self.assertFalse(any("expected artifact" in reason or "run identity" in reason for reason in clean_gate["reasons"]), clean_gate)
-            self.assertTrue(any("missing required receipt" in reason for reason in clean_gate["reasons"]), clean_gate)
-            evidence = root / "RD-ID-01.log"
-            evidence.write_text("tampered hardware evidence\n", encoding="utf-8")
             matrix_data = matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH)
-            result = matrix.evaluate_gate(
-                [receipt],
+            receipts = []
+            roots = []
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                slot_root = Path(tmp) / "clean" / slot["slot_id"]
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
+                roots.append(slot_root)
+            clean_gate = matrix.evaluate_gate(
+                receipts,
                 matrix_data,
-                receipt_roots=[root],
+                receipt_roots=roots,
                 expected_artifact=artifact,
                 expected_run_id="12345",
             )
-            self.assertEqual(result["status"], "BLOCKED")
-            self.assertFalse(result["eligible"])
-            self.assertFalse(any("expected artifact" in reason or "run identity" in reason for reason in result["reasons"]), result)
-            self.assertTrue(any("evidence" in reason.lower() or "hash" in reason.lower() for reason in result["reasons"]), result)
+            self.assertEqual(clean_gate["status"], "PASS")
+            self.assertTrue(clean_gate["eligible"])
+            evidence = roots[0] / "RD-ID-01.log"
+            evidence.write_text("tampered hardware evidence\n", encoding="utf-8")
+            tampered = matrix.evaluate_gate(
+                receipts,
+                matrix_data,
+                receipt_roots=roots,
+                expected_artifact=artifact,
+                expected_run_id="12345",
+            )
+            self.assertEqual(tampered["status"], "BLOCKED")
+            self.assertFalse(tampered["eligible"])
+            self.assertFalse(any("expected artifact" in reason or "run identity" in reason for reason in tampered["reasons"]), tampered)
+            self.assertTrue(any("evidence" in reason.lower() or "hash" in reason.lower() for reason in tampered["reasons"]), tampered)
+            evidence.unlink()
+            missing = matrix.evaluate_gate(
+                receipts,
+                matrix_data,
+                receipt_roots=roots,
+                expected_artifact=artifact,
+                expected_run_id="12345",
+            )
+            self.assertEqual(missing["status"], "BLOCKED")
+            self.assertTrue(any("does not exist" in reason or "evidence" in reason.lower() for reason in missing["reasons"]), missing)
 
     def test_gate_cli_bounds_receipt_directory_before_loading_every_json(self):
         with tempfile.TemporaryDirectory() as tmp:
