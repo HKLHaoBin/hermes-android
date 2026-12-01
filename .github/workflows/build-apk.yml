@@ -73,6 +73,7 @@ jobs:
           python3 scripts/test_issue10_scheduler.py
           python3 scripts/test_issue10_recovery.py
           node --test scripts/test_issue10_handoff.js
+          node --test scripts/test_issue10_native_controls.js
 
       - name: Integration preparation contract regressions
         run: python3 scripts/test_integration_prep.py

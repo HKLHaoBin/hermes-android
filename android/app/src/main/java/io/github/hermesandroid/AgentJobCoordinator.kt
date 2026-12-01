@@ -216,14 +216,12 @@ object AgentJobCoordinator {
             val schedule = jobLedger.scheduleForJob(profileId, jobId) ?: return@synchronized null
             val payload = loadPayloadLocked(record, schedule) ?: return@synchronized null
             val remoteIdentity = payload.runIdentity()
-            // A UI handoff with an unresolved stream/admission is still owned by
-            // the server. Explicit resume cannot turn that uncertainty into a
-            // fresh native admission.
+            // Every persisted attempt, including native ones, remains in
+            // custody until its exact owner can be safely retired.
             if (payload.admissionPending && remoteIdentity == null) {
                 return@synchronized null
             }
-            if ((payload.admissionPending || payload.mode == AgentJobMode.UI_HANDOFF) &&
-                remoteIdentity != null && !remoteIdentity.hasSafeOwnerTuple) {
+            if (remoteIdentity != null && !remoteIdentity.hasSafeOwnerTuple) {
                 return@synchronized null
             }
             ResumeCandidate(record, schedule, payload, runtime, remoteIdentity)
@@ -232,9 +230,7 @@ object AgentJobCoordinator {
         // HTTP must not hold the shared mutation gate. Keep the original owner
         // in durable custody until cancel or an exact terminal journal proves it
         // is safe to release.
-        val remoteIdentity = candidate.remoteIdentity.takeIf {
-            candidate.payload.admissionPending || candidate.payload.mode == AgentJobMode.UI_HANDOFF
-        }
+        val remoteIdentity = candidate.remoteIdentity
         val remoteCancellation = if (remoteIdentity == null) {
             null
         } else {
@@ -262,47 +258,42 @@ object AgentJobCoordinator {
             }
             val latestSchedule = jobLedger.scheduleForJob(profileId, jobId) ?: return@synchronized false
             val latestPayload = loadPayloadLocked(latest, latestSchedule) ?: return@synchronized false
-            if (latestPayload.runIdentity()?.ownerTuple != candidate.remoteIdentity?.ownerTuple) {
+            if (latestPayload != candidate.payload) {
                 return@synchronized false
             }
-            remoteCancellation?.second?.let { outcome ->
-                return@synchronized settleTerminalOutcomeLocked(
-                    latest,
-                    outcome,
-                    if (outcome == JobState.FAILED) "Agent execution failed" else null,
-                    latestSchedule,
-                    latestPayload,
-                )
+            // A completed attempt wins over retry. UI reconciliation also
+            // settles its original admission; explicit native retry may replace
+            // a proven failed/cancelled attempt, never an uncertain owner.
+            if (remoteCancellation?.second == JobState.SUCCEEDED || latestPayload.mode == AgentJobMode.UI_HANDOFF) {
+                remoteCancellation?.second?.let { outcome ->
+                    return@synchronized settleTerminalOutcomeLocked(
+                        latest,
+                        outcome,
+                        if (outcome == JobState.FAILED) "Agent execution failed" else null,
+                        latestSchedule,
+                        latestPayload,
+                    )
+                }
             }
-            val resetPayload = when {
-                latestPayload.mode == AgentJobMode.UI_HANDOFF -> latestPayload.copy(
-                    mode = AgentJobMode.NATIVE,
-                    streamId = null,
-                    runId = null,
-                    mirrorToken = null,
-                    executionGeneration = null,
-                    pendingAction = null,
-                    admissionPending = false,
-                    preAdmissionSnapshot = null,
-                )
-                latestPayload.pendingAction != null || latestPayload.admissionPending -> latestPayload.copy(
-                    pendingAction = null,
-                    admissionPending = false,
-                    preAdmissionSnapshot = null,
-                )
-                else -> null
-            }
-            if (resetPayload != null) {
-                runCatching { payloadStore!!.save(latestSchedule.payloadRef, resetPayload) }
-                    .getOrElse { return@synchronized false }
-            }
+            val resetPayload = latestPayload.copy(
+                mode = AgentJobMode.NATIVE,
+                streamId = null,
+                runId = null,
+                mirrorToken = null,
+                executionGeneration = null,
+                pendingAction = null,
+                admissionPending = false,
+                preAdmissionSnapshot = null,
+            )
+            runCatching { payloadStore!!.save(latestSchedule.payloadRef, resetPayload) }
+                .getOrElse { return@synchronized false }
             val resumed = runCatching { jobLedger.resumeWithSchedule(profileId, jobId) }.getOrNull()
             if (resumed == null) {
-                if (resetPayload != null) restorePayloadLocked(latestSchedule.payloadRef, latestPayload)
+                restorePayloadLocked(latestSchedule.payloadRef, latestPayload)
                 return@synchronized false
             }
             if (resumed.job.state != JobState.QUEUED) {
-                if (resetPayload != null) restorePayloadLocked(latestSchedule.payloadRef, latestPayload)
+                restorePayloadLocked(latestSchedule.payloadRef, latestPayload)
                 return@synchronized false
             }
             actions.remove(jobId)
@@ -430,9 +421,10 @@ object AgentJobCoordinator {
                     val latest = ledger?.get(record.profileId, record.jobId)
                     if (latest == null || latest.state !in setOf(JobState.CANCELLED, JobState.PAUSED, JobState.FAILED) ||
                         latest.updatedAt != record.updatedAt) return@synchronized
-                    if (settled != null && !latest.state.isTerminal) {
-                        val currentSchedule = ledger?.scheduleForJob(latest.profileId, latest.jobId)
-                        val currentPayload = currentSchedule?.let { loadPayloadLocked(latest, it) }
+                    val currentSchedule = ledger?.scheduleForJob(latest.profileId, latest.jobId) ?: return@synchronized
+                    val currentPayload = loadPayloadLocked(latest, currentSchedule) ?: return@synchronized
+                    if (currentPayload.runIdentity()?.ownerTuple != identity.ownerTuple) return@synchronized
+                    if (settled != null) {
                         settleTerminalOutcomeLocked(
                             latest,
                             settled,
@@ -452,10 +444,7 @@ object AgentJobCoordinator {
                                 JobState.CANCELLED,
                             ) ?: return@synchronized
                         }
-                        val currentSchedule = ledger?.scheduleForJob(settled.profileId, settled.jobId) ?: schedule
-                        val currentPayload = currentSchedule?.let { loadPayloadLocked(settled, it) } ?: payload
-                        val cleanupReady = currentSchedule != null &&
-                            clearPendingCancellationLocked(settled, currentSchedule, currentPayload)
+                        val cleanupReady = clearPendingCancellationLocked(settled, currentSchedule, currentPayload)
                         if (!cleanupReady) {
                             // The payload's pending cancel marker is the retry
                             // record. A terminal job is not recoverable work.
@@ -467,7 +456,7 @@ object AgentJobCoordinator {
                         disableScheduleLocked(settled.profileId, settled.jobId)
                         publishJobLocked(settled)
                     } else {
-                        payloadStore?.save(schedule.payloadRef, payload.copy(pendingAction = "cancel"))
+                        payloadStore?.save(currentSchedule.payloadRef, currentPayload.copy(pendingAction = "cancel"))
                         if (!latest.state.isTerminal) {
                             ledger?.markRecoveryNeeded(
                                 latest.profileId,
@@ -785,6 +774,18 @@ object AgentJobCoordinator {
                     }
                 }
                 return@forEach
+            }
+            if (record.state in setOf(JobState.PAUSED, JobState.FAILED) && schedule != null) {
+                val payload = loadPayloadLocked(record, schedule)
+                if (payload?.pendingAction == "cancel") {
+                    val identity = payload.runIdentity()
+                    if (identity?.hasSafeOwnerTuple == true) {
+                        // Retry late cancellation/marker cleanup as control
+                        // work, not as a new Agent execution attempt.
+                        requestLateBoundCancellationLocked(record, schedule, payload, identity)
+                    }
+                    return@forEach
+                }
             }
             if (record.recoveryNeeded &&
                 record.state != JobState.RUNNING &&
@@ -1217,7 +1218,7 @@ object AgentJobCoordinator {
         if (latest.state != current.state || latest.updatedAt != current.updatedAt) return false
         val markerSchedule = schedule ?: ledger?.scheduleForJob(latest.profileId, latest.jobId)
         val markerPayload = markerSchedule?.let { loadPayloadLocked(latest, it) } ?: payload
-        if (outcome == JobState.CANCELLED && markerSchedule != null &&
+        if (markerSchedule != null &&
             markerPayload?.pendingAction == "cancel" &&
             !clearPendingCancellationLocked(latest, markerSchedule, markerPayload)) {
             enableScheduleLocked(latest.profileId, latest.jobId, System.currentTimeMillis())
@@ -1225,8 +1226,11 @@ object AgentJobCoordinator {
             return false
         }
         actions.remove(latest.jobId)
-        val settled = finishLocked(latest, outcome, error, allowTerminalOutcome = true) ?: return false
-        if (outcome == JobState.SUCCEEDED && markerSchedule?.intervalMs != null && markerPayload != null) {
+        // An already terminal local cancellation is immutable history. Exact
+        // remote terminal proof still releases its marker, payload and alarm.
+        val target = if (latest.state.isTerminal) latest.state else outcome
+        val settled = finishLocked(latest, target, error, allowTerminalOutcome = true) ?: return false
+        if (target == JobState.SUCCEEDED && markerSchedule?.intervalMs != null && markerPayload != null) {
             runCatching { advanceCompletedLocked(settled, markerSchedule, markerPayload) }
         }
         return true

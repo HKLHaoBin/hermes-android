@@ -333,7 +333,7 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
             "terminal outcome must be succeeded, failed or cancelled"
         }
         val current = findVersion(profileId, jobId, expected, expectedUpdatedAt) ?: return null
-        if (current.state == next) return current
+        if (current.state == next && (current.state.isTerminal || !current.recoveryNeeded)) return current
         if (current.state.isTerminal) return null
         val effectiveNow = maxOf(now, current.updatedAt + 1)
         val values = ContentValues().apply {

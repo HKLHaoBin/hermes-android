@@ -178,6 +178,7 @@ class Issue10SchedulerContractTests(unittest.TestCase):
         self.assertIn("scripts/test_issue10_scheduler.py", WORKFLOW)
         self.assertIn("scripts/test_issue10_recovery.py", WORKFLOW)
         self.assertIn("scripts/test_issue10_handoff.js", WORKFLOW)
+        self.assertIn("scripts/test_issue10_native_controls.js", WORKFLOW)
 
 
 if __name__ == "__main__":

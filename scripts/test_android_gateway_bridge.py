@@ -950,6 +950,30 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(frames[-1]["result"]["stream_id"], "stream-a")
         self.assertEqual(frames[-1]["result"]["status"], "no_active_stream")
 
+    def test_interrupt_preserves_explicit_no_active_after_the_last_session_read(self):
+        for reply in ({"no_active_stream": True, "cancelled": False},
+                      {"status": "no_active_stream", "cancelled": False}):
+            with self.subTest(reply=reply):
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123), headers={}))
+                bridge._request = Mock(side_effect=[
+                    {"session": {"active_stream_id": "stream-a"}},
+                    {"session": {"active_stream_id": "stream-a"}},
+                    reply,
+                ])
+                bridge._response = Mock()
+                bridge._dispatch({"id": "stop-a", "method": "session.interrupt",
+                                  "params": {"session_id": "sid", "stream_id": "stream-a"}})
+                request_id, result = bridge._response.call_args.args
+                self.assertEqual(request_id, "stop-a")
+                self.assertEqual(result["status"], "no_active_stream")
+                self.assertFalse(result["cancelled"])
+                self.assertFalse(result.get("delivery_uncertain", False))
+                self.assertEqual(result["stream_id"], "stream-a")
+                self.assertEqual(bridge._request.call_args.args,
+                                 ("GET", "/api/chat/cancel?stream_id=stream-a"))
+                self.assertEqual(bridge._request.call_count, 3)
+
     def test_interrupt_returns_uncertainty_for_cancel_false_and_no_stream(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
@@ -1285,6 +1309,66 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             "message_count": 2, "visible_message_count": 1,
         }})
         self.assertEqual(result["message_count"], 1)
+
+    def test_nonterminal_journal_without_active_pointer_projects_running(self):
+        for key in ("runtime_journal", "runtime_journal_snapshot"):
+            with self.subTest(key=key):
+                self.assertTrue(_session_projection({"session": {
+                    "session_id": "sid-1", "active_stream_id": None,
+                    "pending_user_message": None,
+                    key: {"run_id": "old-run", "terminal": False},
+                }})["running"])
+
+    def test_nonterminal_journal_without_active_pointer_blocks_duplicate_submission(self):
+        for key in ("runtime_journal", "runtime_journal_snapshot"):
+            for journal in ({"run_id": "old-run", "terminal": False},
+                            {"run_id": "old-run"},
+                            {"identity": {"run_id": "old-run"},
+                             "lifecycle": {"terminal": False}}):
+                with self.subTest(key=key, journal=journal):
+                    session = {"session_id": "sid-1", "active_stream_id": None,
+                               "pending_user_message": None, key: journal}
+                    bridge = _GatewayBridge(types.SimpleNamespace(
+                        server=types.SimpleNamespace(server_port=19123), headers={}))
+                    calls = []
+
+                    def request(method, path, body=None):
+                        calls.append((method, path, body))
+                        if method == "GET" and path.startswith("/api/session?"):
+                            return {"session": session}
+                        return {"stream_id": "duplicate-stream"}
+
+                    bridge._request = request
+                    bridge._start_stream = Mock()
+                    with self.assertRaises(BridgeHttpError) as raised:
+                        bridge._submit({"session_id": "sid-1", "text": "do not duplicate"})
+                    self.assertEqual(raised.exception.status, 409)
+                    self.assertTrue(raised.exception.data["delivery_uncertain"])
+                    self.assertEqual([method for method, _, _ in calls], ["GET"])
+                    bridge._start_stream.assert_not_called()
+
+    def test_terminal_journal_without_active_pointer_allows_a_new_submission(self):
+        for key, journal in (
+            ("runtime_journal", {"session_id": "sid-1", "run_id": "old-run",
+                                 "terminal": True, "terminal_state": "completed"}),
+            ("runtime_journal_snapshot", {"identity": {"run_id": "old-run"},
+                                          "lifecycle": {"terminal": True}}),
+        ):
+            with self.subTest(key=key):
+                session = {"session_id": "sid-1", "active_stream_id": None,
+                           "pending_user_message": None, key: journal}
+                self.assertFalse(_session_projection({"session": session})["running"])
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123), headers={}))
+                bridge._request = Mock(side_effect=[{"session": session},
+                    {"stream_id": "fresh-stream"}, {"stream_id": "fresh-stream", "journal": {
+                        "session_id": "sid-1", "run_id": "fresh-run", "terminal": False}}])
+                bridge._start_stream = Mock()
+                self.assertEqual(bridge._submit({"session_id": "sid-1", "text": "new attempt"})[
+                    "stream_id"], "fresh-stream")
+                self.assertEqual(bridge._request.call_args_list[1].args[:2],
+                                 ("POST", "/api/chat/start"))
+                bridge._start_stream.assert_called_once_with("sid-1", "fresh-stream")
 
     def test_session_projection_keeps_terminal_journal_stream_identity(self):
         result = _session_projection({"session": {

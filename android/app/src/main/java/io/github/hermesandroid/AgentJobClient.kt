@@ -182,19 +182,48 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
         if (observedStreamId != null) check(observedStreamId == expected.streamId) {
             "Agent stream identity changed"
         }
+        check(observedStreamId != null) { "Agent stream identity unavailable" }
         val journal = result.optJSONObject("journal")
+        val journalAnchorIdentity = journal?.optJSONObject("anchor_activity_scene")?.optJSONObject("identity")
         val journalIdentity = journal?.optJSONObject("identity")
-            ?: journal?.optJSONObject("anchor_activity_scene")?.optJSONObject("identity")
+            ?: journalAnchorIdentity
         val observedSessionId = journal?.nonBlank("session_id")
-            ?: journalIdentity?.nonBlank("session_id") ?: result.nonBlank("session_id")
+            ?: journalIdentity?.nonBlank("session_id")
         val observedRunId = journal?.nonBlank("run_id") ?: journalIdentity?.nonBlank("run_id")
-            ?: result.nonBlank("run_id")
         val observedMirrorToken = journal?.nonBlank("mirror_token")
             ?: journalIdentity?.nonBlank("mirror_token") ?: result.nonBlank("mirror_token")
         val observedExecutionGeneration = journal?.nonBlank("execution_generation")
             ?: journal?.nonBlank("generation") ?: journalIdentity?.nonBlank("execution_generation")
             ?: journalIdentity?.nonBlank("generation") ?: result.nonBlank("execution_generation")
             ?: result.nonBlank("generation")
+        // The caller's expected tuple is not a server ownership receipt. Even
+        // a terminal reply needs the pinned journal's session/run plus the
+        // response stream id; missing fields leave custody uncertain.
+        check(journal != null && observedSessionId != null && observedRunId != null) {
+            "Agent journal identity unavailable"
+        }
+        for (owner in listOfNotNull(journal, journalIdentity, journalAnchorIdentity, result)) {
+            val ownerStreamId = owner.nonBlank("stream_id")
+            val ownerSessionId = owner.nonBlank("session_id")
+            val ownerRunId = owner.nonBlank("run_id")
+            if (ownerStreamId != null) check(ownerStreamId == observedStreamId) {
+                "Agent journal stream identity changed"
+            }
+            if (ownerSessionId != null) check(ownerSessionId == observedSessionId) {
+                "Agent journal session identity changed"
+            }
+            if (ownerRunId != null) check(ownerRunId == observedRunId) {
+                "Agent journal run identity changed"
+            }
+            val ownerMirrorToken = owner.nonBlank("mirror_token")
+            val ownerGeneration = owner.nonBlank("execution_generation") ?: owner.nonBlank("generation")
+            if (ownerMirrorToken != null) check(ownerMirrorToken == observedMirrorToken) {
+                "Agent journal mirror identity changed"
+            }
+            if (ownerGeneration != null) check(ownerGeneration == observedExecutionGeneration) {
+                "Agent journal execution generation changed"
+            }
+        }
         if (observedRunId != null && expected.runId != null) check(observedRunId == expected.runId) {
             "Agent journal run identity changed"
         }
@@ -210,8 +239,8 @@ class AgentJobClient(private val runtime: () -> HermesRuntime.Snapshot) {
             "Agent journal session identity changed"
         }
         val identity = RunIdentity(
-            streamId = observedStreamId ?: expected.streamId,
-            runId = observedRunId ?: expected.runId,
+            streamId = observedStreamId,
+            runId = observedRunId,
             mirrorToken = observedMirrorToken ?: expected.mirrorToken,
             executionGeneration = observedExecutionGeneration ?: expected.executionGeneration,
         )

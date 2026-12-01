@@ -124,7 +124,7 @@ def _session_projection(raw: Any) -> dict[str, Any]:
         "model_provider": session.get("model_provider") or "",
         "workspace": session.get("workspace"),
         "profile": session.get("profile") or "default",
-        "running": bool(session.get("active_stream_id") or session.get("pending_user_message")),
+        "running": not _session_was_idle(session),
         "active_stream_id": session.get("active_stream_id"),
         "pending_user_message": session.get("pending_user_message"),
         "composer_draft": dict(session.get("composer_draft") or {})
@@ -146,8 +146,13 @@ def _session_was_idle(session: dict[str, Any] | None) -> bool:
         return False
     for key in ("runtime_journal", "runtime_journal_snapshot"):
         journal = session.get(key)
-        if isinstance(journal, dict) and journal.get("terminal") is not True:
-            return False
+        if isinstance(journal, dict):
+            lifecycle = journal.get("lifecycle")
+            terminal = journal.get("terminal")
+            if terminal is not True and not (
+                terminal is None and isinstance(lifecycle, dict) and lifecycle.get("terminal") is True
+            ):
+                return False
     return True
 
 
@@ -888,6 +893,10 @@ class _GatewayBridge:
                     return uncertain
                 if isinstance(result, dict) and result.get("cancelled") is True:
                     return {**result, "status": "cancelled", "cancelled": True, "stream_id": stream_id}
+                if isinstance(result, dict) and (
+                    result.get("no_active_stream") is True or result.get("status") == "no_active_stream"
+                ):
+                    return {"status": "no_active_stream", "cancelled": False, "stream_id": stream_id}
                 return uncertain
 
     def _claim_stream(self, stream_id: str, cursor: str | None = None, reset: bool = False) -> str:
@@ -1315,6 +1324,14 @@ class _GatewayBridge:
             raise ValueError("session_id is required")
         session_data = self._request("GET", "/api/session?session_id=" + urllib.parse.quote(sid) + "&messages=0")
         session = session_data.get("session", session_data) if isinstance(session_data, dict) else {}
+        if not isinstance(session, dict) or (
+            not session.get("active_stream_id") and not _session_was_idle(session)
+        ):
+            # A lost active pointer is not proof that the journal's run ended.
+            # Keep local admission custody; neither start nor steer an unknown run.
+            raise BridgeHttpError(409, "session admission is unresolved", {
+                "code": "session_admission_uncertain", "session_id": sid, "delivery_uncertain": True,
+            })
         body: dict[str, Any] = {
             "session_id": sid,
             "message": params.get("text", ""),

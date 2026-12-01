@@ -185,7 +185,10 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
     def test_resume_does_not_turn_native_admission_uncertainty_into_a_fresh_start(self):
         resume = operation(COORDINATOR, "resumeJob")
         self.assertIn("payload.admissionPending && remoteIdentity == null", resume)
-        self.assertIn("candidate.payload.admissionPending", resume)
+        self.assertIn("val remoteIdentity = candidate.remoteIdentity\n", resume)
+        self.assertNotIn("candidate.remoteIdentity.takeIf", resume)
+        self.assertIn("remoteIdentity != null && !remoteIdentity.hasSafeOwnerTuple", resume)
+        self.assertIn("if (!remoteSettled) return false", resume)
         self.assertIn("preAdmissionSnapshot = null", resume)
 
     def test_native_admission_persists_an_idle_snapshot_before_start_and_requires_it_for_recovery(self):
