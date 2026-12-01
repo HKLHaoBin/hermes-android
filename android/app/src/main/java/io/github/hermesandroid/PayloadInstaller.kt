@@ -754,11 +754,39 @@ class PayloadInstaller(private val context: Context) {
         if (!state.optBoolean("pending", false)) return Recovery(false, null)
         val expectedGeneration = state.optLong("generation", -1L)
         if (expectedGeneration < 0L) throw IOException("pending payload state has no generation")
+        val cancelledByTeardown = state.optBoolean("activation_cancelled", false)
         val rollback = rollbackWithCommit(
             beforeDiscard,
+            rejectFailed = !cancelledByTeardown,
             expectedPendingGeneration = expectedGeneration,
         )
         return Recovery(true, rollback.slotId.takeIf { rollback.committed }, rollback.committed)
+    }
+
+    /** Persist user cancellation without rejecting the candidate on next startup. */
+    fun markPendingActivationCancelled(
+        expectedGeneration: Long,
+        expectedPayloadId: String? = null,
+        activationLock: Any? = null,
+    ): Boolean = withActivationFence(activationLock) {
+        synchronized(activationStateLock) {
+            val state = readState()
+            if (!state.optBoolean("pending", false) ||
+                state.optLong("generation", -1L) != expectedGeneration ||
+                (expectedPayloadId != null && state.optStringOrNull("active") != expectedPayloadId)) {
+                return@synchronized false
+            }
+            writeState(
+                state.optStringOrNull("active"),
+                state.optStringOrNull("previous_good"),
+                pending = true,
+                generation = expectedGeneration,
+                rejected = state.optStringOrNull("rejected"),
+                reusedPreviousGood = state.optBoolean("reused_previous_good", false),
+                activationCancelled = true,
+                expectedGeneration = expectedGeneration,
+            )
+        }
     }
 
     /** Quiescence must succeed before state changes or failed-slot deletion. */
@@ -1221,7 +1249,8 @@ class PayloadInstaller(private val context: Context) {
             val value = JSONObject(raw)
             if (value.getInt("format") != 1 || value.getLong("generation") < 0L ||
                 value.get("pending") !is Boolean || !value.has("active") || !value.has("previous_good") ||
-                (value.has("reused_previous_good") && value.get("reused_previous_good") !is Boolean)) {
+                (value.has("reused_previous_good") && value.get("reused_previous_good") !is Boolean) ||
+                (value.has("activation_cancelled") && value.get("activation_cancelled") !is Boolean)) {
                 throw StateCorruptionException("invalid payload state")
             }
             strictStateStringOrNull(value, "active")?.let {
@@ -1256,6 +1285,7 @@ class PayloadInstaller(private val context: Context) {
         generation: Long,
         rejected: String? = null,
         reusedPreviousGood: Boolean = false,
+        activationCancelled: Boolean = false,
         expectedGeneration: Long? = null,
     ): Boolean = synchronized(activationStateLock) {
         if (expectedGeneration != null && readState().optLong("generation", -1L) != expectedGeneration) {
@@ -1273,6 +1303,7 @@ class PayloadInstaller(private val context: Context) {
             put("pending", pending)
             put("rejected", rejected ?: JSONObject.NULL)
             put("reused_previous_good", reusedPreviousGood)
+            put("activation_cancelled", activationCancelled)
         }
         val temp = File(filesDir, "hermes-agent.active.json.tmp")
         for (file in listOf(stateFile, stateBackup, temp)) {

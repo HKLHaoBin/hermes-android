@@ -433,7 +433,7 @@ class ReviewedSourceTests(unittest.TestCase):
         release = method(self.service, "releaseProcessWideTeardown")
         self.assertIn("workerToWait === Thread.currentThread()", release)
         self.assertIn("workerToWait.join()", release)
-        self.assertIn("finalizeProcessWideTeardown(epoch, success)", release)
+        self.assertIn("finalizeProcessWideTeardown(epoch, success, stopSelfWhenDone)", release)
         self.assertNotIn("processWideTeardownOwner = null", release)
         finalize = method(self.service, "finalizeProcessWideTeardown")
         self.assertIn("processWideTeardownOwner = null", finalize)
@@ -511,7 +511,7 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertLess(stop.index("if (stopping && teardownInProgress)"), stop.index("processOwner = null"))
         teardown = method(self.service, "stopRuntime")
         self.assertLess(teardown.index("readDurableProcessOwnerRoot()"), teardown.index("quiescePayload(cleanupRoot)"))
-        self.assertLess(teardown.index("quiescePayload(cleanupRoot)"), teardown.index("releaseProcessWideTeardown(teardownLease.epoch, success)"))
+        self.assertLess(teardown.index("quiescePayload(cleanupRoot)"), teardown.index("releaseProcessWideTeardown(teardownLease.epoch, success"))
         rollback_guard = method(self.service, "rollbackIfTeardownFree")
         self.assertIn("synchronized(lifecycleLock)", rollback_guard)
         self.assertIn("synchronized(processWidePublicationLock)", rollback_guard)
@@ -612,7 +612,7 @@ class ReviewedSourceTests(unittest.TestCase):
         finalize = method(self.service, "finalizeProcessWideTeardown")
         retry = method(self.service, "scheduleFailedTeardownRetry")
         self.assertIn("retryNeeded", finalize)
-        self.assertIn("scheduleFailedTeardownRetry(stopSelfWhenDone = false)", finalize)
+        self.assertIn("scheduleFailedTeardownRetry(stopSelfWhenDone = retryStopSelfWhenDone)", finalize)
         self.assertIn("failedTeardownRetryScheduled", retry)
         self.assertIn("failedTeardownRetryScheduled = false", retry)
         self.assertIn("finally", retry)
@@ -623,6 +623,37 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("candidate became active during install admission", install)
         self.assertIn("candidate became active during candidate cleanup", install)
         self.assertIn("activationLock: Any?", install)
+
+    def test_teardown_cancellation_is_retryable_without_rejecting_previous_good(self):
+        recover = method(self.installer, "recoverPending")
+        mark = method(self.installer, "markPendingActivationCancelled")
+        run = method(self.service, "runRuntime")
+        self.assertIn('state.optBoolean("activation_cancelled", false)', recover)
+        self.assertIn("rejectFailed = !cancelledByTeardown", recover)
+        self.assertIn("activationCancelled = true", mark)
+        self.assertIn("expectedGeneration", mark)
+        self.assertIn("markPendingActivationCancelled", run)
+        self.assertLess(run.index("markPendingActivationCancelled"), run.index("rollbackIfTeardownFree"))
+
+    def test_teardown_retry_of_retry_rearms_and_preserves_stop_ack(self):
+        retry = method(self.service, "scheduleFailedTeardownRetry")
+        finalize = method(self.service, "finalizeProcessWideTeardown")
+        stop = method(self.service, "stopRuntime")
+        self.assertIn("failedTeardownRetryScheduled = false", retry)
+        self.assertIn("teardownLoop(stopSelfWhenDone)", retry)
+        self.assertIn("scheduleFailedTeardownRetry(stopSelfWhenDone)", retry)
+        self.assertIn("retryStopSelfWhenDone", finalize)
+        self.assertIn("processWideTeardownStopSelfWhenDone", finalize)
+        self.assertIn("stopSelfWhenDone: Boolean", stop)
+
+    def test_duplicate_start_during_launch_coalesces_and_exact_handle_cleanup_survives_generation_change(self):
+        start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]
+        stop = method(self.service, "stopOwnedProcess")
+        self.assertNotIn("!processWideTeardownFence.isLocked", start)
+        self.assertIn("if (!liveWorkerStart &&", start)
+        self.assertIn("exactProcessHandleMatchesLocked", stop)
+        self.assertIn("val exactHandleAdmission", stop)
+        self.assertIn("!exactHandleStillOwned", stop)
 
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
