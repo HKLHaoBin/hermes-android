@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from android_device_matrix import HarnessError, _safe_path_diagnostic, _write_json_atomic, build_artifact_manifest, load_json
+from android_device_matrix import EXIT_USAGE, HarnessError, _ArgumentUsageError, _SafeArgumentParser, _safe_path_diagnostic, _write_json_atomic, build_artifact_manifest, load_json
 from verify_android_artifact_manifest import derive_payload_id, read_apk_metadata, validate_payload_sources
 
 
@@ -80,7 +80,7 @@ def create_manifest(args: argparse.Namespace) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _SafeArgumentParser(description=__doc__)
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--runtime-meta", type=Path, required=True)
@@ -98,11 +98,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact-name", required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--head-sha", required=True)
-    args = parser.parse_args(argv)
-    manifest = create_manifest(args)
-    _write_json_atomic(args.output, manifest)
-    print(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
-    return 0
+    try:
+        args = parser.parse_args(argv)
+        manifest = create_manifest(args)
+        _write_json_atomic(args.output, manifest)
+        print(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    except _ArgumentUsageError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
 
 if __name__ == "__main__":

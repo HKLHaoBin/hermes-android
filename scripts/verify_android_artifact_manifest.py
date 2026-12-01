@@ -7,10 +7,11 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-from android_device_matrix import HarnessError, _safe_diagnostic_value, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
+from android_device_matrix import EXIT_USAGE, HarnessError, _ArgumentUsageError, _SafeArgumentParser, _SerialScanBudget, _redaction_findings, _safe_diagnostic_value, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
 
 
 _PACKAGE_BADGING = re.compile(
@@ -102,6 +103,15 @@ def _compare(errors: list[str], label: str, expected: Any, actual: Any) -> None:
         )
 
 
+def _manifest_redaction_errors(manifest: dict[str, Any]) -> list[str]:
+    return _redaction_findings(
+        manifest,
+        path="artifact",
+        serial_scan_budget=_SerialScanBudget(shared=True, aggregate=True),
+        allow_stable_identifier=True,
+    )
+
+
 def verify_manifest(
     *,
     manifest_path: Path,
@@ -123,6 +133,8 @@ def verify_manifest(
 ) -> dict[str, Any]:
     manifest = load_json(manifest_path)
     errors = validate_release_artifact(manifest)
+    if isinstance(manifest, dict):
+        errors.extend(_manifest_redaction_errors(manifest))
     if errors:
         raise HarnessError("invalid canonical release artifact manifest:\n- " + "\n- ".join(errors))
 
@@ -200,7 +212,7 @@ def verify_manifest(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _SafeArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--payload-manifest", type=Path, required=True)
@@ -217,27 +229,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact-name", required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--head-sha", required=True)
-    args = parser.parse_args(argv)
-    verify_manifest(
-        manifest_path=args.manifest,
-        apk_path=args.apk,
-        payload_manifest_path=args.payload_manifest,
-        payload_artifact_manifest_path=args.payload_artifact_manifest,
-        payload_zip_path=args.payload_zip,
-        runtime_meta_path=args.runtime_meta,
-        install_stamp_path=args.install_stamp,
-        webui_revision_path=args.webui_revision_file,
-        release_cert_path=args.release_cert_file,
-        aapt_path=args.aapt,
-        signer_sha256=args.signer_sha256,
-        repository=args.repository,
-        workflow=args.workflow,
-        artifact_name=args.artifact_name,
-        run_id=args.run_id,
-        head_sha=args.head_sha,
-    )
-    print(json.dumps({"verified": True, "manifest": _safe_path_diagnostic(args.manifest), "apk": _safe_path_diagnostic(args.apk)}, indent=2))
-    return 0
+    try:
+        args = parser.parse_args(argv)
+        verify_manifest(
+            manifest_path=args.manifest,
+            apk_path=args.apk,
+            payload_manifest_path=args.payload_manifest,
+            payload_artifact_manifest_path=args.payload_artifact_manifest,
+            payload_zip_path=args.payload_zip,
+            runtime_meta_path=args.runtime_meta,
+            install_stamp_path=args.install_stamp,
+            webui_revision_path=args.webui_revision_file,
+            release_cert_path=args.release_cert_file,
+            aapt_path=args.aapt,
+            signer_sha256=args.signer_sha256,
+            repository=args.repository,
+            workflow=args.workflow,
+            artifact_name=args.artifact_name,
+            run_id=args.run_id,
+            head_sha=args.head_sha,
+        )
+        print(json.dumps({"verified": True, "manifest": _safe_path_diagnostic(args.manifest), "apk": _safe_path_diagnostic(args.apk)}, indent=2))
+        return 0
+    except _ArgumentUsageError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
 
 if __name__ == "__main__":

@@ -2787,6 +2787,17 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         errors = matrix.validate_receipt(receipt)
         self.assertTrue(errors)
         self.assertNotIn(raw_serial, "\n".join(errors))
+        nested = json.dumps({"nested": {"artifact": {"filename": f"hermes-android-{raw_serial}.apk"}}}).encode("utf-8")
+        nested_findings = matrix._evidence_content_findings(
+            nested,
+            "RD-ID-01.evidence.bytes",
+            receipt["device"]["serial_sha256"],
+            receipt["device"]["serial_suffix"],
+            receipt["device"]["serial_length"],
+            kind="json",
+        )
+        self.assertTrue(nested_findings)
+        self.assertNotIn(raw_serial, "\n".join(nested_findings))
 
     def test_record_cli_redacts_invalid_test_status_and_failure_class_values(self):
         cases = (
@@ -2810,6 +2821,19 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 exit_code = matrix.main(argv)
             self.assertEqual(exit_code, matrix.EXIT_FAIL)
             self.assertNotIn(raw_value, stderr.getvalue())
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr):
+            exit_code = matrix.main([
+                "artifact-manifest", "--apk", "candidate.apk", "--output", "artifact.json",
+                "--application-id", "io.github.hkhaobin.hermeswebui", "--version-name", "0.1.2",
+                "--version-code", "R58M1234567", "--signer-sha256", "b" * 64,
+                "--build-run-id", "12345", "--head-sha", "c" * 40, "--runtime-version", "runtime-test",
+                "--runtime-sha256", "d" * 64, "--runtime-source-commit", "e" * 40,
+                "--payload-id", "payload-test", "--webui-revision", "f" * 40,
+                "--repository", "ExampleOwner/example-repo",
+            ])
+        self.assertEqual(exit_code, matrix.EXIT_USAGE)
+        self.assertNotIn("R58M1234567", stderr.getvalue())
 
     def test_capture_unknown_slot_redacts_caller_supplied_slot_id(self):
         raw_slot = "R58M1234567"
@@ -3097,9 +3121,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 failure_class="oem",
             )
             proof_path = optional_root / failed["evidence"][0]["path"]
-            proof = proof_fixture(optional, failed)
-            proof["observed"] = failed["observed"]
-            proof_path.write_text(json.dumps(proof), encoding="utf-8")
+            failure_evidence = {"failure_class": "oem", "message": failed["reason"]}
+            proof_path.write_text(json.dumps(failure_evidence), encoding="utf-8")
             failed["evidence"][0]["sha256"] = hashlib.sha256(proof_path.read_bytes()).hexdigest()
             optional["aggregate_status"] = "FAIL"
             self.assertEqual(matrix.validate_receipt(optional), [])
@@ -3935,7 +3958,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             receipt = self._materialize_pass_receipt(root)
             receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
             evidence = root / "failure.json"
-            evidence.write_text(json.dumps({"diagnostic": "allowed failure JSON", "recoverable": False}), encoding="utf-8")
+            evidence.write_text(json.dumps({"failure_class": "device", "message": "The device identity check failed."}), encoding="utf-8")
             updated = matrix.record_test(
                 receipt_path,
                 "RD-ID-01",
@@ -3952,6 +3975,30 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertIsInstance(failed["started_at"], str)
             self.assertIsInstance(failed["finished_at"], str)
             self.assertEqual(matrix.validate_receipt(updated, receipt_root=root, check_evidence=True), [])
+
+    def test_fail_json_rejects_malformed_and_pass_style_proof_payloads(self):
+        for payload in (b"not-json", None):
+            with self.subTest(payload_kind="malformed" if payload is not None else "pass-proof"), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = self._materialize_pass_receipt(root)
+                failed = receipt["tests"][0]
+                failed.update(
+                    status="FAIL",
+                    observed="The device identity check failed.",
+                    reason="The diagnostic evidence did not satisfy the failure contract.",
+                    failure_class="device",
+                )
+                evidence_path = root / "failure.json"
+                if payload is None:
+                    evidence = proof_fixture(receipt, failed)
+                    evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+                else:
+                    evidence_path.write_bytes(payload)
+                failed["evidence"] = [{"path": evidence_path.name, "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(), "kind": "json"}]
+                receipt["aggregate_status"] = "FAIL"
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                self.assertTrue(errors)
+                self.assertTrue(any("evidence" in error or "failure_evidence" in error or "missing field" in error for error in errors), errors)
 
     def test_record_test_hashes_relative_evidence_and_updates_aggregate(self):
         with tempfile.TemporaryDirectory() as tmp:

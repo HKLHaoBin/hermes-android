@@ -7,6 +7,7 @@ run Gradle, connect to ADB, or create a hardware receipt.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import sys
@@ -148,6 +149,47 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
         self.assertNotIn("Abcdefghi", rendered)
         self.assertNotIn("hermes-android-Abcdefghi.apk", rendered)
         self.assertTrue(all("mismatch" in error for error in errors), errors)
+
+    def test_manifest_redaction_scan_rejects_schema_valid_unsafe_runtime_identity(self):
+        manifest = {
+            "artifact_kind": matrix.ARTIFACT_KIND,
+            "schema_version": matrix.SCHEMA_VERSION,
+            "apk": {
+                "filename": "hermes-android-test.apk", "sha256": "a" * 64, "size_bytes": 1,
+                "application_id": "io.github.hkhaobin.hermeswebui", "version_name": "0.1.2",
+                "version_code": 99, "signer_sha256": "b" * 64,
+            },
+            "build": {
+                "repository": "HKLHaoBin/hermes-android", "workflow": "Build APK",
+                "artifact_name": "apk", "run_id": "12345", "head_sha": "c" * 40,
+            },
+            "runtime": {
+                "version": "R58M1234567", "sha256": "d" * 64,
+                "source_commit": "e" * 40, "payload_id": "payload-test",
+            },
+            "webui_revision": "f" * 40,
+        }
+        errors = artifact_verifier._manifest_redaction_errors(manifest)
+        self.assertTrue(errors)
+        self.assertNotIn("R58M1234567", "\n".join(errors))
+
+    def test_manifest_cli_parse_errors_use_usage_exit_and_redact_values(self):
+        raw = "R58M1234567"
+        create_args = [
+            "--apk", "candidate.apk", "--output", "artifact.json", "--runtime-meta", "meta.json",
+            "--install-stamp", "stamp.json", "--payload-manifest", "payload.json", "--payload-zip", "payload.zip",
+            "--aapt", "aapt", "--webui-revision-file", "revision.txt", "--signer-file", "signer.sha256",
+            "--application-id", "io.github.hkhaobin.hermeswebui", "--version-name", "0.1.2",
+            "--version-code", raw, "--repository", "ExampleOwner/example-repo", "--workflow", "Build APK",
+            "--artifact-name", "apk", "--run-id", "12345", "--head-sha", "c" * 40,
+        ]
+        verify_args = [raw]
+        for runner, args in ((artifact_builder.main, create_args), (artifact_verifier.main, verify_args)):
+            stderr = io.StringIO()
+            with patch("sys.stderr", stderr):
+                exit_code = runner(args)
+            self.assertEqual(exit_code, matrix.EXIT_USAGE)
+            self.assertNotIn(raw, stderr.getvalue())
 
     def test_manifest_builder_reads_exact_sources_and_rejects_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:

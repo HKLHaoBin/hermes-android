@@ -26,7 +26,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NoReturn
 
 SCHEMA_VERSION = 1
 RECEIPT_KIND = "android-device-acceptance"
@@ -265,6 +265,7 @@ _LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
 _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
 _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 _CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$")
+_CANONICAL_PAYLOAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}$")
 _SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256", "preconditions_sha256", "data_before_sha256", "data_after_sha256"})
 _SAFE_DIAGNOSTIC_PATH_ROOTS = frozenset({"receipt", "operator", "device", "artifact", "preconditions", "tests", "evidence", "payload", "runtime", "build", "apk"})
 _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
@@ -392,6 +393,15 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_BLOCKED = 2
 EXIT_USAGE = 64
+
+
+class _ArgumentUsageError(Exception):
+    pass
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise _ArgumentUsageError(_safe_diagnostic_value(message))
 
 
 class HarnessError(Exception):
@@ -817,10 +827,13 @@ def _field_allows_package_identifier(path: str, key: str) -> bool:
 def _canonical_artifact_identifier_allowed(path: str, value: Any) -> bool:
     segments = _diagnostic_path_segments(path)
     if segments == ("artifact", "apk", "filename") or (
-        len(segments) >= 5
+        len(segments) >= 4
         and segments[0] in TEST_IDS
         and segments[-2:] == ("artifact", "filename")
-        and (segments[1:3] == ("evidence", "bytes") or segments[1:2] == ("structured_evidence",))
+        and (
+            (len(segments) == 5 and segments[1:3] == ("evidence", "bytes"))
+            or (len(segments) == 4 and segments[1:2] == ("structured_evidence",))
+        )
     ):
         return isinstance(value, str) and _CANONICAL_APK_FILENAME.fullmatch(value) is not None
     if segments == ("artifact", "build", "run_id"):
@@ -829,6 +842,8 @@ def _canonical_artifact_identifier_allowed(path: str, value: Any) -> bool:
         return value == EXPECTED_ARTIFACT_NAME
     if segments == ("artifact", "build", "repository"):
         return value == EXPECTED_REPOSITORY
+    if segments == ("artifact", "runtime", "payload_id"):
+        return isinstance(value, str) and _CANONICAL_PAYLOAD_ID.fullmatch(value) is not None
     return False
 
 
@@ -2461,8 +2476,47 @@ def _evidence_errors(
             )
             if item.get("kind") == "json" and receipt is not None and test.get("status") == "PASS":
                 errors.extend(_structured_evidence_errors(data, f"{prefix}.bytes", item=item, test=test, receipt=receipt))
+            elif item.get("kind") == "json" and receipt is not None and test.get("status") == "FAIL":
+                errors.extend(_failure_evidence_errors(data, f"{prefix}.bytes", test=test))
     if test.get("status") == "PASS" and not any(isinstance(item, dict) and item.get("kind") == "json" for item in evidence):
         errors.append(f"{test.get('id', '<unknown>')}.PASS requires a structured JSON evidence proof")
+    return errors
+
+
+def _failure_evidence_errors(
+    data: bytes,
+    path: str,
+    *,
+    test: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    try:
+        envelope = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return [f"{test.get('id')}.FAIL evidence must contain a failure JSON object: {path}"]
+    structure_error = _json_structure_error(envelope, f"{test.get('id')}.failure_evidence")
+    if structure_error:
+        return [f"{structure_error}: {path}"]
+    if not isinstance(envelope, dict):
+        return [f"{test.get('id')}.FAIL evidence must contain a failure JSON object: {path}"]
+    required = {"failure_class", "message"}
+    allowed = required | {"observed", "reason", "details"}
+    errors.extend(f"{test.get('id')}.failure_evidence missing field {field}" for field in sorted(required - set(envelope)))
+    errors.extend(
+        f"{test.get('id')}.failure_evidence contains undeclared field {_diagnostic_field_name(field)}"
+        for field in sorted(set(envelope) - allowed)
+    )
+    if errors:
+        return errors
+    if envelope.get("failure_class") != test.get("failure_class"):
+        errors.append(f"{test.get('id')}.failure_evidence.failure_class must match the FAIL receipt row")
+    if not isinstance(envelope.get("message"), str) or not envelope["message"].strip():
+        errors.append(f"{test.get('id')}.failure_evidence.message must be non-empty text")
+    for field in ("observed", "reason"):
+        if field in envelope and envelope[field] != test.get(field):
+            errors.append(f"{test.get('id')}.failure_evidence.{field} must match the FAIL receipt row")
+    if "details" in envelope and not isinstance(envelope["details"], dict):
+        errors.append(f"{test.get('id')}.failure_evidence.details must be an object when present")
     return errors
 
 
@@ -4514,7 +4568,7 @@ def _command_gate(args: argparse.Namespace) -> int:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _SafeArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
     validate_matrix_parser = sub.add_parser("validate-matrix")
@@ -4591,9 +4645,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         return int(args.handler(args))
+    except _ArgumentUsageError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     except BlockedError as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)
         return EXIT_BLOCKED
