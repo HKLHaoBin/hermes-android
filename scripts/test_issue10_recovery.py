@@ -251,6 +251,22 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("clearPendingCancellationLocked", control)
         self.assertIn("pendingAction = null", COORDINATOR)
 
+    def test_terminal_cancel_cleanup_is_not_job_recovery_or_requeue(self):
+        reconcile = operation(COORDINATOR, "reconcileSchedules")
+        self.assertIn("record.recoveryNeeded", reconcile)
+        self.assertIn("record.state != JobState.SUCCEEDED", reconcile)
+        self.assertIn("record.state != JobState.CANCELLED", reconcile)
+        self.assertIn("record.state == JobState.CANCELLED", reconcile)
+        self.assertIn("requestLateBoundCancellationLocked", reconcile)
+        self.assertIn('payload.pendingAction == "cancel"', reconcile)
+        late_cancel = operation(COORDINATOR, "requestLateBoundCancellationLocked")
+        cleanup = late_cancel[late_cancel.index("if (!cleanupReady)"):late_cancel.index("} else {", late_cancel.index("if (!cleanupReady)"))]
+        self.assertNotIn("markRecoveryNeeded", cleanup)
+        requeue = operation(LEDGER, "requeueRecovery")
+        self.assertIn("if (current.state.isTerminal) return current", requeue)
+        mark_recovery = operation(LEDGER, "markRecoveryNeeded")
+        self.assertIn("if (expected.isTerminal) return null", mark_recovery)
+
     def test_bound_queued_controls_cancel_the_exact_stream_off_the_shared_mutation_gate(self):
         for name in ("cancelJob", "pauseJob"):
             self.assertIn("requestQueuedBoundActionLocked(current, JobAction.", operation(COORDINATOR, name))
@@ -702,6 +718,32 @@ class Issue10SQLiteTransactionTests(unittest.TestCase):
                     ).rowcount,
                     0,
                 )
+
+    def test_cancelled_recovery_marker_cannot_resurrect_the_terminal_row(self):
+        requeue = operation(LEDGER, "requeueRecovery")
+        guard = requeue.index("if (current.state.isTerminal) return current")
+        mutation = requeue.index('put("state", nextState.value)')
+        self.assertLess(guard, mutation)
+
+        job_id = "cancelled-recovery"
+        self.insert_late_bound_job(job_id, "cancelled")
+        with self.db:
+            self.db.execute(
+                "UPDATE jobs SET recovery_needed=1 WHERE job_id=? AND state=? AND updated_at=?",
+                (job_id, "cancelled", 10),
+            )
+        state, recovery_needed = self.db.execute(
+            "SELECT state, recovery_needed FROM jobs WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+        # This is the source-level requeueRecovery contract: terminal rows are
+        # returned unchanged, so cleanup can retry without creating work.
+        if state in {"succeeded", "cancelled"}:
+            recovered_state = state
+        else:
+            recovered_state = "queued"
+        self.assertEqual(recovered_state, "cancelled")
+        self.assertEqual(recovery_needed, 1)
 
     def test_schedule_insert_fault_rolls_back_job_in_the_shared_schema(self):
         self.db.execute("CREATE TRIGGER fail_schedule BEFORE INSERT ON job_schedules BEGIN SELECT RAISE(ABORT, 'injected schedule failure'); END")

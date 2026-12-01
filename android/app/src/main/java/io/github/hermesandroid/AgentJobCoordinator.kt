@@ -424,13 +424,8 @@ object AgentJobCoordinator {
                     val cleanupReady = currentSchedule != null &&
                         clearPendingCancellationLocked(settled, currentSchedule, currentPayload)
                     if (!cleanupReady) {
-                        ledger?.markRecoveryNeeded(
-                            settled.profileId,
-                            settled.jobId,
-                            settled.state,
-                            settled.updatedAt,
-                            "remote cancellation confirmed; local payload cleanup pending",
-                        )?.also { publishJobLocked(it) }
+                        // The payload's pending cancel marker is the retry
+                        // record. A terminal job is not recoverable work.
                         enableScheduleLocked(settled.profileId, settled.jobId, System.currentTimeMillis())
                         wakeService()
                         return@synchronized
@@ -440,13 +435,15 @@ object AgentJobCoordinator {
                     publishJobLocked(settled)
                 } else {
                     payloadStore?.save(schedule.payloadRef, payload.copy(pendingAction = "cancel"))
-                    ledger?.markRecoveryNeeded(
-                        latest.profileId,
-                        latest.jobId,
-                        latest.state,
-                        latest.updatedAt,
-                        "late bind cancellation delivery uncertain; journal recovery required",
-                    )?.also { publishJobLocked(it) }
+                    if (!latest.state.isTerminal) {
+                        ledger?.markRecoveryNeeded(
+                            latest.profileId,
+                            latest.jobId,
+                            latest.state,
+                            latest.updatedAt,
+                            "late bind cancellation delivery uncertain; journal recovery required",
+                        )?.also { publishJobLocked(it) }
+                    }
                     enableScheduleLocked(latest.profileId, latest.jobId, System.currentTimeMillis())
                     wakeService()
                 }
@@ -747,7 +744,10 @@ object AgentJobCoordinator {
                 }
                 return@forEach
             }
-            if (record.recoveryNeeded && record.state != JobState.RUNNING) {
+            if (record.recoveryNeeded &&
+                record.state != JobState.RUNNING &&
+                record.state != JobState.SUCCEEDED &&
+                record.state != JobState.CANCELLED) {
                 jobLedger.requeueRecovery(record.profileId, record.jobId, record.state, record.updatedAt)
                     ?.also { updated ->
                         publishJobLocked(updated)
@@ -768,12 +768,21 @@ object AgentJobCoordinator {
                     } else advanceCompletedLocked(record, schedule, payload)
                 }
                 record.state.isTerminal -> {
+                    val payload = schedule?.let { loadPayloadLocked(record, it) }
                     val lateBinding = schedule?.let { currentSchedule ->
-                        loadPayloadLocked(record, currentSchedule)?.let { payload ->
-                            retainLateUiBinding(record, currentSchedule, payload)
+                        payload?.let { currentPayload ->
+                            retainLateUiBinding(record, currentSchedule, currentPayload)
                         }
                     } == true
-                    if (!lateBinding) {
+                    if (record.state == JobState.CANCELLED && lateBinding &&
+                        payload != null && payload.pendingAction == "cancel" && schedule != null) {
+                        val identity = payload.runIdentity()
+                        if (identity?.hasSafeOwnerTuple == true) {
+                            // Re-prove the exact remote cancellation, then
+                            // retry payload cleanup without requeueing the row.
+                            requestLateBoundCancellationLocked(record, schedule, payload, identity)
+                        }
+                    } else if (!lateBinding) {
                         disableScheduleLocked(record.profileId, record.jobId)
                         store.delete(record.jobId)
                     }
@@ -1175,13 +1184,15 @@ object AgentJobCoordinator {
                 else -> clearPendingCancellationLocked(current, markerSchedule, markerPayload)
             }
             if (!cleanupReady) {
-                ledger?.markRecoveryNeeded(
-                    current.profileId,
-                    current.jobId,
-                    current.state,
-                    current.updatedAt,
-                    "remote cancellation confirmed; local payload cleanup pending",
-                )?.also { publishJobLocked(it) }
+                if (!current.state.isTerminal) {
+                    ledger?.markRecoveryNeeded(
+                        current.profileId,
+                        current.jobId,
+                        current.state,
+                        current.updatedAt,
+                        "remote cancellation confirmed; local payload cleanup pending",
+                    )?.also { publishJobLocked(it) }
+                }
                 enableScheduleLocked(current.profileId, current.jobId, System.currentTimeMillis())
                 wakeService()
                 return@synchronized

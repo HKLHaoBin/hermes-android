@@ -496,6 +496,7 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         error: String,
         now: Long = System.currentTimeMillis(),
     ): JobRecord? {
+        if (expected.isTerminal) return null
         val current = findVersion(profileId, jobId, expected, expectedUpdatedAt) ?: return null
         val effectiveNow = maxOf(now, current.updatedAt + 1)
         val values = ContentValues().apply {
@@ -523,6 +524,7 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         now: Long = System.currentTimeMillis(),
     ): JobRecord? {
         val current = findVersion(profileId, jobId, expected, expectedUpdatedAt) ?: return null
+        if (current.state.isTerminal) return current
         if (!current.recoveryNeeded) return current
         val effectiveNow = maxOf(now, current.updatedAt + 1)
         val exhausted = current.retryCount >= MAX_RETRIES
