@@ -234,6 +234,24 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertLess(service.index(migration_call),
                         service.index("installer.selectedManifest(includedManifest)"))
 
+    def test_legacy_manifest_read_only_classifies_json_corruption_as_missing(self):
+        manifest = method(self.installer, "legacyManifestOrNull")
+        self.assertIn("JSONException", self.installer)
+        self.assertRegex(manifest, r"catch \([^)]*:\s*JSONException\)")
+        self.assertNotIn("catch (_: Throwable)", manifest)
+        self.assertIn("readNoFollowText(legacyRoot", manifest)
+        migration = method(self.installer, "migrateLegacy")
+        self.assertIn("val legacyManifest = legacyManifestOrNull()", migration)
+        self.assertIn("recordLegacyNoFallback()", migration)
+
+    def test_legacy_symlink_probe_only_treats_enoent_as_missing(self):
+        rewrite = method(self.installer, "rewriteLegacyPaths")
+        self.assertIn("Os.readlink", rewrite)
+        self.assertRegex(rewrite, r"catch \([^)]*:\s*ErrnoException\)")
+        self.assertIn("error.errno == OsConstants.ENOENT", rewrite)
+        self.assertIn("throw IOException", rewrite)
+        self.assertNotIn("catch (_: Throwable)", rewrite)
+
     def test_install_cancellation_cannot_commit_a_candidate_after_stop(self):
         install = method(self.installer, "install")
         self.assertIn("cancelled: () -> Boolean", install)
@@ -271,6 +289,20 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("reused_previous_good", parse)
         self.assertIn("prior = parseState(file)", write)
         self.assertNotIn("stateFile.copyTo(stateBackup", write)
+
+    def test_state_fallback_only_accepts_known_corruption(self):
+        read = method(self.installer, "readState")
+        parse = method(self.installer, "parseState")
+        write = method(self.installer, "writeState")
+        self.assertIn("class StateCorruptionException", self.installer)
+        self.assertRegex(read, r"catch \([^)]*:\s*StateCorruptionException\)")
+        self.assertIn("catch (error: IOException)", read)
+        self.assertIn("throw error", read)
+        self.assertNotIn("catch (_: Throwable)", read)
+        self.assertIn("val raw = readNoFollowText", parse)
+        self.assertLess(parse.index("val raw = readNoFollowText"), parse.index("return try"))
+        self.assertRegex(write, r"catch \([^)]*:\s*StateCorruptionException\)")
+        self.assertNotIn("catch (_: Throwable)", write)
 
     def test_reuse_of_retained_previous_good_skips_extraction_space_reservation(self):
         reuse = method(self.installer, "canReuseSlot")

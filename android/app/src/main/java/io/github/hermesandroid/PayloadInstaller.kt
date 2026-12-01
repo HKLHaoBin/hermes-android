@@ -5,6 +5,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -29,6 +30,8 @@ class PayloadInstaller(private val context: Context) {
     data class Recovery(val hadPendingActivation: Boolean, val restoredPayloadId: String?)
 
     enum class LegacyMigrationResult { NONE, MIGRATED, NO_TRUSTED_MANIFEST }
+
+    private class StateCorruptionException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     private val filesDir: File get() = context.filesDir
     private val slotsDir: File get() = File(filesDir, "hermes-agent-slots")
@@ -531,27 +534,35 @@ class PayloadInstaller(private val context: Context) {
     }
 
     private fun legacyManifestOrNull(): JSONObject? {
-        return try {
-            val installedId = readNoFollowText(legacyRoot, ID_FILE)?.trim()
-                ?.takeIf { isSafeSlotId(it) } ?: return null
-            val sidecars = listOf(MANIFEST_FILE, "app/payload-manifest.json", "app/payload_manifest.json")
-            val candidates = ArrayList<JSONObject>()
-            for (relative in sidecars) {
-                readNoFollowText(legacyRoot, relative)?.let { candidates += JSONObject(it) }
+        val installedId = readNoFollowText(legacyRoot, ID_FILE)?.trim()
+            ?.takeIf { isSafeSlotId(it) } ?: return null
+        val sidecars = listOf(MANIFEST_FILE, "app/payload-manifest.json", "app/payload_manifest.json")
+        val candidates = ArrayList<JSONObject>()
+        fun parseOrNull(text: String): JSONObject? = try {
+            JSONObject(text)
+        } catch (_: JSONException) {
+            null
+        }
+        for (relative in sidecars) {
+            readNoFollowText(legacyRoot, relative)?.let { text ->
+                parseOrNull(text)?.let(candidates::add)
             }
-            readNoFollowText(legacyRoot, "app/install-stamp.json")?.let { stampText ->
-                val stamp = JSONObject(stampText)
+        }
+        readNoFollowText(legacyRoot, "app/install-stamp.json")?.let { stampText ->
+            parseOrNull(stampText)?.let { stamp ->
                 stamp.optJSONObject("payload_manifest")?.let(candidates::add)
                 stamp.optJSONObject("manifest")?.let(candidates::add)
             }
-            candidates.firstOrNull { manifest ->
+        }
+        return candidates.firstOrNull { manifest ->
+            try {
                 manifest.optString("payload_id") == installedId &&
                     manifest.has("placeholders") && manifest.has("launcher") &&
                     manifest.has("rewrite") && manifest.has("symlinks") &&
                     manifest.has("executables") && validateManifestEntries(legacyRoot, manifest)
+            } catch (_: JSONException) {
+                false
             }
-        } catch (_: Throwable) {
-            null
         }
     }
 
@@ -708,7 +719,14 @@ class PayloadInstaller(private val context: Context) {
                 val pair = links.getJSONArray(i)
                 val link = safeLink(destination, pair.getString(0))
                 val expected = resolve(pair.getString(1))
-                val current = try { Os.readlink(link.absolutePath) } catch (_: Throwable) { null }
+                val current = try {
+                    Os.readlink(link.absolutePath)
+                } catch (error: ErrnoException) {
+                    if (error.errno == OsConstants.ENOENT) null
+                    else throw IOException("无法读取旧运行环境 symlink", error)
+                } catch (error: SecurityException) {
+                    throw IOException("无法读取旧运行环境 symlink", error)
+                }
                 if (current != expected) {
                     if (!validateSymlinkTarget(destination, pair.getString(0), expected)) {
                         throw IOException("legacy symlink target escapes payload destination")
@@ -1089,8 +1107,10 @@ class PayloadInstaller(private val context: Context) {
             if (!FileTools.exists(file)) continue
             try {
                 return parseState(file)
-            } catch (_: Throwable) {
+            } catch (_: StateCorruptionException) {
                 // Try the backup state before declaring no active slot.
+            } catch (error: IOException) {
+                throw error
             }
         }
         if (candidates.any { FileTools.exists(it) }) throw IOException("无法读取运行环境状态，拒绝删除或覆盖已有 slot")
@@ -1099,16 +1119,30 @@ class PayloadInstaller(private val context: Context) {
     }
 
     private fun parseState(file: File): JSONObject {
-        val value = JSONObject(readNoFollowText(filesDir, file.name) ?: throw IOException("state file missing"))
-        if (value.getInt("format") != 1 || value.getLong("generation") < 0L ||
-            value.get("pending") !is Boolean || !value.has("active") || !value.has("previous_good") ||
-            (value.has("reused_previous_good") && value.get("reused_previous_good") !is Boolean)) {
-            throw IOException("invalid payload state")
+        val raw = readNoFollowText(filesDir, file.name)
+            ?: throw StateCorruptionException("state file missing")
+        return try {
+            val value = JSONObject(raw)
+            if (value.getInt("format") != 1 || value.getLong("generation") < 0L ||
+                value.get("pending") !is Boolean || !value.has("active") || !value.has("previous_good") ||
+                (value.has("reused_previous_good") && value.get("reused_previous_good") !is Boolean)) {
+                throw StateCorruptionException("invalid payload state")
+            }
+            value.optStringOrNull("active")?.let {
+                if (!isSafeSlotId(it)) throw StateCorruptionException("invalid payload state")
+            }
+            value.optStringOrNull("previous_good")?.let {
+                if (!isSafeSlotId(it)) throw StateCorruptionException("invalid payload state")
+            }
+            value.optStringOrNull("rejected")?.let {
+                if (!isSafeSlotId(it)) throw StateCorruptionException("invalid payload state")
+            }
+            value
+        } catch (error: StateCorruptionException) {
+            throw error
+        } catch (error: JSONException) {
+            throw StateCorruptionException("invalid payload state", error)
         }
-        value.optStringOrNull("active")?.let(::validateSlotId)
-        value.optStringOrNull("previous_good")?.let(::validateSlotId)
-        value.optStringOrNull("rejected")?.let(::validateSlotId)
-        return value
     }
 
     private fun writeState(
@@ -1152,7 +1186,7 @@ class PayloadInstaller(private val context: Context) {
             try {
                 prior = parseState(file)
                 break
-            } catch (_: Throwable) {
+            } catch (_: StateCorruptionException) {
             }
         }
         prior?.let { writeAtomicNoFollow(filesDir, stateBackup.name, it.toString()) }

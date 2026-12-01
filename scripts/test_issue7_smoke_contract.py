@@ -170,6 +170,104 @@ class PayloadSmokeContractTests(unittest.TestCase):
             self.assertFalse(data["pending"])
             self.assertFalse((slot_root / "payload-probe").exists())
 
+    def test_rejected_payload_id_cannot_be_reactivated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slot_root = root / "files" / "hermes-agent-slots"
+            state = root / "files" / "hermes-agent.active.json"
+            archive = root / "payload.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("bin/hermes", "payload")
+
+            def manifest(payload_id: str) -> Path:
+                path = root / f"{payload_id}.json"
+                path.write_text(json.dumps({
+                    "format": 2,
+                    "payload_id": payload_id,
+                    "placeholders": {"root": "@@ROOT@@", "prefix": "@@PREFIX@@"},
+                    "rewrite": [], "symlinks": [], "executables": [],
+                }), encoding="utf-8")
+                return path
+
+            def run(payload_id: str, *extra: str):
+                return subprocess.run([
+                    "python3", str(ROOT / "scripts/install_payload.py"),
+                    "--zip", str(archive), "--manifest", str(manifest(payload_id)),
+                    "--dest", str(slot_root / payload_id),
+                    "--final-root", f"/files/hermes-agent-slots/{payload_id}",
+                    "--slot-root", str(slot_root), "--state", str(state), *extra,
+                ], capture_output=True, text=True)
+
+            self.assertEqual(run("payload-good").returncode, 0)
+            self.assertEqual(run("payload-probe", "--simulate-health-failure").returncode, 0)
+            before = json.loads(state.read_text(encoding="utf-8"))
+            retry = run("payload-probe")
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertIn("rejected", retry.stderr + retry.stdout)
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8")), before)
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["active"], "payload-good")
+            self.assertFalse((slot_root / "payload-probe").exists())
+            self.assertEqual(run("payload-probe-v2").returncode, 0)
+
+    def test_partial_backup_cleanup_keeps_state_on_intact_active_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slot_root = root / "files" / "hermes-agent-slots"
+            state = root / "files" / "hermes-agent.active.json"
+
+            def make_payload(payload_id: str, content: str) -> tuple[Path, Path]:
+                archive = root / f"{payload_id}.zip"
+                manifest = root / f"{payload_id}.json"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr("bin/hermes", content)
+                manifest.write_text(json.dumps({
+                    "format": 2,
+                    "payload_id": payload_id,
+                    "placeholders": {"root": "@@ROOT@@", "prefix": "@@PREFIX@@"},
+                    "rewrite": [], "symlinks": [], "executables": [],
+                }), encoding="utf-8")
+                return archive, manifest
+
+            def invoke(payload_id: str, content: str) -> int:
+                archive, manifest = make_payload(payload_id, content)
+                argv = [
+                    "install_payload.py", "--zip", str(archive), "--manifest", str(manifest),
+                    "--dest", str(slot_root / payload_id),
+                    "--final-root", f"/files/hermes-agent-slots/{payload_id}",
+                    "--slot-root", str(slot_root), "--state", str(state),
+                ]
+                with patch.object(sys, "argv", argv):
+                    return install_payload.main()
+
+            self.assertEqual(invoke("payload-a", "old bytes"), 0)
+            before = json.loads(state.read_text(encoding="utf-8"))
+            original_remove_tree = install_payload.remove_tree
+            touched = []
+
+            def partially_delete_backup(path: Path) -> None:
+                if path.name.startswith(".backup-"):
+                    payload_file = path / "bin" / "hermes"
+                    payload_file.unlink()
+                    touched.append(path)
+                    raise OSError("simulated partial backup cleanup failure")
+                original_remove_tree(path)
+
+            with patch.object(install_payload, "remove_tree", side_effect=partially_delete_backup):
+                with self.assertRaisesRegex(OSError, "simulated partial backup cleanup failure"):
+                    invoke("payload-a", "new bytes")
+
+            self.assertEqual(len(touched), 1)
+            after = json.loads(state.read_text(encoding="utf-8"))
+            self.assertFalse(after["pending"])
+            self.assertEqual(after["active"], "payload-a")
+            self.assertEqual(after["previous_good"], before["previous_good"])
+            self.assertEqual((slot_root / "payload-a" / "bin" / "hermes").read_bytes(), b"new bytes")
+            receipts = list(slot_root.glob("*.receipt.json"))
+            self.assertEqual(len(receipts), 1)
+            receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
+            self.assertEqual(receipt["status"], "backup-cleanup-pending")
+            self.assertEqual(receipt["payload_id"], "payload-a")
+
     def test_failed_retry_preserves_existing_active_and_previous_good_slots(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

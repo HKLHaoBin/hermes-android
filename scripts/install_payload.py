@@ -68,6 +68,40 @@ def restore_replaced(dest: Path, backup: Path | None) -> None:
         os.replace(backup, dest)
 
 
+def backup_is_intact(backup: Path, expected_digest: str | None) -> bool:
+    """Only restore a backup whose complete tree still matches its receipt."""
+    if expected_digest is None or not os.path.lexists(backup) or not backup.is_dir():
+        return False
+    try:
+        return slot_content_digest(backup) == expected_digest
+    except Exception:
+        return False
+
+
+def preserve_backup_receipt(
+    backup: Path,
+    *,
+    dest: Path,
+    state_path: Path | None,
+    payload_id: str,
+    previous_good: str | None,
+    error: BaseException,
+) -> Path:
+    """Record an untrusted cleanup failure without restoring damaged bytes."""
+    receipt = backup.with_name(backup.name + ".receipt.json")
+    receipt.write_text(json.dumps({
+        "format": 1,
+        "status": "backup-cleanup-pending",
+        "backup": str(backup),
+        "destination": str(dest),
+        "state": str(state_path) if state_path is not None else None,
+        "payload_id": payload_id,
+        "previous_good": previous_good,
+        "error": str(error),
+    }, sort_keys=True) + "\n", encoding="utf-8")
+    return receipt
+
+
 def rewrite_bytes(data: bytes, replacements: list[tuple[str, str]]) -> bytes:
     """Rewrite UTF-8 placeholders without decoding unrelated payload bytes."""
     result = data
@@ -166,6 +200,8 @@ def main() -> int:
         slot_root.mkdir(parents=True, exist_ok=True)
         if state_path.is_file():
             prior_state = json.loads(state_path.read_text(encoding="utf-8"))
+            if prior_state.get("rejected") == payload_id:
+                raise SystemExit(f"refusing rejected payload: {payload_id}")
             generation = int(prior_state.get("generation", 0))
             prior_active = prior_state.get("active")
             prior_previous_good = prior_state.get("previous_good")
@@ -180,6 +216,7 @@ def main() -> int:
     dest.parent.mkdir(parents=True, exist_ok=True)
     staging: Path | None = None
     backup: Path | None = None
+    backup_digest: str | None = None
     promoted = False
     activated = False
     committed = False
@@ -249,6 +286,11 @@ def main() -> int:
         backup = replace_staged(staging, dest)
         staging = None
         promoted = True
+        if backup is not None:
+            try:
+                backup_digest = slot_content_digest(backup)
+            except Exception:
+                backup_digest = None
 
         if state_path is not None and slot_root is not None:
             write_state(state_path, active=payload_id, previous_good=previous,
@@ -305,13 +347,30 @@ def main() -> int:
         print(f"installed {payload_id}: {len(m['rewrite'])} rewritten, "
               f"{len(m['symlinks'])} links, {len(m['executables'])} executables")
         return 0
-    except BaseException:
+    except BaseException as error:
         if committed:
             raise
         if staging is not None:
             remove_tree(staging)
         if promoted:
-            restore_replaced(dest, backup)
+            if backup is not None and not backup_is_intact(backup, backup_digest):
+                preserve_backup_receipt(
+                    backup,
+                    dest=dest,
+                    state_path=state_path,
+                    payload_id=payload_id,
+                    previous_good=previous,
+                    error=error,
+                )
+                # The state write has already published the verified new
+                # destination in the cleanup-failure path. Do not rename a
+                # damaged backup over it or claim that rollback succeeded.
+                activated = False
+                committed = True
+            else:
+                restore_replaced(dest, backup)
+                backup = None
+                promoted = False
         if activated:
             restore_prior_state()
         raise

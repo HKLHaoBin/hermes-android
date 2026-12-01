@@ -124,7 +124,14 @@ LEGACY_REWRITE_BODIES = {
                 val pair = links.getJSONArray(i)
                 val link = safeLink(destination, pair.getString(0))
                 val expected = resolve(pair.getString(1))
-                val current = try { Os.readlink(link.absolutePath) } catch (_: Throwable) { null }
+                val current = try {
+                    Os.readlink(link.absolutePath)
+                } catch (error: ErrnoException) {
+                    if (error.errno == OsConstants.ENOENT) null
+                    else throw IOException("无法读取旧运行环境 symlink", error)
+                } catch (error: SecurityException) {
+                    throw IOException("无法读取旧运行环境 symlink", error)
+                }
                 if (current != expected) {
                     if (!validateSymlinkTarget(destination, pair.getString(0), expected)) {
                         throw IOException("legacy symlink target escapes payload destination")
