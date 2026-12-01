@@ -81,8 +81,10 @@ class ReviewedSourceTests(unittest.TestCase):
             if item == "finishLegacyMigration":
                 require_tokens(migration[index:index + 6], "finishLegacyMigration(cancelled, beforeMigrate)", "legacy retry callback")
         position(body(self.installer, "install"), "migrateLegacy(cancelled, beforeDiscard)")
-        position(body(self.service, "runRuntime"),
-                 "installer.migrateLegacy({ !isGenerationCurrent(generation) }, ::quiescePayload)")
+        run = body(self.service, "runRuntime")
+        position(run, "installer.migrateLegacy({")
+        self.assertIn("isProcessCommandCurrent", run)
+        self.assertIn("processWideTeardownRequested", run)
 
     def test_runtime_cannot_execute_before_its_launch_identity_is_durable(self):
         run = body(self.service, "runRuntime")
@@ -176,10 +178,11 @@ class ReviewedSourceTests(unittest.TestCase):
         recovery = method(self.installer, "recoverPending")
         rollback = method(self.installer, "rollbackWithCommit")
         self.assertIn("beforeDiscard: (String) -> Unit", recovery)
-        self.assertIn("rollback(beforeDiscard)", recovery)
+        self.assertIn("rollbackWithCommit(", recovery)
+        self.assertIn("expectedPendingGeneration = expectedGeneration", recovery)
         self.assertLess(rollback.index("beforeDiscard("), rollback.index("writeState("))
         service = method(self.service, "runRuntime")
-        self.assertIn("installer.recoverPending(::quiescePayload)", service)
+        self.assertIn("recoverPendingIfTeardownFree(installer, generation, processCommandGeneration)", service)
 
     def test_manifest_selection_persists_quarantine_and_never_installs_old_manifest_from_new_zip(self):
         selection = method(self.installer, "selectedManifest")
@@ -230,7 +233,7 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("rootPh.isNotEmpty()", rewrite)
         self.assertIn("Os.symlink(expected, link.absolutePath)", rewrite)
         service = method(self.service, "runRuntime")
-        migration_call = "installer.migrateLegacy({ !isGenerationCurrent(generation) }, ::quiescePayload)"
+        migration_call = "installer.migrateLegacy({"
         self.assertLess(service.index("quiescePayload(installer.root.absolutePath)"),
                         service.index(migration_call))
         self.assertLess(service.index(migration_call),
@@ -465,10 +468,10 @@ class ReviewedSourceTests(unittest.TestCase):
         run = method(self.service, "runRuntime")
         cancelled_start = run.index("if (cancelled)")
         cancelled = run[cancelled_start:run.index("                    return", cancelled_start)]
-        self.assertIn("rollbackIfTeardownFree", cancelled)
-        self.assertIn("rollback.committed", cancelled)
-        self.assertIn("publishManifestIdentityIfCurrent", cancelled)
-        self.assertLess(cancelled.index("rollback.committed"), cancelled.index("publishManifestIdentityIfCurrent"))
+        self.assertIn("rollbackIfTeardownFree", run)
+        self.assertIn("rollback.committed", run)
+        self.assertIn("publishManifestIdentityIfCurrent", run)
+        self.assertLess(run.index("rollback.committed"), run.index("publishManifestIdentityIfCurrent"))
         publish = method(self.service, "publishManifestIdentityIfCurrent")
         current = method(self.service, "runtimePublicationIsCurrentLocked")
         self.assertIn("synchronized(lifecycleLock)", publish)
@@ -539,6 +542,64 @@ class ReviewedSourceTests(unittest.TestCase):
         publish = method(self.service, "publishRunningIfCurrent")
         self.assertLess(publish.index("installer.markHealthy("), publish.index("applyManifestIdentity"))
 
+    def test_retiring_worker_admits_teardown_with_process_generation_owner_and_worker_fences(self):
+        stop = method(self.service, "stopOwnedProcess")
+        self.assertIn("expectedProcessCommandGeneration: Long?", stop)
+        self.assertIn("expectedOwnerToken: String?", stop)
+        self.assertIn("serviceProcessCommandGeneration", stop)
+        self.assertIn("currentProcessCommandGeneration()", stop)
+        self.assertIn("readProcessOwnerRecord(ownerRoot)", stop)
+        self.assertIn("worker === Thread.currentThread()", stop)
+        self.assertLess(stop.index("commandAdmission"), stop.index("markProcessWideTeardownRequested"))
+        self.assertLess(stop.index("durableOwnerAdmission"), stop.index("markProcessWideTeardownRequested"))
+        self.assertIn("expectedOwnerToken", stop[stop.index("processWideTeardownFence.lock()"):])
+        run = method(self.service, "runRuntime")
+        self.assertIn("stopOwnedProcess(attemptedRoot, generation, proc, processCommandGeneration, ownerToken)", run)
+        self.assertIn("stopOwnedProcess(attemptedRoot, generation, launchedProcess, processCommandGeneration, launchedOwnerToken)", run)
+
+    def test_pending_recovery_uses_the_same_teardown_and_quiescence_guard(self):
+        run = method(self.service, "runRuntime")
+        self.assertIn("recoverPendingIfTeardownFree(installer, generation, processCommandGeneration)", run)
+        recover = method(self.service, "recoverPendingIfTeardownFree")
+        self.assertIn("runtimePublicationIsCurrentLocked", recover)
+        self.assertIn("quiescePayload(root)", recover)
+        self.assertIn("pending rollback admission changed before quiescence", recover)
+        self.assertIn("pending rollback admission changed during quiescence", recover)
+        installer_recovery = method(self.installer, "recoverPending")
+        self.assertIn("expectedPendingGeneration = expectedGeneration", installer_recovery)
+        self.assertIn("rollback.committed", installer_recovery)
+
+    def test_install_cancellation_fences_process_wide_stop_before_activation(self):
+        run = method(self.service, "runRuntime")
+        install_start = run.index("installer.install(")
+        install_end = run.index("log(\"运行环境已安装", install_start)
+        install = run[install_start:install_end]
+        self.assertIn("isProcessCommandCurrent(processCommandGeneration)", install)
+        self.assertIn("processWideTeardownRequested.get()", install)
+        installer_install = method(self.installer, "install")
+        self.assertIn("checkCancelled(cancelled)\n            if (!staging.renameTo(candidate))", installer_install)
+        self.assertIn("if (cancelled())", installer_install)
+        activate = method(self.installer, "activateExisting")
+        self.assertIn("checkCancelled(cancelled)", activate)
+
+    def test_rollback_checks_expected_generation_before_and_after_quiescence(self):
+        rollback = method(self.installer, "rollbackWithCommit")
+        self.assertIn("val admittedState = readState()", rollback)
+        self.assertIn("failed?.let { beforeDiscard(slotDir(it).absolutePath) }", rollback)
+        self.assertIn("val postQuiesceState = readState()", rollback)
+        self.assertLess(rollback.index("val admittedState = readState()"), rollback.index("beforeDiscard("))
+        self.assertLess(rollback.index("postQuiesceState"), rollback.index("val committed = writeState"))
+        self.assertIn("committed = false", rollback)
+
+    def test_uncommitted_pending_state_never_publishes_installed_manifest(self):
+        run = method(self.service, "runRuntime")
+        catch = run[run.index("} catch (t: Throwable)"):]
+        unresolved = catch[catch.index("val activationPending = installer.activationPending()"):]
+        unresolved = unresolved[:unresolved.index("if (activationPending) {")]
+        self.assertIn("expectedPendingGeneration == null", unresolved)
+        self.assertIn("payload-recovery-pending", unresolved)
+        self.assertNotIn("installedManifest()", unresolved)
+
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
         record = method(self.service, "recordProcessCommand")
@@ -555,7 +616,7 @@ class ReviewedSourceTests(unittest.TestCase):
         )
         rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))") : start.index("val liveWorkerStart")]
         self.assertNotIn("stopForegroundCompat()", rejected)
-        self.assertIn("stopSelfResult(startId)", rejected)
+        self.assertNotIn("stopSelfResult(startId)", rejected)
 
     def test_method_extraction_is_bounded_and_newline_independent(self):
         fixture = '    private fun a() { wanted() }\n\n    fun b() { forbidden() }\n'
@@ -943,7 +1004,7 @@ class ReviewedSourceTests(unittest.TestCase):
         )
         run = body(self.service, "runRuntime")
         require_order(run, "waitForProcessExit(proc, launchRoot, ownerToken, launchedLineage)",
-                      "markWorkerRetiring()", "stopOwnedProcess(attemptedRoot, generation, proc)")
+                      "markWorkerRetiring()", "stopOwnedProcess(attemptedRoot, generation, proc, processCommandGeneration, ownerToken)")
         finish = body(self.service, "finishRuntimeWorker")
         for fragment in (
             "latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART)",
@@ -1037,7 +1098,7 @@ class ReviewedSourceTests(unittest.TestCase):
         ]
         self.assertTrue(persist_positions)
         self.assertGreater(persist_positions[-1], finally_pos)
-        self.assertIn("if (ownerToken != null && readProcessOwnerRecord(root) != null)", quiesce_source)
+        self.assertIn("if (ownerToken != null && permit() && readProcessOwnerRecord(root) != null)", quiesce_source)
 
     def test_unresolved_lineage_allows_verified_owner_cleanup_after_unknown_exit(self):
         candidates = method(self.procutil, "ownedCandidates")
@@ -1083,8 +1144,7 @@ class ReviewedSourceTests(unittest.TestCase):
         start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]
         rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"):]
         rejected_body = rejected.split("return START_NOT_STICKY", 1)[0]
-        self.assertIn("stopSelfResult(startId)", rejected_body)
-        self.assertLess(rejected_body.index("stopSelfResult(startId)"), rejected.index("return START_NOT_STICKY"))
+        self.assertNotIn("stopSelfResult(startId)", rejected_body)
         self.assertNotIn("startForeground", rejected_body)
         self.assertNotIn("stopForegroundCompat()", rejected_body)
 

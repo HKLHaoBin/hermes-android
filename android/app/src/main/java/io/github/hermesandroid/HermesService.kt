@@ -90,6 +90,8 @@ class HermesService : Service() {
     @Volatile private var processRoot: String? = null
     @Volatile private var pid: Int = 0
     @Volatile private var stopping = false
+    @Volatile private var serviceProcessCommandGeneration = -1L
+    @Volatile private var ignoreDestroyForRejectedHandoff = false
     private var commandGeneration = 0L
     private var activeTeardownGeneration = 0L
     private var activeTeardownProcessGeneration = 0L
@@ -123,18 +125,23 @@ class HermesService : Service() {
         startForeground(NOTIFICATION_ID, notification())
         val syntheticHandoff = intent?.getBooleanExtra(EXTRA_TEARDOWN_HANDOFF, false) == true
         if (syntheticHandoff && !acceptTeardownHandoff(intent)) {
-            // A rejected delayed start still consumes its own start id. The
-            // start-id fence prevents this stale delivery from stopping a newer
-            // foreground admission.
-            stopSelfResult(startId)
+            // Do not acknowledge a stale handoff with stopSelfResult: this
+            // service instance may already own the latest start id, and its
+            // onDestroy must not turn the rejected delivery into DESTROY.
+            ignoreDestroyForRejectedHandoff = true
             return START_NOT_STICKY
         }
+        ignoreDestroyForRejectedHandoff = false
         val liveWorkerStart = command == Command.START && !syntheticHandoff && synchronized(lifecycleLock) {
             worker?.isAlive == true && !workerRetiring && process?.isAliveCompat() != false &&
                 !stopping && !teardownInProgress &&
                 !processWideTeardownRequested.get() && !processWideTeardownFence.isLocked
         }
-        if (!syntheticHandoff && !liveWorkerStart) recordProcessCommand(command)
+        if (!syntheticHandoff && !liveWorkerStart) {
+            recordProcessCommand(command)
+        } else if (liveWorkerStart) {
+            serviceProcessCommandGeneration = currentProcessCommandGeneration()
+        }
         val processWideHandoff = if ((processWideTeardownRequested.get() || processWideTeardownFence.isLocked) &&
             command != Command.START && !processWideTeardownFence.isHeldByCurrentThread) {
             markProcessWideTeardownRequested()
@@ -245,15 +252,36 @@ class HermesService : Service() {
 
     override fun onDestroy() {
         HermesRuntime.removeListener(notifier)
-        recordProcessCommand(Command.DESTROY)
         synchronized(lifecycleLock) {
-            clearAutoRestartLocked()
-            latestCommand = Command.DESTROY
-            commandGeneration += 1L
-            pendingStart = false
-            pendingRestart = false
-            pendingRestartGeneration = null
-            requestTeardownLocked(0, restart = false, stopSelfWhenDone = false)
+            synchronized(processWidePublicationLock) {
+                synchronized(processWideCommandLock) {
+                    val localState = worker != null || process != null || processOwner != null || pendingProcessLaunch != null
+                    val ownsTeardown = processWideTeardownOwner === serviceOwnerToken
+                    val ownsHandoff = processWideHandoffClaimedOwner.get() === serviceOwnerToken
+                    val commandCurrent = serviceProcessCommandGeneration == processWideCommandGeneration.get()
+                    val foreignTeardown = (processWideTeardownOwner != null && !ownsTeardown) ||
+                        (processWideHandoffClaimedOwner.get() != null && !ownsHandoff)
+                    if (ignoreDestroyForRejectedHandoff || !commandCurrent || foreignTeardown ||
+                        (!localState && !ownsTeardown && !ownsHandoff)) {
+                        false
+                    } else {
+                        val generation = processWideCommandGeneration.incrementAndGet()
+                        processWideLastCommand.set(Command.DESTROY)
+                        processWidePendingStart.set(false)
+                        processWideHandoffPending.set(false)
+                        processWideHandoffClaimedOwner.set(null)
+                        serviceProcessCommandGeneration = generation
+                        clearAutoRestartLocked()
+                        latestCommand = Command.DESTROY
+                        commandGeneration += 1L
+                        pendingStart = false
+                        pendingRestart = false
+                        pendingRestartGeneration = null
+                        requestTeardownLocked(0, restart = false, stopSelfWhenDone = false)
+                        true
+                    }
+                }
+            }
         }
         releaseWakeLock()
         super.onDestroy()
@@ -502,6 +530,7 @@ class HermesService : Service() {
                 processWideHandoffPending.set(false)
                 processWideHandoffClaimedOwner.set(null)
                 if (command == Command.STOP || command == Command.DESTROY) processWidePendingStart.set(false)
+                serviceProcessCommandGeneration = generation
                 return generation
             }
         }
@@ -523,11 +552,12 @@ class HermesService : Service() {
                         processWideLastCommand.get() != Command.AUTO_RESTART)) {
                     false
                 } else {
-                    processWideCommandGeneration.incrementAndGet()
+                    val acceptedGeneration = processWideCommandGeneration.incrementAndGet()
                     processWideLastCommand.set(Command.START)
                     processWidePendingStart.set(false)
                     processWideHandoffPending.set(false)
                     processWideHandoffClaimedOwner.set(serviceOwnerToken)
+                    serviceProcessCommandGeneration = acceptedGeneration
                     true
                 }
             }
@@ -548,6 +578,7 @@ class HermesService : Service() {
             } else {
                 val next = processWideCommandGeneration.incrementAndGet()
                 processWideLastCommand.set(Command.AUTO_RESTART)
+                serviceProcessCommandGeneration = next
                 next
             }
         }
@@ -896,12 +927,16 @@ class HermesService : Service() {
             }
             val includedManifest = installer.manifest()
             if (installer.activeSlotId() == null) quiescePayload(installer.root.absolutePath)
-            val legacyResult = installer.migrateLegacy({ !isGenerationCurrent(generation) }, ::quiescePayload)
+            val legacyResult = installer.migrateLegacy({
+                !isGenerationCurrent(generation) ||
+                    !isProcessCommandCurrent(processCommandGeneration) ||
+                    processWideTeardownRequested.get()
+            }, ::quiescePayload)
             if (legacyResult == PayloadInstaller.LegacyMigrationResult.NO_TRUSTED_MANIFEST) {
                 log("旧版运行环境缺少可信 manifest/sidecar；本次升级不提供 previous-good fallback")
             }
             requireGeneration(generation)
-            val recovery = installer.recoverPending(::quiescePayload)
+            val recovery = recoverPendingIfTeardownFree(installer, generation, processCommandGeneration) ?: return
             attemptedRoot = installer.root.absolutePath
             val manifest = installer.selectedManifest(includedManifest)
             val usingFallback = manifest.getString("payload_id") != includedManifest.getString("payload_id")
@@ -950,7 +985,11 @@ class HermesService : Service() {
                     expectedPendingGeneration = installer.install(
                         manifest,
                         { p, label -> HermesRuntime.update { it.copy(progress = p, message = label) } },
-                        { !isGenerationCurrent(generation) },
+                        {
+                            !isGenerationCurrent(generation) ||
+                                !isProcessCommandCurrent(processCommandGeneration) ||
+                                processWideTeardownRequested.get()
+                        },
                         ::quiescePayload,
                     )
                 } catch (cancellation: PayloadInstaller.InstallCancelledException) {
@@ -1126,7 +1165,7 @@ class HermesService : Service() {
             }
             val code = waitForProcessExit(proc, launchRoot, ownerToken, launchedLineage)
             markWorkerRetiring()
-            stopOwnedProcess(attemptedRoot, generation, proc)
+            stopOwnedProcess(attemptedRoot, generation, proc, processCommandGeneration, ownerToken)
             pump?.join(2000)
             if (!isGenerationCurrent(generation) || !isProcessCommandCurrent(processCommandGeneration)) {
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", exitCode = code, pid = 0) }
@@ -1160,14 +1199,25 @@ class HermesService : Service() {
                     expectedPendingGeneration = cancellation.expectedPendingGeneration
                 }
                 markWorkerRetiring()
-                stopOwnedProcess(attemptedRoot, generation, launchedProcess)
+                stopOwnedProcess(attemptedRoot, generation, launchedProcess, processCommandGeneration, launchedOwnerToken)
                 pump?.join(2000)
                 val cancelled = !isGenerationCurrent(generation) ||
                     !isProcessCommandCurrent(processCommandGeneration) ||
                     t is PayloadInstaller.InstallCancelledException ||
                     cancellation != null
                 if (cancelled) {
-                    if (installer.activationPending() && expectedPendingGeneration != null) {
+                    val activationPending = installer.activationPending()
+                    if (activationPending && expectedPendingGeneration == null) {
+                        failIfCurrent(
+                            "运行环境激活状态未完成，拒绝发布未提交 payload",
+                            generation,
+                            processCommandGeneration,
+                            updateError = "payload-recovery-pending",
+                            expectedOwnerToken = launchedOwnerToken,
+                        )
+                        return
+                    }
+                    if (activationPending) {
                         val rollback = rollbackIfTeardownFree(
                             installer,
                             ::quiescePayload,
@@ -1199,7 +1249,19 @@ class HermesService : Service() {
                     }
                     return
                 }
-                if (installer.activationPending() && expectedPendingGeneration != null) {
+                val activationPending = installer.activationPending()
+                if (activationPending && expectedPendingGeneration == null) {
+                    fenceTerminalFailure(generation)
+                    failIfCurrent(
+                        "运行环境激活状态未完成，拒绝发布未提交 payload",
+                        generation,
+                        processCommandGeneration,
+                        updateError = "payload-recovery-pending",
+                        expectedOwnerToken = launchedOwnerToken,
+                    )
+                    return
+                }
+                if (activationPending) {
                     val rollback = rollbackIfTeardownFree(
                         installer,
                         ::quiescePayload,
@@ -1417,6 +1479,34 @@ class HermesService : Service() {
         }
     }
 
+    private fun recoverPendingIfTeardownFree(
+        installer: PayloadInstaller,
+        generation: Long,
+        processCommandGeneration: Long,
+    ): PayloadInstaller.Recovery? = synchronized(lifecycleLock) {
+        synchronized(processWidePublicationLock) {
+            synchronized(processWideCommandLock) {
+                if (!runtimePublicationIsCurrentLocked(generation, processCommandGeneration)) {
+                    null
+                } else {
+                    val guardedBeforeDiscard: (String) -> Unit = { root ->
+                        if (!runtimePublicationIsCurrentLocked(generation, processCommandGeneration)) {
+                            throw IOException("pending rollback admission changed before quiescence")
+                        }
+                        quiescePayload(root) {
+                            runtimePublicationIsCurrentLocked(generation, processCommandGeneration)
+                        }
+                        if (!runtimePublicationIsCurrentLocked(generation, processCommandGeneration)) {
+                            throw IOException("pending rollback admission changed during quiescence")
+                        }
+                    }
+                    val recovery = installer.recoverPending(guardedBeforeDiscard)
+                    if (recovery.hadPendingActivation && !recovery.committed) null else recovery
+                }
+            }
+        }
+    }
+
     private fun publishManifestIdentityIfCurrent(
         installer: PayloadInstaller,
         manifest: org.json.JSONObject,
@@ -1571,16 +1661,34 @@ class HermesService : Service() {
         root: String?,
         generation: Long?,
         expectedProcess: java.lang.Process? = null,
+        expectedProcessCommandGeneration: Long? = null,
+        expectedOwnerToken: String? = null,
     ) {
         val requestedProcess = expectedProcess ?: synchronized(lifecycleLock) {
             processOwner?.process ?: process
         }
+        val commandAdmission = expectedProcessCommandGeneration == null ||
+            (serviceProcessCommandGeneration == expectedProcessCommandGeneration &&
+                currentProcessCommandGeneration() == expectedProcessCommandGeneration)
+        if (!commandAdmission) return
+        val durableOwnerAdmission = if (expectedOwnerToken == null) {
+            true
+        } else {
+            val ownerRoot = synchronized(lifecycleLock) { processOwner?.root }
+            ownerRoot == null || try {
+                readProcessOwnerRecord(ownerRoot) == expectedOwnerToken
+            } catch (_: IOException) {
+                false
+            }
+        }
+        if (!durableOwnerAdmission) return
         val targetMatches = synchronized(lifecycleLock) {
             if (stopping && teardownInProgress) {
                 false
             } else {
                 val current = process
                 val owner = processOwner
+                val pending = pendingProcessLaunch
                 val processMatches = requestedProcess != null && current === requestedProcess &&
                     (root == null || processRoot == root) &&
                     (generation == null || processGeneration == generation)
@@ -1588,7 +1696,13 @@ class HermesService : Service() {
                     (root == null || owner.root == root) &&
                     (generation == null || owner.generation == generation)
                 val unownedMatches = owner == null && processMatches
-                ownerMatches || unownedMatches
+                val tokenMatches = expectedOwnerToken == null ||
+                    (owner != null && owner.ownerToken == expectedOwnerToken &&
+                        owner.root == (root ?: owner.root) && owner.generation == generation) ||
+                    (owner == null && pending != null && pending.ownerToken == expectedOwnerToken &&
+                        pending.root == (root ?: pending.root) && pending.generation == generation)
+                val workerMatches = worker === Thread.currentThread()
+                (ownerMatches || unownedMatches) && tokenMatches && workerMatches
             }
         }
         // A retired worker must not acquire a teardown lease for a successor.
@@ -1619,6 +1733,12 @@ class HermesService : Service() {
         var interrupted = Thread.interrupted()
         var success = false
         try {
+            if (expectedProcessCommandGeneration != null &&
+                (serviceProcessCommandGeneration != expectedProcessCommandGeneration ||
+                    currentProcessCommandGeneration() != expectedProcessCommandGeneration)) {
+                success = true
+                return
+            }
             if (synchronized(lifecycleLock) { stopping && teardownInProgress }) {
                 success = true
                 return
@@ -1635,11 +1755,15 @@ class HermesService : Service() {
                 val processMatches = proc != null && proc === requestedProcess &&
                     (root == null || processRoot == root) &&
                     (generation == null || processGeneration == generation)
+                val tokenMatches = expectedOwnerToken == null || owner?.ownerToken == expectedOwnerToken
+                val pendingMatches = expectedOwnerToken == null ||
+                    (pending != null && pending.ownerToken == expectedOwnerToken &&
+                        pending.root == (root ?: pending.root) && pending.generation == generation)
                 ownerMatches = processMatches && (
                     (owner != null && proc === owner.process &&
                         (root == null || owner.root == root) &&
-                        (generation == null || owner.generation == generation)) ||
-                        owner == null
+                        (generation == null || owner.generation == generation) && tokenMatches) ||
+                        (owner == null && pendingMatches)
                     )
                 target = if (ownerMatches) owner?.pid ?: 0 else 0
             }
@@ -1947,12 +2071,13 @@ class HermesService : Service() {
                 if (android.os.SystemClock.elapsedRealtime() >= deadline) throw IOException("payload process cleanup timed out")
                 Thread.sleep(50)
             }
+            if (!permit()) return
             clearProcessOwnerRecord(root, ownerToken)
         } finally {
             // Persist every lineage mutation, including mutations made by a
             // later sweep or reconciliation scan before it fails closed. Do
             // not recreate a record after successful quiescence cleared it.
-            if (ownerToken != null && readProcessOwnerRecord(root) != null) {
+            if (ownerToken != null && permit() && readProcessOwnerRecord(root) != null) {
                 persistProcessOwnerLineage(root, ownerToken, lineage)
             }
         }

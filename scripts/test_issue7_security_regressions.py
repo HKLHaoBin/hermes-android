@@ -242,7 +242,12 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("startForeground(NOTIFICATION_ID, notification())", start)
         self.assertLess(start.index("startForeground(NOTIFICATION_ID, notification())"), start.index("acceptTeardownHandoff(intent)"))
         self.assertNotIn("stopForegroundCompat", rejected_body)
-        self.assertIn("stopSelfResult(startId)", rejected_body)
+        self.assertNotIn("stopSelfResult(startId)", rejected_body)
+        self.assertIn("ignoreDestroyForRejectedHandoff = true", rejected_body)
+        destroy = method(self.service, "onDestroy")
+        self.assertIn("ignoreDestroyForRejectedHandoff", destroy)
+        self.assertIn("serviceProcessCommandGeneration", destroy)
+        self.assertIn("processWideTeardownOwner", destroy)
         self.assertIn("processWideStartHandoffClaimedByThisService()", self.service)
         self.assertNotIn("processWideStartHandoffClaimed()", self.service)
 
@@ -320,7 +325,8 @@ class SecurityRepairContracts(unittest.TestCase):
     def test_repeated_activity_start_is_idempotent_for_live_worker(self):
         start = method(self.service, "onStartCommand")
         self.assertIn("val liveWorkerStart = command == Command.START", start)
-        self.assertIn("if (!syntheticHandoff && !liveWorkerStart) recordProcessCommand(command)", start)
+        self.assertIn("if (!syntheticHandoff && !liveWorkerStart)", start)
+        self.assertIn("recordProcessCommand(command)", start)
         self.assertIn("else if (worker?.isAlive != true)", start)
         self.assertIn("acceptTeardownHandoff", self.service)
 

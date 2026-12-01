@@ -27,7 +27,11 @@ class PayloadInstaller(private val context: Context) {
     val root: File
         get() = activeSlotId()?.let(::slotDir) ?: legacyRoot
 
-    data class Recovery(val hadPendingActivation: Boolean, val restoredPayloadId: String?)
+    data class Recovery(
+        val hadPendingActivation: Boolean,
+        val restoredPayloadId: String?,
+        val committed: Boolean = true,
+    )
 
     enum class LegacyMigrationResult { NONE, MIGRATED, NO_TRUSTED_MANIFEST }
 
@@ -746,8 +750,15 @@ class PayloadInstaller(private val context: Context) {
 
     /** Recover an activation interrupted before the candidate became healthy. */
     fun recoverPending(beforeDiscard: (String) -> Unit): Recovery {
-        if (!activationPending()) return Recovery(false, null)
-        return Recovery(true, rollback(beforeDiscard))
+        val state = readState()
+        if (!state.optBoolean("pending", false)) return Recovery(false, null)
+        val expectedGeneration = state.optLong("generation", -1L)
+        if (expectedGeneration < 0L) throw IOException("pending payload state has no generation")
+        val rollback = rollbackWithCommit(
+            beforeDiscard,
+            expectedPendingGeneration = expectedGeneration,
+        )
+        return Recovery(true, rollback.slotId.takeIf { rollback.committed }, rollback.committed)
     }
 
     /** Quiescence must succeed before state changes or failed-slot deletion. */
@@ -772,6 +783,16 @@ class PayloadInstaller(private val context: Context) {
             state.optLong("generation", -1L) != expectedPendingGeneration) {
             return@synchronized RollbackResult(state.optStringOrNull("active"), wasPending = true, committed = false)
         }
+        val admittedState = readState()
+        if (!admittedState.optBoolean("pending", false) ||
+            admittedState.optLong("generation", -1L) != state.optLong("generation", -1L) ||
+            admittedState.optStringOrNull("active") != state.optStringOrNull("active") ||
+            admittedState.optStringOrNull("previous_good") != state.optStringOrNull("previous_good") ||
+            admittedState.optStringOrNull("rejected") != state.optStringOrNull("rejected") ||
+            admittedState.optBoolean("reused_previous_good", false) !=
+                state.optBoolean("reused_previous_good", false)) {
+            return@synchronized RollbackResult(admittedState.optStringOrNull("active"), wasPending = true, committed = false)
+        }
         val previous = state.optStringOrNull("previous_good")
         val failed = state.optStringOrNull("active")
         val restored = previous?.takeIf { it != failed && validateSlot(slotDir(it), null) }
@@ -779,6 +800,16 @@ class PayloadInstaller(private val context: Context) {
             state.optBoolean("reused_previous_good", false) && it != restored && validateSlot(slotDir(it), null)
         }
         failed?.let { beforeDiscard(slotDir(it).absolutePath) }
+        val postQuiesceState = readState()
+        if (!postQuiesceState.optBoolean("pending", false) ||
+            postQuiesceState.optLong("generation", -1L) != state.optLong("generation", -1L) ||
+            postQuiesceState.optStringOrNull("active") != state.optStringOrNull("active") ||
+            postQuiesceState.optStringOrNull("previous_good") != state.optStringOrNull("previous_good") ||
+            postQuiesceState.optStringOrNull("rejected") != state.optStringOrNull("rejected") ||
+            postQuiesceState.optBoolean("reused_previous_good", false) !=
+                state.optBoolean("reused_previous_good", false)) {
+            return@synchronized RollbackResult(postQuiesceState.optStringOrNull("active"), wasPending = true, committed = false)
+        }
         val committed = writeState(
             restored,
             retained,
