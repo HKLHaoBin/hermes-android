@@ -2438,6 +2438,7 @@ class ToolchainStore:
             target = self.root / entry
             if not target.is_dir():
                 continue
+            self._validate_resource_subpaths(parts[1], target)
             generation = self._resource_alias_generation(
                 target,
                 package=parts[1],
