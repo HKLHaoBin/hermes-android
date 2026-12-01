@@ -42,6 +42,7 @@ class HermesService : Service() {
         val startTime: Long,
         val root: String,
         val ownerToken: String,
+        val lineage: ProcUtil.OwnedLineage,
         val generation: Long,
     )
     /** Exact handle to a shell that has not been allowed to execute the runtime. */
@@ -127,10 +128,18 @@ class HermesService : Service() {
         startForeground(NOTIFICATION_ID, notification())
         val syntheticHandoff = intent?.getBooleanExtra(EXTRA_TEARDOWN_HANDOFF, false) == true
         if (syntheticHandoff && !acceptTeardownHandoff(intent)) {
-            // Do not acknowledge a stale handoff with stopSelfResult: this
-            // service instance may already own the latest start id, and its
-            // onDestroy must not turn the rejected delivery into DESTROY.
+            // A stale handoff must not keep a fresh service foreground forever.
+            // Only stop this delivery when no local or process-wide ownership
+            // belongs to this service; a newer command remains authoritative.
             ignoreDestroyForRejectedHandoff = true
+            val canStopRejectedHandoff = synchronized(lifecycleLock) {
+                val localState = worker != null || process != null || processOwner != null || pendingProcessLaunch != null
+                synchronized(processWideCommandLock) {
+                    !localState && processWideTeardownOwner !== serviceOwnerToken &&
+                        processWideHandoffClaimedOwner.get() !== serviceOwnerToken
+                }
+            }
+            if (canStopRejectedHandoff && stopSelfResult(startId)) stopForegroundCompat()
             return START_NOT_STICKY
         }
         ignoreDestroyForRejectedHandoff = false
@@ -1181,6 +1190,7 @@ class HermesService : Service() {
                         childStartTime,
                         launchRoot,
                         ownerToken,
+                        launchedLineage,
                         generation,
                     )
                     pendingProcessLaunch = null
@@ -1257,6 +1267,17 @@ class HermesService : Service() {
                 val cancellation = t as? PayloadInstaller.InstallCancelledException
                 if (cancellation != null && cancellation.expectedPendingGeneration != null) {
                     expectedPendingGeneration = cancellation.expectedPendingGeneration
+                }
+                if (expectedPendingGeneration != null) {
+                    try {
+                        installer.markPendingActivationCancelled(
+                            expectedPendingGeneration!!,
+                            cancellation?.expectedPendingPayloadId,
+                            processWidePublicationLock,
+                        )
+                    } catch (provenanceFailure: Throwable) {
+                        log("取消 provenance 写入失败：$provenanceFailure")
+                    }
                 }
                 markWorkerRetiring()
                 stopOwnedProcess(attemptedRoot, generation, launchedProcess, processCommandGeneration, launchedOwnerToken)
@@ -1373,6 +1394,17 @@ class HermesService : Service() {
             } catch (recoveryFailure: Throwable) {
                 // Do not activate another slot while quiescence or state durability is uncertain.
                 log("回滚未完成：${recoveryFailure}")
+                if (expectedPendingGeneration != null) {
+                    try {
+                        installer.markPendingActivationCancelled(
+                            expectedPendingGeneration!!,
+                            (t as? PayloadInstaller.InstallCancelledException)?.expectedPendingPayloadId,
+                            processWidePublicationLock,
+                        )
+                    } catch (provenanceFailure: Throwable) {
+                        log("取消 provenance 重试写入失败：$provenanceFailure")
+                    }
+                }
                 val preservedStart = preservePendingStart(processCommandGeneration, generation)
                 val failedTeardown = processWideTeardownFailedForThisService()
                 synchronized(lifecycleLock) {
@@ -1811,13 +1843,19 @@ class HermesService : Service() {
             true
         } else {
             val ownerRoot = synchronized(lifecycleLock) { processOwner?.root }
-            ownerRoot == null || try {
-                readProcessOwnerRecord(ownerRoot) == expectedOwnerToken
-            } catch (_: IOException) {
-                false
+            if (ownerRoot == null) {
+                throw IOException("in-memory process owner has no trusted root")
+            }
+            try {
+                val durableToken = readProcessOwnerRecord(ownerRoot)
+                durableToken == null || durableToken == expectedOwnerToken
+            } catch (error: IOException) {
+                throw IOException("无法读取 process owner record during cleanup", error)
             }
         }
-        if (!durableOwnerAdmission) return
+        if (!durableOwnerAdmission) {
+            throw IOException("process owner record changed during cleanup")
+        }
         val targetMatches = synchronized(lifecycleLock) {
             if (stopping && teardownInProgress) {
                 false
@@ -1950,7 +1988,9 @@ class HermesService : Service() {
                 if (proc != null && cleanupRoot == null) {
                     throw IOException("owned process has no trusted payload root")
                 }
-                cleanupRoot?.let { quiescePayload(it) }
+                cleanupRoot?.let {
+                    quiescePayload(it, { true }, owner)
+                }
                 while (true) {
                     try {
                         proc?.waitFor()
@@ -1959,7 +1999,9 @@ class HermesService : Service() {
                         interrupted = true
                     }
                 }
-                cleanupRoot?.let { quiescePayload(it) }
+                cleanupRoot?.let {
+                    quiescePayload(it, { true }, owner)
+                }
                 synchronized(lifecycleLock) {
                     val currentOwner = processOwner
                     val stillMatches = process === proc &&
@@ -2137,11 +2179,13 @@ class HermesService : Service() {
         root: String,
         ownerToken: String?,
         lineage: ProcUtil.OwnedLineage,
+        allowMissingRecord: Boolean = false,
     ) {
         if (ownerToken == null) return
         synchronized(processWidePublicationLock) {
+            val recordedToken = readProcessOwnerRecord(root)
             if (lineage.rootPath != root || lineage.ownerToken != ownerToken ||
-                readProcessOwnerRecord(root) != ownerToken) {
+                (recordedToken != ownerToken && !(allowMissingRecord && recordedToken == null))) {
                 throw IOException("process owner lineage changed during cleanup")
             }
             if (lineage.identities.isEmpty()) {
@@ -2180,11 +2224,21 @@ class HermesService : Service() {
     /** Includes orphaned candidates after app death; failure prevents slot mutation. */
     private fun quiescePayload(root: String) = quiescePayload(root) { true }
 
-    private fun quiescePayload(root: String, permit: () -> Boolean) {
-        val ownerToken = readProcessOwnerRecord(root)
+    private fun quiescePayload(
+        root: String,
+        permit: () -> Boolean,
+        capturedOwner: ProcessOwner? = null,
+    ) {
+        val durableOwnerToken = readProcessOwnerRecord(root)
+        if (durableOwnerToken != null && capturedOwner != null && durableOwnerToken != capturedOwner.ownerToken) {
+            throw IOException("process owner record changed during cleanup")
+        }
+        val ownerToken = durableOwnerToken ?: capturedOwner?.ownerToken
+            ?: throw IOException("process owner record missing during cleanup")
         val persistedLineage = readProcessOwnerLineage(root, ownerToken)
         val initialSnapshot = ProcUtil.list()
-        val lineage = persistedLineage ?: ProcUtil.OwnedLineage(root, ownerToken)
+        val lineage = persistedLineage ?: capturedOwner?.lineage ?: ProcUtil.OwnedLineage(root, ownerToken)
+        val allowMissingRecord = capturedOwner != null && durableOwnerToken == null
         try {
             ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)
             val owners = ProcUtil.ownedCandidates(root, ownerToken, initialSnapshot, lineage)
@@ -2201,12 +2255,12 @@ class HermesService : Service() {
             }
             if (!permit()) return
             ProcUtil.sweep(root, ownerToken = ownerToken, lineage = lineage, permit = permit)
-            persistProcessOwnerLineage(root, ownerToken, lineage)
+            persistProcessOwnerLineage(root, ownerToken, lineage, allowMissingRecord)
             val deadline = android.os.SystemClock.elapsedRealtime() + 5000L
             while (true) {
                 val remaining = ProcUtil.ownedCandidates(root, ownerToken, lineage = lineage)
                 if (remaining.isEmpty()) break
-                persistProcessOwnerLineage(root, ownerToken, lineage)
+                persistProcessOwnerLineage(root, ownerToken, lineage, allowMissingRecord)
                 if (!permit()) return
                 if (android.os.SystemClock.elapsedRealtime() >= deadline) throw IOException("payload process cleanup timed out")
                 Thread.sleep(50)
@@ -2218,7 +2272,7 @@ class HermesService : Service() {
             // later sweep or reconciliation scan before it fails closed. Do
             // not recreate a record after successful quiescence cleared it.
             if (ownerToken != null && permit() && readProcessOwnerRecord(root) != null) {
-                persistProcessOwnerLineage(root, ownerToken, lineage)
+                persistProcessOwnerLineage(root, ownerToken, lineage, allowMissingRecord)
             }
         }
     }

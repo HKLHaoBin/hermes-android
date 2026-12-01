@@ -242,8 +242,9 @@ class SecurityRepairContracts(unittest.TestCase):
         rejected_body = rejected.split("return START_NOT_STICKY", 1)[0]
         self.assertIn("startForeground(NOTIFICATION_ID, notification())", start)
         self.assertLess(start.index("startForeground(NOTIFICATION_ID, notification())"), start.index("acceptTeardownHandoff(intent)"))
-        self.assertNotIn("stopForegroundCompat", rejected_body)
-        self.assertNotIn("stopSelfResult(startId)", rejected_body)
+        self.assertIn("canStopRejectedHandoff", rejected_body)
+        self.assertIn("stopForegroundCompat", rejected_body)
+        self.assertIn("stopSelfResult(startId)", rejected_body)
         self.assertIn("ignoreDestroyForRejectedHandoff = true", rejected_body)
         destroy = method(self.service, "onDestroy")
         self.assertIn("ignoreDestroyForRejectedHandoff", destroy)

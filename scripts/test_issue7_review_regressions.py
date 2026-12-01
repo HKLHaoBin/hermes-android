@@ -123,7 +123,7 @@ class ReviewedSourceTests(unittest.TestCase):
             }
             writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities, launchedLineage.unresolved)
             pid = childPid
-            processOwner = ProcessOwner(proc, childPid, childStartTime, launchRoot, ownerToken, generation,)
+            processOwner = ProcessOwner(proc, childPid, childStartTime, launchRoot, ownerToken, launchedLineage, generation,)
             pendingProcessLaunch = null
             proc.outputStream.use { gate ->
                 gate.write((ownerToken + "\n").toByteArray(Charsets.UTF_8))
@@ -166,7 +166,7 @@ class ReviewedSourceTests(unittest.TestCase):
         ''')
         cleanup = body(self.service, "stopOwnedProcess")
         require_order(cleanup, "if (!ownerMatches)", "if (owner == null && pending != null)",
-                      "cancelPendingLaunch(pending)", "quiescePayload(it)", "process = null",
+                      "cancelPendingLaunch(pending)", "quiescePayload(it, { true }, owner)", "process = null",
                       "pendingProcessLaunch = null")
         teardown = body(self.service, "stopRuntime")
         position(teardown, "pendingLaunchIsCurrentLocked(pending)")
@@ -301,7 +301,7 @@ class ReviewedSourceTests(unittest.TestCase):
         read = method(self.installer, "readState")
         parse = method(self.installer, "parseState")
         write = method(self.installer, "writeState")
-        self.assertIn("return parseState(file)", read)
+        self.assertIn("val parsed = parseState(file)", read)
         self.assertIn("reused_previous_good", parse)
         self.assertIn("prior = parseState(file)", write)
         self.assertNotIn("stateFile.copyTo(stateBackup", write)
@@ -345,14 +345,14 @@ class ReviewedSourceTests(unittest.TestCase):
         prune = method(self.installer, "pruneSlots")
         self.assertIn("val candidates = listOf(stateFile, stateBackup)", read)
         self.assertIn("for (file in candidates)", read)
-        self.assertIn("return parseState(file)", read)
+        self.assertIn("val parsed = parseState(file)", read)
         self.assertIn("catch (_: StateCorruptionException)", read)
         self.assertIn("Try the backup state before declaring no active slot", read)
         self.assertIn("catch (error: IOException)", read)
         self.assertIn("throw error", read)
         self.assertIn("if (candidates.any { FileTools.exists(it) })", read)
-        self.assertLess(read.index("val candidates = listOf(stateFile, stateBackup)"), read.index("return parseState(file)"))
-        self.assertLess(read.index("return parseState(file)"), read.index("catch (_: StateCorruptionException)"))
+        self.assertLess(read.index("val candidates = listOf(stateFile, stateBackup)"), read.index("val parsed = parseState(file)"))
+        self.assertLess(read.index("val parsed = parseState(file)"), read.index("catch (_: StateCorruptionException)"))
         self.assertIn('value.get("pending") !is Boolean', parse)
         self.assertIn('strictStateStringOrNull(value, "active")', parse)
         self.assertIn('strictStateStringOrNull(value, "previous_good")', parse)
@@ -659,7 +659,7 @@ class ReviewedSourceTests(unittest.TestCase):
         run = method(self.service, "runRuntime")
         wait = method(self.service, "waitForProcessExit")
         persist = method(self.service, "persistProcessOwnerLineage")
-        quiesce_start = self.service.index("private fun quiescePayload(root: String, permit")
+        quiesce_start = self.service.index("private fun quiescePayload(\n        root: String,\n        permit")
         quiesce_end = self.service.index("    /** Capture lineage", quiesce_start)
         quiesce = self.service[quiesce_start:quiesce_end]
         self.assertLess(run.index("waitForProcessExit(proc, launchRoot, ownerToken, launchedLineage)"),
@@ -673,11 +673,46 @@ class ReviewedSourceTests(unittest.TestCase):
         write = method(self.installer, "writeState")
         recover = method(self.installer, "recoverPending")
         self.assertIn('put("activation_cancelled", activationCancelled)', write)
-        self.assertIn("if (activationCancelled)", write)
+        self.assertIn("if (activationCancelled || backupCurrent)", write)
         self.assertIn("writeAtomicNoFollow(filesDir, stateBackup.name, value.toString())", write)
-        self.assertLess(write.index("if (activationCancelled)"), write.index("temp.renameTo(stateFile)"))
+        self.assertLess(write.index("if (activationCancelled || backupCurrent)"), write.index("temp.renameTo(stateFile)"))
         self.assertIn('state.optBoolean("activation_cancelled", false)', recover)
         self.assertIn("rejectFailed = !cancelledByTeardown", recover)
+
+    def test_cancellation_provenance_precedes_cleanup_that_can_throw(self):
+        run = method(self.service, "runRuntime")
+        catch_start = run.index("} catch (t: Throwable)")
+        cleanup = run[catch_start:run.index("val cancelled", catch_start)]
+        self.assertIn("markPendingActivationCancelled", cleanup)
+        self.assertLess(cleanup.index("markPendingActivationCancelled"), cleanup.index("markWorkerRetiring()"))
+        self.assertLess(cleanup.index("markWorkerRetiring()"), cleanup.index("stopOwnedProcess("))
+        self.assertLess(cleanup.index("stopOwnedProcess("), cleanup.index("pump?.join(2000)"))
+        recovery = run[run.index("catch (recoveryFailure: Throwable)"):]
+        self.assertIn("取消 provenance 重试写入失败", recovery)
+
+    def test_backup_marked_cancellation_wins_only_when_it_matches_primary_pending_snapshot(self):
+        read = method(self.installer, "readState")
+        self.assertIn("val markedBackupMatchesPrimary", read)
+        self.assertIn("if (markedBackupMatchesPrimary) return backup!!", read)
+        self.assertIn("primary?.let { return it }", read)
+        self.assertIn("backup?.let { return it }", read)
+
+    def test_missing_owner_record_is_failure_or_exact_captured_owner_cleanup(self):
+        stop = method(self.service, "stopOwnedProcess")
+        quiesce = self.service[self.service.index("private fun quiescePayload(\n        root: String,\n        permit"):self.service.index("    /** Capture lineage")]
+        self.assertIn("durableToken == null || durableToken == expectedOwnerToken", stop)
+        self.assertIn("无法读取 process owner record during cleanup", stop)
+        self.assertIn("process owner record changed during cleanup", stop)
+        self.assertIn("quiescePayload(it, { true }, owner)", stop)
+        self.assertIn("capturedOwner?.lineage", quiesce)
+
+    def test_rejected_handoff_can_stop_only_an_unowned_fresh_service(self):
+        start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]
+        rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"):start.index("val liveWorkerStart")]
+        self.assertIn("val localState", rejected)
+        self.assertIn("!localState", rejected)
+        self.assertIn("processWideHandoffClaimedOwner.get() !== serviceOwnerToken", rejected)
+        self.assertIn("if (canStopRejectedHandoff && stopSelfResult(startId)) stopForegroundCompat()", rejected)
 
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
@@ -694,8 +729,10 @@ class ReviewedSourceTests(unittest.TestCase):
             start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"),
         )
         rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))") : start.index("val liveWorkerStart")]
-        self.assertNotIn("stopForegroundCompat()", rejected)
-        self.assertNotIn("stopSelfResult(startId)", rejected)
+        self.assertIn("canStopRejectedHandoff", rejected)
+        self.assertIn("stopSelfResult(startId)", rejected)
+        self.assertIn("stopForegroundCompat()", rejected)
+        self.assertIn("processWideTeardownOwner !== serviceOwnerToken", rejected)
 
     def test_method_extraction_is_bounded_and_newline_independent(self):
         fixture = '    private fun a() { wanted() }\n\n    fun b() { forbidden() }\n'
@@ -794,8 +831,9 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("return emptyList()", candidates)
         self.assertIn("filter { it.ownerTokenKnown && it.ownerToken == ownerToken }", candidates)
         self.assertIn("Ambient tokenless processes", self.procutil)
-        quiesce = self.service[self.service.index("private fun quiescePayload(root: String, permit"):self.service.index("    private fun waitHealthy")]
-        self.assertIn("val ownerToken = readProcessOwnerRecord(root)", quiesce)
+        quiesce = self.service[self.service.index("private fun quiescePayload(\n        root: String,\n        permit"):self.service.index("    private fun waitHealthy")]
+        self.assertIn("val durableOwnerToken = readProcessOwnerRecord(root)", quiesce)
+        self.assertIn("val ownerToken = durableOwnerToken ?: capturedOwner?.ownerToken", quiesce)
         self.assertIn("ProcUtil.ownedCandidates(root, ownerToken", quiesce)
         self.assertNotIn("ownerToken != null && (!p.ownerTokenKnown", quiesce)
 
@@ -824,12 +862,12 @@ class ReviewedSourceTests(unittest.TestCase):
     def test_post_sweep_cleanup_reuses_persisted_process_lineage(self):
         proc_lineage = method(self.procutil, "captureOwnedLineage")
         candidates = method(self.procutil, "ownedCandidates")
-        quiesce = self.service[self.service.index("private fun quiescePayload(root: String, permit"):self.service.index("    private fun waitHealthy")]
+        quiesce = self.service[self.service.index("private fun quiescePayload(\n        root: String,\n        permit"):self.service.index("    private fun waitHealthy")]
         self.assertIn("data class OwnedLineage", self.procutil)
         self.assertIn("lineage?.identities", candidates)
         self.assertIn("if (!procEntryGone(pid))", candidates)
         self.assertIn("tracked process identity is unresolved", candidates)
-        self.assertIn("val lineage = persistedLineage ?: ProcUtil.OwnedLineage(root, ownerToken)", quiesce)
+        self.assertIn("val lineage = persistedLineage ?: capturedOwner?.lineage ?: ProcUtil.OwnedLineage(root, ownerToken)", quiesce)
         self.assertIn("captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)", quiesce)
         self.assertIn("persistProcessOwnerLineage(root, ownerToken, lineage)", quiesce)
         self.assertIn("ProcUtil.sweep(root, ownerToken = ownerToken, lineage = lineage", quiesce)
@@ -1154,13 +1192,13 @@ class ReviewedSourceTests(unittest.TestCase):
         )
 
     def test_quiesce_persists_lineage_even_when_late_scan_throws(self):
-        start = self.service.index("private fun quiescePayload(root: String, permit")
+        start = self.service.index("private fun quiescePayload(\n        root: String,\n        permit")
         end = self.service.index("    /** Capture lineage", start)
         quiesce_source = self.service[start:end]
         quiesce = tokens(quiesce_source)
         require_order(
             quiesce,
-            "val lineage = persistedLineage ?: ProcUtil.OwnedLineage(root, ownerToken)",
+            "val lineage = persistedLineage ?: capturedOwner?.lineage ?: ProcUtil.OwnedLineage(root, ownerToken)",
             "try",
             "ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)",
             "val owners = ProcUtil.ownedCandidates(root, ownerToken, initialSnapshot, lineage)",
@@ -1170,7 +1208,7 @@ class ReviewedSourceTests(unittest.TestCase):
             "} finally {",
         )
         finally_pos = position(quiesce, "} finally {")
-        persist_tokens = tokens("persistProcessOwnerLineage(root, ownerToken, lineage)")
+        persist_tokens = tokens("persistProcessOwnerLineage(root, ownerToken, lineage")
         persist_positions = [
             index for index in range(len(quiesce) - len(persist_tokens) + 1)
             if quiesce[index:index + len(persist_tokens)] == persist_tokens
@@ -1223,9 +1261,9 @@ class ReviewedSourceTests(unittest.TestCase):
         start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]
         rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"):]
         rejected_body = rejected.split("return START_NOT_STICKY", 1)[0]
-        self.assertNotIn("stopSelfResult(startId)", rejected_body)
-        self.assertNotIn("startForeground", rejected_body)
-        self.assertNotIn("stopForegroundCompat()", rejected_body)
+        self.assertIn("stopSelfResult(startId)", rejected_body)
+        self.assertIn("startForeground", start)
+        self.assertIn("stopForegroundCompat()", rejected_body)
 
     def test_idempotent_start_does_not_cancel_startup_or_queue_healthy_replacement(self):
         start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]

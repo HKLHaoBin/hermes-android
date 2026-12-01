@@ -845,6 +845,7 @@ class PayloadInstaller(private val context: Context) {
             generation = state.optLong("generation", 0L) + 1L,
             rejected = failed.takeIf { rejectFailed },
             reusedPreviousGood = false,
+            backupCurrent = state.optBoolean("activation_cancelled", false),
             expectedGeneration = state.optLong("generation", 0L),
         )
         if (!committed) {
@@ -1226,17 +1227,33 @@ class PayloadInstaller(private val context: Context) {
 
     private fun readState(): JSONObject {
         val candidates = listOf(stateFile, stateBackup)
+        var primary: JSONObject? = null
+        var backup: JSONObject? = null
         for (file in candidates) {
             if (FileTools.isSymlink(file)) throw IOException("运行环境状态文件是 symlink")
             if (!FileTools.exists(file)) continue
             try {
-                return parseState(file)
+                val parsed = parseState(file)
+                if (file == stateFile) primary = parsed else backup = parsed
             } catch (_: StateCorruptionException) {
                 // Try the backup state before declaring no active slot.
             } catch (error: IOException) {
                 throw error
             }
         }
+        val markedBackupMatchesPrimary = primary != null && backup != null &&
+            backup!!.optBoolean("activation_cancelled", false) &&
+            backup!!.optBoolean("pending", false) &&
+            primary!!.optBoolean("pending", false) &&
+            backup!!.optLong("generation", -1L) == primary!!.optLong("generation", -1L) &&
+            backup!!.optStringOrNull("active") == primary!!.optStringOrNull("active") &&
+            backup!!.optStringOrNull("previous_good") == primary!!.optStringOrNull("previous_good") &&
+            backup!!.optStringOrNull("rejected") == primary!!.optStringOrNull("rejected") &&
+            backup!!.optBoolean("reused_previous_good", false) ==
+                primary!!.optBoolean("reused_previous_good", false)
+        if (markedBackupMatchesPrimary) return backup!!
+        primary?.let { return it }
+        backup?.let { return it }
         if (candidates.any { FileTools.exists(it) }) throw IOException("无法读取运行环境状态，拒绝删除或覆盖已有 slot")
         return JSONObject().put("format", 1).put("generation", 0).put("pending", false)
             .put("reused_previous_good", false)
@@ -1286,6 +1303,7 @@ class PayloadInstaller(private val context: Context) {
         rejected: String? = null,
         reusedPreviousGood: Boolean = false,
         activationCancelled: Boolean = false,
+        backupCurrent: Boolean = false,
         expectedGeneration: Long? = null,
     ): Boolean = synchronized(activationStateLock) {
         if (expectedGeneration != null && readState().optLong("generation", -1L) != expectedGeneration) {
@@ -1324,7 +1342,7 @@ class PayloadInstaller(private val context: Context) {
             } catch (_: StateCorruptionException) {
             }
         }
-        if (activationCancelled) {
+        if (activationCancelled || backupCurrent) {
             // Cancellation provenance must survive loss or corruption of the
             // new primary state; keep the backup on the same marked snapshot.
             writeAtomicNoFollow(filesDir, stateBackup.name, value.toString())
