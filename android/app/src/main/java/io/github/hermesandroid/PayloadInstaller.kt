@@ -1324,7 +1324,13 @@ class PayloadInstaller(private val context: Context) {
             } catch (_: StateCorruptionException) {
             }
         }
-        prior?.let { writeAtomicNoFollow(filesDir, stateBackup.name, it.toString()) }
+        if (activationCancelled) {
+            // Cancellation provenance must survive loss or corruption of the
+            // new primary state; keep the backup on the same marked snapshot.
+            writeAtomicNoFollow(filesDir, stateBackup.name, value.toString())
+        } else {
+            prior?.let { writeAtomicNoFollow(filesDir, stateBackup.name, it.toString()) }
+        }
         if (FileTools.exists(stateFile) && !isRegularNonSymlinkFile(stateFile)) {
             throw IOException("state path became special file")
         }

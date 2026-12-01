@@ -655,6 +655,30 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("val exactHandleAdmission", stop)
         self.assertIn("!exactHandleStillOwned", stop)
 
+    def test_process_owner_record_survives_exit_until_teardown_consumes_it(self):
+        run = method(self.service, "runRuntime")
+        wait = method(self.service, "waitForProcessExit")
+        persist = method(self.service, "persistProcessOwnerLineage")
+        quiesce_start = self.service.index("private fun quiescePayload(root: String, permit")
+        quiesce_end = self.service.index("    /** Capture lineage", quiesce_start)
+        quiesce = self.service[quiesce_start:quiesce_end]
+        self.assertLess(run.index("waitForProcessExit(proc, launchRoot, ownerToken, launchedLineage)"),
+                        run.index("stopOwnedProcess(attemptedRoot, generation, proc, processCommandGeneration, ownerToken)"))
+        self.assertIn("refreshOwnedLineage(root, ownerToken, lineage)", wait)
+        self.assertIn("return", persist[persist.index("if (lineage.identities.isEmpty())"):])
+        self.assertNotIn("clearProcessOwnerRecord", persist)
+        self.assertIn("clearProcessOwnerRecord(root, ownerToken)", quiesce)
+
+    def test_cancelled_state_snapshot_marks_primary_and_backup_for_fallback_recovery(self):
+        write = method(self.installer, "writeState")
+        recover = method(self.installer, "recoverPending")
+        self.assertIn('put("activation_cancelled", activationCancelled)', write)
+        self.assertIn("if (activationCancelled)", write)
+        self.assertIn("writeAtomicNoFollow(filesDir, stateBackup.name, value.toString())", write)
+        self.assertLess(write.index("if (activationCancelled)"), write.index("temp.renameTo(stateFile)"))
+        self.assertIn('state.optBoolean("activation_cancelled", false)', recover)
+        self.assertIn("rejectFailed = !cancelledByTeardown", recover)
+
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
         record = method(self.service, "recordProcessCommand")
@@ -1265,7 +1289,7 @@ class ReviewedSourceTests(unittest.TestCase):
             "lineage.unresolved = false",
         )
 
-    def test_proven_gone_empty_lineage_clears_owner_record_without_rewriting_empty_lineage(self):
+    def test_empty_lineage_persists_until_quiesce_consumes_the_owner_record(self):
         persist = method(self.service, "persistProcessOwnerLineage")
         self.assertIn("if (lineage.identities.isEmpty())", persist)
         empty_branch = persist[persist.index("if (lineage.identities.isEmpty())"):]
@@ -1274,10 +1298,10 @@ class ReviewedSourceTests(unittest.TestCase):
             "if (lineage.identities.isEmpty())",
             "if (lineage.unresolved || lineage.unresolvedIdentities.isNotEmpty())",
             'throw IOException("process owner lineage is unresolved")',
-            "clearProcessOwnerRecord(root, ownerToken)",
             "return",
             "writeProcessOwnerRecord(",
         )
+        self.assertNotIn("clearProcessOwnerRecord", persist)
         self.assertIn("lineage.identities.isEmpty()", persist)
         self.assertIn("lineage.unresolvedIdentities.isNotEmpty()", persist)
 

@@ -2148,10 +2148,10 @@ class HermesService : Service() {
                 if (lineage.unresolved || lineage.unresolvedIdentities.isNotEmpty()) {
                     throw IOException("process owner lineage is unresolved")
                 }
-                // Empty lineage is clean only after every tracked identity was
-                // proven gone or reused. Remove the durable gate instead of
-                // attempting to write an invalid empty owner record.
-                clearProcessOwnerRecord(root, ownerToken)
+                // A lineage refresh may run after the process exits but before
+                // stopOwnedProcess consumes the immutable in-memory owner.
+                // Keep the durable record until quiescePayload explicitly
+                // completes the teardown and clears the gate.
                 return
             }
             writeProcessOwnerRecord(
