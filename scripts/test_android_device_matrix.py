@@ -88,6 +88,12 @@ def _jpeg_1x1(scan_data: bytes = b"\x3f", *, width: int = 1, height: int = 1) ->
     )
 
 
+def _jpeg_1x1_with_app(payload: bytes) -> bytes:
+    segment = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+    base = _jpeg_1x1()
+    return base[:2] + segment + base[2:]
+
+
 def artifact_fixture() -> dict:
     return {
         "artifact_kind": matrix.ARTIFACT_KIND,
@@ -1039,6 +1045,47 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             )
             self.assertTrue(any("serial" in reason.lower() for reason in result["reasons"]), result)
 
+    def test_gate_redaction_falls_back_when_declared_serial_metadata_is_stale(self):
+        raw_serial = "R58M1234WXYZ"
+        receipt_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "A13-Google"
+            receipt = self._materialize_pass_receipt(root)
+            receipt["device"].update(
+                serial_sha256=receipt_digest,
+                serial_suffix="ZZZZ",
+                serial_length=len(raw_serial) + 1,
+            )
+            for test in receipt["tests"]:
+                if test["id"] == "RD-ID-01":
+                    continue
+                evidence_path = root / test["evidence"][0]["path"]
+                evidence_path.write_text(json.dumps(proof_fixture(receipt, test)), encoding="utf-8")
+                test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            test = next(item for item in receipt["tests"] if item["id"] == "RD-ID-01")
+            evidence_path = root / "RD-ID-01.log"
+            evidence_path.write_text(f"Observed device metadata: {raw_serial}\n", encoding="utf-8")
+            test.update(
+                status="FAIL",
+                observed="The device metadata exposed the assigned serial.",
+                reason="Aggregate gate redaction must not trust a stale serial length.",
+                failure_class="device",
+                evidence=[{
+                    "path": evidence_path.name,
+                    "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+                    "kind": "device-metadata",
+                }],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            receipt["aggregate_status"] = "FAIL"
+            result = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+            )
+            self.assertTrue(any("serial" in reason.lower() for reason in result["reasons"]), result)
+
     def test_serial_redaction_fails_closed_before_hashing_an_unbounded_token(self):
         raw_serial = "R58M1234567"
         serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
@@ -1290,6 +1337,73 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
             self.assertTrue(any("PNG" in error or "JPEG" in error or "screenshot" in error.lower() for error in errors), errors)
 
+    def test_public_screenshot_paths_reject_serial_in_unknown_binary_metadata_with_stale_hints(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        cases = (
+            (
+                "png",
+                _png_1x1_with_chunks([(b"vpAg", b"\x00prefix-" + raw_serial.encode("ascii") + b"-suffix\x00")]),
+            ),
+            (
+                "jpeg",
+                _jpeg_1x1_with_app(b"EXIF\x00prefix-" + raw_serial.encode("ascii") + b"-suffix\x00"),
+            ),
+        )
+        for label, data in cases:
+            with self.subTest(kind=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                evidence = root / f"{label}.bin"
+                evidence.write_bytes(data)
+                receipt = receipt_fixture()
+                receipt["device"].update(
+                    serial_sha256=serial_digest,
+                    serial_suffix="ZZZZ",
+                    serial_length=len(raw_serial) + 1,
+                )
+                test = next(item for item in receipt["tests"] if item["id"] == "RD-WEB-01")
+                test.update(
+                    status="FAIL",
+                    observed="The screenshot evidence exposed the device serial.",
+                    reason="Unknown image metadata must still be covered by redaction checks.",
+                    failure_class="webview",
+                    evidence=[{
+                        "path": evidence.name,
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "kind": "screenshot",
+                    }],
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                )
+                receipt["aggregate_status"] = "FAIL"
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                rendered = "\n".join(errors)
+                self.assertTrue(errors, label)
+                self.assertNotIn(raw_serial, rendered)
+                self.assertTrue(any("redaction" in error.lower() or "serial" in error.lower() for error in errors), errors)
+
+                receipt_path = root / "receipt.json"
+                record_receipt = receipt_fixture()
+                record_receipt["device"].update(
+                    serial_sha256=serial_digest,
+                    serial_suffix="ZZZZ",
+                    serial_length=len(raw_serial) + 1,
+                )
+                receipt_path.write_text(json.dumps(record_receipt), encoding="utf-8")
+                original = receipt_path.read_text(encoding="utf-8")
+                with self.assertRaisesRegex(matrix.HarnessError, "redaction|serial"):
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-WEB-01",
+                        status="FAIL",
+                        observed="The screenshot evidence exposed the device serial.",
+                        reason="Unknown image metadata must still be covered by redaction checks.",
+                        failure_class="webview",
+                        evidence_paths=[evidence],
+                        evidence_kinds=["screenshot"],
+                    )
+                self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+
     def test_screenshot_redaction_scans_png_metadata_and_archive_bytes(self):
         raw_serial = "R58M1234567"
         serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
@@ -1343,6 +1457,39 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     any("metadata" in finding.lower() or "compressed" in finding.lower() for finding in findings),
                     findings,
                 )
+
+    def test_public_screenshot_path_rejects_aggregate_compressed_metadata_expansion(self):
+        expanded = b"x" * (matrix._MAX_JSON_INPUT_BYTES // 2 + 1)
+        compressed = zlib.compress(expanded)
+        data = _png_1x1_with_chunks([
+            (b"zTXt", b"Comment\x00\x00" + compressed),
+            (b"zTXt", b"Comment2\x00\x00" + compressed),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root / "expanded-metadata.png"
+            evidence.write_bytes(data)
+            receipt = receipt_fixture()
+            test = next(item for item in receipt["tests"] if item["id"] == "RD-WEB-01")
+            test.update(
+                status="FAIL",
+                observed="The screenshot metadata expansion was rejected.",
+                reason="Compressed textual metadata must remain within one aggregate expansion budget.",
+                failure_class="webview",
+                evidence=[{
+                    "path": evidence.name,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "kind": "screenshot",
+                }],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            receipt["aggregate_status"] = "FAIL"
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            self.assertTrue(
+                any("aggregate" in error.lower() and "metadata" in error.lower() for error in errors),
+                errors,
+            )
 
     def test_public_screenshot_path_rejects_compressed_metadata_apng_and_jpeg_budget(self):
         raw_serial = "R58M1234567"
@@ -1412,6 +1559,18 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         data = _jpeg_1x1(width=8193, height=8193)
         findings = matrix._evidence_content_findings(data, "evidence.large.jpg", kind="screenshot")
         self.assertTrue(any("decoded" in finding.lower() or "pixel" in finding.lower() for finding in findings), findings)
+
+    def test_screenshot_rejects_jpeg_oversized_frame_before_later_frame(self):
+        small_frame = b"\xff\xc0" + struct.pack(">H", 11) + b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+        data = _jpeg_1x1(width=8193, height=8193).replace(b"\xff\xda", small_frame + b"\xff\xda", 1)
+        findings = matrix._evidence_content_findings(data, "evidence.multiframe.jpg", kind="screenshot")
+        self.assertTrue(any("decoded" in finding.lower() or "pixel" in finding.lower() or "frame" in finding.lower() for finding in findings), findings)
+
+    def test_screenshot_rejects_repeated_jpeg_baseline_frame_headers(self):
+        small_frame = b"\xff\xc0" + struct.pack(">H", 11) + b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+        data = _jpeg_1x1().replace(b"\xff\xda", small_frame + b"\xff\xda", 1)
+        findings = matrix._evidence_content_findings(data, "evidence.repeated-frame.jpg", kind="screenshot")
+        self.assertTrue(any("multiple" in finding.lower() or "repeated" in finding.lower() or "frame" in finding.lower() for finding in findings), findings)
 
     def test_screenshot_validation_rejects_invalid_png_inflate_and_jpeg_entropy(self):
         invalid_png = _png_1x1(b"not-a-zlib-stream")
@@ -2872,6 +3031,35 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(updated["aggregate_status"], "NOT RUN")
             self.assertEqual(updated["tests"][0]["evidence"][0]["sha256"], hashlib.sha256(evidence.read_bytes()).hexdigest())
             self.assertEqual(matrix.validate_receipt(updated), [])
+
+    def test_record_test_revalidates_against_canonical_matrix_slot_identity(self):
+        cases = (
+            ("unknown-slot", {"slot_id": "unknown-slot"}),
+            ("mismatched-slot", {"slot_id": "A14-Samsung"}),
+        )
+        for label, updates in cases:
+            with self.subTest(slot=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = receipt_fixture()
+                receipt["device"].update(updates)
+                receipt_path = root / "receipt.json"
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                evidence = root / "status.json"
+                evidence.write_text("safe device metadata\n", encoding="utf-8")
+                original = receipt_path.read_text(encoding="utf-8")
+                observed = matrix.TEST_CONTRACT["RD-ID-01"]["expected"]
+                with self.assertRaisesRegex(matrix.HarnessError, "matrix|slot|identity"):
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed=observed,
+                        reason="The assigned slot identity was rejected.",
+                        failure_class="device",
+                        evidence_paths=[evidence],
+                        evidence_kinds=["device-metadata"],
+                    )
+                self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
 
     def test_record_test_preserves_actual_installed_apk_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

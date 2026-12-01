@@ -186,6 +186,7 @@ _MAX_EVIDENCE_FILES = 256
 _MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
 _MAX_GATE_RECEIPTS = 64
 _MAX_JSON_INPUT_BYTES = 4 * 1024 * 1024
+_MAX_PNG_METADATA_BYTES = _MAX_JSON_INPUT_BYTES
 _MAX_JSON_DEPTH = 64
 _MAX_IMAGE_DECODE_BYTES = 64 * 1024 * 1024
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -382,6 +383,25 @@ class _EvidenceScanBudget:
             return f"evidence exceeds aggregate byte limit of {self.max_bytes}"
         self.bytes += size
         return None
+
+
+class _PngMetadataBudget:
+    """Bound total decompressed textual metadata from one PNG."""
+
+    __slots__ = ("limit", "used")
+
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = _MAX_PNG_METADATA_BYTES if limit is None else max(0, limit)
+        self.used = 0
+
+    def reserve(self, size: int) -> bool:
+        if size < 0 or self.used > self.limit - size:
+            return False
+        self.used += size
+        return True
+
+    def error(self) -> str:
+        return f"PNG screenshot metadata exceeds the aggregate decompressed text limit of {self.limit} bytes"
 
 
 _SAFE_EVIDENCE_PATH = "<redacted-evidence-path>"
@@ -959,14 +979,22 @@ def _png_screenshot_error(data: bytes) -> str | None:
     return None
 
 
-def _inflate_png_text(payload: bytes, label: str) -> tuple[bytes | None, str | None]:
+def _inflate_png_text(
+    payload: bytes,
+    label: str,
+    metadata_budget: _PngMetadataBudget | None = None,
+) -> tuple[bytes | None, str | None]:
+    budget = metadata_budget or _PngMetadataBudget()
+    remaining = budget.limit - budget.used
+    if remaining < 0:
+        return None, budget.error()
     try:
         inflater = zlib.decompressobj()
-        decoded = inflater.decompress(payload, _MAX_JSON_INPUT_BYTES + 1)
+        decoded = inflater.decompress(payload, remaining + 1)
     except (MemoryError, OverflowError, zlib.error):
         return None, f"PNG screenshot {label} metadata has malformed compressed text"
-    if len(decoded) > _MAX_JSON_INPUT_BYTES or inflater.unconsumed_tail:
-        return None, f"PNG screenshot {label} metadata exceeds the bounded decompressed text limit"
+    if len(decoded) > remaining or inflater.unconsumed_tail:
+        return None, budget.error()
     if not inflater.eof:
         return None, f"PNG screenshot {label} metadata has truncated or malformed compressed text"
     if inflater.unused_data:
@@ -975,8 +1003,8 @@ def _inflate_png_text(payload: bytes, label: str) -> tuple[bytes | None, str | N
         decoded += inflater.flush()
     except (MemoryError, OverflowError, zlib.error):
         return None, f"PNG screenshot {label} metadata has malformed compressed text"
-    if len(decoded) > _MAX_JSON_INPUT_BYTES:
-        return None, f"PNG screenshot {label} metadata exceeds the bounded decompressed text limit"
+    if not budget.reserve(len(decoded)):
+        return None, budget.error()
     return decoded, None
 
 
@@ -986,6 +1014,14 @@ def _png_metadata_texts_checked(data: bytes) -> tuple[list[bytes], list[str]]:
         return [], []
     texts: list[bytes] = []
     errors: list[str] = []
+    metadata_budget = _PngMetadataBudget()
+
+    def append_text(text: bytes) -> None:
+        if metadata_budget.reserve(len(text)):
+            texts.append(text)
+        else:
+            errors.append(metadata_budget.error())
+
     offset = len(_PNG_SIGNATURE)
     while offset + 12 <= len(data):
         length = int.from_bytes(data[offset:offset + 4], "big")
@@ -1000,7 +1036,7 @@ def _png_metadata_texts_checked(data: bytes) -> tuple[list[bytes], list[str]]:
             if separator <= 0 or separator > 79:
                 errors.append("PNG screenshot tEXt metadata has a malformed keyword")
             else:
-                texts.append(payload[separator + 1:])
+                append_text(payload[separator + 1:])
         elif chunk_type == b"zTXt":
             separator = payload.find(b"\x00")
             if separator <= 0 or separator > 79 or separator + 2 >= len(payload):
@@ -1008,7 +1044,11 @@ def _png_metadata_texts_checked(data: bytes) -> tuple[list[bytes], list[str]]:
             elif payload[separator + 1] != 0:
                 errors.append("PNG screenshot zTXt metadata uses an unsupported compression method")
             else:
-                decoded, error = _inflate_png_text(payload[separator + 2:], "zTXt")
+                decoded, error = _inflate_png_text(
+                    payload[separator + 2:],
+                    "zTXt",
+                    metadata_budget,
+                )
                 if error is not None:
                     errors.append(error)
                 elif decoded is not None:
@@ -1039,9 +1079,13 @@ def _png_metadata_texts_checked(data: bytes) -> tuple[list[bytes], list[str]]:
                         elif method != b"\x00":
                             errors.append("PNG screenshot iTXt metadata uses an unsupported compression method")
                         elif flag == b"\x00":
-                            texts.append(text)
+                            append_text(text)
                         else:
-                            decoded, error = _inflate_png_text(text, "iTXt")
+                            decoded, error = _inflate_png_text(
+                                text,
+                                "iTXt",
+                                metadata_budget,
+                            )
                             if error is not None:
                                 errors.append(error)
                             elif decoded is not None:
@@ -1057,6 +1101,22 @@ def _png_metadata_texts(data: bytes) -> list[bytes]:
     return _png_metadata_texts_checked(data)[0]
 
 
+def _binary_printable_runs(data: bytes) -> Iterable[bytes]:
+    """Yield bounded candidate text runs from opaque image bytes."""
+    start: int | None = None
+    for index, byte in enumerate(data):
+        if 0x20 <= byte <= 0x7E:
+            if start is None:
+                start = index
+            continue
+        if start is not None:
+            if index - start >= 9:
+                yield data[start:index]
+            start = None
+    if start is not None and len(data) - start >= 9:
+        yield data[start:]
+
+
 def _binary_archive_serial_match(
     data: bytes,
     serial_sha256: str | None,
@@ -1064,39 +1124,56 @@ def _binary_archive_serial_match(
     serial_length: int | None,
     budget: _SerialScanBudget,
 ) -> bool:
-    if (
-        not isinstance(serial_sha256, str)
-        or not _SHA256.fullmatch(serial_sha256)
-        or not isinstance(serial_suffix, str)
-        or not _SERIAL_SUFFIX.fullmatch(serial_suffix)
-        or type(serial_length) is not int
-        or not 9 <= serial_length <= _MAX_SERIAL_LENGTH
-    ):
+    if not isinstance(serial_sha256, str) or not _SHA256.fullmatch(serial_sha256):
         return False
-    suffix = serial_suffix.encode("utf-8")
-    search_from = 0
-    while True:
-        suffix_start = data.find(suffix, search_from)
-        if suffix_start < 0:
-            return False
-        end = suffix_start + len(suffix)
-        start = end - serial_length
-        before = data[start - 1] if start > 0 else None
-        after = data[end] if end < len(data) else None
-        if start >= 0 and (before is None or not (chr(before).isalnum() or before == ord("_"))) and (
-            after is None or not (chr(after).isalnum() or after == ord("_"))
+    if isinstance(serial_suffix, str) and _SERIAL_SUFFIX.fullmatch(serial_suffix) and type(serial_length) is int and 9 <= serial_length <= _MAX_SERIAL_LENGTH:
+        suffix = serial_suffix.encode("utf-8")
+        search_from = 0
+        while True:
+            suffix_start = data.find(suffix, search_from)
+            if suffix_start < 0:
+                break
+            end = suffix_start + len(suffix)
+            start = end - serial_length
+            if start >= 0:
+                before = data[start - 1] if start > 0 else None
+                after = data[end] if end < len(data) else None
+                if (before is None or not (chr(before).isalnum() or before == ord("_"))) and (
+                    after is None or not (chr(after).isalnum() or after == ord("_"))
+                ):
+                    candidate = data[start:end]
+                    try:
+                        candidate.decode("utf-8")
+                    except UnicodeDecodeError:
+                        pass
+                    else:
+                        if not budget.take():
+                            return True
+                        if hashlib.sha256(candidate).hexdigest() == serial_sha256:
+                            return True
+            search_from = suffix_start + 1
+    if budget.exhausted:
+        return True
+    # Unknown PNG/JPEG chunks can carry text that is not exposed by the
+    # format-specific metadata parser.  Scan printable runs with the same
+    # bounded digest fallback used by structured evidence.
+    for raw_run in _binary_printable_runs(data):
+        try:
+            run = raw_run.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if _serial_digest_matches_uncached(
+            run,
+            serial_sha256,
+            serial_suffix,
+            serial_length,
+            serial_scan_budget=budget,
+            force_fallback=True,
         ):
-            candidate = data[start:end]
-            try:
-                candidate.decode("utf-8")
-            except UnicodeDecodeError:
-                pass
-            else:
-                if not budget.take():
-                    return True
-                if hashlib.sha256(candidate).hexdigest() == serial_sha256:
-                    return True
-        search_from = suffix_start + 1
+            return True
+        if budget.exhausted:
+            return True
+    return False
 
 
 def _jpeg_screenshot_error(data: bytes) -> str | None:
@@ -1363,12 +1440,16 @@ def _jpeg_screenshot_error(data: bytes) -> str | None:
                 cursor += symbol_count
             continue
         if marker == 0xC0:
+            if frame is not None:
+                return "JPEG screenshot contains multiple baseline frame headers"
             if len(payload) < 6 or payload[0] != 8:
                 return "JPEG screenshot supports only 8-bit baseline frames"
             height, width = struct.unpack(">HH", payload[1:5])
             component_count = payload[5]
             if width <= 0 or height <= 0 or component_count <= 0 or len(payload) != 6 + 3 * component_count:
                 return "JPEG screenshot has inconsistent frame dimensions or components"
+            if width * height * component_count > _MAX_IMAGE_DECODE_BYTES:
+                return "JPEG screenshot decoded pixel data exceeds the bounded size"
             components = []
             by_id: dict[int, dict[str, Any]] = {}
             cursor = 6
@@ -1485,7 +1566,7 @@ def _evidence_content_findings(
         serial_length=serial_length,
         serial_scan_budget=budget,
     )
-    if serial_sha256 and _serial_digest_matches(
+    if serial_sha256 and kind != "json" and _serial_digest_matches(
         text,
         serial_sha256,
         serial_suffix,
@@ -1624,6 +1705,7 @@ def _serial_digest_matches_uncached(
     serial_length: int | None = None,
     *,
     serial_scan_budget: _SerialScanBudget | None = None,
+    force_fallback: bool = False,
 ) -> bool:
     # Receipt metadata is an optimization hint, not proof. Bound both the
     # input and the substring work, and reject oversized material closed so an
@@ -1691,6 +1773,17 @@ def _serial_digest_matches_uncached(
                     return True
         return False
 
+    def aggregate_fallback_candidate(token: str) -> bool:
+        if token in _SAFE_DIAGNOSTIC_TOKENS or _SHA256.fullmatch(token) or _SHA1.fullmatch(token):
+            return False
+        if "_" in token and token.casefold() == token:
+            return False
+        if not 9 <= len(token) <= _SERIAL_SCAN_TOKEN_MAX or "/" in token or "." in token:
+            return False
+        letters = sum(char.isalpha() for char in token)
+        digits = sum(char.isdigit() for char in token)
+        return (letters >= 2 and digits >= 2) or (digits == 0 and token.isalpha() and token.isupper())
+
     def scan_token(token: str) -> bool:
         if len(token) > _SERIAL_SCAN_TOKEN_MAX:
             return True
@@ -1709,17 +1802,17 @@ def _serial_digest_matches_uncached(
             return True
         if budget_exhausted:
             return True
-        if budget.aggregate and declared_length is not None:
-            # The fixed-length digest search is the bounded aggregate fallback;
-            # it validates the observed candidate against serial_sha256 without
-            # turning every receipt token into an all-length scan.
-            return False
         if matches(token):
             return True
         if suffix and scan_suffix_anchored(token, suffix, _SERIAL_SCAN_CANDIDATE_MAX):
             return True
         if budget_exhausted:
             return True
+        if budget.aggregate and declared_length is not None and not force_fallback and not aggregate_fallback_candidate(token):
+            # Aggregate gate validation only spends the all-length fallback on
+            # bounded serial-like tokens; arbitrary receipt identifiers keep
+            # the aggregate scan within its shared work budget.
+            return False
         # Never trust a stale suffix or an incorrect declared length: the
         # bounded digest search remains the final source of truth.
         return scan_all(token, _MAX_SERIAL_LENGTH if declared_length is not None else _SERIAL_SCAN_CANDIDATE_MAX)
@@ -3584,6 +3677,7 @@ def record_test(
     if status not in STATUSES:
         raise HarnessError(f"invalid status: {_safe_diagnostic_value(status)}")
     receipt = load_json(receipt_path)
+    canonical_matrix = load_matrix()
     device = receipt.get("device")
     if not isinstance(device, dict) or device.get("authorized") is not True:
         raise BlockedError("cannot record a test without an authorized hardware receipt")
@@ -3705,6 +3799,7 @@ def record_test(
     )
     errors = validate_receipt(
         receipt,
+        canonical_matrix,
         receipt_root=root,
         check_evidence=True,
         serial_scan_budget=serial_scan_budget,
