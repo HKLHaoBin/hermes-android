@@ -24,6 +24,7 @@ object ProcUtil {
         val rootPath: String,
         val ownerToken: String?,
         val identities: MutableMap<Int, Long> = linkedMapOf(),
+        var unresolved: Boolean = false,
     )
 
     data class Proc(
@@ -233,6 +234,9 @@ object ProcUtil {
                 throw IOException("process owner lineage does not match owner record")
             }
         }
+        if (lineage?.unresolved == true) {
+            throw IOException("process owner lineage is unresolved")
+        }
         if (ownerToken.isNullOrBlank()) {
             if (lineage?.identities?.isNotEmpty() == true) {
                 throw IOException("process owner token is missing")
@@ -245,8 +249,17 @@ object ProcUtil {
             }
             return emptyList()
         }
-        val currentLineage = snapshot
+        val exactOwners = snapshot
             .filter { it.ownerTokenKnown && it.ownerToken == ownerToken }
+        if (exactOwners.isEmpty() && lineage?.identities?.isNotEmpty() == true &&
+            snapshot.any { !it.ownerTokenKnown && referencesRoot(it, rootPath) }) {
+            // The token owner has exited, but a process still references this
+            // root with unreadable/tokenless ownership metadata. Retain the
+            // unresolved lineage so cleanup cannot declare the root quiescent.
+            lineage.unresolved = true
+            throw IOException("process owner lineage is unresolved")
+        }
+        val currentLineage = exactOwners
             .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
             .toSet()
         val tracked = ArrayList<Proc>()

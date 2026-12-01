@@ -55,6 +55,7 @@ class HermesService : Service() {
         val root: String,
         val ownerToken: String,
         val lineage: MutableMap<Int, Long>,
+        val lineageUnresolved: Boolean,
     )
     private data class TeardownLease(
         val epoch: Long,
@@ -119,6 +120,10 @@ class HermesService : Service() {
         }
         val syntheticHandoff = intent?.getBooleanExtra(EXTRA_TEARDOWN_HANDOFF, false) == true
         if (syntheticHandoff && !acceptTeardownHandoff(intent)) {
+            // A rejected delayed start still consumes its own start id. The
+            // start-id fence prevents this stale delivery from stopping a newer
+            // foreground admission.
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, notification())
@@ -217,7 +222,7 @@ class HermesService : Service() {
                         commandGeneration += 1L
                         launchLocked()
                     } else if (worker?.isAlive == true &&
-                        (workerRetiring || process?.isAliveCompat() == false)) {
+                        (workerRetiring || process?.isAliveCompat() != true)) {
                         clearAutoRestartLocked()
                         latestCommand = Command.START
                         commandGeneration += 1L
@@ -228,6 +233,11 @@ class HermesService : Service() {
                         activeTeardownGeneration = commandGeneration
                         activeTeardownProcessGeneration = currentProcessCommandGeneration()
                         stopping = false
+                    } else if (worker?.isAlive == true) {
+                        // Preserve a repeated START after the liveness check.
+                        // If the process exits before the next lifecycle turn,
+                        // finishRuntimeWorker will still launch a replacement.
+                        pendingStart = true
                     }
                 }
             }
@@ -901,6 +911,9 @@ class HermesService : Service() {
             quiescePayload(installer.root.absolutePath)
             requireGeneration(generation)
             installer.pruneStaleSlots(::quiescePayload)
+            // Pruning can promote previous-good after deleting a corrupt active
+            // slot. Refresh the root before any install or launch decisions.
+            attemptedRoot = installer.root.absolutePath
 
             requireGeneration(generation)
             val needsInstall = installer.needsInstall(manifest)
@@ -963,13 +976,15 @@ class HermesService : Service() {
             }
             acquireWakeLock()
 
-            val cmd = RuntimeEnv.command(installer.root, manifest, port)
+            val launchRoot = attemptedRoot
+                ?: throw IOException("payload root unavailable before launch")
+            val cmd = RuntimeEnv.command(File(launchRoot), manifest, port)
             val pb = ProcessBuilder(ProcUtil.gatedCommand(cmd))
                 .directory(RuntimeEnv.home(this))
                 .redirectErrorStream(true)
             val env = pb.environment()
             RuntimeEnv.SCRUB.forEach { env.remove(it) }
-            env.putAll(RuntimeEnv.environment(this, installer.root, manifest, token))
+            env.putAll(RuntimeEnv.environment(this, File(launchRoot), manifest, token))
             val ready = File(cacheDir, "webui-$token.ready")
             readyFile = ready
             env["HERMES_ANDROID_READY"] = ready.absolutePath
@@ -979,7 +994,6 @@ class HermesService : Service() {
             env["HERMES_WEBUI_PASSWORD"] = token
             env[ProcUtil.OWNER_ENV] = ownerToken
             env.remove("HERMES_DASHBOARD_SESSION_TOKEN")
-            val launchRoot = attemptedRoot ?: installer.root.absolutePath
             log("启动：Hermes WebUI，手机本地端口 $port")
             val proc: java.lang.Process
             synchronized(lifecycleLock) {
@@ -1020,7 +1034,10 @@ class HermesService : Service() {
                     // No runtime code executes before this complete, nonempty
                     // identity is durable. Discovery/persistence failures retain
                     // the blocked launch handle for normal cleanup and STOP.
-                    writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)
+                    if (launchedLineage.unresolved) {
+                        throw IOException("Hermes runtime owner lineage is unresolved before launch publication")
+                    }
+                    writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities, launchedLineage.unresolved)
                     pid = childPid
                     processOwner = ProcessOwner(
                         proc,
@@ -1223,6 +1240,7 @@ class HermesService : Service() {
             scheduleReplacement = pendingStart &&
                 latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART) &&
                 !stopping && !teardownInProgress &&
+                autoRestartLease == null &&
                 isProcessCommandCurrent(currentProcessCommandGeneration())
             if (!scheduleReplacement) {
                 worker = null
@@ -1489,6 +1507,7 @@ class HermesService : Service() {
         root: String,
         ownerToken: String,
         lineage: Map<Int, Long>,
+        lineageUnresolved: Boolean = false,
     ) {
         synchronized(processWidePublicationLock) {
             if (root.isBlank() || ownerToken.isBlank() || lineage.isEmpty() || lineage.any { it.key <= 0 || it.value <= 0L }) {
@@ -1509,6 +1528,7 @@ class HermesService : Service() {
                 .put("format", 1)
                 .put("root", root)
                 .put("owner_token", ownerToken)
+                .put("lineage_unresolved", lineageUnresolved)
                 .put("lineage", org.json.JSONArray().apply {
                     lineage.toSortedMap().forEach { (pid, startTime) ->
                         put(org.json.JSONObject().put("pid", pid).put("start_time", startTime))
@@ -1541,6 +1561,10 @@ class HermesService : Service() {
         if (value.optString("root") != root) return null
         val ownerToken = value.optString("owner_token").takeIf { it.isNotBlank() }
             ?: throw IOException("process owner record has no owner token")
+        if (value.has("lineage_unresolved") && value.get("lineage_unresolved") !is Boolean) {
+            throw IOException("process owner record lineage status is invalid")
+        }
+        val lineageUnresolved = value.optBoolean("lineage_unresolved", false)
         val lineage = linkedMapOf<Int, Long>()
         value.optJSONArray("lineage")?.let { entries ->
             for (i in 0 until entries.length()) {
@@ -1551,7 +1575,12 @@ class HermesService : Service() {
                 lineage[pid] = startTime
             }
         }
-        return ProcessOwnerRecord(root, ownerToken, lineage)
+        return ProcessOwnerRecord(
+            root,
+            ownerToken,
+            lineage,
+            lineageUnresolved,
+        )
     }
 
     private fun readProcessOwnerRecord(root: String): String? =
@@ -1565,7 +1594,7 @@ class HermesService : Service() {
         if (record.lineage.isEmpty()) {
             throw IOException("process owner lineage is unavailable")
         }
-        return ProcUtil.OwnedLineage(record.root, record.ownerToken, record.lineage)
+        return ProcUtil.OwnedLineage(record.root, record.ownerToken, record.lineage, record.lineageUnresolved)
     }
 
     private fun persistProcessOwnerLineage(
@@ -1579,7 +1608,7 @@ class HermesService : Service() {
                 readProcessOwnerRecord(root) != ownerToken) {
                 throw IOException("process owner lineage changed during cleanup")
             }
-            writeProcessOwnerRecord(root, ownerToken, lineage.identities)
+            writeProcessOwnerRecord(root, ownerToken, lineage.identities, lineage.unresolved)
         }
     }
 
@@ -1636,8 +1665,13 @@ class HermesService : Service() {
         lineage: ProcUtil.OwnedLineage,
     ) {
         val snapshot = ProcUtil.list()
-        ProcUtil.captureOwnedLineage(root, ownerToken, snapshot, lineage)
-        persistProcessOwnerLineage(root, ownerToken, lineage)
+        try {
+            ProcUtil.captureOwnedLineage(root, ownerToken, snapshot, lineage)
+        } finally {
+            // Persist an unresolved marker even when the final snapshot catches
+            // a tokenless/reparented child and capture rejects cleanup.
+            persistProcessOwnerLineage(root, ownerToken, lineage)
+        }
     }
 
     private fun waitForProcessExit(
@@ -1650,6 +1684,7 @@ class HermesService : Service() {
             refreshOwnedLineage(root, ownerToken, lineage)
             Thread.sleep(100)
         }
+        refreshOwnedLineage(root, ownerToken, lineage)
         return proc.waitFor()
     }
 

@@ -92,7 +92,8 @@ class ReviewedSourceTests(unittest.TestCase):
         require_order(run, "pb.start()", "launchedProcess = proc",
                       "pendingProcessLaunch = PendingProcessLaunch(proc, launchRoot, ownerToken, generation)",
                       "ProcUtil.findOwnedChild(ownerToken)",
-                      "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)",
+                      "if (launchedLineage.unresolved)",
+                      "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities, launchedLineage.unresolved)",
                       "processOwner = ProcessOwner(", "pendingProcessLaunch = null",
                       'gate.write((ownerToken + "\\n").toByteArray(Charsets.UTF_8))')
         persist = method(self.service, "writeProcessOwnerRecord")
@@ -115,7 +116,10 @@ class ReviewedSourceTests(unittest.TestCase):
             if (!ProcUtil.isCurrent(childPid, childStartTime, ownerToken, launchRoot)) {
                 throw IOException("pending process identity changed before launch publication")
             }
-            writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)
+            if (launchedLineage.unresolved) {
+                throw IOException("Hermes runtime owner lineage is unresolved before launch publication")
+            }
+            writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities, launchedLineage.unresolved)
             pid = childPid
             processOwner = ProcessOwner(proc, childPid, childStartTime, launchRoot, ownerToken, generation,)
             pendingProcessLaunch = null
@@ -380,7 +384,7 @@ class ReviewedSourceTests(unittest.TestCase):
     def test_launched_owner_lineage_is_durable_before_process_publication(self):
         run = method(self.service, "runRuntime")
         lineage = method(self.service, "readProcessOwnerLineage")
-        persist = "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)"
+        persist = "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities, launchedLineage.unresolved)"
         self.assertIn(persist, run)
         self.assertIn("ProcUtil.captureOwnedLineage(launchRoot, ownerToken, ProcUtil.list())", run)
         self.assertLess(run.index(persist), run.index("processOwner = ProcessOwner("))
@@ -565,7 +569,8 @@ class ReviewedSourceTests(unittest.TestCase):
             run,
             "ProcUtil.findOwnedChild(ownerToken)",
             "val launchedLineage = ProcUtil.captureOwnedLineage(launchRoot, ownerToken, ProcUtil.list())",
-            "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities)",
+            "if (launchedLineage.unresolved)",
+            "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities, launchedLineage.unresolved)",
             "processOwner = ProcessOwner(",
             'gate.write((ownerToken + "\\n").toByteArray(Charsets.UTF_8))',
         )
@@ -698,7 +703,7 @@ class ReviewedSourceTests(unittest.TestCase):
         retiring = start[position(start, "else if (worker?.isAlive == true") :]
         require_order(
             retiring,
-            "process?.isAliveCompat() == false",
+            "process?.isAliveCompat() != true",
             "pendingStart = true",
             "activeTeardownGeneration = commandGeneration",
             "activeTeardownProcessGeneration = currentProcessCommandGeneration()",
@@ -713,6 +718,60 @@ class ReviewedSourceTests(unittest.TestCase):
             position(finish, fragment)
         replacement = body(self.service, "scheduleLaunchAfterWorkerExit")
         position(replacement, "latestCommand in setOf(Command.START, Command.RESTART, Command.AUTO_RESTART)")
+
+    def test_prune_refreshes_the_authoritative_launch_root(self):
+        run = body(self.service, "runRuntime")
+        post_prune = run[position(run, "installer.pruneStaleSlots(::quiescePayload)"):]
+        require_order(
+            post_prune,
+            "installer.pruneStaleSlots(::quiescePayload)",
+            "attemptedRoot = installer.root.absolutePath",
+            'val launchRoot = attemptedRoot ?: throw IOException("payload root unavailable before launch")',
+            "RuntimeEnv.command(File(launchRoot), manifest, port)",
+            "RuntimeEnv.environment(this, File(launchRoot), manifest, token)",
+            "ProcUtil.isCurrent(childPid, childStartTime, ownerToken, launchRoot)",
+            "writeProcessOwnerRecord(launchRoot, ownerToken, launchedLineage.identities, launchedLineage.unresolved)",
+        )
+        self.assertNotIn("RuntimeEnv.command(installer.root", self.service)
+        self.assertNotIn("RuntimeEnv.environment(this, installer.root", self.service)
+
+    def test_lineage_refreshes_after_parent_exit_and_retains_unresolved_metadata(self):
+        wait = method(self.service, "waitForProcessExit")
+        refresh = "refreshOwnedLineage(root, ownerToken, lineage)"
+        self.assertGreaterEqual(wait.count(refresh), 2)
+        self.assertLess(wait.rfind(refresh), wait.index("return proc.waitFor()"))
+
+        candidates = method(self.procutil, "ownedCandidates")
+        self.assertIn("lineage?.unresolved", candidates)
+        self.assertIn("lineage.unresolved = true", candidates)
+        self.assertIn("referencesRoot(it, rootPath)", candidates)
+
+        write = method(self.service, "writeProcessOwnerRecord")
+        metadata = method(self.service, "readProcessOwnerMetadata")
+        read_lineage = method(self.service, "readProcessOwnerLineage")
+        persist = method(self.service, "persistProcessOwnerLineage")
+        self.assertIn('put("lineage_unresolved",', write)
+        self.assertIn("lineageUnresolved", metadata)
+        self.assertIn("record.lineageUnresolved", read_lineage)
+        self.assertIn("lineage.unresolved", persist)
+
+    def test_stale_synthetic_handoff_acknowledges_its_start_id(self):
+        start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]
+        rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"):]
+        rejected_body = rejected.split("return START_NOT_STICKY", 1)[0]
+        self.assertIn("stopSelfResult(startId)", rejected_body)
+        self.assertLess(rejected_body.index("stopSelfResult(startId)"), rejected.index("return START_NOT_STICKY"))
+        self.assertNotIn("startForeground", rejected_body)
+        self.assertNotIn("stopForegroundCompat()", rejected_body)
+
+    def test_idempotent_start_preserves_a_replacement_intent_across_liveness_race(self):
+        start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]
+        self.assertIn("process?.isAliveCompat() != false", start)
+        self.assertIn("process?.isAliveCompat() != true", start)
+        self.assertIn("} else if (worker?.isAlive == true) {", start)
+        self.assertIn("pendingStart = true", start)
+        finish = method(self.service, "finishRuntimeWorker")
+        self.assertIn("autoRestartLease == null", finish)
 
 
 if __name__ == "__main__":
