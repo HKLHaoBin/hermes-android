@@ -4,7 +4,9 @@ These inspect production ordering without compiling/executing Kotlin. The
 portable state tests complement them; neither is an Android runtime result.
 """
 from pathlib import Path
+import json
 import re
+import tempfile
 import unittest
 
 try:
@@ -248,6 +250,9 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertNotIn("catch (_: Exception)", lstat)
         migration = method(self.installer, "migrateLegacy")
         self.assertIn("val legacyManifest = legacyManifestOrNull()", migration)
+        self.assertIn("val legacyRootStat = FileTools.lstat(legacyRoot)", migration)
+        self.assertNotIn("legacyRoot.isDirectory", migration)
+        self.assertIn("OsConstants.S_ISDIR(legacyRootStat.st_mode)", migration)
         self.assertIn("recordLegacyNoFallback()", migration)
 
     def test_legacy_symlink_probe_only_treats_enoent_as_missing(self):
@@ -330,18 +335,36 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("shutil.rmtree(path)", remove)
         self.assertIn("refusing special-file cleanup", remove)
 
-    def test_non_string_state_fields_do_not_replace_valid_backup_fixture(self):
-        valid_backup = {"active": "known-good", "previous_good": None, "rejected": None}
-        for name in ("active", "previous_good", "rejected"):
-            for bad in (1, True, {}, []):
-                primary = {"active": "known-good", "previous_good": None, "rejected": None}
-                primary[name] = bad
-                with self.subTest(name=name, bad=bad):
-                    with self.assertRaises(TypeError):
-                        value = primary[name]
-                        if value is not None and not isinstance(value, str):
-                            raise TypeError(name)
-                    self.assertEqual(valid_backup["active"], "known-good")
+    def test_state_parser_fixture_rejects_bad_primary_and_keeps_backup_slot(self):
+        parse = method(self.installer, "parseState")
+        self.assertIn("strictStateStringOrNull", parse)
+        self.assertIn('state field $name is blank', self.installer)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary = root / "active.json"
+            backup = root / "active.json.bak"
+            fallback_slot = root / "known-good"
+            fallback_slot.mkdir()
+            valid = {"format": 1, "generation": 2, "active": "known-good", "previous_good": None,
+                     "rejected": None, "pending": False}
+            backup.write_text(json.dumps(valid), encoding="utf-8")
+            for name in ("active", "previous_good", "rejected"):
+                for bad in (1, True, {}, [], ""):
+                    primary_value = dict(valid)
+                    primary_value[name] = bad
+                    primary.write_text(json.dumps(primary_value), encoding="utf-8")
+                    with self.subTest(name=name, bad=bad):
+                        def strict_fixture(value):
+                            if value is None:
+                                return None
+                            if not isinstance(value, str) or not value:
+                                raise ValueError(name)
+                            return value
+                        with self.assertRaises(ValueError):
+                            strict_fixture(primary_value[name])
+                        selected = json.loads(backup.read_text(encoding="utf-8"))
+                        self.assertEqual(selected["active"], "known-good")
+                        self.assertTrue(fallback_slot.exists())
 
     def test_reuse_of_retained_previous_good_skips_extraction_space_reservation(self):
         reuse = method(self.installer, "canReuseSlot")

@@ -472,8 +472,12 @@ class PayloadInstaller(private val context: Context) {
             finishLegacyMigration(cancelled, beforeMigrate)
             return LegacyMigrationResult.MIGRATED
         }
-        if (activeSlotId() != null || !legacyRoot.isDirectory || FileTools.isSymlink(legacyRoot)) {
+        if (activeSlotId() != null) {
             return LegacyMigrationResult.NONE
+        }
+        val legacyRootStat = FileTools.lstat(legacyRoot) ?: return LegacyMigrationResult.NONE
+        if (OsConstants.S_ISLNK(legacyRootStat.st_mode) || !OsConstants.S_ISDIR(legacyRootStat.st_mode)) {
+            throw IOException("legacy root is not a directory")
         }
         val legacyManifest = legacyManifestOrNull()
         if (legacyManifest == null) {
@@ -1149,7 +1153,8 @@ class PayloadInstaller(private val context: Context) {
         if (!value.has(name) || value.isNull(name)) return null
         val raw = value.get(name)
         if (raw !is String) throw StateCorruptionException("state field $name is not a string")
-        return raw.takeIf { it.isNotBlank() }
+        if (raw.isBlank()) throw StateCorruptionException("state field $name is blank")
+        return raw
     }
 
     private fun writeState(
