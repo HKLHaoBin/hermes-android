@@ -865,6 +865,8 @@ def _png_screenshot_error(data: bytes) -> str | None:
         chunk_type = data[offset + 4:offset + 8]
         if any(byte < 65 or byte > 122 or 90 < byte < 97 for byte in chunk_type):
             return "PNG screenshot contains an invalid chunk type"
+        if chunk_type in {b"acTL", b"fcTL", b"fdAT"}:
+            return "PNG screenshot APNG animation chunks are not supported by the bounded decoder"
         chunk_end = offset + 12 + length
         if chunk_end > len(data):
             return "PNG screenshot is truncated inside a chunk"
@@ -957,55 +959,102 @@ def _png_screenshot_error(data: bytes) -> str | None:
     return None
 
 
-def _png_metadata_texts(data: bytes) -> list[bytes]:
-    """Extract bounded PNG textual metadata for the redaction pass."""
+def _inflate_png_text(payload: bytes, label: str) -> tuple[bytes | None, str | None]:
+    try:
+        inflater = zlib.decompressobj()
+        decoded = inflater.decompress(payload, _MAX_JSON_INPUT_BYTES + 1)
+    except (MemoryError, OverflowError, zlib.error):
+        return None, f"PNG screenshot {label} metadata has malformed compressed text"
+    if len(decoded) > _MAX_JSON_INPUT_BYTES or inflater.unconsumed_tail:
+        return None, f"PNG screenshot {label} metadata exceeds the bounded decompressed text limit"
+    if not inflater.eof:
+        return None, f"PNG screenshot {label} metadata has truncated or malformed compressed text"
+    if inflater.unused_data:
+        return None, f"PNG screenshot {label} metadata has trailing compressed bytes"
+    try:
+        decoded += inflater.flush()
+    except (MemoryError, OverflowError, zlib.error):
+        return None, f"PNG screenshot {label} metadata has malformed compressed text"
+    if len(decoded) > _MAX_JSON_INPUT_BYTES:
+        return None, f"PNG screenshot {label} metadata exceeds the bounded decompressed text limit"
+    return decoded, None
+
+
+def _png_metadata_texts_checked(data: bytes) -> tuple[list[bytes], list[str]]:
+    """Extract PNG textual metadata and reject malformed compressed chunks."""
     if not data.startswith(_PNG_SIGNATURE):
-        return []
+        return [], []
     texts: list[bytes] = []
+    errors: list[str] = []
     offset = len(_PNG_SIGNATURE)
     while offset + 12 <= len(data):
         length = int.from_bytes(data[offset:offset + 4], "big")
         chunk_type = data[offset + 4:offset + 8]
         chunk_end = offset + 12 + length
         if chunk_end > len(data):
+            errors.append("PNG screenshot textual metadata is truncated inside a chunk")
             break
         payload = data[offset + 8:offset + 8 + length]
         if chunk_type == b"tEXt":
             separator = payload.find(b"\x00")
-            if separator >= 0:
+            if separator <= 0 or separator > 79:
+                errors.append("PNG screenshot tEXt metadata has a malformed keyword")
+            else:
                 texts.append(payload[separator + 1:])
         elif chunk_type == b"zTXt":
             separator = payload.find(b"\x00")
-            if separator >= 0 and separator + 2 <= len(payload) and payload[separator + 1] == 0:
-                try:
-                    inflater = zlib.decompressobj()
-                    decoded = inflater.decompress(payload[separator + 2:], _MAX_JSON_INPUT_BYTES + 1)
-                    if not inflater.unconsumed_tail and inflater.eof and not inflater.unused_data:
-                        decoded += inflater.flush()
-                        if len(decoded) <= _MAX_JSON_INPUT_BYTES:
-                            texts.append(decoded)
-                except (MemoryError, OverflowError, zlib.error):
-                    pass
+            if separator <= 0 or separator > 79 or separator + 2 >= len(payload):
+                errors.append("PNG screenshot zTXt metadata has a malformed payload")
+            elif payload[separator + 1] != 0:
+                errors.append("PNG screenshot zTXt metadata uses an unsupported compression method")
+            else:
+                decoded, error = _inflate_png_text(payload[separator + 2:], "zTXt")
+                if error is not None:
+                    errors.append(error)
+                elif decoded is not None:
+                    texts.append(decoded)
         elif chunk_type == b"iTXt":
-            parts = payload.split(b"\x00", 4)
-            if len(parts) == 5:
-                _keyword, flag, method, _language, text = parts
-                if flag == b"0":
-                    texts.append(text)
-                elif flag == b"1" and method == b"0":
-                    try:
-                        inflater = zlib.decompressobj()
-                        decoded = inflater.decompress(text, _MAX_JSON_INPUT_BYTES + 1)
-                        if not inflater.unconsumed_tail and inflater.eof and not inflater.unused_data:
-                            decoded += inflater.flush()
-                            if len(decoded) <= _MAX_JSON_INPUT_BYTES:
+            keyword_end = payload.find(b"\x00")
+            if keyword_end <= 0 or keyword_end > 79 or keyword_end + 3 > len(payload):
+                errors.append("PNG screenshot iTXt metadata has a malformed payload")
+            else:
+                keyword = payload[:keyword_end]
+                flag = payload[keyword_end + 1:keyword_end + 2]
+                method = payload[keyword_end + 2:keyword_end + 3]
+                language_start = keyword_end + 3
+                language_end = payload.find(b"\x00", language_start)
+                if language_end < 0:
+                    errors.append("PNG screenshot iTXt metadata has a malformed language tag")
+                else:
+                    translated_start = language_end + 1
+                    translated_end = payload.find(b"\x00", translated_start)
+                    if translated_end < 0:
+                        errors.append("PNG screenshot iTXt metadata has a malformed translated keyword")
+                    else:
+                        text = payload[translated_end + 1:]
+                        if not 1 <= len(keyword) <= 79:
+                            errors.append("PNG screenshot iTXt metadata has a malformed keyword")
+                        elif flag not in {b"\x00", b"\x01"}:
+                            errors.append("PNG screenshot iTXt metadata has an invalid compression flag")
+                        elif method != b"\x00":
+                            errors.append("PNG screenshot iTXt metadata uses an unsupported compression method")
+                        elif flag == b"\x00":
+                            texts.append(text)
+                        else:
+                            decoded, error = _inflate_png_text(text, "iTXt")
+                            if error is not None:
+                                errors.append(error)
+                            elif decoded is not None:
                                 texts.append(decoded)
-                    except (MemoryError, OverflowError, zlib.error):
-                        pass
         if chunk_type == b"IEND":
             break
         offset = chunk_end
-    return texts
+    return texts, errors
+
+
+def _png_metadata_texts(data: bytes) -> list[bytes]:
+    """Extract bounded PNG textual metadata for the redaction pass."""
+    return _png_metadata_texts_checked(data)[0]
 
 
 def _binary_archive_serial_match(
@@ -1198,6 +1247,9 @@ def _jpeg_screenshot_error(data: bytes) -> str | None:
         mcu_columns = (frame["width"] + 8 * max_h - 1) // (8 * max_h)
         mcu_rows = (frame["height"] + 8 * max_v - 1) // (8 * max_v)
         blocks_per_mcu = sum(component["h"] * component["v"] for component in components)
+        decoded_pixel_bytes = frame["width"] * frame["height"] * len(components)
+        if decoded_pixel_bytes <= 0 or decoded_pixel_bytes > _MAX_IMAGE_DECODE_BYTES:
+            return "JPEG screenshot decoded pixel data exceeds the bounded size"
         total_blocks = mcu_columns * mcu_rows * blocks_per_mcu
         block_components = [
             component
@@ -1385,7 +1437,11 @@ def _evidence_content_findings(
         if screenshot_error is not None:
             return [f"evidence: {path}: {screenshot_error}"]
         findings: list[str] = []
-        metadata = _png_metadata_texts(data) if data.startswith(_PNG_SIGNATURE) else []
+        metadata: list[bytes] = []
+        if data.startswith(_PNG_SIGNATURE):
+            metadata, metadata_errors = _png_metadata_texts_checked(data)
+            if metadata_errors:
+                return [f"evidence: {path}: {error}" for error in metadata_errors]
         for index, raw_text in enumerate(metadata):
             text = raw_text.decode("utf-8", errors="replace")
             metadata_path = f"{path}.metadata[{index}]"
@@ -1640,31 +1696,30 @@ def _serial_digest_matches_uncached(
             return True
         suffix = serial_suffix if isinstance(serial_suffix, str) and _SERIAL_SUFFIX.fullmatch(serial_suffix) else None
         if budget.aggregate and declared_length is not None and suffix is not None:
-            # Gate validation shares one aggregate budget across all receipts.
-            # A valid suffix is the bounded anchor for the only candidate that
-            # can be the declared serial; ordinary JSON/hash tokens do not get
-            # an O(n) substring-hash scan for every receipt.
-            return scan_declared_suffix(token, suffix, declared_length)
+            # Gate validation may use the declared suffix as a bounded fast path,
+            # but receipt metadata is not proof.  A stale or malicious suffix
+            # must fall through to the bounded digest search below.
+            if scan_declared_suffix(token, suffix, declared_length):
+                return True
+            if budget_exhausted:
+                return True
         # serial_length is receipt metadata, not proof. Use it as a fast path,
         # then derive candidate lengths from the observed digest if it misses.
         if declared_length is not None and scan_fixed_length(token, declared_length):
             return True
         if budget_exhausted:
             return True
+        if budget.aggregate and declared_length is not None:
+            # The fixed-length digest search is the bounded aggregate fallback;
+            # it validates the observed candidate against serial_sha256 without
+            # turning every receipt token into an all-length scan.
+            return False
         if matches(token):
-            return True
-        if budget_exhausted:
             return True
         if suffix and scan_suffix_anchored(token, suffix, _SERIAL_SCAN_CANDIDATE_MAX):
             return True
         if budget_exhausted:
             return True
-        if suffix and serial_scan_budget is not None and serial_scan_budget.aggregate and declared_length is not None:
-            # A valid receipt suffix is the bounded anchor for its serial.  Do
-            # not spend the global fallback budget scanning every substring of
-            # ordinary hash/log tokens; malformed metadata still takes the
-            # conservative unanchored path above.
-            return False
         # Never trust a stale suffix or an incorrect declared length: the
         # bounded digest search remains the final source of truth.
         return scan_all(token, _MAX_SERIAL_LENGTH if declared_length is not None else _SERIAL_SCAN_CANDIDATE_MAX)
@@ -3666,6 +3721,7 @@ def evaluate_gate(
     matrix: dict[str, Any],
     *,
     receipt_roots: list[Path] | None = None,
+    receipt_count_exceeded: bool = False,
 ) -> dict[str, Any]:
     reasons: list[str] = []
     slot_reports: list[dict[str, Any]] = []
@@ -3673,8 +3729,11 @@ def evaluate_gate(
     optional_failures: list[dict[str, Any]] = []
     valid_receipts: dict[str, dict[str, Any]] = {}
     required_has_fail = False
-    if len(receipts) > _MAX_GATE_RECEIPTS:
+    if receipt_count_exceeded:
         reasons.append(f"gate receipt count exceeds aggregate limit of {_MAX_GATE_RECEIPTS}")
+    if len(receipts) > _MAX_GATE_RECEIPTS:
+        if not receipt_count_exceeded:
+            reasons.append(f"gate receipt count exceeds aggregate limit of {_MAX_GATE_RECEIPTS}")
         receipts = receipts[:_MAX_GATE_RECEIPTS]
         if receipt_roots is not None:
             receipt_roots = receipt_roots[:_MAX_GATE_RECEIPTS]
@@ -3872,18 +3931,40 @@ def _command_record(args: argparse.Namespace) -> int:
     return EXIT_PASS
 
 
+def _bounded_gate_receipt_paths(root: Path) -> tuple[list[Path], bool]:
+    """Enumerate at most one over-budget batch of gate receipt files."""
+    paths: list[Path] = []
+    try:
+        for path in root.glob("*.json"):
+            if not path.is_file():
+                continue
+            paths.append(path)
+            if len(paths) > _MAX_GATE_RECEIPTS:
+                return sorted(paths[:_MAX_GATE_RECEIPTS]), True
+    except OSError as exc:
+        raise HarnessError(f"cannot enumerate gate receipts: {type(exc).__name__}") from exc
+    return sorted(paths), False
+
+
 def _command_gate(args: argparse.Namespace) -> int:
     matrix = load_matrix(Path(args.matrix))
     root = Path(args.receipts_dir)
     receipts: list[dict[str, Any]] = []
     receipt_roots: list[Path] = []
+    receipt_count_exceeded = False
     if root.is_dir():
-        for path in sorted(root.glob("*.json")):
+        receipt_paths, receipt_count_exceeded = _bounded_gate_receipt_paths(root)
+        for path in receipt_paths:
             value = load_json(path)
             if value.get("receipt_kind") == RECEIPT_KIND:
                 receipts.append(value)
                 receipt_roots.append(path.parent)
-    result = evaluate_gate(receipts, matrix, receipt_roots=receipt_roots)
+    result = evaluate_gate(
+        receipts,
+        matrix,
+        receipt_roots=receipt_roots,
+        receipt_count_exceeded=receipt_count_exceeded,
+    )
     if args.output:
         _write_json_atomic(Path(args.output), result)
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))

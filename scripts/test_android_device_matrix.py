@@ -45,25 +45,30 @@ def _png_1x1(idat_payload: bytes | None = None) -> bytes:
     )
 
 
-def _png_1x1_with_text(text: bytes) -> bytes:
-    def chunk(kind: bytes, payload: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(payload))
-            + kind
-            + payload
-            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
-        )
-
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
     return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
-        + chunk(b"tEXt", b"Comment\x00" + text)
-        + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00\xff"))
-        + chunk(b"IEND", b"")
+        struct.pack(">I", len(payload))
+        + kind
+        + payload
+        + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
     )
 
 
-def _jpeg_1x1(scan_data: bytes = b"\x3f") -> bytes:
+def _png_1x1_with_chunks(chunks: list[tuple[bytes, bytes]]) -> bytes:
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        + b"".join(_png_chunk(kind, payload) for kind, payload in chunks)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00\xff"))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _png_1x1_with_text(text: bytes) -> bytes:
+    return _png_1x1_with_chunks([(b"tEXt", b"Comment\x00" + text)])
+
+
+def _jpeg_1x1(scan_data: bytes = b"\x3f", *, width: int = 1, height: int = 1) -> bytes:
     def segment(marker: int, payload: bytes) -> bytes:
         return b"\xff" + bytes([marker]) + struct.pack(">H", len(payload) + 2) + payload
 
@@ -76,7 +81,7 @@ def _jpeg_1x1(scan_data: bytes = b"\x3f") -> bytes:
         + segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00")
         + segment(0xDB, quant)
         + segment(0xC4, dc_table + ac_table)
-        + segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00")
+        + segment(0xC0, b"\x08" + struct.pack(">HH", height, width) + b"\x01\x01\x11\x00")
         + segment(0xDA, b"\x01\x01\x00\x00\x3f\x00")
         + scan_data
         + b"\xff\xd9"
@@ -1011,6 +1016,29 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             )
         )
 
+    def test_gate_redaction_falls_back_when_declared_serial_suffix_is_wrong(self):
+        raw_serial = "R58M1234567"
+        receipt_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "A13-Google"
+            receipt = self._materialize_pass_receipt(root)
+            receipt["device"].update(
+                serial_sha256=receipt_digest,
+                serial_suffix="ZZZZ",
+                serial_length=len(raw_serial),
+                device_id=f"device-{raw_serial}",
+            )
+            for test in receipt["tests"]:
+                evidence_path = root / test["evidence"][0]["path"]
+                evidence_path.write_text(json.dumps(proof_fixture(receipt, test)), encoding="utf-8")
+                test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            result = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+            )
+            self.assertTrue(any("serial" in reason.lower() for reason in result["reasons"]), result)
+
     def test_serial_redaction_fails_closed_before_hashing_an_unbounded_token(self):
         raw_serial = "R58M1234567"
         serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
@@ -1280,6 +1308,110 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         rendered = "\n".join(findings)
         self.assertNotIn(raw_serial, rendered)
         self.assertTrue(any("redaction" in finding.lower() for finding in findings), findings)
+
+    def test_screenshot_scans_and_rejects_compressed_png_text_metadata(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        compressed_serial = zlib.compress(f"serial={raw_serial}".encode("ascii"))
+        valid_cases = (
+            _png_1x1_with_chunks([(b"zTXt", b"Comment\x00\x00" + compressed_serial)]),
+            _png_1x1_with_chunks([(b"iTXt", b"Comment\x00\x01\x00\x00\x00" + compressed_serial)]),
+        )
+        for data in valid_cases:
+            findings = matrix._evidence_content_findings(
+                data,
+                "evidence.bytes",
+                serial_digest,
+                raw_serial[-4:],
+                len(raw_serial),
+                kind="screenshot",
+            )
+            self.assertTrue(any("redaction" in finding.lower() for finding in findings), findings)
+
+        oversized = zlib.compress(b"x" * (matrix._MAX_JSON_INPUT_BYTES + 1))
+        malformed_cases = (
+            ("zTXt compression method", _png_1x1_with_chunks([(b"zTXt", b"Comment\x00\x01" + compressed_serial)])),
+            ("zTXt trailing bytes", _png_1x1_with_chunks([(b"zTXt", b"Comment\x00\x00" + compressed_serial + b"trailing")])),
+            ("iTXt compression flag", _png_1x1_with_chunks([(b"iTXt", b"Comment\x00\x02\x00\x00\x00" + compressed_serial)])),
+            ("iTXt trailing bytes", _png_1x1_with_chunks([(b"iTXt", b"Comment\x00\x01\x00\x00\x00" + compressed_serial + b"trailing")])),
+            ("zTXt decompressed budget", _png_1x1_with_chunks([(b"zTXt", b"Comment\x00\x00" + oversized)])),
+        )
+        for label, data in malformed_cases:
+            with self.subTest(metadata=label):
+                findings = matrix._evidence_content_findings(data, "evidence.bytes", kind="screenshot")
+                self.assertTrue(
+                    any("metadata" in finding.lower() or "compressed" in finding.lower() for finding in findings),
+                    findings,
+                )
+
+    def test_public_screenshot_path_rejects_compressed_metadata_apng_and_jpeg_budget(self):
+        raw_serial = "R58M1234567"
+        compressed_serial = zlib.compress(f"serial={raw_serial}".encode("ascii"))
+        cases = (
+            (
+                "compressed-serial",
+                _png_1x1_with_chunks([(b"zTXt", b"Comment\x00\x00" + compressed_serial)]),
+                "redaction",
+                True,
+            ),
+            (
+                "trailing-ztxt",
+                _png_1x1_with_chunks([(b"zTXt", b"Comment\x00\x00" + zlib.compress(b"safe") + b"trailing")]),
+                "metadata",
+                False,
+            ),
+            (
+                "apng",
+                _png_1x1_with_chunks([(b"acTL", struct.pack(">II", 1, 0))]),
+                "apng",
+                False,
+            ),
+            (
+                "large-jpeg",
+                _jpeg_1x1(width=8193, height=8193),
+                "decoded",
+                False,
+            ),
+        )
+        for label, data, expected, contains_serial in cases:
+            with self.subTest(screenshot=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                evidence = root / f"{label}.bin"
+                evidence.write_bytes(data)
+                receipt = receipt_fixture()
+                if contains_serial:
+                    receipt["device"].update(
+                        serial_sha256=hashlib.sha256(raw_serial.encode("utf-8")).hexdigest(),
+                        serial_suffix=raw_serial[-4:],
+                        serial_length=len(raw_serial),
+                    )
+                test = next(item for item in receipt["tests"] if item["id"] == "RD-WEB-01")
+                test.update(
+                    status="FAIL",
+                    observed="The screenshot evidence was rejected by a bounded public path.",
+                    reason="The screenshot contract did not accept the evidence.",
+                    failure_class="webview",
+                    evidence=[{
+                        "path": evidence.name,
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "kind": "screenshot",
+                    }],
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                )
+                receipt["aggregate_status"] = "FAIL"
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                self.assertTrue(any(expected in error.lower() for error in errors), errors)
+
+    def test_screenshot_rejects_apng_animation_chunks(self):
+        data = _png_1x1_with_chunks([(b"acTL", struct.pack(">II", 1, 0))])
+        findings = matrix._evidence_content_findings(data, "evidence.apng", kind="screenshot")
+        self.assertTrue(any("apng" in finding.lower() or "animation" in finding.lower() for finding in findings), findings)
+
+    def test_screenshot_rejects_jpeg_dimensions_over_decoded_pixel_budget(self):
+        data = _jpeg_1x1(width=8193, height=8193)
+        findings = matrix._evidence_content_findings(data, "evidence.large.jpg", kind="screenshot")
+        self.assertTrue(any("decoded" in finding.lower() or "pixel" in finding.lower() for finding in findings), findings)
 
     def test_screenshot_validation_rejects_invalid_png_inflate_and_jpeg_entropy(self):
         invalid_png = _png_1x1(b"not-a-zlib-stream")
@@ -1583,6 +1715,34 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             result = matrix.evaluate_gate([receipt], matrix_data, receipt_roots=[root])
             self.assertEqual(result["status"], "BLOCKED")
             self.assertFalse(result["eligible"])
+
+    def test_gate_cli_bounds_receipt_directory_before_loading_every_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "receipts"
+            root.mkdir()
+            for index in range(matrix._MAX_GATE_RECEIPTS + 8):
+                (root / f"{index:03d}.json").write_text("{}", encoding="utf-8")
+            real_load_json = matrix.load_json
+            loaded_receipts = []
+
+            def spy_load_json(path):
+                if Path(path).resolve() == matrix.DEFAULT_MATRIX_PATH.resolve():
+                    return real_load_json(path)
+                loaded_receipts.append(Path(path))
+                return {}
+
+            with patch.object(matrix, "load_json", side_effect=spy_load_json):
+                result = matrix.main(
+                    [
+                        "gate",
+                        "--receipts-dir",
+                        str(root),
+                        "--matrix",
+                        str(matrix.DEFAULT_MATRIX_PATH),
+                    ]
+                )
+            self.assertEqual(result, matrix.EXIT_BLOCKED)
+            self.assertLessEqual(len(loaded_receipts), matrix._MAX_GATE_RECEIPTS)
 
     def test_gate_shares_serial_and_evidence_budgets_across_duplicate_receipts(self):
         with tempfile.TemporaryDirectory() as tmp:
