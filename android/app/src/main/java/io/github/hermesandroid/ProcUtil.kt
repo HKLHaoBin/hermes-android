@@ -94,16 +94,25 @@ object ProcUtil {
         if (!File("/proc/$pid").exists()) false else null
     }
 
-    private fun launchMarkerValue(pid: Int): String? = try {
+    private data class LaunchEnvironment(val rootPath: String?, val marker: String?)
+
+    private fun launchEnvironment(pid: Int): LaunchEnvironment? = try {
         val fields = File("/proc/$pid/environ").readBytes()
             .toString(Charsets.UTF_8)
             .split('\u0000')
-        fields.firstOrNull { it.startsWith("HERMES_ANDROID_LAUNCH_ID=") }
-            ?.removePrefix("HERMES_ANDROID_LAUNCH_ID=")
-            ?.takeIf { it.isNotEmpty() }
+        LaunchEnvironment(
+            rootPath = fields.firstOrNull { it.startsWith("HERMES_ANDROID_TOOLCHAIN_ROOT=") }
+                ?.removePrefix("HERMES_ANDROID_TOOLCHAIN_ROOT=")
+                ?.takeIf { it.isNotEmpty() },
+            marker = fields.firstOrNull { it.startsWith("HERMES_ANDROID_LAUNCH_ID=") }
+                ?.removePrefix("HERMES_ANDROID_LAUNCH_ID=")
+                ?.takeIf { it.isNotEmpty() },
+        )
     } catch (_: Exception) {
         null
     }
+
+    private fun launchMarkerValue(pid: Int): String? = launchEnvironment(pid)?.marker
 
     private fun hasLaunchMarker(pid: Int, marker: String): Boolean = launchMarkerState(pid, marker) == true
 
@@ -272,45 +281,106 @@ object ProcUtil {
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
     fun sweep(rootPath: String): SweepResult {
-        fun candidates(): Pair<List<Pair<Proc, String>>, Boolean> {
-            val observed = snapshot()
-            if (!observed.complete) return emptyList<Pair<Proc, String>>() to false
-            val result = ArrayList<Pair<Proc, String>>()
-            for (proc in observed.processes.filter { it.cmdline.contains(rootPath) }) {
-                if (proc.uid == null) return emptyList<Pair<Proc, String>>() to false
-                if (proc.uid != Process.myUid()) continue
-                val marker = launchMarkerValue(proc.pid) ?: return emptyList<Pair<Proc, String>>() to false
-                result.add(proc to marker)
+        // The durable root and launch marker identify owner seeds; descendants
+        // are admitted by stable PID start-time and parent lineage, not cmdline.
+        val initial = snapshot()
+        if (!initial.complete) return SweepResult(0, false)
+        val discovered = ArrayList<Pair<Proc, String>>()
+        for (proc in initial.processes.filter { it.uid == Process.myUid() }) {
+            val environment = launchEnvironment(proc.pid) ?: return SweepResult(0, false)
+            if (environment.rootPath == rootPath) {
+                val marker = environment.marker ?: return SweepResult(0, false)
+                discovered.add(proc to marker)
+            }
+        }
+        val roots = discovered.filter { it.first.cmdline.contains(rootPath) }
+        val seeds = if (roots.isNotEmpty()) roots else discovered
+        if (seeds.isEmpty()) return SweepResult(0, true)
+
+        val seedMarkers = seeds.associate { it.first.pid to it.second }
+        val seedPids = seedMarkers.keys
+        val expectedStarts = linkedMapOf<Int, String>()
+        for ((seed, _) in seeds) {
+            expectedStarts[seed.pid] = seed.startTime
+            for (descendant in descendants(seed.pid, initial.processes)) {
+                initial.processes.firstOrNull { it.pid == descendant }?.let {
+                    expectedStarts[it.pid] = it.startTime
+                }
+            }
+        }
+
+        fun owned(snapshot: ProcessSnapshot): Pair<List<Proc>, Boolean> {
+            val byPid = snapshot.processes.associateBy { it.pid }
+            var changed: Boolean
+            do {
+                changed = false
+                for (proc in snapshot.processes) {
+                    val parent = byPid[proc.ppid] ?: continue
+                    val parentStart = expectedStarts[parent.pid] ?: continue
+                    if (parent.startTime != parentStart) continue
+                    if (proc.uid != Process.myUid()) return emptyList<Proc>() to false
+                    val expected = expectedStarts[proc.pid]
+                    if (expected == null) {
+                        expectedStarts[proc.pid] = proc.startTime
+                        changed = true
+                    } else if (expected != proc.startTime && !seedPids.contains(proc.pid)) {
+                        expectedStarts[proc.pid] = proc.startTime
+                        changed = true
+                    }
+                }
+            } while (changed)
+
+            val result = ArrayList<Proc>()
+            for (proc in snapshot.processes) {
+                val expected = expectedStarts[proc.pid] ?: continue
+                if (proc.uid != Process.myUid()) return emptyList<Proc>() to false
+                if (expected != proc.startTime) {
+                    if (seedPids.contains(proc.pid)) return emptyList<Proc>() to false
+                    continue
+                }
+                if (seedPids.contains(proc.pid)) {
+                    val environment = launchEnvironment(proc.pid) ?: return emptyList<Proc>() to false
+                    if (environment.rootPath != rootPath || environment.marker != seedMarkers[proc.pid]) {
+                        return emptyList<Proc>() to false
+                    }
+                }
+                result.add(proc)
             }
             return result to true
         }
 
-        fun signalVerified(proc: Proc, marker: String): Boolean {
+        fun signalVerified(proc: Proc): Boolean {
             val observed = snapshot()
             if (!observed.complete) return false
             val current = observed.processes.firstOrNull {
                 it.pid == proc.pid &&
                     it.uid == Process.myUid() &&
-                    it.startTime == proc.startTime &&
-                    it.cmdline.contains(rootPath)
+                    it.startTime == proc.startTime
             } ?: return true
-            if (launchMarkerValue(current.pid) != marker) return false
+            if (seedPids.contains(current.pid)) {
+                val environment = launchEnvironment(current.pid) ?: return false
+                if (environment.rootPath != rootPath || environment.marker != seedMarkers[current.pid]) return false
+            }
             signal(current.pid, OsConstants.SIGKILL)
             return true
         }
 
         var killed = 0
         repeat(4) {
-            val (observed, complete) = candidates()
+            val observed = snapshot()
+            if (!observed.complete) return SweepResult(killed, false)
+            val (ownedProcesses, complete) = owned(observed)
             if (!complete) return SweepResult(killed, false)
-            if (observed.isEmpty()) return SweepResult(killed, true)
-            for ((proc, marker) in observed) {
-                if (!signalVerified(proc, marker)) return SweepResult(killed, false)
+            if (ownedProcesses.isEmpty()) return SweepResult(killed, true)
+            for (proc in ownedProcesses) {
+                if (!signalVerified(proc)) return SweepResult(killed, false)
                 killed++
             }
             Thread.sleep(100)
         }
-        val (remaining, complete) = candidates()
-        return SweepResult(killed, complete && remaining.isEmpty())
+        val remaining = snapshot()
+        if (!remaining.complete) return SweepResult(killed, false)
+        val (ownedProcesses, complete) = owned(remaining)
+        return SweepResult(killed, complete && ownedProcesses.isEmpty())
     }
 }

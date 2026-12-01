@@ -160,7 +160,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertNotIn("stopSelf()", self.hermes_service)
         self.assertIn("pendingStart", self.hermes_service)
         self.assertIn("queuePendingStart", self.hermes_service)
+        self.assertIn("ensurePendingStartRetryLocked", self.hermes_service)
         self.assertIn("pendingStartRetryActive", self.hermes_service)
+        self.assertIn("val replacement = pendingStart", self.hermes_service)
         self.assertIn("private fun beginTeardown(): Any?", self.hermes_service)
         self.assertIn("teardownIncomplete = true", self.hermes_service)
         self.assertIn("HermesCleanupOwner.submit", self.hermes_service)
@@ -206,8 +208,15 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("data class ProcessSnapshot", self.proc_util)
         self.assertIn("if (!current.complete) return ProcessSnapshot(emptyList(), false)", self.proc_util)
         self.assertIn("return !observed.complete || observed.processes.isNotEmpty()", self.proc_util)
-        self.assertIn("if (!observed.complete) return emptyList<Pair<Proc, String>>() to false", self.proc_util)
+        self.assertIn("data class LaunchEnvironment", self.proc_util)
+        self.assertIn("HERMES_ANDROID_TOOLCHAIN_ROOT=", self.proc_util)
+        self.assertIn("private fun launchEnvironment", self.proc_util)
+        self.assertIn("val discovered = ArrayList<Pair<Proc, String>>()", self.proc_util)
+        self.assertIn("val roots = discovered.filter", self.proc_util)
         self.assertIn("private fun launchMarkerValue", self.proc_util)
+        self.assertIn("val expectedStarts = linkedMapOf<Int, String>()", self.proc_util)
+        self.assertIn("descendants(seed.pid, initial.processes)", self.proc_util)
+        self.assertIn("val seedMarkers", self.proc_util)
         self.assertIn("it.startTime == proc.startTime", self.proc_util)
         self.assertIn("requireMarker: Boolean = true", self.proc_util)
         self.assertIn("isDescendant", self.proc_util)
@@ -233,6 +242,11 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertLess(
             self.hermes_service.index("val teardownToken = beginTeardown()", restart_command),
             self.hermes_service.index('thread(name = "hermes-restart")', restart_command),
+        )
+        handoff = self.hermes_service.index("if (pendingStart?.generation != request.generation")
+        self.assertLess(
+            self.hermes_service.index("val replacement = pendingStart", handoff),
+            self.hermes_service.index("ensurePendingStartRetryLocked()", handoff),
         )
         relaunch_start = self.hermes_service.index('thread(name = "hermes-relaunch")')
         self.assertLess(

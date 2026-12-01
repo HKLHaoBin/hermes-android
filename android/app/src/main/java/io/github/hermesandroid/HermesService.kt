@@ -199,6 +199,10 @@ class HermesService : Service() {
     private fun queuePendingStart(request: PendingStart) {
         if (lifecycleGeneration.get() != request.generation) return
         pendingStart = request
+        ensurePendingStartRetryLocked()
+    }
+
+    private fun ensurePendingStartRetryLocked() {
         if (pendingStartRetryActive) return
         pendingStartRetryActive = true
         thread(name = "hermes-start-retry") { retryPendingStart() }
@@ -223,6 +227,12 @@ class HermesService : Service() {
                 TeardownResult.COMPLETE -> synchronized(this) {
                     if (pendingStart?.generation != request.generation || lifecycleGeneration.get() != request.generation) {
                         pendingStartRetryActive = false
+                        val replacement = pendingStart
+                        if (replacement != null && replacement.generation == lifecycleGeneration.get()) {
+                            ensurePendingStartRetryLocked()
+                        } else if (replacement?.generation != lifecycleGeneration.get()) {
+                            pendingStart = null
+                        }
                         return
                     }
                     pendingStart = null
