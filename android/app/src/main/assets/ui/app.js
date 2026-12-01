@@ -453,6 +453,10 @@
     streamId: null,
     runId: null,
     mirrorToken: null,
+    // Local WebUI journal ownership is separate from a gateway prompt owner.
+    journalRunId: null,
+    journalMirrorToken: null,
+    journalExecutionGeneration: null,
     retiredStreamId: null,
     retiredStreamIds: new Set(),
     streamFenceGenerations: new Map(),
@@ -557,6 +561,9 @@
       chat.executionGeneration = null;
       chat.runId = null;
       chat.mirrorToken = null;
+      chat.journalRunId = null;
+      chat.journalMirrorToken = null;
+      chat.journalExecutionGeneration = null;
     }
   }
 
@@ -940,6 +947,9 @@
         chat.executionGeneration = null;
         chat.runId = null;
         chat.mirrorToken = null;
+        chat.journalRunId = null;
+        chat.journalMirrorToken = null;
+        chat.journalExecutionGeneration = null;
       }
       chat.streamId = ev.stream_id;
       adoptPromptOwner(Object.assign({}, p, {stream_id: ev.stream_id}));
@@ -1404,6 +1414,21 @@
     };
   }
 
+  function journalOwnerTuple(payload) {
+    const p = payload || {};
+    return {
+      streamId: ownerValue(p.stream_id ?? p.streamId),
+      runId: ownerValue(p.journal_run_id ?? p.local_run_id ?? p.run_id ?? p.runId),
+      mirrorToken: ownerValue(
+        p.journal_mirror_token ?? p.local_mirror_token ?? p.mirror_token ?? p.mirrorToken,
+      ),
+      executionGeneration: ownerValue(
+        p.journal_execution_generation ?? p.local_execution_generation
+          ?? p.execution_generation ?? p.generation,
+      ),
+    };
+  }
+
   function sessionResumeOwner(payload) {
     const r = payload || {};
     const snapshot = r.runtime_journal_snapshot || {};
@@ -1450,9 +1475,9 @@
     return {
       session_id: ownerValue(r.session_id),
       stream_id: streamId,
-      run_id: runId,
-      mirror_token: first('mirror_token', 'mirrorToken'),
-      execution_generation: first('execution_generation', 'generation'),
+      journal_run_id: runId,
+      journal_mirror_token: first('mirror_token', 'mirrorToken'),
+      journal_execution_generation: first('execution_generation', 'generation'),
     };
   }
 
@@ -1488,6 +1513,14 @@
     if (owner.runId != null) chat.runId = owner.runId;
     if (owner.mirrorToken != null) chat.mirrorToken = owner.mirrorToken;
     if (owner.executionGeneration != null) chat.executionGeneration = owner.executionGeneration;
+  }
+
+  function adoptJournalOwner(payload) {
+    const owner = journalOwnerTuple(payload);
+    if (owner.streamId && !chat.streamId) chat.streamId = owner.streamId;
+    if (owner.runId != null) chat.journalRunId = owner.runId;
+    if (owner.mirrorToken != null) chat.journalMirrorToken = owner.mirrorToken;
+    if (owner.executionGeneration != null) chat.journalExecutionGeneration = owner.executionGeneration;
   }
 
   function retainPromptCorrelation(req) {
@@ -1605,6 +1638,9 @@
       chat.executionGeneration = null;
       chat.runId = null;
       chat.mirrorToken = null;
+      chat.journalRunId = null;
+      chat.journalMirrorToken = null;
+      chat.journalExecutionGeneration = null;
       chat.compressionContinuationId = null;
     }
     setTitle((r.info && r.info.title) || '');
@@ -1708,6 +1744,9 @@
         chat.executionGeneration = null;
         chat.runId = null;
         chat.mirrorToken = null;
+        chat.journalRunId = null;
+        chat.journalMirrorToken = null;
+        chat.journalExecutionGeneration = null;
       }
       if (chat.streamId) {
         if (chat.retiredStreamIds instanceof Set) chat.retiredStreamIds.delete(chat.streamId);
@@ -1717,7 +1756,7 @@
             ? Array.from(chat.retiredStreamIds) : [];
           chat.retiredStreamId = retained.length ? retained[retained.length - 1] : null;
         }
-        adoptPromptOwner(sessionResumeOwner(r));
+        adoptJournalOwner(sessionResumeOwner(r));
       }
       if (!preserveLive) {
         const snapshot = r.runtime_journal_snapshot;
@@ -1908,6 +1947,9 @@
     chat.executionGeneration = null;
     chat.runId = null;
     chat.mirrorToken = null;
+    chat.journalRunId = null;
+    chat.journalMirrorToken = null;
+    chat.journalExecutionGeneration = null;
     chat.compressionContinuationId = null;
     chat.info = null;
     setTitle('');
@@ -2243,10 +2285,13 @@
             chat.runId = null;
             chat.mirrorToken = null;
             chat.executionGeneration = null;
+            chat.journalRunId = null;
+            chat.journalMirrorToken = null;
+            chat.journalExecutionGeneration = null;
           }
           chat.streamId = r.stream_id;
-          if (typeof adoptPromptOwner === 'function') {
-            adoptPromptOwner(Object.assign({}, r, {session_id: sid, stream_id: r.stream_id}));
+          if (typeof adoptJournalOwner === 'function') {
+            adoptJournalOwner(Object.assign({}, r, {session_id: sid, stream_id: r.stream_id}));
           }
         }
         if (r.delivery_uncertain || r.recovered) addSystem('发送结果曾短暂失去确认，已重新连接当前任务；未自动重复发送。');
@@ -2263,19 +2308,21 @@
             // reconciliation instead of cancelling it on a false negative.
             bound = null;
           } else {
-            const runId = r.run_id ?? r.runId ?? '';
-            const ownerTupleReady = typeof runId === 'string' && !!runId.trim();
+            const journalRunId = r.journal_run_id ?? r.local_run_id ?? r.run_id ?? r.runId ?? '';
+            const ownerTupleReady = typeof journalRunId === 'string' && !!journalRunId.trim();
             if (r.status === 'streaming' && typeof streamId === 'string' && !!streamId && !ownerTupleReady) {
-              // stream_id alone is not a safe owner tuple. The gateway can
-              // fill run_id from journal status on recovery; until then the
-              // admitted remote turn retains durable custody.
+              // stream_id alone is not a safe local journal owner tuple. The
+              // bridge fills the journal owner from stream status; until then
+              // the admitted remote turn retains durable custody.
               bound = null;
             } else {
               bound = r.status === 'streaming' && typeof streamId === 'string' && !!streamId &&
                 await native('bindAgentJob', localJobId, streamId,
-                  runId,
-                  r.mirror_token ?? r.mirrorToken ?? '',
-                  r.execution_generation ?? r.generation ?? '');
+                  journalRunId,
+                  r.journal_mirror_token ?? r.local_mirror_token
+                    ?? r.mirror_token ?? r.mirrorToken ?? '',
+                  r.journal_execution_generation ?? r.local_execution_generation
+                    ?? r.execution_generation ?? r.generation ?? '');
             }
           }
         } catch (_) {

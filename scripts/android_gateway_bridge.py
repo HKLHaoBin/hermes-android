@@ -1296,7 +1296,11 @@ class _GatewayBridge:
                         "status": "streaming", "stream_id": str(active),
                         "delivery_uncertain": True, "recovered": True,
                     }
-                    recovered_result.update(owner)
+                    recovered_result.update({
+                        "journal_run_id": owner.get("run_id"),
+                        "journal_mirror_token": owner.get("mirror_token"),
+                        "journal_execution_generation": owner.get("execution_generation"),
+                    })
                     return recovered_result
         except Exception:
             pass
@@ -1375,20 +1379,35 @@ class _GatewayBridge:
         projected = {
             "status": str(status or "streaming"),
             "stream_id": stream_id,
-            "run_id": None,
-            "mirror_token": None,
-            "execution_generation": None,
+            # These are the local WebUI stream journal's owner fields. They are
+            # deliberately not exposed as prompt `run_id`/`mirror_token`: a
+            # gateway-backed turn can publish a different remote run owner for
+            # its approval/clarify request.
+            "journal_run_id": None,
+            "journal_mirror_token": None,
+            "journal_execution_generation": None,
         }
         if isinstance(result, dict):
             for key in ("run_id", "mirror_token", "execution_generation", "generation"):
                 if result.get(key) not in (None, ""):
-                    projected["execution_generation" if key == "generation" else key] = result[key]
+                    target = {
+                        "run_id": "journal_run_id",
+                        "mirror_token": "journal_mirror_token",
+                        "execution_generation": "journal_execution_generation",
+                        "generation": "journal_execution_generation",
+                    }[key]
+                    projected[target] = result[key]
         if stream_id:
             try:
                 status_payload = self._request(
                     "GET", "/api/chat/stream/status?stream_id=" + urllib.parse.quote(str(stream_id)),
                 )
-                projected.update(_recovered_owner(status_payload, str(stream_id)))
+                journal_owner = _recovered_owner(status_payload, str(stream_id))
+                projected.update({
+                    "journal_run_id": journal_owner.get("run_id"),
+                    "journal_mirror_token": journal_owner.get("mirror_token"),
+                    "journal_execution_generation": journal_owner.get("execution_generation"),
+                })
             except Exception:
                 # Admission remains usable with stream_id; the durable native
                 # worker retries the exact journal lookup before a new attempt.

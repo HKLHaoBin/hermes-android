@@ -228,6 +228,29 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("payload.admissionPending", retain)
         self.assertIn("requestLateBoundCancellationLocked", COORDINATOR)
 
+    def test_late_bound_cancel_uses_the_actual_state_revision_and_settles_after_proof(self):
+        late_cancel = operation(COORDINATOR, "requestLateBoundCancellationLocked")
+        self.assertIn(
+            "latest.state,\n                            latest.updatedAt,\n                            JobState.CANCELLED",
+            late_cancel,
+        )
+        self.assertIn("latest.state,", late_cancel)
+        self.assertIn("latest.updatedAt,", late_cancel)
+        self.assertNotIn(
+            "JobState.CANCELLED,\n                        latest.updatedAt,\n                        \"late bind cancellation delivery uncertain",
+            late_cancel,
+        )
+        self.assertIn("payloadStore?.delete", late_cancel)
+        self.assertIn("disableScheduleLocked", late_cancel)
+
+    def test_exact_remote_cancel_clears_the_pending_marker_before_terminal_cleanup(self):
+        self.assertIn("clearPendingCancellationLocked", COORDINATOR)
+        execute = operation(COORDINATOR, "execute")
+        control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
+        self.assertIn("clearCancellationMarker", execute)
+        self.assertIn("clearPendingCancellationLocked", control)
+        self.assertIn("pendingAction = null", COORDINATOR)
+
     def test_bound_queued_controls_cancel_the_exact_stream_off_the_shared_mutation_gate(self):
         for name in ("cancelJob", "pauseJob"):
             self.assertIn("requestQueuedBoundActionLocked(current, JobAction.", operation(COORDINATOR, name))
@@ -250,7 +273,7 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("JobState.QUEUED, latest.updatedAt, JobState.RUNNING", settled)
         self.assertIn("workerId =", settled)
         self.assertIn("CancelResult.NOT_ACTIVE", control)
-        self.assertLess(settled.index("JobState.RUNNING"), settled.index("finish(generation, completion, settled"))
+        self.assertLess(settled.index("JobState.RUNNING"), settled.index("finish("))
 
     def test_alarm_receiver_guards_nullable_intent_before_reading_extras(self):
         receiver = source("AgentJobAlarmReceiver")
@@ -610,6 +633,75 @@ class Issue10SQLiteTransactionTests(unittest.TestCase):
 
     def insert_job(self, job_id):
         self.db.execute("INSERT INTO jobs(job_id, profile_id, state, created_at, updated_at) VALUES(?, 'default', 'queued', 1, 1)", (job_id,))
+
+    def insert_late_bound_job(self, job_id, state, updated_at=10):
+        self.db.execute(
+            "INSERT INTO jobs(job_id, profile_id, state, created_at, updated_at, session_id) "
+            "VALUES(?, 'default', ?, 1, ?, 'sid-1')",
+            (job_id, state, updated_at),
+        )
+
+    def test_late_cancel_transition_uses_the_real_paused_failed_revision(self):
+        transition = operation(LEDGER, "transition")
+        predicate = re.search(
+            r'"(job_id = \? AND profile_id = \? AND state = \? AND updated_at = \?)"',
+            transition,
+        )
+        self.assertIsNotNone(predicate)
+        assert predicate is not None
+        for state in ("paused", "failed"):
+            with self.subTest(state=state):
+                job_id = "late-" + state
+                self.insert_late_bound_job(job_id, state)
+                with self.db:
+                    changed = self.db.execute(
+                        "UPDATE jobs SET state=?, updated_at=?, finished_at=?, worker_id=NULL, "
+                        "last_error=NULL, recovery_needed=0 WHERE " + predicate.group(1),
+                        ("cancelled", 20, 20, job_id, "default", state, 10),
+                    ).rowcount
+                self.assertEqual(changed, 1)
+                self.assertEqual(
+                    self.db.execute(
+                        "SELECT state, updated_at, recovery_needed FROM jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone(),
+                    ("cancelled", 20, 0),
+                )
+
+    def test_late_cancel_uncertainty_marks_the_actual_state_not_cancelled(self):
+        recovery = operation(LEDGER, "markRecoveryNeeded")
+        predicate = re.search(
+            r'"(profile_id = \? AND job_id = \? AND state = \? AND updated_at = \?)"',
+            recovery,
+        )
+        self.assertIsNotNone(predicate)
+        assert predicate is not None
+        for state in ("paused", "failed"):
+            with self.subTest(state=state):
+                job_id = "uncertain-" + state
+                self.insert_late_bound_job(job_id, state)
+                with self.db:
+                    changed = self.db.execute(
+                        "UPDATE jobs SET updated_at=?, last_error=?, recovery_needed=1, worker_id=NULL "
+                        "WHERE " + predicate.group(1),
+                        (20, "late bind cancellation delivery uncertain; journal recovery required",
+                         "default", job_id, state, 10),
+                    ).rowcount
+                self.assertEqual(changed, 1)
+                self.assertEqual(
+                    self.db.execute(
+                        "SELECT state, updated_at, recovery_needed FROM jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone(),
+                    (state, 20, 1),
+                )
+                self.assertEqual(
+                    self.db.execute(
+                        "UPDATE jobs SET recovery_needed=1 WHERE " + predicate.group(1),
+                        ("default", job_id, "cancelled", 10),
+                    ).rowcount,
+                    0,
+                )
 
     def test_schedule_insert_fault_rolls_back_job_in_the_shared_schema(self):
         self.db.execute("CREATE TRIGGER fail_schedule BEFORE INSERT ON job_schedules BEGIN SELECT RAISE(ABORT, 'injected schedule failure'); END")

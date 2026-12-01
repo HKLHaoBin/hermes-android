@@ -1098,9 +1098,44 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         bridge._start_stream = Mock()
         result = bridge._submit({"session_id": "sid-1", "text": "hello"})
         self.assertEqual(result["stream_id"], "stream-1")
-        self.assertEqual(result["run_id"], "run-1")
-        self.assertIsNone(result["mirror_token"])
-        self.assertIsNone(result["execution_generation"])
+        self.assertEqual(result["journal_run_id"], "run-1")
+        self.assertIsNone(result["journal_mirror_token"])
+        self.assertIsNone(result["journal_execution_generation"])
+
+    def test_submit_separates_local_journal_owner_from_gateway_prompt_owner(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            {"stream_id": "stream-local"},
+            {"active": True, "stream_id": "stream-local", "journal": {
+                "session_id": "sid-1", "run_id": "journal-run-1",
+                "terminal": False, "terminal_state": None,
+            }},
+        ])
+        bridge._start_stream = Mock()
+        result = bridge._submit({"session_id": "sid-1", "text": "hello"})
+        self.assertEqual(result["stream_id"], "stream-local")
+        self.assertEqual(result["journal_run_id"], "journal-run-1")
+        self.assertNotIn("run_id", result)
+
+        sent = []
+        bridge._send = sent.append
+        bridge._dispatch_sse(
+            "approval",
+            json.dumps({
+                "session_id": "sid-1", "approval_id": "prompt-1",
+                "run_id": "gateway-run-1", "_gateway_mirror_token": "gateway-mirror-1",
+                "_gateway_execution_generation": 7, "command": "echo hi",
+            }),
+            "sid-1", "stream-local",
+        )
+        prompt = next(frame for frame in sent if frame.get("method") == "approval")
+        self.assertEqual(prompt["params"]["run_id"], "gateway-run-1")
+        self.assertEqual(prompt["params"]["mirror_token"], "gateway-mirror-1")
+        self.assertEqual(prompt["params"]["stream_id"], "stream-local")
 
     def test_pinned_admission_recovery_accepts_stream_and_run_without_optional_tokens(self):
         session = {
@@ -1278,9 +1313,9 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         result = bridge._submit({"session_id": "sid-1", "text": "possibly admitted", "operation_token": "op-1"})
         self.assertEqual(result["status"], "streaming")
         self.assertTrue(result["delivery_uncertain"])
-        self.assertEqual(result["run_id"], "run-1")
-        self.assertEqual(result["mirror_token"], "mirror-1")
-        self.assertEqual(result["execution_generation"], "generation-1")
+        self.assertEqual(result["journal_run_id"], "run-1")
+        self.assertEqual(result["journal_mirror_token"], "mirror-1")
+        self.assertEqual(result["journal_execution_generation"], "generation-1")
         bridge._start_stream.assert_called_once_with("sid-1", "stream-1", reset=True)
 
         bridge = _GatewayBridge(handler)

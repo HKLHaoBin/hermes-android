@@ -367,6 +367,27 @@ object AgentJobCoordinator {
         finishLocked(current, JobState.CANCELLED, null) != null
     }
 
+    private fun clearPendingCancellationLocked(
+        record: JobRecord,
+        schedule: JobSchedule,
+        payload: AgentJobPayload,
+    ): Boolean {
+        if (payload.pendingAction != "cancel") return true
+        val store = payloadStore ?: return false
+        val latest = ledger?.get(record.profileId, record.jobId) ?: return false
+        if (latest.state != record.state || latest.updatedAt != record.updatedAt) return false
+        return runCatching {
+            store.save(
+                schedule.payloadRef,
+                payload.copy(
+                    pendingAction = null,
+                    admissionPending = false,
+                    preAdmissionSnapshot = null,
+                ),
+            )
+        }.isSuccess
+    }
+
     /** Finish a late local-state bind by cancelling its exact admitted stream. */
     private fun requestLateBoundCancellationLocked(
         record: JobRecord,
@@ -387,14 +408,42 @@ object AgentJobCoordinator {
                     latest.updatedAt != record.updatedAt) return@synchronized
                 if (result == AgentJobClient.CancelResult.CONFIRMED ||
                     result == AgentJobClient.CancelResult.NOT_ACTIVE) {
-                    payloadStore?.delete(schedule.payloadRef)
-                    disableScheduleLocked(latest.profileId, latest.jobId)
+                    val settled = if (latest.state == JobState.CANCELLED) {
+                        latest
+                    } else {
+                        ledger?.transition(
+                            latest.profileId,
+                            latest.jobId,
+                            latest.state,
+                            latest.updatedAt,
+                            JobState.CANCELLED,
+                        ) ?: return@synchronized
+                    }
+                    val currentSchedule = ledger?.scheduleForJob(settled.profileId, settled.jobId) ?: schedule
+                    val currentPayload = currentSchedule?.let { loadPayloadLocked(settled, it) } ?: payload
+                    val cleanupReady = currentSchedule != null &&
+                        clearPendingCancellationLocked(settled, currentSchedule, currentPayload)
+                    if (!cleanupReady) {
+                        ledger?.markRecoveryNeeded(
+                            settled.profileId,
+                            settled.jobId,
+                            settled.state,
+                            settled.updatedAt,
+                            "remote cancellation confirmed; local payload cleanup pending",
+                        )?.also { publishJobLocked(it) }
+                        enableScheduleLocked(settled.profileId, settled.jobId, System.currentTimeMillis())
+                        wakeService()
+                        return@synchronized
+                    }
+                    payloadStore?.delete(currentSchedule.payloadRef)
+                    disableScheduleLocked(settled.profileId, settled.jobId)
+                    publishJobLocked(settled)
                 } else {
                     payloadStore?.save(schedule.payloadRef, payload.copy(pendingAction = "cancel"))
                     ledger?.markRecoveryNeeded(
                         latest.profileId,
                         latest.jobId,
-                        JobState.CANCELLED,
+                        latest.state,
                         latest.updatedAt,
                         "late bind cancellation delivery uncertain; journal recovery required",
                     )?.also { publishJobLocked(it) }
@@ -457,16 +506,44 @@ object AgentJobCoordinator {
                     if (cancellation == AgentJobClient.CancelResult.CONFIRMED ||
                         cancellation == AgentJobClient.CancelResult.NOT_ACTIVE) {
                         val requested = actions[record.jobId] ?: action
-                        finish(generation, latest, if (requested == JobAction.CANCEL) JobState.CANCELLED else JobState.PAUSED,
-                            null, honorActions = false)
+                        val cleanupReady = if (requested == JobAction.CANCEL) {
+                            val currentSchedule = ledger?.scheduleForJob(latest.profileId, latest.jobId)
+                            val currentPayload = currentSchedule?.let { loadPayloadLocked(latest, it) }
+                            currentSchedule == null || currentPayload == null ||
+                                clearPendingCancellationLocked(latest, currentSchedule, currentPayload)
+                        } else true
+                        if (cleanupReady) {
+                            finish(
+                                generation,
+                                latest,
+                                if (requested == JobAction.CANCEL) JobState.CANCELLED else JobState.PAUSED,
+                                null,
+                                honorActions = false,
+                            )
+                        } else {
+                            ledger?.markRecoveryNeeded(
+                                latest.profileId,
+                                latest.jobId,
+                                latest.state,
+                                latest.updatedAt,
+                                "remote cancellation confirmed; local payload cleanup pending",
+                            )?.also { publishJobLocked(it) }
+                            enableScheduleLocked(latest.profileId, latest.jobId, System.currentTimeMillis())
+                        }
                     } else if (settled != null) {
                         val completion = if (settled == JobState.SUCCEEDED) {
                             ledger?.transition(latest.profileId, latest.jobId,
                                 JobState.QUEUED, latest.updatedAt, JobState.RUNNING,
                                 workerId = "agent-control-${UUID.randomUUID()}") ?: return@synchronized
                         } else latest
-                        finish(generation, completion, settled,
-                            if (settled == JobState.FAILED) "Agent execution failed" else null, honorActions = false)
+                        finish(
+                            generation,
+                            completion,
+                            settled,
+                            if (settled == JobState.FAILED) "Agent execution failed" else null,
+                            honorActions = false,
+                            clearCancellationMarker = settled == JobState.CANCELLED,
+                        )
                     } else {
                         ledger?.markRecoveryNeeded(
                             latest.profileId,
@@ -880,18 +957,32 @@ object AgentJobCoordinator {
                     val cancellation = client.cancel(runIdentity)
                     if (cancellation == AgentJobClient.CancelResult.CONFIRMED ||
                         cancellation == AgentJobClient.CancelResult.NOT_ACTIVE) {
-                        finish(generation, current,
+                        finish(
+                            generation,
+                            current,
                             if (action == JobAction.CANCEL) JobState.CANCELLED else JobState.PAUSED,
-                            "worker paused", schedule, boundPayload, honorActions = false)
+                            "worker paused",
+                            schedule,
+                            boundPayload,
+                            honorActions = false,
+                            clearCancellationMarker = action == JobAction.CANCEL,
+                        )
                         return
                     }
                     val settled = runCatching {
                         terminalOutcome(client.streamStatus(boundPayload.sessionId, runIdentity))
                     }.getOrNull()
                     if (settled != null) {
-                        finish(generation, current, settled,
+                        finish(
+                            generation,
+                            current,
+                            settled,
                             if (settled == JobState.FAILED) "Agent execution failed" else null,
-                            schedule, boundPayload, honorActions = false)
+                            schedule,
+                            boundPayload,
+                            honorActions = false,
+                            clearCancellationMarker = settled == JobState.CANCELLED,
+                        )
                     } else {
                         markRecovery(generation, current, "cancel delivery uncertain; journal recovery required")
                     }
@@ -901,8 +992,16 @@ object AgentJobCoordinator {
                 if (!isGenerationActive(generation)) return
                 val outcome = terminalOutcome(status)
                 if (outcome != null) {
-                    finish(generation, current, outcome, if (outcome == JobState.FAILED) "Agent execution failed" else null,
-                        schedule, boundPayload, honorActions = false)
+                    finish(
+                        generation,
+                        current,
+                        outcome,
+                        if (outcome == JobState.FAILED) "Agent execution failed" else null,
+                        schedule,
+                        boundPayload,
+                        honorActions = false,
+                        clearCancellationMarker = outcome == JobState.CANCELLED,
+                    )
                     return
                 }
                 val now = System.currentTimeMillis()
@@ -1058,13 +1157,35 @@ object AgentJobCoordinator {
 
     private fun finish(generation: Long, current: JobRecord, next: JobState, error: String?,
         schedule: JobSchedule? = null, payload: AgentJobPayload? = null,
-        honorActions: Boolean = true) = synchronized(lock) {
+        honorActions: Boolean = true,
+        clearCancellationMarker: Boolean = false) = synchronized(lock) {
         if (!isGenerationActive(generation)) return@synchronized
         val action = actions.remove(current.jobId)
         val target = if (!honorActions) next else when (action) {
             JobAction.CANCEL -> JobState.CANCELLED
             JobAction.PAUSE -> JobState.PAUSED
             null -> next
+        }
+        if (clearCancellationMarker && target == JobState.CANCELLED) {
+            val markerSchedule = schedule ?: ledger?.scheduleForJob(current.profileId, current.jobId)
+            val markerPayload = markerSchedule?.let { loadPayloadLocked(current, it) } ?: payload
+            val cleanupReady = when {
+                markerSchedule == null -> markerPayload == null
+                markerPayload == null -> true
+                else -> clearPendingCancellationLocked(current, markerSchedule, markerPayload)
+            }
+            if (!cleanupReady) {
+                ledger?.markRecoveryNeeded(
+                    current.profileId,
+                    current.jobId,
+                    current.state,
+                    current.updatedAt,
+                    "remote cancellation confirmed; local payload cleanup pending",
+                )?.also { publishJobLocked(it) }
+                enableScheduleLocked(current.profileId, current.jobId, System.currentTimeMillis())
+                wakeService()
+                return@synchronized
+            }
         }
         val finished = finishLocked(current, target, error) ?: return@synchronized
         if (target == JobState.SUCCEEDED && schedule?.intervalMs != null && payload != null) {

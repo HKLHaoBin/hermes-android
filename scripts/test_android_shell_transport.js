@@ -29,6 +29,18 @@ function composer(rpc) {
     addUser: value => ({remove: () => removed.push(value)}),
     addSystem() {}, addError: value => errors.push(value),
     saveQueuedMessages() {}, persistQueuedDraft() {},
+    adoptJournalOwner(owner) {
+      if (owner.journal_run_id != null || owner.run_id != null) {
+        chat.journalRunId = owner.journal_run_id ?? owner.run_id;
+      }
+      if (owner.journal_mirror_token != null || owner.mirror_token != null) {
+        chat.journalMirrorToken = owner.journal_mirror_token ?? owner.mirror_token;
+      }
+      if (owner.journal_execution_generation != null || owner.execution_generation != null) {
+        chat.journalExecutionGeneration = owner.journal_execution_generation
+          ?? owner.execution_generation;
+      }
+    },
     adoptPromptOwner(owner) {
       if (owner.run_id != null) chat.runId = owner.run_id;
       if (owner.mirror_token != null) chat.mirrorToken = owner.mirror_token;
@@ -137,9 +149,10 @@ test('successful admission retains the complete owner tuple for later prompts', 
       mirror_token: 'mirror-owner', execution_generation: 'generation-owner'});
   await h.ctx.submit();
   assert.equal(h.chat.streamId, 'stream-owner');
-  assert.equal(h.chat.runId, 'run-owner');
-  assert.equal(h.chat.mirrorToken, 'mirror-owner');
-  assert.equal(h.chat.executionGeneration, 'generation-owner');
+  assert.equal(h.chat.runId, null);
+  assert.equal(h.chat.journalRunId, 'run-owner');
+  assert.equal(h.chat.journalMirrorToken, 'mirror-owner');
+  assert.equal(h.chat.journalExecutionGeneration, 'generation-owner');
 });
 
 test('submission adopts a compressed continuation before admission', async () => {
@@ -508,15 +521,17 @@ function sessionsFixture(snapshot) {
       return {
         session_id: r.session_id,
         stream_id: r.active_stream_id || first('stream_id', 'streamId'),
-        run_id: first('run_id', 'runId'), mirror_token: first('mirror_token', 'mirrorToken'),
-        execution_generation: first('execution_generation', 'generation'),
+        journal_run_id: first('run_id', 'runId'), journal_mirror_token: first('mirror_token', 'mirrorToken'),
+        journal_execution_generation: first('execution_generation', 'generation'),
       };
     },
-    adoptPromptOwner(owner) {
+    adoptJournalOwner(owner) {
       if (owner.stream_id && !chat.streamId) chat.streamId = owner.stream_id;
-      if (owner.run_id != null) chat.runId = owner.run_id;
-      if (owner.mirror_token != null) chat.mirrorToken = owner.mirror_token;
-      if (owner.execution_generation != null) chat.executionGeneration = owner.execution_generation;
+      if (owner.journal_run_id != null) chat.journalRunId = owner.journal_run_id;
+      if (owner.journal_mirror_token != null) chat.journalMirrorToken = owner.journal_mirror_token;
+      if (owner.journal_execution_generation != null) {
+        chat.journalExecutionGeneration = owner.journal_execution_generation;
+      }
     },
     adoptSnapshot(r) { chat.sid = r.session_id; chat.storedId = r.session_id; },
     renderHistory(messages) { renders.push(messages); },
@@ -657,7 +672,8 @@ function fencedRecoveryFixture() {
   vm.runInContext(source.slice(eventStart, eventEnd), ctx);
   vm.runInContext(source.slice(promptStart, promptEnd), ctx);
   vm.runInContext(source.slice(sessionStart, sessionEnd)
-    + '\nthis.openSession = openSession;', ctx);
+    + '\nthis.openSession = openSession;'
+    + ' this.adoptJournalOwner = typeof adoptJournalOwner === "function" ? adoptJournalOwner : null;', ctx);
   const listener = Array.from(gw.eventListeners)[0];
   return {
     ctx, chat, gw, failed, appended, statuses,
@@ -766,6 +782,28 @@ test('pinned local prompts remain answerable with stream scope and no synthetic 
   assert.equal(f.chat.runId, null);
 });
 
+test('gateway prompt owner remains answerable when local journal owner differs', () => {
+  const f = fencedRecoveryFixture();
+  assert.equal(typeof f.ctx.adoptJournalOwner, 'function');
+  f.chat.streamId = 'stream-local';
+  f.chat.retiredStreamId = null;
+  f.chat.runId = null;
+  f.chat.mirrorToken = null;
+  f.chat.executionGeneration = null;
+  f.ctx.adoptJournalOwner({
+    session_id: 'sid-1', stream_id: 'stream-local', journal_run_id: 'journal-run-1',
+  });
+  assert.equal(f.chat.journalRunId, 'journal-run-1');
+  assert.equal(f.chat.runId, null);
+  f.gw.requestHandler({id: 'gateway-prompt', method: 'approval', params: {
+    session_id: 'sid-1', stream_id: 'stream-local', run_id: 'gateway-run-1',
+    _gateway_mirror_token: 'gateway-mirror-1', _gateway_execution_generation: 7,
+    approval_id: 'prompt-1', command: 'echo hi', choices: ['once', 'deny'],
+  }});
+  assert.equal(f.approvals, 1);
+  assert.deepEqual(f.failed, []);
+});
+
 test('session resume does not pair a new active stream with an older journal run', () => {
   const ownerStart = source.indexOf('  function ownerValue(');
   const ownerEnd = source.indexOf('  function promptOwnerMatches', ownerStart);
@@ -779,14 +817,14 @@ test('session resume does not pair a new active stream with an older journal run
     runtime_journal: {stream_id: 'run-old', run_id: 'run-old'},
   });
   assert.equal(stale.stream_id, 'stream-new');
-  assert.equal(stale.run_id, null);
+  assert.equal(stale.journal_run_id, null);
   const current = ctx.sessionResumeOwner({
     session_id: 'sid-1',
     active_stream_id: 'run-current',
     runtime_journal: {stream_id: 'run-current', run_id: 'run-current'},
   });
   assert.equal(current.stream_id, 'run-current');
-  assert.equal(current.run_id, 'run-current');
+  assert.equal(current.journal_run_id, 'run-current');
 });
 
 test('prompt answers and recovery reject a stale full owner tuple', async () => {
