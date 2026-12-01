@@ -138,20 +138,34 @@ class AndroidToolchainSourceTests(unittest.TestCase):
 
         self.assertIn("teardownIncomplete", self.hermes_service)
         self.assertIn("@Synchronized\n    private fun stopRuntime", self.hermes_service)
-        self.assertIn("private fun stopRuntime(): Boolean", self.hermes_service)
-        self.assertIn("while (!stopRuntime())", self.hermes_service)
-        self.assertIn("admitRestart()", self.hermes_service)
+        self.assertIn("private fun stopRuntime(expectedGeneration: Long?): TeardownResult", self.hermes_service)
+        self.assertIn("TeardownResult.STALE", self.hermes_service)
+        self.assertIn("stopRuntime(commandGeneration)", self.hermes_service)
+        self.assertIn("admitRestart(commandGeneration, startId)", self.hermes_service)
+        self.assertIn("latestStartId = startId", self.hermes_service)
+        self.assertIn("latestStartId != startId", self.hermes_service)
         self.assertIn("AtomicLong", self.hermes_service)
         self.assertIn("lifecycleGeneration.incrementAndGet()", self.hermes_service)
+        self.assertIn("@Synchronized\n    override fun onStartCommand", self.hermes_service)
         self.assertIn("stopSelfResult(startId)", self.hermes_service)
         self.assertNotIn("stopSelf()", self.hermes_service)
+        self.assertIn("pendingStart", self.hermes_service)
+        self.assertIn("queuePendingStart", self.hermes_service)
+        self.assertIn("pendingStartRetryActive", self.hermes_service)
         self.assertIn("HermesCleanupOwner.submit", self.hermes_service)
-        self.assertIn("while (!stopRuntime()) Thread.sleep(500)", self.hermes_service)
+        self.assertIn("submit(cleanup: () -> Boolean)", self.hermes_service)
+        self.assertIn("while (true)", self.hermes_service)
+        self.assertIn("firstError", self.hermes_service)
+        self.assertIn("primaryError", self.hermes_service)
         self.assertIn("private fun waitForExit", self.hermes_service)
         self.assertNotIn("proc?.waitFor()", self.hermes_service)
         self.assertIn("if (!ProcUtil.stopTree(target, marker ?: \"\"))", self.hermes_service)
-        self.assertLess(self.hermes_service.index("while (!stopRuntime())"), self.hermes_service.index("stopSelfResult(startId)"))
         self.assertIn("stopping = false", self.hermes_service[self.hermes_service.index("private fun admitRestart"):])
+        self.assertIn("private fun runRuntime(generation: Long)", self.hermes_service)
+        self.assertIn("val failedWorker = Thread.currentThread()", self.hermes_service)
+        self.assertIn("val restartBudget = crashTimes.size", self.hermes_service)
+        self.assertIn("worker === failedWorker", self.hermes_service)
+        self.assertIn("crashTimes.size == restartBudget", self.hermes_service)
         self.assertIn("workerRef?.isAlive == true", self.hermes_service)
         self.assertIn("ProcUtil.hasLaunchProcesses(marker)", self.hermes_service)
         self.assertIn("ProcUtil.stopMatchingLaunch(marker)", self.hermes_service)
@@ -159,6 +173,8 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("fun isOwnedChild(pid: Int", self.proc_util)
         self.assertIn("fun stopMatchingChildren(exe: String", self.proc_util)
         self.assertIn("val startTime", self.proc_util)
+        self.assertIn("fun snapshot(): ProcessSnapshot", self.proc_util)
+        self.assertIn("data class SweepResult", self.proc_util)
         self.assertIn("fun hasLaunchProcesses", self.proc_util)
         self.assertIn("fun stopMatchingLaunch", self.proc_util)
         self.assertIn("fun signalVerified", self.proc_util)
@@ -168,7 +184,24 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("owned.complete && owned.processes.isEmpty()", self.proc_util)
         self.assertIn("data class ProcessSnapshot", self.proc_util)
         self.assertIn("if (!current.complete) return ProcessSnapshot(emptyList(), false)", self.proc_util)
+        self.assertIn("return !observed.complete || observed.processes.isNotEmpty()", self.proc_util)
+        self.assertIn("if (!observed.complete) return SweepResult(0, false)", self.proc_util)
+        self.assertIn("if (!swept.complete)", self.hermes_service)
         self.assertIn("stopTree(target, marker", self.hermes_service)
+        stop_start = self.hermes_service.index("private fun stopRuntime(expectedGeneration")
+        self.assertLess(
+            self.hermes_service.index("if (expectedGeneration != null", stop_start),
+            self.hermes_service.index("stopping = true", stop_start),
+        )
+        self.assertLess(
+            self.hermes_service.index("stopRuntime(commandGeneration)", self.hermes_service.index("ACTION_STOP")),
+            self.hermes_service.index("stopSelfResult(startId)"),
+        )
+        relaunch_start = self.hermes_service.index('thread(name = "hermes-relaunch")')
+        self.assertLess(
+            self.hermes_service.index("failedWorker.join()", relaunch_start),
+            self.hermes_service.index("launchNow(generation)", relaunch_start),
+        )
 
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
         for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_LAUNCH_ID", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD"):
@@ -375,6 +408,8 @@ class LocalEnvironment:
         self.assertIn("stateFilePresent", manager)
         self.assertIn("authoritativeState", manager)
         self.assertIn("hasDurableStoreData", manager)
+        for marker in ("facts.json", ".staging", "active.json", "previous.json"):
+            self.assertIn(marker, manager)
         self.assertIn('state.optString("catalog_id")', manager)
         self.assertIn('state.optJSONObject("active") != null', manager)
         self.assertIn('state.optJSONObject("previous") != null', manager)

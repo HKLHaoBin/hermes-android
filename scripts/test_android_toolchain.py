@@ -531,6 +531,25 @@ class AndroidToolchainTests(unittest.TestCase):
             sorted(path.name for path in (self.root / ".t").iterdir()) if (self.root / ".t").is_dir() else [],
         )
 
+    def test_missing_authoritative_state_preserves_projection_and_staging_markers(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.root.mkdir(parents=True, exist_ok=True)
+        markers = [
+            store.facts_path,
+            store.root / "active.json",
+            store.root / "previous.json",
+        ]
+        for marker in markers:
+            marker.write_text("{}", encoding="utf-8")
+        staging_marker = store.staging / "pending"
+        staging_marker.mkdir(parents=True)
+        with self.assertRaisesRegex(TransactionError, "authoritative toolchain state is missing"):
+            store._state()
+        for marker in markers:
+            self.assertTrue(marker.is_file())
+        self.assertTrue(staging_marker.is_dir())
+
     def test_required_bytes_includes_normalized_termux_prefix_copy(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")

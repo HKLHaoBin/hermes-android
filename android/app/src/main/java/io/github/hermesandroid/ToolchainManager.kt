@@ -1043,13 +1043,26 @@ object ToolchainManager {
 
     private fun hasDurableStoreData(toolchainRoot: File): Boolean {
         val filesDir = toolchainRoot.parentFile ?: throw IOException("toolchain root has no filesDir parent")
-        for (candidate in listOf(File(toolchainRoot, "entries"), File(filesDir, ".t"))) {
+        for (candidate in listOf(
+            File(toolchainRoot, "entries"),
+            File(toolchainRoot, ".staging"),
+            File(toolchainRoot, "facts.json"),
+            File(toolchainRoot, "active.json"),
+            File(toolchainRoot, "previous.json"),
+            File(filesDir, ".t"),
+        )) {
             val metadata = lstatOrNull(candidate) ?: continue
-            if (OsConstants.S_ISLNK(metadata.st_mode) || !OsConstants.S_ISDIR(metadata.st_mode)) {
+            if (OsConstants.S_ISLNK(metadata.st_mode)) {
                 throw IOException("toolchain recovery marker is unsafe: ${candidate.name}")
             }
-            val children = candidate.list() ?: throw IOException("cannot inspect toolchain recovery marker: ${candidate.name}")
-            if (children.isNotEmpty()) return true
+            if (OsConstants.S_ISDIR(metadata.st_mode)) {
+                val children = candidate.list() ?: throw IOException("cannot inspect toolchain recovery marker: ${candidate.name}")
+                if (children.isNotEmpty()) return true
+            } else if (regularSingleLink(metadata)) {
+                return true
+            } else {
+                throw IOException("toolchain recovery marker is unsafe: ${candidate.name}")
+            }
         }
         return false
     }

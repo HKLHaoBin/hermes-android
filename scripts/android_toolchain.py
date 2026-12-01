@@ -1088,7 +1088,14 @@ class ToolchainStore:
 
     def _has_durable_store_data(self) -> bool:
         """Tell missing-state recovery apart from a never-used empty store."""
-        for candidate in (self.entries, self.staging, self.facts_path, self._resource_alias_root()):
+        for candidate in (
+            self.entries,
+            self.staging,
+            self.facts_path,
+            self.root / "active.json",
+            self.root / "previous.json",
+            self._resource_alias_root(),
+        ):
             try:
                 metadata = candidate.lstat()
             except FileNotFoundError:

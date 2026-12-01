@@ -11,8 +11,9 @@ object ProcUtil {
 
     data class Proc(val pid: Int, val ppid: Int, val cmdline: String, val startTime: String)
     data class ProcessSnapshot(val processes: List<Proc>, val complete: Boolean)
+    data class SweepResult(val killed: Int, val complete: Boolean)
 
-    private fun snapshot(): ProcessSnapshot {
+    fun snapshot(): ProcessSnapshot {
         val me = Process.myPid()
         val result = ArrayList<Proc>()
         val entries = File("/proc").list() ?: return ProcessSnapshot(result, false)
@@ -82,41 +83,65 @@ object ProcUtil {
 
     fun findChild(exe: String, launchMarker: String? = null): Int? {
         repeat(30) {
-            list().firstOrNull {
+            val observed = snapshot()
+            if (!observed.complete) {
+                Thread.sleep(100)
+                return@repeat
+            }
+            observed.processes.firstOrNull {
                 it.ppid == Process.myPid() &&
                     it.cmdline.contains(exe) &&
-                    (launchMarker == null || hasLaunchMarker(it.pid, launchMarker))
+                    (launchMarker == null || launchMarkerState(it.pid, launchMarker) == true)
             }?.let { return it.pid }
             Thread.sleep(100)
         }
         return null
     }
 
-    fun isOwnedChild(pid: Int, exe: String, launchMarker: String): Boolean =
-        list().any {
+    fun isOwnedChild(pid: Int, exe: String, launchMarker: String): Boolean {
+        val observed = snapshot()
+        if (!observed.complete) return false
+        return observed.processes.any {
             it.pid == pid &&
                 it.ppid == Process.myPid() &&
                 it.cmdline.contains(exe) &&
-                hasLaunchMarker(it.pid, launchMarker)
+                launchMarkerState(it.pid, launchMarker) == true
         }
+    }
 
-    private fun launchProcesses(launchMarker: String): List<Proc> =
-        list().filter { hasLaunchMarker(it.pid, launchMarker) }
+    private fun launchProcesses(launchMarker: String): ProcessSnapshot {
+        val observed = snapshot()
+        if (!observed.complete) return ProcessSnapshot(emptyList(), false)
+        val matches = ArrayList<Proc>()
+        for (proc in observed.processes) {
+            val markerState = launchMarkerState(proc.pid, launchMarker)
+                ?: return ProcessSnapshot(emptyList(), false)
+            if (markerState) matches.add(proc)
+        }
+        return ProcessSnapshot(matches, true)
+    }
 
-    fun hasLaunchProcesses(launchMarker: String): Boolean = launchProcesses(launchMarker).isNotEmpty()
+    fun hasLaunchProcesses(launchMarker: String): Boolean {
+        val observed = launchProcesses(launchMarker)
+        return !observed.complete || observed.processes.isNotEmpty()
+    }
 
     fun stopMatchingLaunch(launchMarker: String): Boolean {
         val matches = launchProcesses(launchMarker)
-        if (matches.isEmpty()) return true
-        val stopped = matches.firstOrNull()?.let { stopTree(it.pid, launchMarker) } == true
-        return stopped && !hasLaunchProcesses(launchMarker)
+        if (!matches.complete) return false
+        if (matches.processes.isEmpty()) return true
+        val stopped = matches.processes.firstOrNull()?.let { stopTree(it.pid, launchMarker) } == true
+        val remaining = launchProcesses(launchMarker)
+        return stopped && remaining.complete && remaining.processes.isEmpty()
     }
 
     fun stopMatchingChildren(exe: String, launchMarker: String): Int {
-        val matches = list().filter {
+        val observed = snapshot()
+        if (!observed.complete) return -1
+        val matches = observed.processes.filter {
             it.ppid == Process.myPid() &&
                 it.cmdline.contains(exe) &&
-                hasLaunchMarker(it.pid, launchMarker)
+                launchMarkerState(it.pid, launchMarker) == true
         }
         matches.firstOrNull()?.let { stopTree(it.pid, launchMarker) }
         return matches.size
@@ -133,10 +158,12 @@ object ProcUtil {
     }
 
     private fun signalVerified(proc: Proc, launchMarker: String, sig: Int) {
-        val current = list().firstOrNull {
+        val observed = snapshot()
+        if (!observed.complete) return
+        val current = observed.processes.firstOrNull {
             it.pid == proc.pid &&
                 it.startTime == proc.startTime &&
-                hasLaunchMarker(it.pid, launchMarker)
+                launchMarkerState(it.pid, launchMarker) == true
         } ?: return
         signal(current.pid, sig)
     }
@@ -193,14 +220,16 @@ object ProcUtil {
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
-    fun sweep(rootPath: String): Int {
+    fun sweep(rootPath: String): SweepResult {
+        val observed = snapshot()
+        if (!observed.complete) return SweepResult(0, false)
         var killed = 0
-        for (p in list()) {
+        for (p in observed.processes) {
             if (p.cmdline.contains(rootPath)) {
                 signal(p.pid, OsConstants.SIGKILL)
                 killed++
             }
         }
-        return killed
+        return SweepResult(killed, true)
     }
 }
