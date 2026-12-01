@@ -266,10 +266,24 @@ object ProcUtil {
                 throw IOException("tracked process identity is unresolved")
             }
             if (current.startTime != expectedStartTime) {
-                // A different positive start time proves that the old process
-                // is gone and this PID has been reused. Drop only that stale
-                // identity; a new exact-token process is rediscovered below,
-                // while an unknown descendant still fails closed.
+                // A different start time proves only that this PID changed.
+                // An exact-token replacement can be adopted, but a tokenless,
+                // unreadable, or differently-owned process that still refers
+                // to the payload root keeps cleanup unresolved.
+                if (current.ownerTokenKnown && current.ownerToken == ownerToken) {
+                    lineage?.identities?.set(pid, current.startTime)
+                    lineage?.unresolvedIdentities?.remove(pid)
+                    tracked += current
+                    return@forEach
+                }
+                if (referencesRoot(current, rootPath)) {
+                    if (lineage != null) {
+                        lineage.identities[pid] = current.startTime
+                        lineage.unresolvedIdentities += pid
+                        lineage.unresolved = true
+                    }
+                    throw IOException("PID reuse left an unknown payload-root process")
+                }
                 lineage?.identities?.remove(pid)
                 lineage?.unresolvedIdentities?.remove(pid)
                 return@forEach

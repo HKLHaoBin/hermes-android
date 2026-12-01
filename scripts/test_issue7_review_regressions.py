@@ -747,6 +747,24 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("!ownerRecordCleared", quiesce)
         self.assertIn("persistProcessOwnerLineage(root, ownerToken, lineage, allowMissingRecord)", quiesce)
 
+    def test_pid_reuse_with_unknown_root_replacement_stays_unresolved(self):
+        candidates = self.procutil[self.procutil.index("fun ownedCandidates"):]
+        reused = candidates[candidates.index("if (current.startTime != expectedStartTime)"):]
+        self.assertIn("current.ownerTokenKnown && current.ownerToken == ownerToken", reused)
+        self.assertIn("if (referencesRoot(current, rootPath))", reused)
+        self.assertIn("lineage.unresolvedIdentities += pid", reused)
+        self.assertIn("PID reuse left an unknown payload-root process", reused)
+        self.assertLess(reused.index("if (referencesRoot(current, rootPath))"), reused.index("lineage?.identities?.remove(pid)"))
+
+    def test_non_owner_teardown_follower_never_unlocks_or_releases_the_shared_fence(self):
+        stop = method(self.service, "stopOwnedProcess")
+        follower = stop[stop.index("if (!teardownLease.owner)"):stop.index("processWideTeardownFence.lock()")]
+        self.assertIn("awaitTeardownHandoff(teardownLease", follower)
+        self.assertIn("return", follower)
+        self.assertIn("if (fenceAcquired && processWideTeardownFence.isHeldByCurrentThread)", stop)
+        self.assertIn("} else if (teardownLease.owner)", stop)
+        self.assertNotIn("processWideTeardownFence.unlock()\n                } else {", stop)
+
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
         record = method(self.service, "recordProcessCommand")

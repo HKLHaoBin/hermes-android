@@ -663,7 +663,9 @@ class HermesService : Service() {
             // worker has actually returned. The fence lock itself cannot be
             // transferred across threads, so successors remain blocked by the
             // owner/requested state while this thread finishes its finally path.
-            processWideTeardownFence.unlock()
+            if (processWideTeardownFence.isHeldByCurrentThread) {
+                processWideTeardownFence.unlock()
+            }
             thread(name = "hermes-teardown-owner-release") {
                 var interrupted = false
                 while (true) {
@@ -679,7 +681,9 @@ class HermesService : Service() {
             }
             return
         }
-        processWideTeardownFence.unlock()
+        if (processWideTeardownFence.isHeldByCurrentThread) {
+            processWideTeardownFence.unlock()
+        }
         finalizeProcessWideTeardown(epoch, success, stopSelfWhenDone)
     }
 
@@ -1908,6 +1912,7 @@ class HermesService : Service() {
             return
         }
         processWideTeardownFence.lock()
+        var fenceAcquired = true
         var interrupted = Thread.interrupted()
         var success = false
         try {
@@ -2035,8 +2040,11 @@ class HermesService : Service() {
                 if (handedToActiveTeardown) {
                     // STOP/RESTART owns the shared teardown now. Do not publish
                     // a handoff until its worker has finished the root sweep.
-                    processWideTeardownFence.unlock()
-                } else {
+                    if (fenceAcquired && processWideTeardownFence.isHeldByCurrentThread) {
+                        processWideTeardownFence.unlock()
+                        fenceAcquired = false
+                    }
+                } else if (teardownLease.owner) {
                     releaseProcessWideTeardown(teardownLease.epoch, success, retiredWorker)
                 }
             }
