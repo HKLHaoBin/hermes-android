@@ -18,7 +18,7 @@ The harness records and gates:
 
 - exact device manufacturer, model, OEM, skin/build, ABI, Android release/API, security patch, display, IME, TalkBack, battery policy, notification permission, network backend and WebView provider/version;
 - exact APK filename, size, SHA-256, application ID, version name/code and signer certificate SHA-256;
-- exact Actions repository/workflow/run/head SHA, bound to `HKLHaoBin/hermes-android`, workflow `Build APK`, artifact `apk`, and the expected `hermes-android-*.apk` file;
+- exact Actions repository/workflow/run/head SHA, bound to `HKLHaoBin/hermes-android`, workflow `Build APK`, artifact `apk`, and the expected `hermes-android-*.apk` build file or published `Hermes-Android.apk` release file;
 - exact Hermes runtime version/SHA/source commit/payload ID and WebUI revision;
 - one identical artifact identity across every required device receipt;
 - per-test status, observation, failure class, evidence paths and evidence hashes;
@@ -99,7 +99,7 @@ Artifact identity includes:
 - 40-character WebUI revision.
 - Installed APK metadata read from the device package manager and APK path (`package_path`, SHA-256, size, application ID, version name and version code); it is not copied from `receipt.artifact.apk`, although those exact content/version fields must match it.
 
-For standalone capture and release-gate use, the artifact provenance is fixed to repository `HKLHaoBin/hermes-android`, workflow `Build APK`, Actions artifact `apk`, application ID `io.github.hkhaobin.hermeswebui`, and an APK filename matching `hermes-android-*.apk`. Other syntactically valid owner/repository, workflow, artifact or APK filename values are rejected before hardware capture or gate eligibility.
+For standalone capture and release-gate use, the artifact provenance is fixed to repository `HKLHaoBin/hermes-android`, workflow `Build APK`, Actions artifact `apk`, application ID `io.github.hkhaobin.hermeswebui`, and an APK filename matching `hermes-android-*.apk` or the exact published release name `Hermes-Android.apk`. Other syntactically valid owner/repository, workflow, artifact or APK filename values are rejected before hardware capture or gate eligibility.
 
 An artifact manifest can be generated from an exact APK and the identity values read from the successful Actions artifact/build receipt. The command checks an adjacent `.sha256` sidecar when present:
 

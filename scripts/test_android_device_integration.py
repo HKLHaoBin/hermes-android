@@ -135,6 +135,20 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             with self.subTest(required=required):
                 self.assertIn(required, self.verifier)
 
+    def test_manifest_verifier_mismatch_diagnostics_redact_identity_values(self):
+        errors = []
+        for label, unsafe in (
+            ("runtime.version", "Bearer api-key-secret"),
+            ("runtime.payload_id", "Abcdefghi"),
+            ("apk.filename", "hermes-android-Abcdefghi.apk"),
+        ):
+            artifact_verifier._compare(errors, label, unsafe, "safe-downloaded-value")
+        rendered = "\n".join(errors)
+        self.assertNotIn("Bearer api-key-secret", rendered)
+        self.assertNotIn("Abcdefghi", rendered)
+        self.assertNotIn("hermes-android-Abcdefghi.apk", rendered)
+        self.assertTrue(all("mismatch" in error for error in errors), errors)
+
     def test_manifest_builder_reads_exact_sources_and_rejects_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

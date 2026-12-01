@@ -90,7 +90,7 @@ CANONICAL_KNOWN_IDENTITY_PATTERN = (
 )
 CANONICAL_INSTALLED_PATH_PATTERN = r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])"
 CANONICAL_EVIDENCE_PATH_PATTERN = r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])"
-CANONICAL_RELEASE_APK_FILENAME_PATTERN = r"^hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+\.apk(?![\s\S])"
+CANONICAL_RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+|Hermes-Android)\.apk(?![\s\S])"
 CANONICAL_OEM_SOURCE_PATTERN = (
     r"^adb:oem-policy:"
     r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"

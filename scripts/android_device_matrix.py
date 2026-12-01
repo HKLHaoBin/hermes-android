@@ -385,7 +385,7 @@ _KNOWN_PRECONDITION_PATTERN = (
     r"(?=\S)(?=.*\S$).+(?![\s\S])"
 )
 _KNOWN_IDENTITY_PATTERN = _KNOWN_PRECONDITION_PATTERN
-_RELEASE_APK_FILENAME_PATTERN = r"^hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+\.apk(?![\s\S])"
+_RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+|Hermes-Android)\.apk(?![\s\S])"
 _RELEASE_APK_FILENAME = re.compile(_RELEASE_APK_FILENAME_PATTERN)
 
 EXIT_PASS = 0
@@ -2015,14 +2015,17 @@ def _serial_value_findings(
     *,
     _depth: int = 0,
     serial_scan_budget: _SerialScanBudget | None = None,
+    _schema_path: str | None = None,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget()
+    schema_path = path if _schema_path is None else _schema_path
     findings: list[str] = []
     if _depth > _MAX_JSON_DEPTH:
         return [f"redaction: {path}: JSON exceeds the maximum nesting depth of {_MAX_JSON_DEPTH}"]
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = str(key)
+            child_schema_path = f"{schema_path}.{key_text}"
             child_path = _serial_path(
                 path,
                 key_text,
@@ -2050,6 +2053,7 @@ def _serial_value_findings(
                     serial_length,
                     _depth=_depth + 1,
                     serial_scan_budget=budget,
+                    _schema_path=child_schema_path,
                 )
             )
     elif isinstance(value, list):
@@ -2063,9 +2067,12 @@ def _serial_value_findings(
                     serial_length,
                     _depth=_depth + 1,
                     serial_scan_budget=budget,
+                    _schema_path=f"{schema_path}[{index}]",
                 )
             )
     elif isinstance(value, str):
+        if _canonical_artifact_identifier_allowed(schema_path, value):
+            return findings
         if _serial_digest_matches(
             value,
             serial_sha256,
@@ -3932,7 +3939,7 @@ def capture_receipt(
     matrix_data = matrix or load_matrix()
     slot = next((item for item in matrix_data["slots"] if item["slot_id"] == slot_id), None)
     if slot is None:
-        raise HarnessError(f"unknown matrix slot: {slot_id}")
+        raise HarnessError(f"unknown matrix slot: {_safe_diagnostic_value(slot_id)}")
     if slot["api_level"] not in {0, api_level} or slot["oem"] not in {"any", oem}:
         safe_oem = _redact_unknown_diagnostic_text(oem)
         raise BlockedError(f"device identity does not match slot {slot_id}: oem={safe_oem}, api={api_level}")
@@ -4439,6 +4446,12 @@ def _command_capture(args: argparse.Namespace) -> int:
 
 
 def _command_record(args: argparse.Namespace) -> int:
+    if args.test_id not in TEST_IDS:
+        raise HarnessError(f"unknown test id: {_safe_diagnostic_value(args.test_id)}")
+    if args.status not in STATUSES:
+        raise HarnessError(f"invalid status: {_safe_diagnostic_value(args.status)}")
+    if args.failure_class is not None and args.failure_class not in FAILURE_CLASSES:
+        raise HarnessError(f"invalid failure class: {_safe_diagnostic_value(args.failure_class)}")
     receipt = record_test(
         Path(args.receipt),
         args.test_id,
@@ -4554,11 +4567,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     record_parser = sub.add_parser("record", help="record one executed test and hash its evidence")
     record_parser.add_argument("--receipt", required=True)
-    record_parser.add_argument("--test-id", required=True, choices=TEST_IDS)
-    record_parser.add_argument("--status", required=True, choices=STATUSES)
+    record_parser.add_argument("--test-id", required=True)
+    record_parser.add_argument("--status", required=True)
     record_parser.add_argument("--observed", default="")
     record_parser.add_argument("--reason", default="")
-    record_parser.add_argument("--failure-class", choices=FAILURE_CLASSES)
+    record_parser.add_argument("--failure-class")
     record_parser.add_argument("--evidence", action="append", default=[])
     record_parser.add_argument("--evidence-kind", action="append", default=[])
     record_parser.set_defaults(handler=_command_record)

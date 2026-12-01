@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import os
 import re
@@ -2725,6 +2726,11 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         errors = matrix.validate_receipt(mismatched_slot, matrix_data)
         self.assertTrue(any("slot" in error.lower() or "matrix" in error.lower() for error in errors), errors)
 
+    def test_release_validator_accepts_published_canonical_apk_filename(self):
+        artifact = artifact_fixture()
+        artifact["apk"]["filename"] = "Hermes-Android.apk"
+        self.assertEqual(matrix.validate_release_artifact(artifact), [])
+
     def test_gate_accepts_required_slots_only_with_one_artifact_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2765,6 +2771,71 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             )
             self.assertEqual(result["status"], "PASS")
             self.assertTrue(result["eligible"])
+
+    def test_receipt_serial_scan_exempts_only_canonical_artifact_filename_and_run_id(self):
+        raw_serial = "123456789"
+        receipt = receipt_fixture()
+        receipt["artifact"]["apk"]["filename"] = f"hermes-android-{raw_serial}.apk"
+        receipt["artifact"]["build"]["run_id"] = raw_serial
+        receipt["device"].update(
+            serial_sha256=hashlib.sha256(raw_serial.encode("utf-8")).hexdigest(),
+            serial_suffix=raw_serial[-4:],
+            serial_length=len(raw_serial),
+        )
+        self.assertEqual(matrix.validate_receipt(receipt), [])
+        receipt["tests"][0]["reason"] = raw_serial
+        errors = matrix.validate_receipt(receipt)
+        self.assertTrue(errors)
+        self.assertNotIn(raw_serial, "\n".join(errors))
+
+    def test_record_cli_redacts_invalid_test_status_and_failure_class_values(self):
+        cases = (
+            ("--test-id", "R58M1234567", "RD-ID-01", "PASS"),
+            ("--status", "R58M1234567", "RD-ID-01", "PASS"),
+            ("--failure-class", "R58M1234567", "RD-ID-01", "FAIL"),
+        )
+        for option, raw_value, test_id, status in cases:
+            argv = [
+                "record", "--receipt", "missing-receipt.json", "--test-id", test_id,
+                "--status", status, "--observed", "observed", "--reason", "reason",
+            ]
+            if option == "--test-id":
+                argv[argv.index(option) + 1] = raw_value
+            elif option == "--status":
+                argv[argv.index(option) + 1] = raw_value
+            else:
+                argv.extend(["--failure-class", raw_value])
+            stderr = io.StringIO()
+            with self.subTest(option=option), patch("sys.stderr", stderr):
+                exit_code = matrix.main(argv)
+            self.assertEqual(exit_code, matrix.EXIT_FAIL)
+            self.assertNotIn(raw_value, stderr.getvalue())
+
+    def test_capture_unknown_slot_redacts_caller_supplied_slot_id(self):
+        raw_slot = "R58M1234567"
+        getprop = "\n".join(
+            (
+                "[ro.product.cpu.abilist]: [arm64-v8a]",
+                "[ro.build.version.sdk]: [33]",
+                "[ro.product.manufacturer]: [Google]",
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(matrix, "list_adb_devices", return_value=[{"serial": "R58M1234567", "state": "device"}]), \
+                 patch.object(matrix, "_run_adb", return_value=getprop):
+                with self.assertRaises(matrix.HarnessError) as raised:
+                    matrix.capture_receipt(
+                        artifact=artifact_fixture(),
+                        output=Path(tmp) / "receipt.json",
+                        slot_id=raw_slot,
+                        serial="R58M1234567",
+                        adb="adb",
+                        operator_id="operator",
+                        authorization_ref="auth-record",
+                        backend_id="controlled",
+                    )
+        self.assertNotIn(raw_slot, str(raised.exception))
+        self.assertIn("<unknown-serial>", str(raised.exception))
 
     def test_gate_requires_matching_expected_artifact_and_run_identity_and_renders_it(self):
         with tempfile.TemporaryDirectory() as tmp:

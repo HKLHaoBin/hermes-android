@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from android_device_matrix import HarnessError, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
+from android_device_matrix import HarnessError, _safe_diagnostic_value, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
 
 
 _PACKAGE_BADGING = re.compile(
@@ -96,7 +96,10 @@ def derive_payload_id(runtime_version: str, runtime_sha256: str, payload_zip_pat
 
 def _compare(errors: list[str], label: str, expected: Any, actual: Any) -> None:
     if expected != actual:
-        errors.append(f"{label} mismatch: manifest={expected!r}, downloaded={actual!r}")
+        errors.append(
+            f"{label} mismatch: manifest={_safe_diagnostic_value(expected)!r}, "
+            f"downloaded={_safe_diagnostic_value(actual)!r}"
+        )
 
 
 def verify_manifest(
