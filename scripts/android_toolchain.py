@@ -932,13 +932,52 @@ class ToolchainStore:
                 for child in value:
                     visit(child)
 
-        # These fields are selection records, not arbitrary facts. Keep the
-        # optional pending/history/lease envelopes so recovery cannot reclaim a
-        # generation that is still part of a durable transition or consumer.
-        for field in ("active", "previous", "pending", "historical", "history", "leases"):
+        # Active/previous/rejected are authoritative selection maps. A package
+        # value without an exact entry reference is corruption, not an empty
+        # selection; recovery must fail closed before destructive GC.
+        for field in ("active", "previous", "rejected"):
+            if field not in state:
+                continue
+            selection = state[field]
+            if not isinstance(selection, dict):
+                invalid = True
+                continue
+            for package, selected in selection.items():
+                if (
+                    not isinstance(package, str)
+                    or not isinstance(selected, dict)
+                    or not isinstance(selected.get("entry"), str)
+                    or not selected.get("entry")
+                ):
+                    invalid = True
+                    continue
+                visit(selected)
+
+        # Keep the optional transition/history/lease envelopes so recovery
+        # cannot reclaim a generation still part of a durable transition.
+        for field in ("pending", "historical", "history", "leases"):
             if field in state:
                 visit(state[field])
         return None if invalid else retained
+
+    @staticmethod
+    def _selection_shapes_valid(state: dict[str, Any]) -> bool:
+        """Reject missing selection records without rejecting unsafe entry paths here."""
+        for field in ("active", "previous", "rejected"):
+            if field not in state:
+                continue
+            selection = state[field]
+            if not isinstance(selection, dict):
+                return False
+            for package, selected in selection.items():
+                if (
+                    not isinstance(package, str)
+                    or not isinstance(selected, dict)
+                    or not isinstance(selected.get("entry"), str)
+                    or not selected.get("entry")
+                ):
+                    return False
+        return True
 
     def _history_for_commit(self, before: dict[str, Any]) -> list[Any]:
         """Append prior selections to durable history without reusing entries."""
@@ -1142,10 +1181,14 @@ class ToolchainStore:
         for key in ("active", "previous"):
             if not isinstance(state.get(key), dict):
                 raise TransactionError(f"invalid toolchain state field: {key}")
+        if "rejected" in state and not isinstance(state["rejected"], dict):
+            raise TransactionError("invalid toolchain state field: rejected")
         if "history" in state and not isinstance(state["history"], list):
             raise TransactionError("invalid toolchain state field: history")
         if "leases" in state and not isinstance(state["leases"], dict):
             raise TransactionError("invalid toolchain state field: leases")
+        if not self._selection_shapes_valid(state):
+            raise TransactionError("toolchain state selections are malformed")
         # state.json is authoritative. Reconcile crashed temporary aliases,
         # staging transactions, and unreferenced generations while the caller
         # still holds the cross-process transaction lock.

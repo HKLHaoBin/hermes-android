@@ -407,24 +407,48 @@ object ToolchainManager {
 
     private fun replaceResourceAlias(alias: File, target: File, generationAlias: Boolean) {
         val current = lstatOrNull(alias)
+        val previousTarget: File?
         if (current != null) {
             if (!OsConstants.S_ISLNK(current.st_mode)) {
                 throw IOException("resource alias is not a symlink: ${alias.name}")
             }
-            if (alias.canonicalFile == target.canonicalFile) return
+            previousTarget = alias.canonicalFile
+            if (previousTarget == target.canonicalFile) return
             if (generationAlias) throw IOException("generation resource alias target changed: ${alias.name}")
-            Os.unlink(alias.absolutePath)
+        } else {
+            previousTarget = null
         }
         val aliasParent = alias.parentFile ?: throw IOException("resource alias has no parent")
         val temporary = File(aliasParent, ".${alias.name}.${java.util.UUID.randomUUID().toString().replace("-", "")}.tmp")
+        var published = false
         try {
             Os.symlink(target.absolutePath, temporary.absolutePath)
             Os.rename(temporary.absolutePath, alias.absolutePath)
+            published = true
+            if (alias.canonicalFile != target.canonicalFile) {
+                throw IOException("resource alias target changed while activating: ${alias.name}")
+            }
+        } catch (error: Throwable) {
+            if (published) {
+                try {
+                    if (previousTarget == null) {
+                        Os.unlink(alias.absolutePath)
+                    } else {
+                        val restore = File(aliasParent, ".${alias.name}.restore.${java.util.UUID.randomUUID().toString().replace("-", "")}.tmp")
+                        try {
+                            Os.symlink(previousTarget.absolutePath, restore.absolutePath)
+                            Os.rename(restore.absolutePath, alias.absolutePath)
+                        } finally {
+                            if (lstatOrNull(restore) != null) Os.unlink(restore.absolutePath)
+                        }
+                    }
+                } catch (restoreError: Throwable) {
+                    throw IOException("resource alias rollback failed: ${alias.name}", restoreError)
+                }
+            }
+            throw error
         } finally {
             if (lstatOrNull(temporary) != null) Os.unlink(temporary.absolutePath)
-        }
-        if (alias.canonicalFile != target.canonicalFile) {
-            throw IOException("resource alias target changed while activating: ${alias.name}")
         }
     }
 

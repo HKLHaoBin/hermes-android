@@ -789,6 +789,13 @@ class LocalEnvironment:
         self.assertIn("Os.lstat", manager)
         self.assertIn("Os.symlink", manager)
         self.assertIn("Os.rename", manager)
+        alias_replace_start = manager.index("private fun replaceResourceAlias")
+        alias_replace_end = manager.index("    private fun collectRetainedEntries", alias_replace_start)
+        alias_replace = manager[alias_replace_start:alias_replace_end]
+        self.assertIn("var published = false", alias_replace)
+        self.assertIn("previousTarget", alias_replace)
+        self.assertIn("resource alias rollback failed", alias_replace)
+        self.assertNotIn("Os.unlink(alias.absolutePath)\n        }\n        val aliasParent", alias_replace)
         inventory_start = manager.index("    fun inventoryJson(context: Context)")
         inventory_end = manager.index("    data class EnvironmentSnapshot", inventory_start)
         inventory = manager[inventory_start:inventory_end]
