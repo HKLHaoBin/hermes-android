@@ -581,6 +581,92 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertTrue(historical_alias.is_symlink())
         self.assertEqual(historical_alias.resolve(), historical_entry.resolve())
 
+    def test_recovery_rejects_reparse_staging_transaction_before_removal(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        transaction = store.root / ".staging" / "crashed-transaction"
+        transaction.mkdir(parents=True)
+        marker = transaction / "outside-sensitive-data"
+        marker.write_text("must remain", encoding="utf-8")
+        module = __import__("android_toolchain")
+        real_check = module._is_reparse_or_symlink
+
+        def reparse_check(path, metadata=None):
+            if Path(path) == transaction:
+                return True
+            return real_check(path, metadata)
+
+        with patch("android_toolchain._is_reparse_or_symlink", side_effect=reparse_check):
+            with self.assertRaisesRegex(TransactionError, "reparse"):
+                store.inventory(self.host())
+        self.assertTrue(marker.exists())
+
+    def test_recovery_rejects_reparse_generation_before_removal(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        generation = store.root / "entries" / "gawk" / "orphaned"
+        generation.mkdir(parents=True)
+        marker = generation / "outside-sensitive-data"
+        marker.write_text("must remain", encoding="utf-8")
+        module = __import__("android_toolchain")
+        real_check = module._is_reparse_or_symlink
+
+        def reparse_check(path, metadata=None):
+            if Path(path) == generation:
+                return True
+            return real_check(path, metadata)
+
+        with patch("android_toolchain._is_reparse_or_symlink", side_effect=reparse_check):
+            with self.assertRaisesRegex(TransactionError, "reparse"):
+                store.inventory(self.host())
+        self.assertTrue(marker.exists())
+
+    def test_resource_alias_rejects_reparse_alias_directory_before_write(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        alias_root = self.root / ".t"
+        alias_root.mkdir()
+        marker = alias_root / "outside-sensitive-data"
+        marker.write_text("must remain", encoding="utf-8")
+        module = __import__("android_toolchain")
+        real_check = module._is_reparse_or_symlink
+
+        def reparse_check(path, metadata=None):
+            if Path(path) == alias_root:
+                return True
+            return real_check(path, metadata)
+
+        with patch("android_toolchain._is_reparse_or_symlink", side_effect=reparse_check):
+            with self.assertRaisesRegex(TransactionError, "reparse"):
+                store._sync_resource_aliases({})
+        self.assertTrue(marker.exists())
+
+    def test_transaction_lock_rejects_hard_link_without_writing_external_file(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.root.mkdir()
+        outside = self.root / "outside-owner.json"
+        outside.write_bytes(b"outside-owner")
+        lock_path = store.root / ".transaction.lock"
+        try:
+            os.link(outside, lock_path)
+        except OSError as exc:
+            self.skipTest(f"hard-link test unavailable: {exc}")
+
+        acquired = None
+        try:
+            with self.assertRaisesRegex(TransactionError, "hard link"):
+                acquired = store._acquire_transaction()
+        finally:
+            if acquired is not None:
+                store._release_transaction(acquired)
+        self.assertEqual(outside.read_bytes(), b"outside-owner")
+
     def test_resource_alias_generation_collision_allocates_distinct_generation_aliases(self):
         catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
         store = ToolchainStore(self.root / "tools", catalog)

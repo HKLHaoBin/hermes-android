@@ -298,6 +298,55 @@ class LocalEnvironment:
         self.assertIn("!isWithin(toolchainRoot, file)", selection)
         self.assertIn("!isWithin(entry, file)", selection)
 
+    def test_python_lock_open_rejects_reparse_and_hard_link_targets(self):
+        manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        start = manager.index("def _open_no_follow")
+        end = manager.index("\ndef _writable_probe", start)
+        opening = manager[start:end]
+        self.assertIn("_is_reparse_or_symlink", opening)
+        self.assertIn("st_nlink", opening)
+        self.assertIn("st_dev", opening)
+        self.assertIn("st_ino", opening)
+
+    def test_python_recovery_and_alias_writes_use_reparse_containment(self):
+        manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        staging_start = manager.index("    def _cleanup_staging_transactions")
+        staging_end = manager.index("    def _cleanup_orphaned_entries", staging_start)
+        self.assertIn("_is_reparse_or_symlink", manager[staging_start:staging_end])
+        entries_start = staging_end
+        entries_end = manager.index("    def _reconcile_storage", entries_start)
+        self.assertIn("_is_reparse_or_symlink", manager[entries_start:entries_end])
+        alias_start = manager.index("    def _resource_alias_target_parts")
+        alias_end = manager.index("    def _resource_alias_generation", alias_start)
+        self.assertIn("_resource_alias_root", manager[alias_start:alias_end])
+        sync_start = manager.index("    def _sync_resource_aliases")
+        sync_end = manager.index("    def _facts", sync_start)
+        self.assertIn("_resource_alias_root", manager[sync_start:sync_end])
+
+    def test_native_root_is_canonically_contained_by_files_dir(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        root_start = manager.index("    fun root(context: Context)")
+        root_end = manager.index("\n\n    /** Copy", root_start)
+        root = manager[root_start:root_end]
+        self.assertIn("context.filesDir", root)
+        self.assertIn("canonicalFile", root)
+        self.assertIn("isWithin", root)
+        self.assertIn("canonicalRoot", root)
+        self.assertIn("canonicalRoot == canonicalFilesDir", root)
+        self.assertIn("throw", root)
+
+    def test_native_selection_rejects_lexical_aliases_before_generation_checks(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        selection_start = manager.index("    private fun selectionStatus")
+        selection_end = manager.index("    private fun sameJsonArray", selection_start)
+        selection = manager[selection_start:selection_end]
+        self.assertIn("canonicalEntry", selection)
+        self.assertIn("canonicalPackageRoot", selection)
+        self.assertIn("entry.absoluteFile", selection)
+        self.assertIn("packageRoot.absoluteFile", selection)
+        self.assertIn("isWithin(packageRoot", selection)
+        self.assertIn("isWithin(toolchainRoot", selection)
+
     def test_native_host_validation_enforces_package_min_sdk(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
         host_start = manager.index("    private fun hostCompatible")

@@ -16,7 +16,34 @@ object ToolchainManager {
 
     private data class SelectionStatus(val state: String, val reason: String = "")
 
-    fun root(context: Context): File = File(context.filesDir, ROOT_NAME).apply { mkdirs() }
+    fun root(context: Context): File {
+        val filesDir = context.filesDir
+        val canonicalFilesDir = try {
+            filesDir.canonicalFile
+        } catch (error: IOException) {
+            throw IllegalStateException("cannot resolve app files directory", error)
+        }
+        val requestedRoot = File(canonicalFilesDir, ROOT_NAME)
+        if (!requestedRoot.exists() && !requestedRoot.mkdirs() && !requestedRoot.isDirectory) {
+            throw IllegalStateException("cannot create app-private toolchain root")
+        }
+        if (!requestedRoot.isDirectory) {
+            throw IllegalStateException("app-private toolchain root is not a directory")
+        }
+        val canonicalRoot = try {
+            requestedRoot.canonicalFile
+        } catch (error: IOException) {
+            throw IllegalStateException("cannot resolve app-private toolchain root", error)
+        }
+        if (
+            requestedRoot.absoluteFile != canonicalRoot ||
+            canonicalRoot == canonicalFilesDir ||
+            !isWithin(canonicalFilesDir, canonicalRoot)
+        ) {
+            throw IllegalStateException("app-private toolchain root escapes filesDir")
+        }
+        return canonicalRoot
+    }
 
     /** Copy the APK-verified catalog into the durable app-private tool root. */
     fun ensureCatalog(context: Context): File? {
@@ -179,17 +206,28 @@ object ToolchainManager {
             val selected = active.optJSONObject(name) ?: continue
             val entry = selected.optString("entry")
             if (entry.isBlank() || entry.startsWith("/") || entry.contains("\\") || entry.split('/').contains("..")) continue
+            val entryPath = File(toolchainRoot, entry)
+            val packageRootPath = File(toolchainRoot, "entries/$name")
             val selectedEntry = try {
-                File(toolchainRoot, entry).canonicalFile
+                entryPath.canonicalFile
             } catch (_: IOException) {
                 continue
             }
             val packageRoot = try {
-                File(toolchainRoot, "entries/$name").canonicalFile
+                packageRootPath.canonicalFile
             } catch (_: IOException) {
                 continue
             }
-            if (!isWithin(toolchainRoot, selectedEntry) || !isWithin(packageRoot, selectedEntry)) continue
+            if (
+                entryPath.absoluteFile != selectedEntry ||
+                packageRootPath.absoluteFile != packageRoot ||
+                !selectedEntry.isDirectory ||
+                !packageRoot.isDirectory ||
+                !isWithin(toolchainRoot, entryPath) ||
+                !isWithin(packageRootPath, entryPath) ||
+                !isWithin(toolchainRoot, selectedEntry) ||
+                !isWithin(packageRoot, selectedEntry)
+            ) continue
             val entries = record.optJSONObject("exports")?.optJSONArray(field) ?: continue
             for (i in 0 until entries.length()) {
                 val relative = entries.optString(i)
@@ -243,13 +281,30 @@ object ToolchainManager {
         val toolchainRoot = root(context).canonicalFile
         val entry = File(toolchainRoot, relative)
         val packageRoot = File(toolchainRoot, "entries/$name")
-        if (!entry.isDirectory ||
+        val canonicalEntry = try {
+            entry.canonicalFile
+        } catch (_: IOException) {
+            return SelectionStatus("corrupt", "active entry cannot be canonicalized")
+        }
+        val canonicalPackageRoot = try {
+            packageRoot.canonicalFile
+        } catch (_: IOException) {
+            return SelectionStatus("corrupt", "active package slot cannot be canonicalized")
+        }
+        if (
+            entry.absoluteFile != canonicalEntry ||
+            packageRoot.absoluteFile != canonicalPackageRoot ||
+            !canonicalEntry.isDirectory ||
+            !canonicalPackageRoot.isDirectory ||
+            !entry.isDirectory ||
             !isWithin(toolchainRoot, entry) ||
-            !isWithin(packageRoot, entry)
+            !isWithin(packageRoot, entry) ||
+            !isWithin(toolchainRoot, canonicalEntry) ||
+            !isWithin(canonicalPackageRoot, canonicalEntry)
         ) {
             return SelectionStatus("corrupt", "active entry is missing or outside toolchain root/package slot")
         }
-        val manifestFile = File(entry, ".hermes-package.json")
+        val manifestFile = File(canonicalEntry, ".hermes-package.json")
         val manifest = try {
             if (!manifestFile.isFile) return SelectionStatus("corrupt", "package manifest is missing")
             JSONObject(manifestFile.readText(Charsets.UTF_8))
@@ -277,11 +332,12 @@ object ToolchainManager {
             if (entrypoint.isBlank() || entrypoint.startsWith("/") || entrypoint.contains("\\") || entrypoint.split('/').contains("..")) {
                 return SelectionStatus("corrupt", "package manifest entrypoint is unsafe")
             }
-            val file = File(entry, entrypoint)
+            val file = File(canonicalEntry, entrypoint)
             if (!file.isFile ||
                 !file.canExecute() ||
                 !isWithin(toolchainRoot, file) ||
-                !isWithin(entry, file)
+                !isWithin(entry, file) ||
+                !isWithin(canonicalEntry, file)
             ) {
                 return SelectionStatus("corrupt", "declared entrypoint is missing, outside toolchain root, or not executable: $entrypoint")
             }

@@ -290,6 +290,42 @@ def _is_reparse_or_symlink(path: Path, metadata: os.stat_result | None = None) -
     return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
+def _remove_tree_no_follow(root: Path, label: str) -> None:
+    """Remove a tree without traversing symlinks or Windows reparse points."""
+    current = Path(root)
+    try:
+        metadata = current.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TransactionError(f"cannot inspect {label}: {current}") from exc
+    if _is_reparse_or_symlink(current, metadata):
+        try:
+            if stat.S_ISDIR(metadata.st_mode):
+                current.rmdir()
+            else:
+                current.unlink()
+        except OSError as exc:
+            raise TransactionError(f"cannot remove reparse point from {label}: {current}") from exc
+        return
+    if not stat.S_ISDIR(metadata.st_mode):
+        try:
+            current.unlink()
+        except OSError as exc:
+            raise TransactionError(f"cannot remove {label}: {current}") from exc
+        return
+    try:
+        children = sorted(current.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        raise TransactionError(f"cannot inspect {label}: {current}") from exc
+    for child in children:
+        _remove_tree_no_follow(child, label)
+    try:
+        current.rmdir()
+    except OSError as exc:
+        raise TransactionError(f"cannot remove {label}: {current}") from exc
+
+
 def _reject_symlink_components(path: Path, label: str) -> Path:
     """Reject symlink/reparse components without resolving through them."""
     absolute = _absolute_path(path)
@@ -359,10 +395,13 @@ def _validated_store_root(root: Path) -> tuple[Path, Path]:
 def _open_no_follow(path: Path, flags: int, mode: int = 0o600) -> int:
     """Open a final path component without accepting a link/reparse target."""
     try:
-        if path.is_symlink():
-            raise TransactionError(f"refusing symlinked path: {path.name}")
+        metadata = path.lstat()
+    except FileNotFoundError:
+        metadata = None
     except OSError as exc:
         raise TransactionError(f"cannot inspect path: {path}") from exc
+    if metadata is not None and _is_reparse_or_symlink(path, metadata):
+        raise TransactionError(f"refusing symlink or reparse path: {path.name}")
     no_follow = getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags | no_follow, mode)
@@ -371,15 +410,16 @@ def _open_no_follow(path: Path, flags: int, mode: int = 0o600) -> int:
     try:
         metadata = path.lstat()
         if _is_reparse_or_symlink(path, metadata):
-            raise TransactionError(f"refusing symlinked path: {path.name}")
+            raise TransactionError(f"refusing symlink or reparse path: {path.name}")
         opened = os.fstat(descriptor)
         if (
-            getattr(metadata, "st_ino", 0)
-            and getattr(opened, "st_ino", 0)
-            and (
-                metadata.st_dev != opened.st_dev
-                or metadata.st_ino != opened.st_ino
-            )
+            getattr(metadata, "st_nlink", 1) != 1
+            or getattr(opened, "st_nlink", 1) != 1
+        ):
+            raise TransactionError(f"refusing hard link path: {path.name}")
+        if (
+            metadata.st_dev != opened.st_dev
+            or metadata.st_ino != opened.st_ino
         ):
             raise TransactionError(f"path changed while opening: {path.name}")
         return descriptor
@@ -735,17 +775,24 @@ class ToolchainStore:
         return None if invalid else retained
 
     def _cleanup_staging_transactions(self) -> None:
-        if not self.staging.exists():
-            if self.staging.is_symlink():
-                raise TransactionError("toolchain staging directory is a symlink")
+        try:
+            metadata = self.staging.lstat()
+        except FileNotFoundError:
             return
-        if not self.staging.is_dir() or self.staging.is_symlink():
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect toolchain staging directory: {self.staging}") from exc
+        if _is_reparse_or_symlink(self.staging, metadata):
+            raise TransactionError(f"toolchain staging directory contains a symlink or reparse point: {self.staging}")
+        if not stat.S_ISDIR(metadata.st_mode):
             raise TransactionError("toolchain staging directory is unsafe")
         for child in sorted(self.staging.iterdir(), key=lambda item: item.name):
-            if child.is_symlink() or child.is_file():
+            child_metadata = child.lstat()
+            if _is_reparse_or_symlink(child, child_metadata):
+                _remove_tree_no_follow(child, "toolchain staging directory")
+            elif stat.S_ISREG(child_metadata.st_mode):
                 child.unlink()
-            elif child.is_dir():
-                shutil.rmtree(child)
+            elif stat.S_ISDIR(child_metadata.st_mode):
+                _remove_tree_no_follow(child, "toolchain staging directory")
             else:
                 child.unlink(missing_ok=True)
 
@@ -755,19 +802,31 @@ class ToolchainStore:
             # A malformed selection must not turn recovery into destructive GC.
             return
         retained.update(self._resource_alias_reserved_entries())
-        if not self.entries.exists():
-            if self.entries.is_symlink():
-                raise TransactionError("toolchain entries directory is a symlink")
+        try:
+            entries_metadata = self.entries.lstat()
+        except FileNotFoundError:
             return
-        if not self.entries.is_dir() or self.entries.is_symlink():
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect toolchain entries directory: {self.entries}") from exc
+        if _is_reparse_or_symlink(self.entries, entries_metadata):
+            raise TransactionError(f"toolchain entries directory contains a symlink or reparse point: {self.entries}")
+        if not stat.S_ISDIR(entries_metadata.st_mode):
             raise TransactionError("toolchain entries directory is unsafe")
         for package_root in sorted(self.entries.iterdir(), key=lambda item: item.name):
-            if package_root.is_symlink():
-                raise TransactionError(f"toolchain package root is a symlink: {package_root.name}")
-            if not package_root.is_dir():
+            package_metadata = package_root.lstat()
+            if _is_reparse_or_symlink(package_root, package_metadata):
+                raise TransactionError(
+                    f"toolchain package root contains a symlink or reparse point: {package_root.name}"
+                )
+            if not stat.S_ISDIR(package_metadata.st_mode):
                 raise TransactionError(f"toolchain package root is unsafe: {package_root.name}")
             for generation in sorted(package_root.iterdir(), key=lambda item: item.name):
-                if generation.is_symlink() or not generation.is_dir():
+                generation_metadata = generation.lstat()
+                if _is_reparse_or_symlink(generation, generation_metadata):
+                    raise TransactionError(
+                        f"toolchain generation contains a symlink or reparse point: {generation.name}"
+                    )
+                if not stat.S_ISDIR(generation_metadata.st_mode):
                     continue
                 relative = generation.relative_to(self.root).as_posix()
                 if relative not in retained:
@@ -775,7 +834,7 @@ class ToolchainStore:
                     # or a retained historical alias names it. An unreferenced
                     # directory is therefore an incomplete/orphaned generation,
                     # even if staging finished writing its manifest before death.
-                    shutil.rmtree(generation)
+                    _remove_tree_no_follow(generation, "toolchain orphaned generation")
 
     def _reconcile_storage(self, state: dict[str, Any]) -> None:
         self._cleanup_temporary_resource_aliases()
@@ -1514,8 +1573,17 @@ class ToolchainStore:
         seed = identity if counter == 0 else identity + b"\0" + str(counter).encode("ascii")
         return hashlib.sha256(seed).hexdigest()[:4]
 
+    def _resource_alias_root(self) -> Path:
+        return _reject_symlink_components(
+            self.root.parent / _RESOURCE_ALIAS_DIRECTORY,
+            "resource alias directory",
+        )
+
     def _resource_alias_target_parts(self, alias: Path) -> tuple[Path, str]:
         """Return a safe entry target and package for an alias or temp alias."""
+        alias_root = self._resource_alias_root()
+        if alias.parent != alias_root:
+            raise TransactionError(f"resource alias is outside alias directory: {alias.name}")
         if not alias.is_symlink():
             raise TransactionError(f"resource alias is not a symlink: {alias.name}")
         try:
@@ -1545,11 +1613,11 @@ class ToolchainStore:
         if package is None:
             return self._resource_alias_candidate(identity, 0)
         target = Path(runtime_root).resolve(strict=False)
-        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        alias_root = self._resource_alias_root()
         used: set[str] = set()
         existing: list[str] = []
         if alias_root.exists():
-            if not alias_root.is_dir() or alias_root.is_symlink():
+            if not alias_root.is_dir():
                 raise TransactionError("resource alias directory is unsafe")
             for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
                 if alias.name == ignore_alias or _RESOURCE_ALIAS_TEMPORARY.fullmatch(alias.name):
@@ -1845,12 +1913,10 @@ class ToolchainStore:
         return path.is_symlink() or path.exists()
 
     def _cleanup_temporary_resource_aliases(self) -> None:
-        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        alias_root = self._resource_alias_root()
         if not alias_root.exists():
-            if alias_root.is_symlink():
-                raise TransactionError("resource alias directory is a symlink")
             return
-        if not alias_root.is_dir() or alias_root.is_symlink():
+        if not alias_root.is_dir():
             raise TransactionError("resource alias directory is unsafe")
         for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
             if _RESOURCE_ALIAS_TEMPORARY.fullmatch(alias.name) is None:
@@ -1877,12 +1943,10 @@ class ToolchainStore:
 
     def _resource_alias_snapshot(self) -> tuple[bool, dict[str, str | None]]:
         self._cleanup_temporary_resource_aliases()
-        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        alias_root = self._resource_alias_root()
         if not alias_root.exists():
-            if alias_root.is_symlink():
-                raise TransactionError("resource alias directory is a symlink")
             return False, {}
-        if not alias_root.is_dir() or alias_root.is_symlink():
+        if not alias_root.is_dir():
             raise TransactionError("resource alias directory is unsafe")
         snapshot: dict[str, str | None] = {}
         for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
@@ -1893,12 +1957,10 @@ class ToolchainStore:
     def _resource_alias_reserved_entries(self) -> set[str]:
         """Return package-generation roots retained by any historical alias."""
         self._cleanup_temporary_resource_aliases()
-        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        alias_root = self._resource_alias_root()
         if not alias_root.exists():
-            if alias_root.is_symlink():
-                raise TransactionError("resource alias directory is a symlink")
             return set()
-        if not alias_root.is_dir() or alias_root.is_symlink():
+        if not alias_root.is_dir():
             raise TransactionError("resource alias directory is unsafe")
         reserved: set[str] = set()
         for alias in alias_root.iterdir():
@@ -1908,8 +1970,8 @@ class ToolchainStore:
 
     def _restore_resource_aliases(self, snapshot: tuple[bool, dict[str, str | None]]) -> None:
         root_existed, links = snapshot
-        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
-        alias_root.mkdir(parents=True, exist_ok=True)
+        alias_root = self._resource_alias_root()
+        _ensure_directory_no_follow(alias_root, "resource alias directory")
         for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
             if self._alias_exists(alias):
                 if not alias.is_symlink():
@@ -1953,12 +2015,10 @@ class ToolchainStore:
         self._cleanup_temporary_resource_aliases()
         desired = self._resource_alias_targets(active)
         generation_desired = self._resource_generation_alias_targets(active)
-        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        alias_root = self._resource_alias_root()
         if not alias_root.exists():
-            if alias_root.is_symlink():
-                raise TransactionError("resource alias directory is a symlink")
             return not desired and not generation_desired
-        if not alias_root.is_dir() or alias_root.is_symlink():
+        if not alias_root.is_dir():
             raise TransactionError("resource alias directory is unsafe")
 
         for alias in alias_root.iterdir():
@@ -1996,12 +2056,12 @@ class ToolchainStore:
 
     def _sync_resource_aliases(self, active: dict[str, Any]) -> tuple[bool, dict[str, str | None]]:
         snapshot = self._resource_alias_snapshot()
-        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        alias_root = self._resource_alias_root()
         temporary: list[tuple[Path, Path]] = []
         try:
             desired = self._resource_alias_targets(active)
             generation_desired = self._resource_generation_alias_targets(active)
-            alias_root.mkdir(parents=True, exist_ok=True)
+            _ensure_directory_no_follow(alias_root, "resource alias directory")
             for name, target in generation_desired.items():
                 alias = alias_root / name
                 if self._alias_exists(alias):
