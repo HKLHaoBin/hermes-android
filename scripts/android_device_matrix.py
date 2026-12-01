@@ -862,7 +862,7 @@ def _public_serial_like_token(
         return True
     if token.isalpha() and len(token) >= 10 and not allow_package_identifier:
         return token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
-    if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 10:
+    if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
         if re.match(r"^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}", token) or re.match(r"^\d{4}T", token):
             return False
         if token.casefold() in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
@@ -937,7 +937,7 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if token.isdigit() and len(token) >= 9:
         return True
-    if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 10:
+    if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
         if token.casefold() not in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
             return True
     if ("." in token or "_" in token) and not _known_safe_stable_identifier(token, allow_receipt_id=False):
@@ -4192,6 +4192,7 @@ def evaluate_gate(
             receipt_roots = receipt_roots[:_MAX_GATE_RECEIPTS]
     expected_identity: tuple[Any, ...] | None = None
     expected_artifact_errors: list[str] = []
+    safe_expected_run_id = expected_run_id if isinstance(expected_run_id, str) and _RUN_ID.fullmatch(expected_run_id) else None
     if not isinstance(expected_artifact, dict):
         reasons.append("expected artifact manifest is required for release-gate validation")
     else:
@@ -4318,7 +4319,7 @@ def evaluate_gate(
         "optional_failures": optional_failures,
         "artifact": expected_artifact if expected_identity is not None and not expected_artifact_errors else None,
         "artifact_identity_sha256": _artifact_identity_digest(expected_artifact) if expected_identity is not None and isinstance(expected_artifact, dict) else None,
-        "expected_run_id": expected_run_id,
+        "expected_run_id": safe_expected_run_id,
     }
 
 

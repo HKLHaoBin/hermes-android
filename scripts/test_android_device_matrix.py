@@ -453,7 +453,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertNotIn(package_like_serial, package_rendered)
 
     def test_public_serial_policy_rejects_prefixed_and_single_digit_mixed_tokens(self):
-        raw_serials = ("test-R58M1234567", "android-R58M1234567", "Abcdefghi1")
+        raw_serials = ("test-R58M1234567", "android-R58M1234567", "Abcdefghi1", "Abcdefgh1")
         for raw_serial in raw_serials:
             with self.subTest(raw_serial=raw_serial), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "A13-Google"
@@ -2410,7 +2410,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertIn("<unknown-serial>", rendered)
 
     def test_run_adb_failure_redacts_mixed_case_serial_with_one_digit(self):
-        raw_serial = "Abcdefghi1"
+        raw_serial = "Abcdefgh1"
         completed = type("Completed", (), {"returncode": 1, "stdout": "", "stderr": f"failed for {raw_serial}"})()
         with patch.object(matrix.subprocess, "run", return_value=completed):
             with self.assertRaises(matrix.BlockedError) as raised:
@@ -2701,6 +2701,20 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn("Bearer api-key-secret", rendered)
         self.assertNotIn("raw-R58M1234567", rendered)
         self.assertTrue(any("expected artifact" in reason for reason in result["reasons"]), result)
+
+    def test_gate_omits_invalid_expected_run_identity_from_public_output(self):
+        secret_run_id = "Bearer api-key-secret"
+        result = matrix.evaluate_gate(
+            [],
+            matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+            receipt_roots=[],
+            expected_artifact=artifact_fixture(),
+            expected_run_id=secret_run_id,
+        )
+        rendered = json.dumps(result)
+        self.assertIsNone(result["expected_run_id"])
+        self.assertNotIn(secret_run_id, rendered)
+        self.assertTrue(any("expected run identity" in reason for reason in result["reasons"]), result)
 
     def test_gate_rejects_manufacturer_oem_and_slot_identity_tuple_mismatches(self):
         cases = {
