@@ -555,26 +555,28 @@ class HermesService : Service() {
 
     private fun markProcessWideTeardownRequested(localGeneration: Long? = null): TeardownLease {
         val expectedLocalGeneration = localGeneration ?: synchronized(lifecycleLock) { commandGeneration }
-        synchronized(processWideCommandLock) {
-            if (processWideTeardownOwner == null) {
-                processWideTeardownOwner = serviceOwnerToken
-                processWideTeardownToken = UUID.randomUUID().toString()
-                processWideTeardownCompletion = CountDownLatch(1)
-                processWideTeardownResult = AtomicReference<Boolean?>(null)
-                processWideTeardownRequested.set(true)
-                processWideTeardownFailed = false
-                processWideHandoffClaimedOwner.set(null)
-                processWideTeardownEpoch.incrementAndGet()
+        synchronized(processWidePublicationLock) {
+            synchronized(processWideCommandLock) {
+                if (processWideTeardownOwner == null) {
+                    processWideTeardownOwner = serviceOwnerToken
+                    processWideTeardownToken = UUID.randomUUID().toString()
+                    processWideTeardownCompletion = CountDownLatch(1)
+                    processWideTeardownResult = AtomicReference<Boolean?>(null)
+                    processWideTeardownRequested.set(true)
+                    processWideTeardownFailed = false
+                    processWideHandoffClaimedOwner.set(null)
+                    processWideTeardownEpoch.incrementAndGet()
+                }
+                return TeardownLease(
+                    processWideTeardownEpoch.get(),
+                    processWideCommandGeneration.get(),
+                    expectedLocalGeneration,
+                    processWideTeardownOwner === serviceOwnerToken,
+                    processWideTeardownCompletion ?: CountDownLatch(0),
+                    processWideTeardownResult ?: AtomicReference<Boolean?>(null),
+                    processWideTeardownToken ?: "",
+                )
             }
-            return TeardownLease(
-                processWideTeardownEpoch.get(),
-                processWideCommandGeneration.get(),
-                expectedLocalGeneration,
-                processWideTeardownOwner === serviceOwnerToken,
-                processWideTeardownCompletion ?: CountDownLatch(0),
-                processWideTeardownResult ?: AtomicReference<Boolean?>(null),
-                processWideTeardownToken ?: "",
-            )
         }
     }
 
@@ -914,15 +916,6 @@ class HermesService : Service() {
                 log("跳过已拒绝的 APK payload，继续使用 previous-good")
             }
             val payloadId = manifest.getString("payload_id")
-            if (!publishManifestIdentityIfCurrent(
-                    installer,
-                    manifest,
-                    updateError,
-                    generation,
-                    processCommandGeneration,
-                )) {
-                throw PayloadInstaller.InstallCancelledException()
-            }
             HermesRuntime.update { it.copy(exitCode = null) }
 
             quiescePayload(installer.root.absolutePath)
@@ -968,25 +961,16 @@ class HermesService : Service() {
                 }
                 requireGeneration(generation)
                 attemptedRoot = installer.root.absolutePath
-                if (publishManifestIdentityIfCurrent(
-                        installer,
-                        manifest,
-                        updateError,
-                        generation,
-                        processCommandGeneration,
-                    )) {
-                    log("运行环境已安装：$payloadId")
-                } else {
-                    throw PayloadInstaller.InstallCancelledException()
-                }
+                log("运行环境已安装：$payloadId")
             }
             if (!isGenerationCurrent(generation)) {
                 if (installer.activationPending() && expectedPendingGeneration != null) {
-                    val rollback = installer.rollbackWithCommit(
+                    val rollback = rollbackIfTeardownFree(
+                        installer,
                         ::quiescePayload,
                         rejectFailed = false,
                         expectedPendingGeneration = expectedPendingGeneration,
-                    )
+                    ) ?: return
                     if (rollback.committed) {
                         val published = publishManifestIdentityIfCurrent(
                             installer,
@@ -1184,8 +1168,12 @@ class HermesService : Service() {
                     cancellation != null
                 if (cancelled) {
                     if (installer.activationPending() && expectedPendingGeneration != null) {
-                        val rollback = installer.rollbackWithCommit(::quiescePayload, rejectFailed = false,
-                            expectedPendingGeneration = expectedPendingGeneration)
+                        val rollback = rollbackIfTeardownFree(
+                            installer,
+                            ::quiescePayload,
+                            rejectFailed = false,
+                            expectedPendingGeneration = expectedPendingGeneration,
+                        ) ?: return
                         if (rollback.committed) {
                             val published = publishManifestIdentityIfCurrent(
                                 installer,
@@ -1212,10 +1200,11 @@ class HermesService : Service() {
                     return
                 }
                 if (installer.activationPending() && expectedPendingGeneration != null) {
-                    val rollback = installer.rollbackWithCommit(
+                    val rollback = rollbackIfTeardownFree(
+                        installer,
                         ::quiescePayload,
                         expectedPendingGeneration = expectedPendingGeneration,
-                    )
+                    ) ?: return
                     if (rollback.committed) {
                         val restoredManifest = installer.installedManifest()
                         if (restoredManifest != null) {
@@ -1229,7 +1218,8 @@ class HermesService : Service() {
                             )
                             if (published && rollback.slotId != null) {
                                 log("运行环境激活失败，已回滚到 ${rollback.slotId}，重新启动 previous-good")
-                                return runRuntime(generation, processCommandGeneration)
+                                queueRollbackRestart(generation, processCommandGeneration)
+                                return
                             }
                         }
                     }
@@ -1386,6 +1376,44 @@ class HermesService : Service() {
                 }
             }
             if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun queueRollbackRestart(generation: Long, processCommandGeneration: Long): Boolean {
+        synchronized(lifecycleLock) {
+            if (generation != commandGeneration || stopping || teardownInProgress ||
+                !isProcessCommandCurrent(processCommandGeneration)) {
+                return false
+            }
+            pendingStart = true
+            pendingRestart = true
+            pendingRestartGeneration = commandGeneration
+            activeTeardownGeneration = commandGeneration
+            activeTeardownProcessGeneration = processCommandGeneration
+        }
+        queueProcessWideStart()
+        return true
+    }
+
+    private fun rollbackIfTeardownFree(
+        installer: PayloadInstaller,
+        beforeDiscard: (String) -> Unit,
+        rejectFailed: Boolean = true,
+        expectedPendingGeneration: Long? = null,
+    ): PayloadInstaller.RollbackResult? = synchronized(lifecycleLock) {
+        synchronized(processWidePublicationLock) {
+            synchronized(processWideCommandLock) {
+                if (stopping || teardownInProgress ||
+                    (processWideTeardownRequested.get() && processWideTeardownOwner !== serviceOwnerToken)) {
+                    null
+                } else {
+                    installer.rollbackWithCommit(
+                        beforeDiscard,
+                        rejectFailed,
+                        expectedPendingGeneration,
+                    )
+                }
+            }
         }
     }
 

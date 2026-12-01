@@ -195,9 +195,10 @@ class ReviewedSourceTests(unittest.TestCase):
     def test_all_activation_failures_cleanup_before_rollback_and_restart_fallback(self):
         service = method(self.service, "runRuntime")
         failure = service[service.index("} catch (t: Throwable)"):]
-        self.assertLess(failure.index("stopOwnedProcess(attemptedRoot, generation"), failure.index("installer.rollbackWithCommit("))
-        self.assertIn("installer.rollbackWithCommit(::quiescePayload,", failure)
-        self.assertIn("return runRuntime(generation, processCommandGeneration)", failure)
+        self.assertLess(failure.index("stopOwnedProcess(attemptedRoot, generation"), failure.index("rollbackIfTeardownFree("))
+        self.assertIn("rollbackIfTeardownFree(", failure)
+        self.assertIn("queueRollbackRestart(generation, processCommandGeneration)", failure)
+        self.assertNotIn("return runRuntime(generation, processCommandGeneration)", failure)
         self.assertIn("rollback.committed", failure)
         self.assertIn("publishManifestIdentityIfCurrent", failure)
         cleanup = method(self.service, "stopOwnedProcess")
@@ -273,13 +274,13 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("class InstallCancelledException", self.installer)
         service = method(self.service, "runRuntime")
         self.assertIn("t is PayloadInstaller.InstallCancelledException", service)
-        self.assertIn("installer.rollbackWithCommit(::quiescePayload,", service)
+        self.assertIn("rollbackIfTeardownFree(", service)
         self.assertIn("rejectFailed = false", service)
         install_end = service.index("installer.install(")
         cancel_guard = service.index("if (!isGenerationCurrent(generation))", install_end)
         self.assertLess(install_end, cancel_guard)
         self.assertLess(service.index("installer.activationPending()", cancel_guard),
-                        service.index("installer.rollbackWithCommit(::quiescePayload,", cancel_guard))
+                        service.index("rollbackIfTeardownFree(", cancel_guard))
         stop = method(self.service, "stopRuntime")
         self.assertIn("worker?.join()", stop)
         self.assertNotIn("worker?.join(5000)", stop)
@@ -464,7 +465,7 @@ class ReviewedSourceTests(unittest.TestCase):
         run = method(self.service, "runRuntime")
         cancelled_start = run.index("if (cancelled)")
         cancelled = run[cancelled_start:run.index("                    return", cancelled_start)]
-        self.assertIn("rollbackWithCommit", cancelled)
+        self.assertIn("rollbackIfTeardownFree", cancelled)
         self.assertIn("rollback.committed", cancelled)
         self.assertIn("publishManifestIdentityIfCurrent", cancelled)
         self.assertLess(cancelled.index("rollback.committed"), cancelled.index("publishManifestIdentityIfCurrent"))
@@ -482,17 +483,61 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("synchronized(lifecycleLock)", failure)
         self.assertIn("synchronized(processWidePublicationLock)", failure)
         self.assertLess(failure.index("runtimePublicationIsCurrentLocked"), failure.index("fail(message"))
+        rollback = method(self.service, "rollbackIfTeardownFree")
+        self.assertIn("installer.rollbackWithCommit", rollback)
 
     def test_post_install_cancellation_requires_rollback_commit_before_publication(self):
         run = method(self.service, "runRuntime")
         marker = "if (!isGenerationCurrent(generation)) {\n                if (installer.activationPending()"
         start = run.index(marker)
         post_install = run[start:run.index("            }\n\n            try {", start)]
-        self.assertIn("rollbackWithCommit", post_install)
+        self.assertIn("rollbackIfTeardownFree", post_install)
         self.assertIn("if (rollback.committed)", post_install)
         self.assertIn("publishManifestIdentityIfCurrent", post_install)
         self.assertNotIn("installer.rollback(", post_install)
         self.assertLess(post_install.index("rollback.committed"), post_install.index("publishManifestIdentityIfCurrent"))
+
+    def test_outer_teardown_owns_cancellation_rollback_and_durable_owner_cleanup(self):
+        run = method(self.service, "runRuntime")
+        catch_start = run.index("} catch (t: Throwable)")
+        mark = run.index("markWorkerRetiring()", catch_start)
+        failure = run[mark:run.index("val cancelled", mark)]
+        self.assertIn("stopOwnedProcess", failure)
+        self.assertNotIn("rollbackWithCommit", failure)
+        stop = method(self.service, "stopOwnedProcess")
+        self.assertLess(stop.index("if (stopping && teardownInProgress)"), stop.index("processOwner = null"))
+        teardown = method(self.service, "stopRuntime")
+        self.assertLess(teardown.index("readDurableProcessOwnerRoot()"), teardown.index("quiescePayload(cleanupRoot)"))
+        self.assertLess(teardown.index("quiescePayload(cleanupRoot)"), teardown.index("releaseProcessWideTeardown(teardownLease.epoch, success)"))
+        rollback_guard = method(self.service, "rollbackIfTeardownFree")
+        self.assertIn("synchronized(lifecycleLock)", rollback_guard)
+        self.assertIn("synchronized(processWidePublicationLock)", rollback_guard)
+        self.assertIn("synchronized(processWideCommandLock)", rollback_guard)
+        self.assertIn("stopping || teardownInProgress", rollback_guard)
+        self.assertIn("processWideTeardownOwner !== serviceOwnerToken", rollback_guard)
+        self.assertLess(rollback_guard.index("stopping || teardownInProgress"), rollback_guard.index("installer.rollbackWithCommit"))
+        mark = method(self.service, "markProcessWideTeardownRequested")
+        self.assertLess(mark.index("synchronized(processWidePublicationLock)"), mark.index("synchronized(processWideCommandLock)"))
+
+    def test_rollback_queues_a_fenced_successor_instead_of_recursing_worker(self):
+        run = method(self.service, "runRuntime")
+        rollback = run[run.index("payload-activation-rollback"):run.index("} else {", run.index("payload-activation-rollback"))]
+        self.assertIn("queueRollbackRestart(generation, processCommandGeneration)", rollback)
+        self.assertNotIn("return runRuntime", rollback)
+        queue = method(self.service, "queueRollbackRestart")
+        self.assertIn("pendingStart = true", queue)
+        self.assertIn("pendingRestart = true", queue)
+        self.assertIn("pendingRestartGeneration = commandGeneration", queue)
+        self.assertIn("queueProcessWideStart()", queue)
+
+    def test_candidate_identity_waits_for_durable_activation(self):
+        run = method(self.service, "runRuntime")
+        install = run.index("installer.install(")
+        self.assertNotIn("publishManifestIdentityIfCurrent", run[:install])
+        self.assertNotIn("applyManifestIdentity(installer, manifest", run[:install])
+        self.assertGreater(run.index("publishManifestIdentityIfCurrent", install), install)
+        publish = method(self.service, "publishRunningIfCurrent")
+        self.assertLess(publish.index("installer.markHealthy("), publish.index("applyManifestIdentity"))
 
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
