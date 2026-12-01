@@ -12,6 +12,7 @@ object ProcUtil {
     data class Proc(val pid: Int, val ppid: Int, val cmdline: String, val startTime: String, val uid: Int?)
     data class ProcessSnapshot(val processes: List<Proc>, val complete: Boolean)
     data class SweepResult(val killed: Int, val complete: Boolean)
+    private data class SweepSeed(val proc: Proc, val marker: String?, val legacy: Boolean)
 
     fun snapshot(): ProcessSnapshot {
         val me = Process.myPid()
@@ -280,28 +281,29 @@ object ProcUtil {
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
-    fun sweep(rootPath: String): SweepResult {
+    fun sweep(rootPath: String, legacyRootPath: String? = null): SweepResult {
         // The durable root and launch marker identify owner seeds; descendants
         // are admitted by stable PID start-time and parent lineage, not cmdline.
         val initial = snapshot()
         if (!initial.complete) return SweepResult(0, false)
-        val discovered = ArrayList<Pair<Proc, String>>()
+        val discovered = ArrayList<SweepSeed>()
         for (proc in initial.processes.filter { it.uid == Process.myUid() }) {
             val environment = launchEnvironment(proc.pid) ?: return SweepResult(0, false)
-            if (environment.rootPath == rootPath) {
-                val marker = environment.marker ?: return SweepResult(0, false)
-                discovered.add(proc to marker)
+            if (environment.rootPath == rootPath && environment.marker != null) {
+                discovered.add(SweepSeed(proc, environment.marker, legacy = false))
+            } else if (legacyRootPath != null && proc.cmdline.contains(legacyRootPath)) {
+                discovered.add(SweepSeed(proc, marker = null, legacy = true))
             }
         }
         val seeds = discovered
         if (seeds.isEmpty()) return SweepResult(0, true)
 
-        val seedMarkers = seeds.associate { it.first.pid to it.second }
-        val seedPids = seedMarkers.keys
+        val seedByPid = seeds.associateBy { it.proc.pid }
+        val ownedMarkers = seeds.mapNotNull { it.marker }.toSet()
         val expectedStarts = linkedMapOf<Int, String>()
-        for ((seed, _) in seeds) {
-            expectedStarts[seed.pid] = seed.startTime
-            for (descendant in descendants(seed.pid, initial.processes)) {
+        for (seed in seeds) {
+            expectedStarts[seed.proc.pid] = seed.proc.startTime
+            for (descendant in descendants(seed.proc.pid, initial.processes)) {
                 initial.processes.firstOrNull { it.pid == descendant }?.let {
                     expectedStarts[it.pid] = it.startTime
                 }
@@ -310,10 +312,28 @@ object ProcUtil {
 
         fun owned(snapshot: ProcessSnapshot): Pair<List<Proc>, Boolean> {
             val byPid = snapshot.processes.associateBy { it.pid }
+            val evidencePids = HashSet<Int>()
+            for (proc in snapshot.processes.filter { it.uid == Process.myUid() }) {
+                val environment = launchEnvironment(proc.pid) ?: return emptyList<Proc>() to false
+                val markerEvidence = environment.rootPath == rootPath &&
+                    environment.marker != null && ownedMarkers.contains(environment.marker)
+                val legacyEvidence = legacyRootPath != null && proc.cmdline.contains(legacyRootPath)
+                if (markerEvidence || legacyEvidence) evidencePids.add(proc.pid)
+            }
             var changed: Boolean
             do {
                 changed = false
                 for (proc in snapshot.processes) {
+                    if (evidencePids.contains(proc.pid)) {
+                        val expected = expectedStarts[proc.pid]
+                        if (expected == null) {
+                            expectedStarts[proc.pid] = proc.startTime
+                            changed = true
+                        } else if (expected != proc.startTime && !seedByPid.containsKey(proc.pid)) {
+                            expectedStarts[proc.pid] = proc.startTime
+                            changed = true
+                        }
+                    }
                     val parent = byPid[proc.ppid] ?: continue
                     val parentStart = expectedStarts[parent.pid] ?: continue
                     if (parent.startTime != parentStart) continue
@@ -322,7 +342,7 @@ object ProcUtil {
                     if (expected == null) {
                         expectedStarts[proc.pid] = proc.startTime
                         changed = true
-                    } else if (expected != proc.startTime && !seedPids.contains(proc.pid)) {
+                    } else if (expected != proc.startTime && !seedByPid.containsKey(proc.pid)) {
                         expectedStarts[proc.pid] = proc.startTime
                         changed = true
                     }
@@ -334,13 +354,19 @@ object ProcUtil {
                 val expected = expectedStarts[proc.pid] ?: continue
                 if (proc.uid != Process.myUid()) return emptyList<Proc>() to false
                 if (expected != proc.startTime) {
-                    if (seedPids.contains(proc.pid)) return emptyList<Proc>() to false
+                    if (seedByPid.containsKey(proc.pid)) return emptyList<Proc>() to false
                     continue
                 }
-                if (seedPids.contains(proc.pid)) {
-                    val environment = launchEnvironment(proc.pid) ?: return emptyList<Proc>() to false
-                    if (environment.rootPath != rootPath || environment.marker != seedMarkers[proc.pid]) {
-                        return emptyList<Proc>() to false
+                seedByPid[proc.pid]?.let { seed ->
+                    if (seed.legacy) {
+                        if (legacyRootPath == null || !proc.cmdline.contains(legacyRootPath)) {
+                            return emptyList<Proc>() to false
+                        }
+                    } else {
+                        val environment = launchEnvironment(proc.pid) ?: return emptyList<Proc>() to false
+                        if (environment.rootPath != rootPath || environment.marker != seed.marker) {
+                            return emptyList<Proc>() to false
+                        }
                     }
                 }
                 result.add(proc)
@@ -356,9 +382,13 @@ object ProcUtil {
                     it.uid == Process.myUid() &&
                     it.startTime == proc.startTime
             } ?: return true
-            if (seedPids.contains(current.pid)) {
-                val environment = launchEnvironment(current.pid) ?: return false
-                if (environment.rootPath != rootPath || environment.marker != seedMarkers[current.pid]) return false
+            seedByPid[current.pid]?.let { seed ->
+                if (seed.legacy) {
+                    if (legacyRootPath == null || !current.cmdline.contains(legacyRootPath)) return false
+                } else {
+                    val environment = launchEnvironment(current.pid) ?: return false
+                    if (environment.rootPath != rootPath || environment.marker != seed.marker) return false
+                }
             }
             signal(current.pid, OsConstants.SIGKILL)
             return true
