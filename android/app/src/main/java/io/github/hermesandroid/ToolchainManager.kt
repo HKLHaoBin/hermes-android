@@ -13,7 +13,6 @@ import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.security.MessageDigest
@@ -191,8 +190,23 @@ object ToolchainManager {
                 if (before != null && !regularSingleLink(before)) {
                     fallback
                 } else {
-                    RandomAccessFile(lockPath, "rw").use { randomAccess ->
-                        val opened = Os.fstat(randomAccess.fd)
+                    val noFollow = OsConstants.O_NOFOLLOW
+                    val descriptor = try {
+                        if (before == null) {
+                            Os.open(
+                                lockPath.absolutePath,
+                                OsConstants.O_RDWR or OsConstants.O_CREAT or OsConstants.O_EXCL or noFollow,
+                                0x180,
+                            )
+                        } else {
+                            Os.open(lockPath.absolutePath, OsConstants.O_RDWR or noFollow, 0)
+                        }
+                    } catch (error: ErrnoException) {
+                        if (before == null && error.errno == OsConstants.EEXIST) return@synchronized fallback
+                        throw IOException("cannot open transaction lock without following links", error)
+                    }
+                    FileOutputStream(descriptor).use { output ->
+                        val opened = Os.fstat(output.fd)
                         val after = Os.lstat(lockPath.absolutePath)
                         if (
                             !regularSingleLink(opened) ||
@@ -202,7 +216,7 @@ object ToolchainManager {
                         ) {
                             fallback
                         } else {
-                            randomAccess.channel.use { channel ->
+                            output.channel.use { channel ->
                                 val lock: FileLock? = try {
                                     // Match Python's fcntl.lockf range: the first byte of
                                     // the stable lock inode is the cross-process boundary.
@@ -1056,6 +1070,12 @@ object ToolchainManager {
                 throw IOException("toolchain recovery marker is unsafe: ${candidate.name}")
             }
             if (OsConstants.S_ISDIR(metadata.st_mode)) {
+                val directoryAllowed = candidate == File(toolchainRoot, "entries") ||
+                    candidate == File(toolchainRoot, ".staging") ||
+                    candidate == File(filesDir, ".t")
+                if (!directoryAllowed) {
+                    throw IOException("toolchain recovery marker is unsafe: ${candidate.name}")
+                }
                 val children = candidate.list() ?: throw IOException("cannot inspect toolchain recovery marker: ${candidate.name}")
                 if (children.isNotEmpty()) return true
             } else if (regularSingleLink(metadata)) {

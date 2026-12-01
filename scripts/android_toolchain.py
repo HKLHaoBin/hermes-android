@@ -1088,13 +1088,14 @@ class ToolchainStore:
 
     def _has_durable_store_data(self) -> bool:
         """Tell missing-state recovery apart from a never-used empty store."""
+        alias_root = self._resource_alias_root()
         for candidate in (
             self.entries,
             self.staging,
             self.facts_path,
             self.root / "active.json",
             self.root / "previous.json",
-            self._resource_alias_root(),
+            alias_root,
         ):
             try:
                 metadata = candidate.lstat()
@@ -1105,6 +1106,8 @@ class ToolchainStore:
             if _is_reparse_or_symlink(candidate, metadata):
                 raise TransactionError(f"toolchain recovery marker is unsafe: {candidate}")
             if stat.S_ISDIR(metadata.st_mode):
+                if candidate not in (self.entries, self.staging, alias_root):
+                    raise TransactionError(f"toolchain recovery marker is unsafe: {candidate}")
                 try:
                     if any(candidate.iterdir()):
                         return True
@@ -1719,10 +1722,13 @@ class ToolchainStore:
                     os.chmod(target, stat.S_IMODE(member.mode) | stat.S_IXUSR if member.mode & stat.S_IXUSR else stat.S_IMODE(member.mode))
                 elif member.issym():
                     target_text = member.linkname
+                    normalized_target = target_text.replace("\\", "/")
+                    if "\x00" in normalized_target or re.match(r"^[A-Za-z]:/", normalized_target):
+                        raise TransactionError(f"unsafe symlink target: {member.name}")
                     member_rel = PurePosixPath(member.name)
-                    link_target = target_text
-                    if target_text.startswith("/"):
-                        absolute_target = PurePosixPath(target_text.lstrip("/"))
+                    link_target = normalized_target
+                    if normalized_target.startswith("/"):
+                        absolute_target = PurePosixPath(normalized_target.lstrip("/"))
                         prefix = PurePosixPath("data/data/com.termux/files/usr")
                         if absolute_target.parts[:len(prefix.parts)] != prefix.parts:
                             raise TransactionError(f"unsafe symlink target: {member.name}")

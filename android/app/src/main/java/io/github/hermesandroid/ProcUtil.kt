@@ -9,7 +9,7 @@ import java.io.File
 /** Minimal /proc helpers to find and stop Hermes processes (the runtime and its children). */
 object ProcUtil {
 
-    data class Proc(val pid: Int, val ppid: Int, val cmdline: String, val startTime: String)
+    data class Proc(val pid: Int, val ppid: Int, val cmdline: String, val startTime: String, val uid: Int?)
     data class ProcessSnapshot(val processes: List<Proc>, val complete: Boolean)
     data class SweepResult(val killed: Int, val complete: Boolean)
 
@@ -39,13 +39,23 @@ object ProcUtil {
                 if (File("/proc/$pid").exists()) complete = false
                 continue
             }
+            val uid = try {
+                File("/proc/$pid/status").readLines()
+                    .firstOrNull { it.startsWith("Uid:") }
+                    ?.trim()
+                    ?.split(Regex("\\s+"))
+                    ?.getOrNull(1)
+                    ?.toIntOrNull()
+            } catch (_: Exception) {
+                null
+            }
             val cmd = try {
                 File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).replace('\u0000', ' ').trim()
             } catch (_: Exception) {
                 if (File("/proc/$pid").exists()) complete = false
                 ""
             }
-            result.add(Proc(pid, ppid, cmd, startTime))
+            result.add(Proc(pid, ppid, cmd, startTime, uid))
         }
         return ProcessSnapshot(result, complete)
     }
@@ -77,6 +87,17 @@ object ProcUtil {
             .contains("HERMES_ANDROID_LAUNCH_ID=$marker\u0000")
     } catch (_: Exception) {
         if (!File("/proc/$pid").exists()) false else null
+    }
+
+    private fun launchMarkerValue(pid: Int): String? = try {
+        val fields = File("/proc/$pid/environ").readBytes()
+            .toString(Charsets.UTF_8)
+            .split('\u0000')
+        fields.firstOrNull { it.startsWith("HERMES_ANDROID_LAUNCH_ID=") }
+            ?.removePrefix("HERMES_ANDROID_LAUNCH_ID=")
+            ?.takeIf { it.isNotEmpty() }
+    } catch (_: Exception) {
+        null
     }
 
     private fun hasLaunchMarker(pid: Int, marker: String): Boolean = launchMarkerState(pid, marker) == true
@@ -113,7 +134,7 @@ object ProcUtil {
         val observed = snapshot()
         if (!observed.complete) return ProcessSnapshot(emptyList(), false)
         val matches = ArrayList<Proc>()
-        for (proc in observed.processes) {
+        for (proc in observed.processes.filter { it.uid == Process.myUid() }) {
             val markerState = launchMarkerState(proc.pid, launchMarker)
                 ?: return ProcessSnapshot(emptyList(), false)
             if (markerState) matches.add(proc)
@@ -221,15 +242,45 @@ object ProcUtil {
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
     fun sweep(rootPath: String): SweepResult {
-        val observed = snapshot()
-        if (!observed.complete) return SweepResult(0, false)
+        fun candidates(): Pair<List<Pair<Proc, String>>, Boolean> {
+            val observed = snapshot()
+            if (!observed.complete) return emptyList<Pair<Proc, String>>() to false
+            val result = ArrayList<Pair<Proc, String>>()
+            for (proc in observed.processes.filter {
+                it.uid == Process.myUid() && it.cmdline.contains(rootPath)
+            }) {
+                val marker = launchMarkerValue(proc.pid) ?: return emptyList<Pair<Proc, String>>() to false
+                result.add(proc to marker)
+            }
+            return result to true
+        }
+
+        fun signalVerified(proc: Proc, marker: String): Boolean {
+            val observed = snapshot()
+            if (!observed.complete) return false
+            val current = observed.processes.firstOrNull {
+                it.pid == proc.pid &&
+                    it.uid == Process.myUid() &&
+                    it.startTime == proc.startTime &&
+                    it.cmdline.contains(rootPath)
+            } ?: return true
+            if (launchMarkerValue(current.pid) != marker) return false
+            signal(current.pid, OsConstants.SIGKILL)
+            return true
+        }
+
         var killed = 0
-        for (p in observed.processes) {
-            if (p.cmdline.contains(rootPath)) {
-                signal(p.pid, OsConstants.SIGKILL)
+        repeat(4) {
+            val (observed, complete) = candidates()
+            if (!complete) return SweepResult(killed, false)
+            if (observed.isEmpty()) return SweepResult(killed, true)
+            for ((proc, marker) in observed) {
+                if (!signalVerified(proc, marker)) return SweepResult(killed, false)
                 killed++
             }
+            Thread.sleep(100)
         }
-        return SweepResult(killed, true)
+        val (remaining, complete) = candidates()
+        return SweepResult(killed, complete && remaining.isEmpty())
     }
 }

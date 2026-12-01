@@ -550,6 +550,16 @@ class AndroidToolchainTests(unittest.TestCase):
             self.assertTrue(marker.is_file())
         self.assertTrue(staging_marker.is_dir())
 
+    def test_missing_authoritative_state_rejects_directory_projection_markers(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.root.mkdir(parents=True, exist_ok=True)
+        for name in ("facts.json", "active.json", "previous.json"):
+            (store.root / name).mkdir()
+            with self.assertRaisesRegex(TransactionError, "recovery marker is unsafe"):
+                store._state()
+            (store.root / name).rmdir()
+
     def test_required_bytes_includes_normalized_termux_prefix_copy(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -2612,6 +2622,8 @@ class AndroidToolchainTests(unittest.TestCase):
 
         with self.assertRaises(TransactionError):
             store._extract_tar(tar_bytes("../../../../../../../../../../outside"), destination)
+        with self.assertRaises(TransactionError):
+            store._extract_tar(tar_bytes(r"..\..\..\..\..\..\..\..\outside"), destination)
         with self.assertRaises(TransactionError):
             store._extract_tar(tar_bytes("/system/bin/sh"), destination)
         self.assertFalse((self.root / "outside").exists())
