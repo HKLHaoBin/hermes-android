@@ -157,6 +157,7 @@ def main() -> int:
     slot_root = args.slot_root
     prior_state = None
     previous = None
+    reused_previous_good = False
     generation = 0
     if slot_root is not None and state_path is not None:
         expected_dest = (slot_root / payload_id).resolve()
@@ -166,9 +167,14 @@ def main() -> int:
         if state_path.is_file():
             prior_state = json.loads(state_path.read_text(encoding="utf-8"))
             generation = int(prior_state.get("generation", 0))
-            previous = prior_state.get("active")
-            if previous == payload_id:
-                previous = prior_state.get("previous_good")
+            prior_active = prior_state.get("active")
+            prior_previous_good = prior_state.get("previous_good")
+            reused_previous_good = (
+                prior_previous_good == payload_id
+                and prior_active != payload_id
+                and os.path.lexists(args.dest)
+            )
+            previous = prior_previous_good if prior_active == payload_id else prior_active
 
     dest = args.dest
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -246,15 +252,23 @@ def main() -> int:
 
         if state_path is not None and slot_root is not None:
             write_state(state_path, active=payload_id, previous_good=previous,
-                        pending=True, generation=generation + 1)
+                        pending=True, generation=generation + 1,
+                        reused_previous_good=reused_previous_good)
             activated = True
 
         if args.simulate_health_failure:
             if state_path is None or slot_root is None:
                 raise SystemExit("--simulate-health-failure requires versioned slot state")
-            remove_tree(dest)
-            write_state(state_path, active=previous, previous_good=None,
-                        pending=False, generation=generation + 2, rejected=payload_id)
+            rollback_previous_good = payload_id if reused_previous_good else None
+            if reused_previous_good and backup is not None:
+                remove_tree(dest)
+                os.replace(backup, dest)
+                backup = None
+            else:
+                remove_tree(dest)
+            write_state(state_path, active=previous, previous_good=rollback_previous_good,
+                        pending=False, generation=generation + 2, rejected=payload_id,
+                        reused_previous_good=False)
             if backup is not None:
                 remove_tree(backup)
                 backup = None
@@ -265,7 +279,8 @@ def main() -> int:
 
         if state_path is not None and slot_root is not None:
             write_state(state_path, active=payload_id, previous_good=previous,
-                        pending=False, generation=generation + 1)
+                        pending=False, generation=generation + 1,
+                        reused_previous_good=False)
             if backup is not None:
                 remove_tree(backup)
                 backup = None

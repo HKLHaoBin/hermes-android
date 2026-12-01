@@ -1820,6 +1820,7 @@ class HermesService : Service() {
             val owner: ProcessOwner?
             val pending: PendingProcessLaunch?
             val processRootSnapshot: String?
+            val processPidSnapshot: Int
             val target: Int
             synchronized(lifecycleLock) {
                 if (!teardownGenerationOwns(generation)) return false
@@ -1828,6 +1829,7 @@ class HermesService : Service() {
                 owner = processOwner
                 pending = pendingProcessLaunch
                 processRootSnapshot = processRoot
+                processPidSnapshot = pid
                 target = owner?.pid ?: 0
                 if (proc != null || target > 0 || worker?.isAlive == true) {
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
@@ -1879,10 +1881,14 @@ class HermesService : Service() {
                 throw IOException("durable process owner root changed during pending teardown")
             }
             val cleanupRoot = durableRoot ?: pending?.takeIf { owner == null }?.root
-            if (cleanupRoot == null || (processRootSnapshot != null && cleanupRoot != processRootSnapshot)) {
-                throw IOException("无法确定 durable payload root，拒绝发布 STOPPED")
+            val noProcessToClean = proc == null && owner == null && pending == null &&
+                processRootSnapshot == null && processPidSnapshot == 0 && durableRoot == null
+            if (!noProcessToClean) {
+                if (cleanupRoot == null || (processRootSnapshot != null && cleanupRoot != processRootSnapshot)) {
+                    throw IOException("无法确定 durable payload root，拒绝发布 STOPPED")
+                }
+                quiescePayload(cleanupRoot) { teardownGenerationOwns(generation) }
             }
-            quiescePayload(cleanupRoot) { teardownGenerationOwns(generation) }
             if (!teardownGenerationOwns(generation)) return false
             synchronized(lifecycleLock) {
                 if (!teardownGenerationOwns(generation)) return false

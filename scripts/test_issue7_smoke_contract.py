@@ -86,6 +86,10 @@ class PayloadSmokeContractTests(unittest.TestCase):
         self.assertIn("replace_staged(staging, dest)", installer)
         self.assertIn("restore_replaced(dest, backup)", installer)
         self.assertIn("reused_previous_good", installer)
+        self.assertIn("reused_previous_good = (", installer)
+        self.assertIn("reused_previous_good=reused_previous_good", installer)
+        self.assertIn("rollback_previous_good = payload_id if reused_previous_good else None", installer)
+        self.assertIn("previous_good=rollback_previous_good", installer)
         self.assertIn("reused_previous_good=bool(prior_state.get", installer)
         self.assertNotIn("remove_tree(dest)\n        dest.mkdir(parents=True)", installer)
 
@@ -282,6 +286,51 @@ class PayloadSmokeContractTests(unittest.TestCase):
                 {child.name for child in slot_root.iterdir()},
                 {"payload-old"},
             )
+
+    def test_health_rollback_of_retained_previous_good_preserves_its_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slot_root = root / "files" / "hermes-agent-slots"
+            state = root / "files" / "hermes-agent.active.json"
+
+            def make_payload(payload_id: str):
+                archive = root / f"{payload_id}.zip"
+                manifest = root / f"{payload_id}.json"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr("bin/hermes", payload_id)
+                manifest.write_text(json.dumps({
+                    "format": 2,
+                    "payload_id": payload_id,
+                    "placeholders": {"root": "@@ROOT@@", "prefix": "@@PREFIX@@"},
+                    "rewrite": [], "symlinks": [], "executables": [],
+                }), encoding="utf-8")
+                return archive, manifest
+
+            def run_install(payload_id: str, *extra: str):
+                archive, manifest = make_payload(payload_id)
+                return subprocess.run([
+                    "python3", str(ROOT / "scripts/install_payload.py"),
+                    "--zip", str(archive), "--manifest", str(manifest),
+                    "--dest", str(slot_root / payload_id),
+                    "--final-root", f"/files/hermes-agent-slots/{payload_id}",
+                    "--slot-root", str(slot_root), "--state", str(state), *extra,
+                ], capture_output=True, text=True)
+
+            self.assertEqual(run_install("payload-a").returncode, 0)
+            self.assertEqual(run_install("payload-b").returncode, 0)
+            self.assertEqual(run_install("payload-a").returncode, 0)
+            before = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(before["active"], "payload-a")
+            self.assertEqual(before["previous_good"], "payload-b")
+
+            failed = run_install("payload-b", "--simulate-health-failure")
+            self.assertEqual(failed.returncode, 0, failed.stderr)
+            after = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(after["active"], "payload-a")
+            self.assertEqual(after["previous_good"], "payload-b")
+            self.assertEqual(after["rejected"], "payload-b")
+            self.assertFalse(after["reused_previous_good"])
+            self.assertTrue((slot_root / "payload-b").is_dir())
 
 
 if __name__ == "__main__":

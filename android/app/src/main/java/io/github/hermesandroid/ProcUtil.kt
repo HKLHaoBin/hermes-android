@@ -256,11 +256,23 @@ object ProcUtil {
                 if (!procEntryGone(pid)) {
                     throw IOException("tracked process identity is unresolved")
                 }
+                lineage?.identities?.remove(pid)
                 lineage?.unresolvedIdentities?.remove(pid)
                 return@forEach
             }
+            if (current.startTime <= 0L) {
+                lineage?.unresolvedIdentities?.add(pid)
+                lineage?.unresolved = true
+                throw IOException("tracked process identity is unresolved")
+            }
             if (current.startTime != expectedStartTime) {
-                throw IOException("tracked process identity changed")
+                // A different positive start time proves that the old process
+                // is gone and this PID has been reused. Drop only that stale
+                // identity; a new exact-token process is rediscovered below,
+                // while an unknown descendant still fails closed.
+                lineage?.identities?.remove(pid)
+                lineage?.unresolvedIdentities?.remove(pid)
+                return@forEach
             }
             if (expectedStartTime <= 0L || !current.ownerTokenKnown || current.ownerToken != ownerToken) {
                 if (lineage != null) {

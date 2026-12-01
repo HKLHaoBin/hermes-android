@@ -885,6 +885,38 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("fenceTerminalFailure(generation)", budget)
         self.assertLess(budget.index("fenceTerminalFailure(generation)"), budget.index("fail("))
 
+    def test_first_install_pruning_creates_a_missing_slots_root(self):
+        ensure = method(self.installer, "ensureSlotsRoot")
+        prune = method(self.installer, "pruneSlots")
+        self.assertIn("slotsDir.mkdirs()", ensure)
+        self.assertIn("slotsDir.isDirectory", ensure)
+        self.assertLess(ensure.index("ensureCanonicalInside(filesDir, slotsDir)"), ensure.index("slotsDir.mkdirs()"))
+        self.assertLess(prune.index("ensureSlotsRoot()"), prune.index("slotsDir.listFiles()"))
+
+    def test_stop_with_no_process_is_a_terminal_stopped_transition(self):
+        stop = method(self.service, "stopRuntime")
+        self.assertIn("val noProcessToClean", stop)
+        self.assertIn("proc == null", stop)
+        self.assertIn("owner == null", stop)
+        self.assertIn("pending == null", stop)
+        self.assertIn("processRootSnapshot == null", stop)
+        self.assertIn("durableRoot == null", stop)
+        self.assertIn("if (!noProcessToClean)", stop)
+        self.assertLess(stop.index("val noProcessToClean"), stop.index("无法确定 durable payload root"))
+        self.assertIn("HermesRuntime.Phase.STOPPED", stop)
+        teardown = method(self.service, "teardownLoop")
+        self.assertIn("if (stopSelfResult(teardownStartId)) stopForegroundCompat()", teardown)
+
+    def test_reused_pid_is_reconciled_without_dropping_unknown_live_safety(self):
+        candidates = method(self.procutil, "ownedCandidates")
+        self.assertIn("if (current.startTime <= 0L)", candidates)
+        self.assertIn("lineage?.unresolvedIdentities?.add(pid)", candidates)
+        self.assertIn("lineage?.identities?.remove(pid)", candidates)
+        self.assertIn("lineage?.unresolvedIdentities?.remove(pid)", candidates)
+        self.assertNotIn('throw IOException("tracked process identity changed")', candidates)
+        self.assertLess(candidates.index("if (current.startTime <= 0L)"),
+                        candidates.index("if (current.startTime != expectedStartTime)"))
+
 
 if __name__ == "__main__":
     unittest.main()

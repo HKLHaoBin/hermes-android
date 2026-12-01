@@ -887,7 +887,11 @@ class PayloadInstaller(private val context: Context) {
             val rootPh = placeholders.getString("root")
             val prefixPh = placeholders.getString("prefix")
             val prefixDir = "$finalRoot/" + placeholders.optString("prefix_dir", "prefix")
-            fun resolve(value: String) = value.replace(rootPh, finalRoot).replace(prefixPh, prefixDir)
+            fun resolve(value: String, root: File): String {
+                val rootPath = root.absolutePath
+                val prefixPath = "$rootPath/" + placeholders.optString("prefix_dir", "prefix")
+                return value.replace(rootPh, rootPath).replace(prefixPh, prefixPath)
+            }
 
             progress(0.97f, "配置运行环境")
             val rewrite = manifest.getJSONArray("rewrite")
@@ -907,8 +911,9 @@ class PayloadInstaller(private val context: Context) {
                 checkCancelled(cancelled)
                 val pair = links.getJSONArray(i)
                 val link = safeLink(staging, pair.getString(0))
-                val target = resolve(pair.getString(1))
-                if (!validateSymlinkTarget(staging, pair.getString(0), target, candidate)) {
+                val target = resolve(pair.getString(1), candidate)
+                val stagedTarget = resolve(pair.getString(1), staging)
+                if (!validateSymlinkTarget(staging, pair.getString(0), stagedTarget)) {
                     throw IOException("symlink target escapes payload destination")
                 }
                 link.parentFile?.mkdirs()
@@ -1051,6 +1056,13 @@ class PayloadInstaller(private val context: Context) {
 
     private fun ensureSlotsRoot() {
         if (FileTools.isSymlink(slotsDir)) throw IOException("payload slots root is symlink")
+        ensureCanonicalInside(filesDir, slotsDir)
+        if (!FileTools.exists(slotsDir) && !slotsDir.mkdirs() && !FileTools.exists(slotsDir)) {
+            throw IOException("无法创建 payload slots root")
+        }
+        if (FileTools.isSymlink(slotsDir) || !slotsDir.isDirectory) {
+            throw IOException("无法创建 payload slots root")
+        }
         ensureCanonicalInside(filesDir, slotsDir)
     }
 

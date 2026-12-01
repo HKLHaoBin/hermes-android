@@ -331,9 +331,14 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("requireSlotEntrypoint(root, \"webui/android_webui.py\", executable = false)", self.runtime_env)
         self.assertIn("runtime entrypoint escapes slot", self.runtime_env)
 
-    def test_extraction_validates_internal_links_in_staging_and_metadata_is_regular(self):
+    def test_extraction_validates_internal_links_against_staging_before_promotion(self):
         install = method(self.installer, "install")
-        self.assertIn("validateSymlinkTarget(staging, pair.getString(0), target, candidate)", install)
+        self.assertIn("fun resolve(value: String, root: File)", install)
+        self.assertIn("val target = resolve(pair.getString(1), candidate)", install)
+        self.assertIn("val stagedTarget = resolve(pair.getString(1), staging)", install)
+        self.assertIn("validateSymlinkTarget(staging, pair.getString(0), stagedTarget)", install)
+        self.assertLess(install.index("validateSymlinkTarget(staging, pair.getString(0), stagedTarget)"),
+                        install.index("Os.symlink(target, link.absolutePath)"))
         self.assertIn("if (!validateSlot(candidate, manifest))", install)
         self.assertIn("child.name == INTEGRITY_FILE", self.installer)
         self.assertIn("payload metadata is not a regular file", self.installer)
