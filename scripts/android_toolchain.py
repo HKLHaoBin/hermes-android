@@ -1480,8 +1480,8 @@ class ToolchainStore:
         if _sha256(archive) != spec.artifact.sha256:
             raise TransactionError(f"artifact SHA-256 mismatch for {spec.name}")
 
-    def _snapshot_verified_artifact(self, spec: PackageSpec, archive: Path, snapshot: Path) -> None:
-        """Copy and verify one immutable descriptor before extraction consumes it."""
+    def _snapshot_verified_artifact(self, spec: PackageSpec, archive: Path, snapshot: Path | None = None) -> bytes:
+        """Read and verify one immutable descriptor before extraction consumes it."""
         descriptor = _open_no_follow(archive, os.O_RDONLY)
         try:
             with os.fdopen(descriptor, "rb") as source:
@@ -1499,18 +1499,16 @@ class ToolchainStore:
                     raise TransactionError(f"artifact changed while opening: {spec.name}")
                 digest = hashlib.sha256()
                 total = 0
-                with self._open_archive_output(snapshot) as output:
-                    while True:
-                        block = source.read(1024 * 1024)
-                        if not block:
-                            break
-                        total += len(block)
-                        if total > spec.artifact.size:
-                            raise TransactionError(f"artifact is larger than catalog for {spec.name}")
-                        digest.update(block)
-                        output.write(block)
-                    output.flush()
-                    os.fsync(output.fileno())
+                data = bytearray()
+                while True:
+                    block = source.read(1024 * 1024)
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > spec.artifact.size:
+                        raise TransactionError(f"artifact is larger than catalog for {spec.name}")
+                    digest.update(block)
+                    data.extend(block)
                 path_after = archive.lstat()
                 opened_after = os.fstat(source.fileno())
                 if (
@@ -1524,9 +1522,6 @@ class ToolchainStore:
                     or path_after.st_ino != path_before.st_ino
                 ):
                     raise TransactionError(f"artifact changed while snapshotting: {spec.name}")
-        except Exception:
-            snapshot.unlink(missing_ok=True)
-            raise
         finally:
             if descriptor >= 0:
                 try:
@@ -1534,105 +1529,70 @@ class ToolchainStore:
                 except OSError:
                     pass
         if total != spec.artifact.size or digest.hexdigest() != spec.artifact.sha256:
-            snapshot.unlink(missing_ok=True)
             raise TransactionError(f"artifact snapshot does not match catalog for {spec.name}")
+        return bytes(data)
 
-    def _read_verified_snapshot(self, spec: PackageSpec, snapshot: Path) -> bytes:
-        """Read the verified snapshot through one identity-bound descriptor."""
-        descriptor = _open_no_follow(snapshot, os.O_RDONLY)
-        try:
-            with os.fdopen(descriptor, "rb") as source:
-                descriptor = -1
-                before = snapshot.lstat()
-                opened = os.fstat(source.fileno())
-                if (
-                    not stat.S_ISREG(before.st_mode)
-                    or not stat.S_ISREG(opened.st_mode)
-                    or getattr(before, "st_nlink", 1) != 1
-                    or getattr(opened, "st_nlink", 1) != 1
-                    or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
-                ):
-                    raise TransactionError(f"artifact snapshot changed while opening: {spec.name}")
-                data = source.read(spec.artifact.size + 1)
-                after = snapshot.lstat()
-                opened_after = os.fstat(source.fileno())
-                if (
-                    not stat.S_ISREG(after.st_mode)
-                    or getattr(after, "st_nlink", 1) != 1
-                    or (after.st_dev, after.st_ino) != (opened_after.st_dev, opened_after.st_ino)
-                    or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
-                ):
-                    raise TransactionError(f"artifact snapshot changed while reading: {spec.name}")
-        finally:
-            if descriptor >= 0:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
-        if len(data) != spec.artifact.size or hashlib.sha256(data).hexdigest() != spec.artifact.sha256:
-            raise TransactionError(f"artifact snapshot does not match catalog for {spec.name}")
-        return data
-
-    def _download_artifact(self, spec: PackageSpec, destination: Path) -> None:
+    def _download_artifact(self, spec: PackageSpec, destination: Path) -> bytes:
         request = urllib.request.Request(
             spec.artifact.url,
             headers={"User-Agent": "hermes-android-toolchain/1"},
         )
-        descriptor = -1
-        identity: tuple[int, int] | None = None
         try:
-            with urllib.request.urlopen(request, timeout=300) as response:
-                if response.geturl() != spec.artifact.url:
-                    raise TransactionError(f"artifact redirect differs from catalog for {spec.name}")
-                descriptor = _open_no_follow(
-                    destination,
-                    os.O_WRONLY | os.O_CREAT,
-                    0o600,
-                )
-                opened = os.fstat(descriptor)
-                if not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_nlink", 1) != 1:
-                    raise TransactionError(f"artifact destination is not a regular single-link file: {spec.name}")
-                identity = (opened.st_dev, opened.st_ino)
-                os.ftruncate(descriptor, 0)
-                with os.fdopen(descriptor, "wb") as output:
-                    descriptor = -1
-                    total = 0
-                    digest = hashlib.sha256()
+            metadata = destination.lstat()
+        except FileNotFoundError:
+            metadata = None
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect artifact destination for {spec.name}") from exc
+        if metadata is not None and _is_reparse_or_symlink(destination, metadata):
+            raise TransactionError(f"artifact destination is a symlink or reparse path: {spec.name}")
+        if metadata is not None and getattr(metadata, "st_nlink", 1) != 1:
+            raise TransactionError(f"artifact destination is a hard link: {spec.name}")
+        if metadata is not None and not stat.S_ISREG(metadata.st_mode):
+            raise TransactionError(f"artifact destination is not a regular single-link file: {spec.name}")
+
+        try:
+            with tempfile.TemporaryFile(mode="w+b", dir=str(destination.parent)) as output:
+                private_before = os.fstat(output.fileno())
+                total = 0
+                digest = hashlib.sha256()
+                with urllib.request.urlopen(request, timeout=300) as response:
+                    if response.geturl() != spec.artifact.url:
+                        raise TransactionError(f"artifact redirect differs from catalog for {spec.name}")
                     while True:
                         block = response.read(1024 * 1024)
                         if not block:
                             break
+                        private_now = os.fstat(output.fileno())
+                        if (
+                            private_now.st_dev != private_before.st_dev
+                            or private_now.st_ino != private_before.st_ino
+                            or private_now.st_nlink != private_before.st_nlink
+                            or private_now.st_nlink > 1
+                        ):
+                            raise TransactionError(f"private artifact transaction file changed for {spec.name}")
                         total += len(block)
                         if total > spec.artifact.size:
                             raise TransactionError(f"artifact is larger than catalog for {spec.name}")
                         digest.update(block)
                         output.write(block)
-                    output.flush()
-                    os.fsync(output.fileno())
-                    after = destination.lstat()
-                    opened_after = os.fstat(output.fileno())
-                    if (
-                        not stat.S_ISREG(after.st_mode)
-                        or getattr(after, "st_nlink", 1) != 1
-                        or (after.st_dev, after.st_ino) != identity
-                        or (opened_after.st_dev, opened_after.st_ino) != identity
-                    ):
-                        raise TransactionError(f"artifact destination changed while downloading: {spec.name}")
+                output.flush()
+                os.fsync(output.fileno())
+                private_after = os.fstat(output.fileno())
+                if (
+                    private_after.st_dev != private_before.st_dev
+                    or private_after.st_ino != private_before.st_ino
+                    or private_after.st_nlink != private_before.st_nlink
+                    or private_after.st_nlink > 1
+                ):
+                    raise TransactionError(f"private artifact transaction file changed for {spec.name}")
+                if total != spec.artifact.size or digest.hexdigest() != spec.artifact.sha256:
+                    raise TransactionError(f"downloaded artifact does not match catalog for {spec.name}")
+                output.seek(0)
+                return output.read()
         except TransactionError:
-            _unlink_if_same_file(destination, identity)
             raise
         except OSError as exc:
-            _unlink_if_same_file(destination, identity)
             raise TransactionError(f"artifact download failed for {spec.name}: {exc}") from exc
-        finally:
-            if descriptor >= 0:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
-        if total != spec.artifact.size or digest.hexdigest() != spec.artifact.sha256:
-            _unlink_if_same_file(destination, identity)
-            raise TransactionError(f"downloaded artifact does not match catalog for {spec.name}")
 
     def _safe_path(self, root: Path, name: str) -> Path:
         if not isinstance(name, str) or "\\" in name:
@@ -2973,10 +2933,11 @@ class ToolchainStore:
             _ensure_directory_no_follow(stage, "toolchain package staging directory")
             source = Path(archive) if archive is not None else package_transaction / spec.artifact.filename
             if archive is None:
-                self._download_artifact(spec, source)
+                verified_bytes = self._download_artifact(spec, source)
+            else:
+                verified_source = package_transaction / f"verified-{spec.artifact.filename}"
+                verified_bytes = self._snapshot_verified_artifact(spec, source, verified_source)
             verified_source = package_transaction / f"verified-{spec.artifact.filename}"
-            self._snapshot_verified_artifact(spec, source, verified_source)
-            verified_bytes = self._read_verified_snapshot(spec, verified_source)
             self._extract(verified_source, stage, verified_bytes=verified_bytes)
             self._relocate_entry(stage, spec, runtime_root=entry)
             self._validate_entry(spec, stage)

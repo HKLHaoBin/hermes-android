@@ -76,7 +76,7 @@ object ToolchainManager {
             Os.open(
                 file.absolutePath,
                 OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW,
-                0o600,
+                0x180,
             )
         } catch (error: ErrnoException) {
             throw IOException("cannot create stable file ${file.name}", error)
@@ -85,6 +85,10 @@ object ToolchainManager {
             val openedDescriptor = descriptor ?: throw IOException("stable file descriptor is missing: ${file.name}")
             val opened = Os.fstat(openedDescriptor)
             if (!regularSingleLink(opened)) throw IOException("stable file is not a regular single-link file: ${file.name}")
+            val beforeWrite = Os.fstat(openedDescriptor)
+            if (!regularSingleLink(beforeWrite) || !sameIdentity(beforeWrite, opened)) {
+                throw IOException("stable file changed before writing: ${file.name}")
+            }
             FileOutputStream(openedDescriptor).use { output ->
                 descriptor = null
                 output.write(bytes)
@@ -538,7 +542,21 @@ object ToolchainManager {
 
     private fun reconcileResourceAliases(context: Context, catalog: JSONObject, state: JSONObject) {
         val toolchainRoot = root(context).canonicalFile
-        val entriesRoot = File(toolchainRoot, "entries").canonicalFile
+        val entriesPath = File(toolchainRoot, "entries")
+        val entriesMetadata = lstatOrNull(entriesPath) ?: throw IOException("toolchain entries directory is missing")
+        if (
+            OsConstants.S_ISLNK(entriesMetadata.st_mode) ||
+            !OsConstants.S_ISDIR(entriesMetadata.st_mode)
+        ) {
+            throw IOException("toolchain entries directory is unsafe")
+        }
+        val entriesRoot = entriesPath.canonicalFile
+        if (
+            entriesPath.absoluteFile != entriesRoot ||
+            !isWithin(toolchainRoot, entriesRoot)
+        ) {
+            throw IOException("toolchain entries directory escapes toolchain root")
+        }
         val filesDir = toolchainRoot.parentFile ?: throw IOException("toolchain root has no filesDir parent")
         val aliasRoot = File(filesDir, ".t")
         val aliasMetadata = lstatOrNull(aliasRoot)

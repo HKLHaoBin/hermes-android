@@ -25,7 +25,7 @@ from android_toolchain import (
     TransactionError,
     _probe_executable,
 )
-from fetch_toolchain_artifacts import ArtifactFetchError, _fetch, storage_filename
+from fetch_toolchain_artifacts import ArtifactFetchError, _fetch, main as fetch_main, storage_filename
 
 
 class AndroidToolchainTests(unittest.TestCase):
@@ -268,6 +268,25 @@ class AndroidToolchainTests(unittest.TestCase):
             doc["packages"][0]["artifact"]["url"] = invalid_url
             with self.assertRaisesRegex(CatalogError, "locked repository|traversal|separator"):
                 Catalog.from_dict(doc)
+
+    def test_artifact_fetch_main_validates_catalog_before_network(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        doc = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        }).to_dict()
+        doc["packages"][0]["artifact"]["url"] = "https://packages.invalid/../libfoo_1.0.0.zip"
+        catalog_path = self.root / "catalog.json"
+        catalog_path.write_text(json.dumps(doc), encoding="utf-8")
+        with patch("fetch_toolchain_artifacts._fetch") as fetch:
+            result = fetch_main([
+                "--catalog", str(catalog_path),
+                "--out", str(self.root / "artifacts"),
+                "libfoo",
+            ])
+        self.assertEqual(result, 2)
+        fetch.assert_not_called()
 
     def test_preflight_rejects_abi_dependency_and_space_before_write(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -652,31 +671,6 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertIn(b"trusted", installed.read_bytes())
         self.assertNotIn(b"untrusted", installed.read_bytes())
 
-    def test_verified_snapshot_replacement_before_read_fails_closed(self):
-        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
-        tool, tool_hash, tool_size = self.archive("tool", "1.0.0", "trusted")
-        catalog = self.catalog({
-            "libfoo": (lib_hash, lib_size),
-            "tool": (tool_hash, tool_size),
-        })
-        store = ToolchainStore(self.root / "tools", catalog)
-        store.install("libfoo", lib, self.host())
-        before_state = (self.root / "tools" / "state.json").read_bytes()
-        replacement = self.root / "replacement.zip"
-        with zipfile.ZipFile(replacement, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("bin/tool", "#!/system/bin/sh\necho untrusted\n")
-
-        original_read = store._read_verified_snapshot
-
-        def replace_snapshot_then_read(spec, snapshot):
-            snapshot.write_bytes(replacement.read_bytes())
-            return original_read(spec, snapshot)
-
-        with patch.object(store, "_read_verified_snapshot", side_effect=replace_snapshot_then_read):
-            with self.assertRaisesRegex(TransactionError, "snapshot"):
-                store.install("tool", tool, self.host())
-        self.assertEqual((self.root / "tools" / "state.json").read_bytes(), before_state)
-        self.assertFalse((self.root / "tools" / "entries" / "tool" / "1.0.0").exists())
 
     def test_unsafe_resource_alias_failure_never_changes_active_state(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -1378,6 +1372,36 @@ class AndroidToolchainTests(unittest.TestCase):
         with patch("android_toolchain.urllib.request.urlopen", return_value=self.Response(
             archive.read_bytes(), spec.artifact.url
         )), self.assertRaisesRegex(TransactionError, "hard link"):
+            ToolchainStore(self.root / "tools", catalog)._download_artifact(spec, destination)
+        self.assertEqual(outside.read_bytes(), b"must remain intact")
+
+    def test_private_download_transaction_rejects_hardlink_insertion_before_write(self):
+        archive, digest, size = self.archive("libfoo", "1.0.0")
+        catalog = self.catalog({"libfoo": (digest, size), "tool": ("b" * 64, 1)})
+        spec = catalog.package("libfoo")
+        destination = self.root / "artifacts" / "libfoo_1.0.0.zip"
+        destination.parent.mkdir()
+        outside = self.root / "outside-private.bin"
+        outside.write_bytes(b"must remain intact")
+        real_temporary_file = tempfile.TemporaryFile
+
+        def attack_private_file(*args, **kwargs):
+            handle = real_temporary_file(*args, **kwargs)
+            name = getattr(handle, "name", None)
+            if not isinstance(name, (str, bytes)):
+                handle.close()
+                raise unittest.SkipTest("temporary file is anonymous on this host")
+            try:
+                os.link(name, outside)
+            except OSError as exc:
+                handle.close()
+                raise unittest.SkipTest(f"hard-link insertion unavailable: {exc}")
+            return handle
+
+        with patch("android_toolchain.tempfile.TemporaryFile", side_effect=attack_private_file), patch(
+            "android_toolchain.urllib.request.urlopen",
+            return_value=self.Response(archive.read_bytes(), spec.artifact.url),
+        ), self.assertRaisesRegex(TransactionError, "private artifact transaction file changed"):
             ToolchainStore(self.root / "tools", catalog)._download_artifact(spec, destination)
         self.assertEqual(outside.read_bytes(), b"must remain intact")
 

@@ -33,6 +33,7 @@ class HermesService : Service() {
     @Volatile private var pid: Int = 0
     @Volatile private var processIdentity: String? = null
     @Volatile private var launchMarker: String? = null
+    @Volatile private var teardownIncomplete = false
     @Volatile private var stopping = false
     private var wakeLock: PowerManager.WakeLock? = null
     private val crashTimes = java.util.concurrent.CopyOnWriteArrayList<Long>()
@@ -77,7 +78,19 @@ class HermesService : Service() {
 
     @Synchronized
     private fun launch() {
-        if (worker?.isAlive == true) return
+        if (worker?.isAlive == true || stopping || teardownIncomplete) return
+        val oldMarker = launchMarker
+        if (oldMarker != null && ProcUtil.hasLaunchProcesses(oldMarker)) {
+            ProcUtil.stopMatchingLaunch(oldMarker)
+            if (ProcUtil.hasLaunchProcesses(oldMarker)) {
+                teardownIncomplete = true
+                HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "等待旧运行时清理…") }
+                return
+            }
+        }
+        processIdentity = null
+        launchMarker = null
+        pid = 0
         stopping = false
         worker = thread(name = "hermes-runtime") { runRuntime() }
     }
@@ -166,10 +179,8 @@ class HermesService : Service() {
             val code = proc.waitFor()
             pump.join(2000)
             process = null
-            processIdentity = null
-            launchMarker = null
             if (stopping) {
-                HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", exitCode = code, pid = 0) }
+                HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "进程已退出，等待子进程清理", exitCode = code, pid = 0) }
             } else {
                 val killed = code == 137 || code == 9
                 val hint = if (killed) "，可能被系统的后台限制结束" else ""
@@ -244,10 +255,11 @@ class HermesService : Service() {
         }
     }
 
+    @Synchronized
     private fun stopRuntime() {
         stopping = true
         val proc = process
-        if (proc != null || pid > 0) {
+        if (proc != null || pid > 0 || launchMarker != null) {
             HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
             val identity = processIdentity
             val marker = launchMarker
@@ -261,23 +273,39 @@ class HermesService : Service() {
                 0
             }
             if (target > 0) {
-                ProcUtil.stopTree(target)
+                ProcUtil.stopTree(target, marker ?: "")
             } else {
-                val matched = if (identity != null && marker != null) {
-                    ProcUtil.stopMatchingChildren(identity, marker)
+                val matched = if (marker != null) {
+                    ProcUtil.stopMatchingLaunch(marker)
                 } else {
                     0
                 }
-                if (matched == 0) proc?.destroy()
+                if (matched == 0 && proc != null) proc.destroy()
             }
             try {
                 proc?.waitFor()
             } catch (_: InterruptedException) {
             }
         }
-        worker?.join(5000)
+        val workerRef = worker
+        if (workerRef != null && workerRef !== Thread.currentThread()) workerRef.join(5000)
+        if (workerRef?.isAlive == true) {
+            teardownIncomplete = true
+            HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "运行时仍在清理，拒绝报告已停止") }
+            return
+        }
+        val marker = launchMarker
+        if (marker != null && ProcUtil.hasLaunchProcesses(marker)) {
+            teardownIncomplete = true
+            HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "仍有运行时子进程，拒绝报告已停止") }
+            return
+        }
+        teardownIncomplete = false
         process = null
         pid = 0
+        processIdentity = null
+        launchMarker = null
+        worker = null
         HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", pid = 0) }
     }
 

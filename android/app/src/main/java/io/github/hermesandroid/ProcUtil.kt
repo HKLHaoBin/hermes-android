@@ -9,7 +9,7 @@ import java.io.File
 /** Minimal /proc helpers to find and stop Hermes processes (the runtime and its children). */
 object ProcUtil {
 
-    data class Proc(val pid: Int, val ppid: Int, val cmdline: String)
+    data class Proc(val pid: Int, val ppid: Int, val cmdline: String, val startTime: String)
 
     fun list(): List<Proc> {
         val me = Process.myPid()
@@ -24,14 +24,15 @@ object ProcUtil {
                 continue
             }
             // The comm field may contain spaces/parens; ppid is the 2nd field after the last ')'.
-            val tail = stat.substringAfterLast(')').trim().split(' ')
+            val tail = stat.substringAfterLast(')').trim().split(Regex("\\s+"))
             val ppid = tail.getOrNull(1)?.toIntOrNull() ?: continue
+            val startTime = tail.getOrNull(19) ?: continue
             val cmd = try {
                 File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).replace('\u0000', ' ').trim()
             } catch (_: Exception) {
                 ""
             }
-            result.add(Proc(pid, ppid, cmd))
+            result.add(Proc(pid, ppid, cmd, startTime))
         }
         return result
     }
@@ -83,13 +84,24 @@ object ProcUtil {
                 hasLaunchMarker(it.pid, launchMarker)
         }
 
+    private fun launchProcesses(launchMarker: String): List<Proc> =
+        list().filter { hasLaunchMarker(it.pid, launchMarker) }
+
+    fun hasLaunchProcesses(launchMarker: String): Boolean = launchProcesses(launchMarker).isNotEmpty()
+
+    fun stopMatchingLaunch(launchMarker: String): Int {
+        val matches = launchProcesses(launchMarker)
+        matches.firstOrNull()?.let { stopTree(it.pid, launchMarker) }
+        return matches.size
+    }
+
     fun stopMatchingChildren(exe: String, launchMarker: String): Int {
         val matches = list().filter {
             it.ppid == Process.myPid() &&
                 it.cmdline.contains(exe) &&
                 hasLaunchMarker(it.pid, launchMarker)
         }
-        matches.forEach { stopTree(it.pid) }
+        matches.firstOrNull()?.let { stopTree(it.pid, launchMarker) }
         return matches.size
     }
 
@@ -103,18 +115,40 @@ object ProcUtil {
         }
     }
 
-    /**
-     * Stop [pid] and everything it spawned: SIGTERM first so Hermes can shut down
-     * cleanly, SIGKILL whatever is still around after [graceMs].
-     */
-    fun stopTree(pid: Int, graceMs: Long = 8000) {
+    private fun signalVerified(proc: Proc, launchMarker: String, sig: Int) {
+        val current = list().firstOrNull {
+            it.pid == proc.pid &&
+                it.startTime == proc.startTime &&
+                hasLaunchMarker(it.pid, launchMarker)
+        } ?: return
+        signal(current.pid, sig)
+    }
+
+    fun stopTree(pid: Int, launchMarker: String, graceMs: Long = 8000) {
         if (pid <= 0) return
-        val tree = descendants(pid)
-        signal(pid, OsConstants.SIGTERM)
+        val root = list().firstOrNull { it.pid == pid && hasLaunchMarker(it.pid, launchMarker) } ?: return
+        val expectedStarts = linkedMapOf(pid to root.startTime)
+        fun currentOwned(): List<Proc> = launchProcesses(launchMarker).filter {
+            val expected = expectedStarts[it.pid]
+            if (expected == null) {
+                expectedStarts[it.pid] = it.startTime
+                true
+            } else {
+                expected == it.startTime
+            }
+        }
+        currentOwned().forEach { signalVerified(it, launchMarker, OsConstants.SIGTERM) }
         val deadline = System.currentTimeMillis() + graceMs
-        while (alive(pid) && System.currentTimeMillis() < deadline) Thread.sleep(100)
-        for (child in tree) signal(child, OsConstants.SIGKILL)
-        signal(pid, OsConstants.SIGKILL)
+        while (currentOwned().isNotEmpty() && System.currentTimeMillis() < deadline) {
+            currentOwned().forEach { signalVerified(it, launchMarker, OsConstants.SIGTERM) }
+            Thread.sleep(100)
+        }
+        repeat(3) {
+            val remaining = currentOwned()
+            if (remaining.isEmpty()) return
+            remaining.forEach { signalVerified(it, launchMarker, OsConstants.SIGKILL) }
+            Thread.sleep(100)
+        }
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */

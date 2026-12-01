@@ -15,6 +15,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from android_toolchain import Catalog
+
 
 class ArtifactFetchError(RuntimeError):
     """A locked artifact cannot be fetched or does not match the catalog."""
@@ -126,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         catalog = json.loads(args.catalog.read_text(encoding="utf-8"))
+        # Validate every locked artifact and repository URL before any network call.
+        Catalog.from_dict(catalog)
         packages = {item["name"]: item for item in catalog["packages"]}
         ordered = _closure(packages, args.roots)
         args.out.mkdir(parents=True, exist_ok=True)

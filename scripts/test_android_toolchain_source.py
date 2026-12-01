@@ -27,6 +27,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         cls.smoke_env = (ROOT / "scripts/smoke_env.py").read_text(encoding="utf-8")
         cls.smoke = (ROOT / "scripts/smoke.sh").read_text(encoding="utf-8")
         cls.smoke_webui = (ROOT / "scripts/smoke_webui.py").read_text(encoding="utf-8")
+        cls.fetch_artifacts = (ROOT / "scripts/fetch_toolchain_artifacts.py").read_text(encoding="utf-8")
         cls.workflow = (ROOT / ".github/workflows/build-apk.yml").read_text(encoding="utf-8")
         cls.catalog = json.loads(
             (ROOT / "android/app/src/main/assets/toolchain/catalog.json").read_text(encoding="utf-8")
@@ -129,14 +130,27 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("val script = processIdentity(root)", self.runtime_env)
         self.assertIn("ProcUtil.findChild(identity, marker)", self.hermes_service)
         self.assertNotIn("ProcUtil.findChild(cmd[0])", self.hermes_service)
-        self.assertIn("ProcUtil.stopTree(target)", self.hermes_service)
+        self.assertIn("ProcUtil.stopTree(target, marker", self.hermes_service)
         self.assertIn("processPid(proc)", self.hermes_service)
         self.assertIn("HERMES_ANDROID_LAUNCH_ID", self.hermes_service)
         self.assertIn("ProcUtil.isOwnedChild(pid, identity, marker)", self.hermes_service)
         self.assertIn("ProcUtil.findChild(identity, marker)", self.hermes_service)
-        self.assertIn("ProcUtil.stopMatchingChildren(identity, marker)", self.hermes_service)
+
+        self.assertIn("teardownIncomplete", self.hermes_service)
+        self.assertIn("@Synchronized\n    private fun stopRuntime", self.hermes_service)
+        self.assertIn("workerRef?.isAlive == true", self.hermes_service)
+        self.assertIn("ProcUtil.hasLaunchProcesses(marker)", self.hermes_service)
+        self.assertIn("ProcUtil.stopMatchingLaunch(marker)", self.hermes_service)
+        self.assertNotIn('phase = HermesRuntime.Phase.STOPPED, message = "已停止", exitCode = code', self.hermes_service)
         self.assertIn("fun isOwnedChild(pid: Int", self.proc_util)
         self.assertIn("fun stopMatchingChildren(exe: String", self.proc_util)
+        self.assertIn("val startTime", self.proc_util)
+        self.assertIn("fun hasLaunchProcesses", self.proc_util)
+        self.assertIn("fun stopMatchingLaunch", self.proc_util)
+        self.assertIn("fun signalVerified", self.proc_util)
+        self.assertIn("repeat(3)", self.proc_util)
+        self.assertIn("it.startTime == proc.startTime", self.proc_util)
+        self.assertIn("stopTree(target, marker", self.hermes_service)
 
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
         for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD"):
@@ -280,8 +294,9 @@ class LocalEnvironment:
         self.assertIn("_cleanup_orphaned_resource_aliases", manager)
         self.assertIn("generation resource alias target changed", manager)
         self.assertIn("_snapshot_verified_artifact", manager)
-        self.assertIn("_read_verified_snapshot", manager)
         self.assertIn("verified_bytes=verified_bytes", manager)
+        self.assertIn("tempfile.TemporaryFile", manager)
+        self.assertIn("private artifact transaction file changed", manager)
         self.assertIn("_open_no_follow", manager)
         self.assertIn("_unlink_if_same_file", manager)
         self.assertIn("_locked_url_path", manager)
@@ -289,6 +304,15 @@ class LocalEnvironment:
         for label in ("MODULESDIR", "ENGINESDIR", "OPENSSLDIR"):
             self.assertIn(label, manager)
         self.assertIn("TERMUX_PREFIX", manager)
+
+    def test_artifact_fetcher_uses_canonical_catalog_url_validation_before_network(self):
+        self.assertIn("from android_toolchain import Catalog", self.fetch_artifacts)
+        self.assertIn("Catalog.from_dict(catalog)", self.fetch_artifacts)
+        self.assertLess(
+            self.fetch_artifacts.index("Catalog.from_dict(catalog)"),
+            self.fetch_artifacts.index("for name in ordered:"),
+        )
+        self.assertNotIn('urllib.request.urlopen(request, timeout=300)', self.fetch_artifacts.split("def main", 1)[1].split("if __name__", 1)[0])
 
     def test_resource_alias_anchor_is_opened_before_runtime_children(self):
         self.assertIn('"HERMES_ANDROID_TOOLCHAIN_ALIAS_FD" to "3"', self.runtime_env)
@@ -338,6 +362,10 @@ class LocalEnvironment:
         self.assertIn("validateDurableResourceEntry", manager)
         self.assertIn('state.optJSONObject("resource_aliases")', manager)
         self.assertIn("desiredGeneration", manager)
+        self.assertIn('val entriesPath = File(toolchainRoot, "entries")', manager)
+        self.assertIn("val entriesMetadata = lstatOrNull(entriesPath)", manager)
+        self.assertIn("entriesPath.absoluteFile != entriesRoot", manager)
+        self.assertIn("isWithin(toolchainRoot, entriesRoot)", manager)
         self.assertNotIn("toPath()", manager)
         self.assertNotIn('readObject(File(root(context), "active.json"))', manager)
         self.assertNotIn('readObject(File(root(context), "previous.json"))', manager)
@@ -374,9 +402,13 @@ class LocalEnvironment:
         self.assertIn("regularSingleLink(after)", manager)
         self.assertIn("sameIdentity(after, opened)", manager)
         self.assertIn("writeNewStableFile", manager)
+        self.assertIn("0x180", manager)
+        self.assertNotIn("0o", manager)
         self.assertIn("OsConstants.O_NOFOLLOW", manager)
         self.assertIn("OsConstants.O_EXCL", manager)
         self.assertIn("output.fd.sync()", manager)
+        self.assertIn("val beforeWrite = Os.fstat(openedDescriptor)", manager)
+        self.assertIn("stable file changed before writing", manager)
         lock_scope_start = manager.index("return synchronized(transactionMutex)")
         lock_open = manager.index('RandomAccessFile(lockPath, "rw")', lock_scope_start)
         overlap = manager.index("OverlappingFileLockException", lock_open)
