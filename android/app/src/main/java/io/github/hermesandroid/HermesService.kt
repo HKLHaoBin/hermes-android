@@ -223,30 +223,21 @@ class HermesService : Service() {
                 Thread.sleep(500)
                 continue
             }
-            when (stopRuntime(request.generation)) {
-                TeardownResult.COMPLETE -> synchronized(this) {
-                    if (pendingStart?.generation != request.generation || lifecycleGeneration.get() != request.generation) {
-                        pendingStartRetryActive = false
-                        val replacement = pendingStart
-                        if (replacement != null && replacement.generation == lifecycleGeneration.get()) {
-                            ensurePendingStartRetryLocked()
-                        } else if (replacement?.generation != lifecycleGeneration.get()) {
-                            pendingStart = null
-                        }
-                        return
-                    }
-                    pendingStart = null
+            synchronized(this) {
+                if (pendingStart?.generation != request.generation || lifecycleGeneration.get() != request.generation) {
                     pendingStartRetryActive = false
-                    if (!launchNow(request.generation)) {
-                        pendingStart = request
-                        pendingStartRetryActive = false
-                        queuePendingStart(request)
-                        return
+                    val replacement = pendingStart
+                    if (replacement != null && replacement.generation == lifecycleGeneration.get()) {
+                        ensurePendingStartRetryLocked()
+                    } else if (replacement?.generation != lifecycleGeneration.get()) {
+                        pendingStart = null
                     }
                     return
                 }
-                TeardownResult.RETRY -> Thread.sleep(500)
-                TeardownResult.STALE -> continue
+                pendingStart = null
+                pendingStartRetryActive = false
+                launch(request.generation, request.startId)
+                return
             }
         }
     }
@@ -263,7 +254,7 @@ class HermesService : Service() {
             val payloadId = manifest.getString("payload_id")
             HermesRuntime.update { it.copy(payloadId = payloadId, exitCode = null) }
 
-            val swept = ProcUtil.sweep(installer.root.absolutePath)
+            val swept = ProcUtil.sweep(ToolchainManager.root(this).absolutePath)
             if (!swept.complete) {
                 fail("无法完整观测残留运行时进程，拒绝启动")
                 return
@@ -301,9 +292,6 @@ class HermesService : Service() {
             val cmd = RuntimeEnv.command(this, installer.root, manifest, port)
             val identity = RuntimeEnv.processIdentity(installer.root)
             val marker = java.util.UUID.randomUUID().toString()
-            processIdentity = identity
-            launchMarker = marker
-            pid = 0
             val pb = ProcessBuilder(cmd)
                 .directory(RuntimeEnv.home(this))
                 .redirectErrorStream(true)
@@ -320,11 +308,34 @@ class HermesService : Service() {
             env["HERMES_ANDROID_LAUNCH_ID"] = marker
             env.remove("HERMES_DASHBOARD_SESSION_TOKEN")
             log("启动：Hermes WebUI，手机本地端口 $port")
-            val proc = pb.start()
-            process = proc
-            // Prefer the Process object's exact PID. The marker-bound lookup is
-            // the API-24 fallback and cannot select a stale same-script child.
-            pid = processPid(proc) ?: ProcUtil.findChild(identity, marker) ?: 0
+            val proc = synchronized(this) {
+                if (stopping || lifecycleGeneration.get() != generation) return
+                processIdentity = identity
+                launchMarker = marker
+                pid = 0
+                try {
+                    pb.start().also {
+                        process = it
+                        // Prefer the Process object's exact PID. The marker-bound
+                        // lookup below is the API-24 fallback.
+                        pid = processPid(it) ?: 0
+                    }
+                } catch (error: Throwable) {
+                    process = null
+                    pid = 0
+                    processIdentity = null
+                    launchMarker = null
+                    throw error
+                }
+            }
+            if (pid == 0 && !stopping) {
+                val discoveredPid = ProcUtil.findChild(identity, marker) ?: 0
+                synchronized(this) {
+                    if (process === proc && lifecycleGeneration.get() == generation && !stopping && pid == 0) {
+                        pid = discoveredPid
+                    }
+                }
+            }
             HermesRuntime.update { it.copy(pid = pid) }
             val pump = thread(name = "hermes-log") { pumpLog(proc) }
 
