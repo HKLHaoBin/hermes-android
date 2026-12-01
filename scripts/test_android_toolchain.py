@@ -246,6 +246,29 @@ class AndroidToolchainTests(unittest.TestCase):
         with self.assertRaisesRegex(CatalogError, "keyring"):
             Catalog.from_dict(doc)
 
+    def test_catalog_artifact_url_is_canonical_and_traversal_free(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        valid = catalog.to_dict()
+        valid["packages"][0]["artifact"]["url"] = "https://packages.invalid/pool/main/libfoo_1.0.0.zip"
+        self.assertEqual(Catalog.from_dict(valid).package("libfoo").artifact.filename, "libfoo_1.0.0.zip")
+        invalid_urls = (
+            "https://packages.invalid/../libfoo_1.0.0.zip",
+            "https://packages.invalid/%2e%2e/libfoo_1.0.0.zip",
+            "https://packages.invalid/libfoo_1.0.0.zip?download=1",
+            "https://packages.invalid/libfoo_1.0.0.zip#fragment",
+            "https://packages.invalid/..\\libfoo_1.0.0.zip",
+        )
+        for invalid_url in invalid_urls:
+            doc = catalog.to_dict()
+            doc["packages"][0]["artifact"]["url"] = invalid_url
+            with self.assertRaisesRegex(CatalogError, "locked repository|traversal|separator"):
+                Catalog.from_dict(doc)
+
     def test_preflight_rejects_abi_dependency_and_space_before_write(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -382,6 +405,26 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertTrue((self.root / ".t" / alias).is_symlink())
         self.assertEqual(recovered["resource_aliases"][alias], first)
         self.assertEqual(recovered["leases"]["consumer-1"]["entry"], first)
+
+    def test_persisted_resource_aliases_reject_traversal_and_malformed_generations(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("gawk", archive, self.host())
+        state_path = self.root / "tools" / "state.json"
+        original = json.loads(state_path.read_text(encoding="utf-8"))
+        for alias, entry in (
+            ("gawk@12xz", "entries/gawk/1.0.0"),
+            ("gawk@1234", "entries/../../outside"),
+            ("gawk@1234", str((self.root / "outside").resolve())),
+        ):
+            state = json.loads(json.dumps(original))
+            state["resource_aliases"] = {alias: entry}
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            with self.assertRaisesRegex(TransactionError, "persisted resource alias"):
+                store._state()
+            self.assertFalse((self.root / ".t" / alias).exists())
+        state_path.write_text(json.dumps(original), encoding="utf-8")
 
     def test_required_bytes_includes_normalized_termux_prefix_copy(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -598,9 +641,9 @@ class AndroidToolchainTests(unittest.TestCase):
             archive.writestr("bin/tool", "#!/system/bin/sh\necho untrusted\n")
         original_extract = store._extract
 
-        def replace_source_then_extract(snapshot, destination):
+        def replace_source_then_extract(snapshot, destination, **kwargs):
             tool.write_bytes(replacement.read_bytes())
-            return original_extract(snapshot, destination)
+            return original_extract(snapshot, destination, **kwargs)
 
         with patch.object(store, "_extract", side_effect=replace_source_then_extract):
             result = store.install("tool", tool, self.host())
@@ -608,6 +651,32 @@ class AndroidToolchainTests(unittest.TestCase):
         installed = self.root / "tools" / result["active"]["tool"]["entry"] / "bin/tool"
         self.assertIn(b"trusted", installed.read_bytes())
         self.assertNotIn(b"untrusted", installed.read_bytes())
+
+    def test_verified_snapshot_replacement_before_read_fails_closed(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        tool, tool_hash, tool_size = self.archive("tool", "1.0.0", "trusted")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib, self.host())
+        before_state = (self.root / "tools" / "state.json").read_bytes()
+        replacement = self.root / "replacement.zip"
+        with zipfile.ZipFile(replacement, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("bin/tool", "#!/system/bin/sh\necho untrusted\n")
+
+        original_read = store._read_verified_snapshot
+
+        def replace_snapshot_then_read(spec, snapshot):
+            snapshot.write_bytes(replacement.read_bytes())
+            return original_read(spec, snapshot)
+
+        with patch.object(store, "_read_verified_snapshot", side_effect=replace_snapshot_then_read):
+            with self.assertRaisesRegex(TransactionError, "snapshot"):
+                store.install("tool", tool, self.host())
+        self.assertEqual((self.root / "tools" / "state.json").read_bytes(), before_state)
+        self.assertFalse((self.root / "tools" / "entries" / "tool" / "1.0.0").exists())
 
     def test_unsafe_resource_alias_failure_never_changes_active_state(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -1281,6 +1350,36 @@ class AndroidToolchainTests(unittest.TestCase):
         )):
             store.install("libfoo", None, self.host())
         self.assertEqual(store.inventory(self.host())["active"]["libfoo"]["version"], "1.0.0")
+
+    def test_download_rejects_symlink_and_hardlink_destinations(self):
+        archive, digest, size = self.archive("libfoo", "1.0.0")
+        catalog = self.catalog({"libfoo": (digest, size), "tool": ("b" * 64, 1)})
+        spec = catalog.package("libfoo")
+        destination = self.root / "artifacts" / "libfoo_1.0.0.zip"
+        destination.parent.mkdir()
+        outside = self.root / "outside.bin"
+        outside.write_bytes(b"must remain intact")
+
+        try:
+            destination.symlink_to(outside)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+        with patch("android_toolchain.urllib.request.urlopen", return_value=self.Response(
+            archive.read_bytes(), spec.artifact.url
+        )), self.assertRaisesRegex(TransactionError, "symlink or reparse"):
+            ToolchainStore(self.root / "tools", catalog)._download_artifact(spec, destination)
+        self.assertEqual(outside.read_bytes(), b"must remain intact")
+        destination.unlink()
+
+        try:
+            os.link(outside, destination)
+        except OSError as exc:
+            self.skipTest(f"hard-link test unavailable: {exc}")
+        with patch("android_toolchain.urllib.request.urlopen", return_value=self.Response(
+            archive.read_bytes(), spec.artifact.url
+        )), self.assertRaisesRegex(TransactionError, "hard link"):
+            ToolchainStore(self.root / "tools", catalog)._download_artifact(spec, destination)
+        self.assertEqual(outside.read_bytes(), b"must remain intact")
 
     def test_fetch_closes_mkstemp_descriptor_when_urlopen_fails(self):
         destination = self.root / "artifacts" / "item.zip"

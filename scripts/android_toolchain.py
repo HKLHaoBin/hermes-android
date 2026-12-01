@@ -30,7 +30,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 CATALOG_SCHEMA_VERSION = 1
 INVENTORY_SCHEMA_VERSION = 1
@@ -225,6 +225,33 @@ def _require_safe_rel(value: str, field: str) -> str:
     if path.is_absolute() or ".." in path.parts:
         raise CatalogError(f"unsafe {field}")
     return path.as_posix()
+
+
+def _locked_url_path(base_parts: Any, url: str, filename: str, field: str) -> None:
+    """Require one canonical, query-free URL path under the locked repository."""
+    parts = urlsplit(url)
+    if (
+        parts.scheme != "https"
+        or parts.netloc != base_parts.netloc
+        or parts.query
+        or parts.fragment
+        or not parts.path
+        or "\\" in parts.path
+        or "%" in parts.path
+    ):
+        raise CatalogError(f"{field} is outside the locked repository")
+    decoded = unquote(parts.path)
+    if "%" in decoded or "\\" in decoded or "\x00" in decoded:
+        raise CatalogError(f"{field} contains encoded or alternate path separators")
+    path_parts = PurePosixPath(decoded).parts
+    if "." in path_parts or ".." in path_parts:
+        raise CatalogError(f"{field} contains path traversal")
+    canonical = posixpath.normpath(decoded)
+    base = base_parts.path.rstrip("/") or "/"
+    if canonical != decoded or not canonical.startswith(base.rstrip("/") + "/"):
+        raise CatalogError(f"{field} is outside the locked repository")
+    if PurePosixPath(canonical).name != filename:
+        raise CatalogError(f"{field} filename does not match the locked artifact")
 
 
 def _storage_version(version: str) -> str:
@@ -474,6 +501,29 @@ def _open_no_follow(path: Path, flags: int, mode: int = 0o600) -> int:
         raise
 
 
+def _unlink_if_same_file(path: Path, identity: tuple[int, int] | None) -> None:
+    """Remove only the regular single-link inode previously opened by us."""
+    if identity is None:
+        return
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if (
+        _is_reparse_or_symlink(path, metadata)
+        or not stat.S_ISREG(metadata.st_mode)
+        or getattr(metadata, "st_nlink", 1) != 1
+        or (metadata.st_dev, metadata.st_ino) != identity
+    ):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _sha256_no_follow(path: Path) -> str:
     """Hash one regular file while binding the descriptor to its path inode."""
     descriptor = _open_no_follow(path, os.O_RDONLY)
@@ -634,6 +684,11 @@ class Catalog:
             or base_parts.scheme != "https"
             or not base_parts.netloc
             or not base_parts.path.endswith("/")
+            or base_parts.query
+            or base_parts.fragment
+            or "\\" in base_parts.path
+            or "%" in base_parts.path
+            or "." in PurePosixPath(base_parts.path).parts
             or ".." in PurePosixPath(base_parts.path).parts
         ):
             raise CatalogError("invalid repository base URL")
@@ -644,19 +699,15 @@ class Catalog:
         keyring_hash = keyring.get("sha256")
         keyring_size = keyring.get("size")
         keyring_url = keyring.get("url")
-        keyring_parts = urlsplit(keyring_url) if isinstance(keyring_url, str) else None
         if (
-            keyring_parts is None
-            or keyring_parts.scheme != "https"
-            or keyring_parts.netloc != base_parts.netloc
-            or not keyring_parts.path.startswith(base_parts.path)
-            or keyring_parts.path.rsplit("/", 1)[-1] != keyring_filename
+            not isinstance(keyring_url, str)
             or not isinstance(keyring_hash, str)
             or not _HEX64.fullmatch(keyring_hash)
             or type(keyring_size) is not int
             or keyring_size <= 0
         ):
             raise CatalogError("invalid repository keyring artifact")
+        _locked_url_path(base_parts, keyring_url, keyring_filename, "repository keyring URL")
 
         raw_packages = data.get("packages")
         if not isinstance(raw_packages, list) or not raw_packages:
@@ -727,16 +778,7 @@ class Catalog:
             url = artifact.get("url")
             if not isinstance(url, str):
                 raise CatalogError(f"artifact URL is outside the locked repository for {name}")
-            url_parts = urlsplit(url)
-            same_repo = (
-                url_parts.scheme == "https"
-                and url_parts.netloc == base_parts.netloc
-                and url_parts.path.startswith(base_parts.path)
-            )
-            if not same_repo or url.endswith("/"):
-                raise CatalogError(f"artifact URL is outside the locked repository for {name}")
-            if url.rsplit("/", 1)[-1] != filename:
-                raise CatalogError(f"artifact filename does not match URL for {name}")
+            _locked_url_path(base_parts, url, filename, f"artifact URL for {name}")
             packages[name] = PackageSpec(
                 name=name,
                 version=version,
@@ -1495,36 +1537,101 @@ class ToolchainStore:
             snapshot.unlink(missing_ok=True)
             raise TransactionError(f"artifact snapshot does not match catalog for {spec.name}")
 
+    def _read_verified_snapshot(self, spec: PackageSpec, snapshot: Path) -> bytes:
+        """Read the verified snapshot through one identity-bound descriptor."""
+        descriptor = _open_no_follow(snapshot, os.O_RDONLY)
+        try:
+            with os.fdopen(descriptor, "rb") as source:
+                descriptor = -1
+                before = snapshot.lstat()
+                opened = os.fstat(source.fileno())
+                if (
+                    not stat.S_ISREG(before.st_mode)
+                    or not stat.S_ISREG(opened.st_mode)
+                    or getattr(before, "st_nlink", 1) != 1
+                    or getattr(opened, "st_nlink", 1) != 1
+                    or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+                ):
+                    raise TransactionError(f"artifact snapshot changed while opening: {spec.name}")
+                data = source.read(spec.artifact.size + 1)
+                after = snapshot.lstat()
+                opened_after = os.fstat(source.fileno())
+                if (
+                    not stat.S_ISREG(after.st_mode)
+                    or getattr(after, "st_nlink", 1) != 1
+                    or (after.st_dev, after.st_ino) != (opened_after.st_dev, opened_after.st_ino)
+                    or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+                ):
+                    raise TransactionError(f"artifact snapshot changed while reading: {spec.name}")
+        finally:
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        if len(data) != spec.artifact.size or hashlib.sha256(data).hexdigest() != spec.artifact.sha256:
+            raise TransactionError(f"artifact snapshot does not match catalog for {spec.name}")
+        return data
+
     def _download_artifact(self, spec: PackageSpec, destination: Path) -> None:
         request = urllib.request.Request(
             spec.artifact.url,
             headers={"User-Agent": "hermes-android-toolchain/1"},
         )
+        descriptor = -1
+        identity: tuple[int, int] | None = None
         try:
-            with urllib.request.urlopen(request, timeout=300) as response, destination.open("wb") as output:
+            with urllib.request.urlopen(request, timeout=300) as response:
                 if response.geturl() != spec.artifact.url:
                     raise TransactionError(f"artifact redirect differs from catalog for {spec.name}")
-                total = 0
-                digest = hashlib.sha256()
-                while True:
-                    block = response.read(1024 * 1024)
-                    if not block:
-                        break
-                    total += len(block)
-                    if total > spec.artifact.size:
-                        raise TransactionError(f"artifact is larger than catalog for {spec.name}")
-                    digest.update(block)
-                    output.write(block)
-                output.flush()
-                os.fsync(output.fileno())
+                descriptor = _open_no_follow(
+                    destination,
+                    os.O_WRONLY | os.O_CREAT,
+                    0o600,
+                )
+                opened = os.fstat(descriptor)
+                if not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_nlink", 1) != 1:
+                    raise TransactionError(f"artifact destination is not a regular single-link file: {spec.name}")
+                identity = (opened.st_dev, opened.st_ino)
+                os.ftruncate(descriptor, 0)
+                with os.fdopen(descriptor, "wb") as output:
+                    descriptor = -1
+                    total = 0
+                    digest = hashlib.sha256()
+                    while True:
+                        block = response.read(1024 * 1024)
+                        if not block:
+                            break
+                        total += len(block)
+                        if total > spec.artifact.size:
+                            raise TransactionError(f"artifact is larger than catalog for {spec.name}")
+                        digest.update(block)
+                        output.write(block)
+                    output.flush()
+                    os.fsync(output.fileno())
+                    after = destination.lstat()
+                    opened_after = os.fstat(output.fileno())
+                    if (
+                        not stat.S_ISREG(after.st_mode)
+                        or getattr(after, "st_nlink", 1) != 1
+                        or (after.st_dev, after.st_ino) != identity
+                        or (opened_after.st_dev, opened_after.st_ino) != identity
+                    ):
+                        raise TransactionError(f"artifact destination changed while downloading: {spec.name}")
         except TransactionError:
-            destination.unlink(missing_ok=True)
+            _unlink_if_same_file(destination, identity)
             raise
         except OSError as exc:
-            destination.unlink(missing_ok=True)
+            _unlink_if_same_file(destination, identity)
             raise TransactionError(f"artifact download failed for {spec.name}: {exc}") from exc
+        finally:
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
         if total != spec.artifact.size or digest.hexdigest() != spec.artifact.sha256:
-            destination.unlink(missing_ok=True)
+            _unlink_if_same_file(destination, identity)
             raise TransactionError(f"downloaded artifact does not match catalog for {spec.name}")
 
     def _safe_path(self, root: Path, name: str) -> Path:
@@ -1619,8 +1726,8 @@ class ToolchainStore:
             if mode:
                 os.chmod(target, mode)
 
-    def _extract_deb(self, archive: Path, destination: Path) -> None:
-        data = archive.read_bytes()
+    def _extract_deb(self, archive: Path | bytes, destination: Path) -> None:
+        data = archive if isinstance(archive, bytes) else archive.read_bytes()
         if not data.startswith(b"!<arch>\n"):
             raise TransactionError("not a Debian ar archive")
         position = 8
@@ -1643,16 +1750,17 @@ class ToolchainStore:
             raise TransactionError("Debian package has no data archive")
         self._extract_tar(io_bytes(data_member), destination)
 
-    def _extract(self, archive: Path, destination: Path) -> None:
+    def _extract(self, archive: Path, destination: Path, *, verified_bytes: bytes | None = None) -> None:
         suffixes = "".join(archive.suffixes[-2:]).lower()
+        stream = io_bytes(verified_bytes) if verified_bytes is not None else None
         if archive.name.endswith(".deb"):
-            self._extract_deb(archive, destination)
+            self._extract_deb(verified_bytes if verified_bytes is not None else archive, destination)
         elif archive.suffix.lower() == ".zip":
-            with zipfile.ZipFile(archive) as compressed:
+            with zipfile.ZipFile(stream if stream is not None else archive) as compressed:
                 self._extract_zip(compressed, destination)
         elif suffixes in {".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"} or archive.suffix.lower() == ".tar":
-            with archive.open("rb") as stream:
-                self._extract_tar(stream, destination)
+            with (stream if stream is not None else archive.open("rb")) as archive_stream:
+                self._extract_tar(archive_stream, destination)
         else:
             raise TransactionError(f"unsupported package archive: {archive.name}")
         self._normalize_termux_prefix(destination)
@@ -2414,20 +2522,77 @@ class ToolchainStore:
                 reserved.add(relative)
         return reserved
 
+    def _validated_resource_alias_entry(
+        self,
+        alias: str | None,
+        entry: str,
+        retained: set[str],
+        *,
+        strict: bool,
+    ) -> Path | None:
+        if alias is not None:
+            if not isinstance(alias, str):
+                raise TransactionError(f"malformed persisted resource alias: {alias!r}")
+            match = _RESOURCE_ALIAS_GENERATION.fullmatch(alias)
+            if match is None:
+                raise TransactionError(f"malformed persisted resource alias: {alias}")
+            package = match.group("package")
+        else:
+            package = None
+        if not isinstance(entry, str) or entry != PurePosixPath(entry).as_posix():
+            raise TransactionError(f"malformed persisted resource alias target: {entry!r}")
+        parts = PurePosixPath(entry).parts
+        if len(parts) != 3 or parts[0] != "entries" or parts[1] not in _BINARY_PACKAGE_RUNTIME_SUFFIXES:
+            raise TransactionError(f"persisted resource alias target is not a package generation: {entry}")
+        if package is not None and package != parts[1]:
+            raise TransactionError(f"persisted resource alias package does not match target: {alias}")
+        target = self._safe_path(self.root, entry)
+        expected = self.entries / parts[1] / parts[2]
+        if target != expected or target.absolute() != expected.absolute():
+            raise TransactionError(f"persisted resource alias target escapes entries: {entry}")
+        if entry not in retained or not expected.is_dir():
+            return None
+        try:
+            entries_metadata = self.entries.lstat()
+            package_metadata = expected.parent.lstat()
+            generation_metadata = expected.lstat()
+            if any(
+                _is_reparse_or_symlink(path, metadata) or not stat.S_ISDIR(metadata.st_mode)
+                for path, metadata in (
+                    (self.entries, entries_metadata),
+                    (expected.parent, package_metadata),
+                    (expected, generation_metadata),
+                )
+            ):
+                raise TransactionError(f"persisted resource alias target is not a real generation: {entry}")
+            manifest = _read_json(expected / ".hermes-package.json", None)
+        except FileNotFoundError:
+            return None
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("name") != parts[1]
+            or not isinstance(manifest.get("version"), str)
+            or not _valid_storage_generation(manifest["version"], parts[2])
+        ):
+            if strict:
+                raise TransactionError(f"persisted resource alias target has an invalid generation: {entry}")
+            return None
+        self._validate_resource_subpaths(parts[1], expected)
+        return expected
+
     def _resource_alias_assignments(self, state: dict[str, Any]) -> dict[str, str]:
         """Persist generation aliases for every retained history/lease entry."""
         assignments: dict[str, str] = {}
+        retained = self._state_entry_references(state)
+        if retained is None:
+            return {}
         raw = state.get("resource_aliases", {})
-        if isinstance(raw, dict):
-            for alias, entry in raw.items():
-                if (
-                    isinstance(alias, str)
-                    and _RESOURCE_ALIAS_GENERATION.fullmatch(alias)
-                    and isinstance(entry, str)
-                    and entry.startswith("entries/")
-                ):
-                    assignments[alias] = entry
-        retained = self._state_entry_references(state) or set()
+        if raw is not None and not isinstance(raw, dict):
+            raise TransactionError("persisted resource aliases are malformed")
+        for alias, entry in (raw or {}).items():
+            target = self._validated_resource_alias_entry(alias, entry, retained, strict=True)
+            if target is not None:
+                assignments[alias] = entry
         used = set(assignments)
         for entry in sorted(retained):
             parts = PurePosixPath(entry).parts
@@ -2435,10 +2600,9 @@ class ToolchainStore:
                 continue
             if entry in assignments.values():
                 continue
-            target = self.root / entry
-            if not target.is_dir():
+            target = self._validated_resource_alias_entry(None, entry, retained, strict=False)
+            if target is None:
                 continue
-            self._validate_resource_subpaths(parts[1], target)
             generation = self._resource_alias_generation(
                 target,
                 package=parts[1],
@@ -2812,7 +2976,8 @@ class ToolchainStore:
                 self._download_artifact(spec, source)
             verified_source = package_transaction / f"verified-{spec.artifact.filename}"
             self._snapshot_verified_artifact(spec, source, verified_source)
-            self._extract(verified_source, stage)
+            verified_bytes = self._read_verified_snapshot(spec, verified_source)
+            self._extract(verified_source, stage, verified_bytes=verified_bytes)
             self._relocate_entry(stage, spec, runtime_root=entry)
             self._validate_entry(spec, stage)
             entrypoint_hashes = self._write_manifest(spec, stage)

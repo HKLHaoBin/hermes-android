@@ -9,6 +9,7 @@ import android.system.StructStat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
@@ -66,6 +67,43 @@ object ToolchainManager {
             }
         } catch (error: ErrnoException) {
             throw IOException("cannot read ${file.absolutePath}", error)
+        }
+    }
+
+    /** Create and write a new regular single-link file without following swaps. */
+    private fun writeNewStableFile(file: File, bytes: ByteArray) {
+        var descriptor: FileDescriptor? = try {
+            Os.open(
+                file.absolutePath,
+                OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW,
+                0o600,
+            )
+        } catch (error: ErrnoException) {
+            throw IOException("cannot create stable file ${file.name}", error)
+        }
+        try {
+            val openedDescriptor = descriptor ?: throw IOException("stable file descriptor is missing: ${file.name}")
+            val opened = Os.fstat(openedDescriptor)
+            if (!regularSingleLink(opened)) throw IOException("stable file is not a regular single-link file: ${file.name}")
+            FileOutputStream(openedDescriptor).use { output ->
+                descriptor = null
+                output.write(bytes)
+                output.flush()
+                output.fd.sync()
+            }
+            val after = Os.lstat(file.absolutePath)
+            if (!regularSingleLink(after) || !sameIdentity(after, opened)) {
+                throw IOException("stable file changed while writing: ${file.name}")
+            }
+        } catch (error: ErrnoException) {
+            throw IOException("cannot write stable file ${file.name}", error)
+        } finally {
+            descriptor?.let {
+                try {
+                    Os.close(it)
+                } catch (_: ErrnoException) {
+                }
+            }
         }
     }
 
@@ -212,7 +250,7 @@ object ToolchainManager {
                 if (stableFileBytes(temporary) != null) {
                     throw IOException("toolchain catalog temporary path already exists")
                 }
-                FileOutputStream(temporary).use { it.write(bytes) }
+                writeNewStableFile(temporary, bytes)
                 val written = stableFileBytes(temporary)
                 if (written == null || !written.contentEquals(bytes)) {
                     temporary.delete()
@@ -372,6 +410,132 @@ object ToolchainManager {
         }
     }
 
+    private fun collectRetainedEntries(value: Any?, output: MutableSet<String>) {
+        when (value) {
+            is JSONObject -> {
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (key == "entry") {
+                        value.optString(key).takeIf { it.isNotBlank() }?.let(output::add)
+                    } else {
+                        collectRetainedEntries(value.opt(key), output)
+                    }
+                }
+            }
+            is JSONArray -> for (index in 0 until value.length()) {
+                collectRetainedEntries(value.opt(index), output)
+            }
+        }
+    }
+
+    private fun retainedResourceEntries(state: JSONObject): Set<String> {
+        val retained = linkedSetOf<String>()
+        for (field in listOf("active", "previous", "pending", "historical", "history", "leases")) {
+            if (state.has(field)) collectRetainedEntries(state.opt(field), retained)
+        }
+        return retained
+    }
+
+    private fun validateDurableResourceEntry(
+        entry: String,
+        entriesRoot: File,
+        retained: Set<String>,
+        strict: Boolean,
+    ): Pair<String, File>? {
+        if (
+            entry.startsWith("/") ||
+            entry.contains("\\") ||
+            entry.split('/').size != 3
+        ) {
+            throw IOException("persisted resource alias target is unsafe: $entry")
+        }
+        val parts = entry.split('/')
+        val packageName = parts[1]
+        val generation = parts[2]
+        if (
+            parts[0] != "entries" ||
+            !resourceSuffixes.containsKey(packageName) ||
+            entry != "entries/$packageName/$generation"
+        ) {
+            throw IOException("persisted resource alias target is not a package generation: $entry")
+        }
+        if (!retained.contains(entry)) return null
+        val target = File(entriesRoot, "$packageName/$generation").canonicalFile
+        if (!isWithin(entriesRoot, target)) throw IOException("persisted resource alias target escapes entries: $entry")
+        val metadata = lstatOrNull(target)
+        if (
+            metadata == null ||
+            OsConstants.S_ISLNK(metadata.st_mode) ||
+            !OsConstants.S_ISDIR(metadata.st_mode)
+        ) {
+            if (strict) throw IOException("persisted resource alias target is not a real generation: $entry")
+            return null
+        }
+        val manifestFile = File(target, ".hermes-package.json")
+        val manifestBytes = stableFileBytes(manifestFile) ?: run {
+            if (strict) throw IOException("persisted resource manifest is missing: $entry")
+            return null
+        }
+        val manifest = JSONObject(String(manifestBytes, Charsets.UTF_8))
+        if (
+            manifest.optString("name") != packageName ||
+            !generationMatches(manifest.optString("version"), generation)
+        ) {
+            if (strict) throw IOException("persisted resource alias generation does not match target: $entry")
+            return null
+        }
+        validateResourceSubtrees(packageName, target)
+        return packageName to target
+    }
+
+    private fun durableResourceAliases(
+        state: JSONObject,
+        entriesRoot: File,
+        visible: MutableList<ResourceAlias>,
+    ): MutableList<ResourceAlias> {
+        val retained = retainedResourceEntries(state)
+        val durable = mutableListOf<ResourceAlias>()
+        if (state.has("resource_aliases") && state.opt("resource_aliases") !is JSONObject) {
+            throw IOException("persisted resource aliases are malformed")
+        }
+        val assignments = state.optJSONObject("resource_aliases")
+        if (assignments != null) {
+            val keys = assignments.keys()
+            while (keys.hasNext()) {
+                val aliasName = keys.next()
+                if (!resourceAliasGenerationPattern.matches(aliasName)) {
+                    throw IOException("persisted resource alias name is malformed: $aliasName")
+                }
+                val entry = assignments.optString(aliasName)
+                val assignment = validateDurableResourceEntry(entry, entriesRoot, retained, strict = true) ?: continue
+                val (packageName, target) = assignment
+                if (aliasName.substringBefore('@') != packageName) {
+                    throw IOException("persisted resource alias package does not match target: $aliasName")
+                }
+                durable.add(ResourceAlias(aliasName, target))
+            }
+            for (entry in retained) {
+                val parts = entry.split('/')
+                if (parts.size == 3 && parts[0] == "entries" && resourceSuffixes.containsKey(parts[1]) &&
+                    File(entriesRoot, "${parts[1]}/${parts[2]}").isDirectory &&
+                    durable.none { it.target.canonicalFile == File(entriesRoot, "${parts[1]}/${parts[2]}").canonicalFile }) {
+                    throw IOException("persisted resource alias assignment is missing: $entry")
+                }
+            }
+            return durable
+        }
+        for (entry in retained) {
+            val parts = entry.split('/')
+            if (parts.size != 3 || parts[0] != "entries" || !resourceSuffixes.containsKey(parts[1])) continue
+            val assignment = validateDurableResourceEntry(entry, entriesRoot, retained, strict = false) ?: continue
+            val (packageName, target) = assignment
+            val generation = resourceAliasGeneration(packageName, target, entriesRoot, visible + durable)
+            durable.add(ResourceAlias("$packageName@$generation", target))
+        }
+        return durable
+    }
+
     private fun reconcileResourceAliases(context: Context, catalog: JSONObject, state: JSONObject) {
         val toolchainRoot = root(context).canonicalFile
         val entriesRoot = File(toolchainRoot, "entries").canonicalFile
@@ -386,6 +550,8 @@ object ToolchainManager {
         val aliases = if (aliasMetadata == null) mutableListOf() else readResourceAliases(aliasRoot, entriesRoot)
         val desiredCurrent = linkedMapOf<String, File>()
         val desiredGeneration = linkedMapOf<String, File>()
+        val durableAssignments = durableResourceAliases(state, entriesRoot, aliases)
+        for (assignment in durableAssignments) desiredGeneration[assignment.name] = assignment.target
         val active = state.optJSONObject("active") ?: throw IOException("active state is malformed")
         val records = catalog.optJSONArray("packages") ?: JSONArray()
         for (packageName in resourceSuffixes.keys) {
@@ -395,8 +561,13 @@ object ToolchainManager {
             val entry = File(toolchainRoot, selected.optString("entry")).canonicalFile
             validateResourceSubtrees(packageName, entry)
             desiredCurrent[packageName] = entry
-            val generation = resourceAliasGeneration(packageName, entry, entriesRoot, aliases)
-            desiredGeneration["$packageName@$generation"] = entry
+            val assigned = durableAssignments.firstOrNull { it.target.canonicalFile == entry.canonicalFile }
+            if (assigned != null) {
+                desiredGeneration[assigned.name] = entry
+            } else {
+                val generation = resourceAliasGeneration(packageName, entry, entriesRoot, aliases + durableAssignments)
+                desiredGeneration["$packageName@$generation"] = entry
+            }
         }
         if (aliasMetadata == null) {
             if (desiredCurrent.isEmpty() && desiredGeneration.isEmpty()) return

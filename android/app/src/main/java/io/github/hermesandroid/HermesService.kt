@@ -31,6 +31,8 @@ class HermesService : Service() {
     private var worker: Thread? = null
     @Volatile private var process: java.lang.Process? = null
     @Volatile private var pid: Int = 0
+    @Volatile private var processIdentity: String? = null
+    @Volatile private var launchMarker: String? = null
     @Volatile private var stopping = false
     private var wakeLock: PowerManager.WakeLock? = null
     private val crashTimes = java.util.concurrent.CopyOnWriteArrayList<Long>()
@@ -124,6 +126,11 @@ class HermesService : Service() {
             acquireWakeLock()
 
             val cmd = RuntimeEnv.command(this, installer.root, manifest, port)
+            val identity = RuntimeEnv.processIdentity(installer.root)
+            val marker = java.util.UUID.randomUUID().toString()
+            processIdentity = identity
+            launchMarker = marker
+            pid = 0
             val pb = ProcessBuilder(cmd)
                 .directory(RuntimeEnv.home(this))
                 .redirectErrorStream(true)
@@ -137,14 +144,14 @@ class HermesService : Service() {
             env["HERMES_WEBUI_PORT"] = port.toString()
             env["HERMES_WEBUI_AGENT_DIR"] = env.getValue("HERMES_PYTHON_SRC_ROOT")
             env["HERMES_WEBUI_PASSWORD"] = token
+            env["HERMES_ANDROID_LAUNCH_ID"] = marker
             env.remove("HERMES_DASHBOARD_SESSION_TOKEN")
             log("启动：Hermes WebUI，手机本地端口 $port")
             val proc = pb.start()
             process = proc
-            // RuntimeEnv.command returns a shell wrapper that execs Python. Use
-            // the stable script identity after exec, not the vanished shell path.
-            val processIdentity = RuntimeEnv.processIdentity(installer.root)
-            pid = ProcUtil.findChild(processIdentity) ?: 0
+            // Prefer the Process object's exact PID. The marker-bound lookup is
+            // the API-24 fallback and cannot select a stale same-script child.
+            pid = processPid(proc) ?: ProcUtil.findChild(identity, marker) ?: 0
             HermesRuntime.update { it.copy(pid = pid) }
             val pump = thread(name = "hermes-log") { pumpLog(proc) }
 
@@ -159,6 +166,8 @@ class HermesService : Service() {
             val code = proc.waitFor()
             pump.join(2000)
             process = null
+            processIdentity = null
+            launchMarker = null
             if (stopping) {
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", exitCode = code, pid = 0) }
             } else {
@@ -240,8 +249,27 @@ class HermesService : Service() {
         val proc = process
         if (proc != null || pid > 0) {
             HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
-            val target = if (pid > 0) pid else 0
-            if (target > 0) ProcUtil.stopTree(target) else proc?.destroy()
+            val identity = processIdentity
+            val marker = launchMarker
+            val target = if (pid > 0 && identity != null && marker != null &&
+                ProcUtil.isOwnedChild(pid, identity, marker)
+            ) {
+                pid
+            } else if (identity != null && marker != null) {
+                ProcUtil.findChild(identity, marker) ?: 0
+            } else {
+                0
+            }
+            if (target > 0) {
+                ProcUtil.stopTree(target)
+            } else {
+                val matched = if (identity != null && marker != null) {
+                    ProcUtil.stopMatchingChildren(identity, marker)
+                } else {
+                    0
+                }
+                if (matched == 0) proc?.destroy()
+            }
             try {
                 proc?.waitFor()
             } catch (_: InterruptedException) {
@@ -251,6 +279,13 @@ class HermesService : Service() {
         process = null
         pid = 0
         HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", pid = 0) }
+    }
+
+    private fun processPid(proc: java.lang.Process): Int? = try {
+        val method = proc.javaClass.getMethod("pid")
+        (method.invoke(proc) as? Number)?.toInt()?.takeIf { it > 0 }
+    } catch (_: Exception) {
+        null
     }
 
     private fun choosePort(preferred: Int): Int {

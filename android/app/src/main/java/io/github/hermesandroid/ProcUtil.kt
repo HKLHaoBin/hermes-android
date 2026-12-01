@@ -55,12 +55,42 @@ object ProcUtil {
      * fork the child's cmdline is still empty, and under ARM translation it is prefixed
      * by the translator, so match with contains().
      */
-    fun findChild(exe: String): Int? {
+    private fun hasLaunchMarker(pid: Int, marker: String): Boolean = try {
+        File("/proc/$pid/environ").readBytes()
+            .toString(Charsets.UTF_8)
+            .contains("HERMES_ANDROID_LAUNCH_ID=$marker\u0000")
+    } catch (_: Exception) {
+        false
+    }
+
+    fun findChild(exe: String, launchMarker: String? = null): Int? {
         repeat(30) {
-            list().firstOrNull { it.ppid == Process.myPid() && it.cmdline.contains(exe) }?.let { return it.pid }
+            list().firstOrNull {
+                it.ppid == Process.myPid() &&
+                    it.cmdline.contains(exe) &&
+                    (launchMarker == null || hasLaunchMarker(it.pid, launchMarker))
+            }?.let { return it.pid }
             Thread.sleep(100)
         }
         return null
+    }
+
+    fun isOwnedChild(pid: Int, exe: String, launchMarker: String): Boolean =
+        list().any {
+            it.pid == pid &&
+                it.ppid == Process.myPid() &&
+                it.cmdline.contains(exe) &&
+                hasLaunchMarker(it.pid, launchMarker)
+        }
+
+    fun stopMatchingChildren(exe: String, launchMarker: String): Int {
+        val matches = list().filter {
+            it.ppid == Process.myPid() &&
+                it.cmdline.contains(exe) &&
+                hasLaunchMarker(it.pid, launchMarker)
+        }
+        matches.forEach { stopTree(it.pid) }
+        return matches.size
     }
 
     fun alive(pid: Int): Boolean = pid > 0 && File("/proc/$pid").exists()
