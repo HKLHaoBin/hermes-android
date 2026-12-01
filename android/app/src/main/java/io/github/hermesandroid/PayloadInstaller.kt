@@ -118,6 +118,14 @@ class PayloadInstaller(private val context: Context) {
                 if (integrity.optString("content_sha256") != slotContentDigest(slot)) return false
                 validateManifestEntries(slot, installed)
             }
+        } catch (error: IOException) {
+            // Missing or unreadable content is unknown, not a corrupt slot.
+            // Let callers fail closed without rewriting state or deleting it.
+            throw error
+        } catch (error: ErrnoException) {
+            throw IOException("无法读取 payload slot", error)
+        } catch (error: SecurityException) {
+            throw IOException("无法读取 payload slot", error)
         } catch (_: Throwable) {
             false
         }

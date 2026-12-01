@@ -1653,6 +1653,16 @@ class HermesService : Service() {
                 readProcessOwnerRecord(root) != ownerToken) {
                 throw IOException("process owner lineage changed during cleanup")
             }
+            if (lineage.identities.isEmpty()) {
+                if (lineage.unresolved || lineage.unresolvedIdentities.isNotEmpty()) {
+                    throw IOException("process owner lineage is unresolved")
+                }
+                // Empty lineage is clean only after every tracked identity was
+                // proven gone or reused. Remove the durable gate instead of
+                // attempting to write an invalid empty owner record.
+                clearProcessOwnerRecord(root, ownerToken)
+                return
+            }
             writeProcessOwnerRecord(
                 root,
                 ownerToken,

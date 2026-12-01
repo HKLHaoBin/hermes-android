@@ -918,6 +918,43 @@ class ReviewedSourceTests(unittest.TestCase):
             "lineage.unresolved = false",
         )
 
+    def test_proven_gone_empty_lineage_clears_owner_record_without_rewriting_empty_lineage(self):
+        persist = method(self.service, "persistProcessOwnerLineage")
+        self.assertIn("if (lineage.identities.isEmpty())", persist)
+        empty_branch = persist[persist.index("if (lineage.identities.isEmpty())"):]
+        require_order(
+            tokens(empty_branch),
+            "if (lineage.identities.isEmpty())",
+            "if (lineage.unresolved || lineage.unresolvedIdentities.isNotEmpty())",
+            'throw IOException("process owner lineage is unresolved")',
+            "clearProcessOwnerRecord(root, ownerToken)",
+            "return",
+            "writeProcessOwnerRecord(",
+        )
+        self.assertIn("lineage.identities.isEmpty()", persist)
+        self.assertIn("lineage.unresolvedIdentities.isNotEmpty()", persist)
+
+    def test_slot_validation_propagates_unreadable_io_instead_of_quarantining_the_slot(self):
+        validate = method(self.installer, "validateSlot")
+        catches = validate[validate.index("catch (error: IOException)"):]
+        require_order(
+            tokens(catches),
+            "catch (error: IOException)",
+            "throw error",
+            "catch (error: ErrnoException)",
+            "catch (error: SecurityException)",
+            "catch (_: Throwable)",
+            "false",
+        )
+        self.assertEqual(catches.count('throw IOException("无法读取 payload slot", error)'), 2)
+        prune = method(self.installer, "pruneSlots")
+        require_order(
+            tokens(prune),
+            "val validActive =",
+            "val validPrevious =",
+            "val invalidActive =",
+        )
+
     def test_prune_never_promotes_a_rejected_previous_good_slot(self):
         prune = method(self.installer, "pruneSlots")
         prune_tokens = tokens(prune)
