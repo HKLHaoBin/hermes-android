@@ -270,11 +270,11 @@ class SecurityRepairContracts(unittest.TestCase):
     def test_replacement_waits_for_old_worker_exit_and_cleanup(self):
         self.assertIn("scheduleLaunchAfterWorkerExit", self.service)
         self.assertIn("retiredWorker.join()", self.service)
-        self.assertIn("dispatchTeardownStartAfterWorkerExit", self.service)
         finish = method(self.service, "finishRuntimeWorker")
         self.assertNotIn("launchLocked()", finish)
         release = method(self.service, "releaseProcessWideTeardown")
-        self.assertIn("dispatchTeardownStartAfterWorkerExit", release)
+        self.assertIn("workerToWait.join()", release)
+        self.assertIn("finalizeProcessWideTeardown(epoch, success)", release)
 
     def test_running_cookie_publication_is_one_lifecycle_cas(self):
         run = method(self.service, "runRuntime")
@@ -287,7 +287,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("expectedPendingGeneration", publish)
 
     def test_cancellation_rollback_is_fenced_to_its_pending_generation(self):
-        rollback = method(self.installer, "rollback")
+        rollback = method(self.installer, "rollbackWithCommit")
         self.assertIn("expectedPendingGeneration: Long?", rollback)
         self.assertIn("expectedPendingGeneration", rollback)
         self.assertIn("expectedGeneration", self.installer)

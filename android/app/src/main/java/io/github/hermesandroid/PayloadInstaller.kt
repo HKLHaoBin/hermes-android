@@ -751,16 +751,26 @@ class PayloadInstaller(private val context: Context) {
     }
 
     /** Quiescence must succeed before state changes or failed-slot deletion. */
+    data class RollbackResult(val slotId: String?, val wasPending: Boolean, val committed: Boolean)
+
     fun rollback(
         beforeDiscard: (String) -> Unit,
         rejectFailed: Boolean = true,
         expectedPendingGeneration: Long? = null,
-    ): String? = synchronized(activationStateLock) {
+    ): String? = rollbackWithCommit(beforeDiscard, rejectFailed, expectedPendingGeneration).slotId
+
+    fun rollbackWithCommit(
+        beforeDiscard: (String) -> Unit,
+        rejectFailed: Boolean = true,
+        expectedPendingGeneration: Long? = null,
+    ): RollbackResult = synchronized(activationStateLock) {
         val state = readState()
-        if (!state.optBoolean("pending", false)) return@synchronized activeSlotId()
+        if (!state.optBoolean("pending", false)) {
+            return@synchronized RollbackResult(activeSlotId(), wasPending = false, committed = false)
+        }
         if (expectedPendingGeneration != null &&
             state.optLong("generation", -1L) != expectedPendingGeneration) {
-            return@synchronized state.optStringOrNull("active")
+            return@synchronized RollbackResult(state.optStringOrNull("active"), wasPending = true, committed = false)
         }
         val previous = state.optStringOrNull("previous_good")
         val failed = state.optStringOrNull("active")
@@ -778,10 +788,12 @@ class PayloadInstaller(private val context: Context) {
             reusedPreviousGood = false,
             expectedGeneration = state.optLong("generation", 0L),
         )
-        if (!committed) return@synchronized readState().optStringOrNull("active")
+        if (!committed) {
+            return@synchronized RollbackResult(readState().optStringOrNull("active"), wasPending = true, committed = false)
+        }
         failed?.takeIf { it != restored && it != retained }?.let { FileTools.deleteTree(slotDir(it)) }
         pruneSlots(beforeDiscard)
-        restored
+        RollbackResult(restored, wasPending = true, committed = true)
     }
 
     /** Mark the active candidate healthy while retaining previous-good for rollback. */
