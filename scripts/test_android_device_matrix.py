@@ -453,7 +453,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertNotIn(package_like_serial, package_rendered)
 
     def test_public_serial_policy_rejects_prefixed_and_single_digit_mixed_tokens(self):
-        raw_serials = ("test-R58M1234567", "android-R58M1234567", "Abcdefghi1", "Abcdefgh1")
+        raw_serials = ("test-R58M1234567", "android-R58M1234567", "Abcdefghi", "Abcdefghi1", "Abcdefgh1")
         for raw_serial in raw_serials:
             with self.subTest(raw_serial=raw_serial), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "A13-Google"
@@ -2348,6 +2348,71 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             )
         self.assertNotIn(raw_serial, str(raised.exception))
 
+    def test_public_validate_record_and_gate_reject_nine_character_alphabetic_serial(self):
+        raw_serial = "Abcdefghi"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "A13-Google"
+            receipt = self._materialize_pass_receipt(root)
+            receipt["receipt_id"] = raw_serial
+            receipt["device"]["device_id"] = raw_serial
+            receipt["tests"][0]["reason"] = raw_serial
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(raw_serial, rendered)
+
+            record_path = Path(tmp) / "record.json"
+            record_path.write_text(json.dumps(receipt), encoding="utf-8")
+            with self.assertRaises(matrix.HarnessError) as raised:
+                matrix.record_test(
+                    record_path,
+                    "RD-ID-01",
+                    status="FAIL",
+                    observed="The stale metadata receipt was rejected.",
+                    reason="Public serial redaction must cover alphabetic serials.",
+                    failure_class="device",
+                    evidence_paths=[],
+                    evidence_kinds=[],
+                )
+            self.assertNotIn(raw_serial, str(raised.exception))
+
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertFalse(gate["eligible"])
+            self.assertNotIn(raw_serial, json.dumps(gate))
+
+    def test_capture_redacts_untrusted_successful_getprop_abi_in_blocked_error(self):
+        raw_abi = "Abcdefgh1"
+        getprop = "\n".join(
+            (
+                "[ro.product.cpu.abilist]: [" + raw_abi + "]",
+                "[ro.build.version.sdk]: [33]",
+                "[ro.product.manufacturer]: [Google]",
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(matrix, "list_adb_devices", return_value=[{"serial": "R58M1234567", "state": "device"}]), \
+                 patch.object(matrix, "_run_adb", return_value=getprop):
+                with self.assertRaises(matrix.BlockedError) as raised:
+                    matrix.capture_receipt(
+                        artifact=artifact_fixture(),
+                        output=Path(tmp) / "receipt.json",
+                        slot_id="A13-Google",
+                        serial="R58M1234567",
+                        adb="adb",
+                        operator_id="operator",
+                        authorization_ref="auth-record",
+                        backend_id="controlled",
+                    )
+        self.assertNotIn(raw_abi, str(raised.exception))
+        self.assertIn("<unknown-serial>", str(raised.exception))
+
     def test_load_json_rejects_duplicate_keys_in_receipt_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "duplicate.json"
@@ -2701,6 +2766,23 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn("Bearer api-key-secret", rendered)
         self.assertNotIn("raw-R58M1234567", rendered)
         self.assertTrue(any("expected artifact" in reason for reason in result["reasons"]), result)
+
+    def test_gate_omits_schema_valid_but_unsafe_expected_artifact_identity(self):
+        for unsafe_version in ("Bearer api-key-secret", "Abcdefghi"):
+            with self.subTest(unsafe_version=unsafe_version):
+                unsafe = artifact_fixture()
+                unsafe["runtime"]["version"] = unsafe_version
+                result = matrix.evaluate_gate(
+                    [],
+                    matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                    receipt_roots=[],
+                    expected_artifact=unsafe,
+                    expected_run_id="12345",
+                )
+                rendered = json.dumps(result)
+                self.assertIsNone(result["artifact"])
+                self.assertNotIn(unsafe_version, rendered)
+                self.assertTrue(any("expected artifact" in reason for reason in result["reasons"]), result)
 
     def test_gate_omits_invalid_expected_run_identity_from_public_output(self):
         secret_run_id = "Bearer api-key-secret"

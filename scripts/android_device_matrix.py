@@ -300,6 +300,7 @@ _SAFE_DIAGNOSTIC_WORDS = frozenset({
     "interaction", "interactive", "isolation", "operation", "optimized", "ownership", "preserves", "reconnect", "recovered",
     "revisions", "surfaces", "deviceidle", "mwakefulness", "asleep", "awake", "dozing", "dreaming",
     "connectivity", "foreground", "backgrounding", "recreation", "restores", "selected",
+    "streaming", "duplicate", "permitted", "succeeded", "completion", "observation",
     "whitelist",
 })
 _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
@@ -315,7 +316,7 @@ _SAFE_STABLE_DIAGNOSTIC_TOKENS = frozenset({
     "reported-by-deviceidle", "reported-by-deviceidle-whitelist", "reported-by-deviceidle-whitelist-absent",
     "mWakefulness=Awake", "mWakefulness=Dreaming", "mWakefulness=Asleep", "mWakefulness=Dozing",
     "adb:wm", "adb:pm-path", "adb:appops", "adb:deviceidle", "adb:connectivity", "adb:power",
-    "adb:oem-policy:vendor-settings", "operator-authorization",
+    "adb:oem-policy:vendor-settings", "operator-authorization", EXPECTED_REPOSITORY,
 }) | frozenset(_PRECONDITION_SOURCES.values())
 _SAFE_STABLE_NUMERIC_ID = re.compile(r"^(?:job|profile|notification|session)-[0-9]{1,6}$")
 _CANONICAL_RECEIPT_ID = re.compile(
@@ -860,7 +861,7 @@ def _public_serial_like_token(
         return False
     if token.isdigit() and len(token) >= 9:
         return True
-    if token.isalpha() and len(token) >= 10 and not allow_package_identifier:
+    if token.isalpha() and len(token) >= 9 and not allow_package_identifier:
         return token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
     if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
         if re.match(r"^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}", token) or re.match(r"^\d{4}T", token):
@@ -869,6 +870,11 @@ def _public_serial_like_token(
             return False
         return True
     if any(part.isalpha() and part.isupper() and len(part) >= 9 for part in re.split(r"[^A-Za-z0-9]+", token)):
+        return True
+    if any(
+        part.isalpha() and len(part) >= 9 and part.casefold() not in _SAFE_DIAGNOSTIC_WORDS
+        for part in re.split(r"[^A-Za-z0-9]+", token)
+    ):
         return True
     return False
 
@@ -3890,7 +3896,8 @@ def capture_receipt(
         raise BlockedError("cannot capture exact ro.build.version.sdk")
     api_level = int(api_level_text)
     if abi != "arm64-v8a" or api_level not in {33, 34, 35, 36}:
-        raise BlockedError(f"device is outside Issue #14 M0 API/ABI scope: abi={abi!r}, api={api_level}")
+        safe_abi = _redact_unknown_diagnostic_text(abi)
+        raise BlockedError(f"device is outside Issue #14 M0 API/ABI scope: abi={safe_abi!r}, api={api_level}")
     manufacturer = props.get("ro.product.manufacturer", "")
     oem = _normalize_oem(manufacturer)
     matrix_data = matrix or load_matrix()
@@ -4197,6 +4204,14 @@ def evaluate_gate(
         reasons.append("expected artifact manifest is required for release-gate validation")
     else:
         expected_artifact_errors = validate_release_artifact(expected_artifact)
+        expected_artifact_errors.extend(
+            _redaction_findings(
+                expected_artifact,
+                path="artifact",
+                serial_scan_budget=_SerialScanBudget(shared=True, aggregate=True),
+                allow_stable_identifier=True,
+            )
+        )
         if expected_artifact_errors:
             reasons.extend(f"expected artifact: {error}" for error in expected_artifact_errors)
         else:
