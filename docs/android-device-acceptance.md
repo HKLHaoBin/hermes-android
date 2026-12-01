@@ -266,8 +266,12 @@ Evaluate all receipt JSON files in a directory:
 ```text
 python3 scripts/android_device_matrix.py gate \
   --receipts-dir receipts \
+  --artifact-manifest dist/artifact-manifest.json \
+  --expected-run-id <actions-run-id> \
   --output receipts/release-gate.json
 ```
+
+The gate has no artifact or run-ID default: the caller must provide the exact expected Actions manifest and run ID. Every required receipt and its structured evidence must match that identity; the rendered gate receipt includes the expected artifact identity and run ID.
 
 Exit codes:
 

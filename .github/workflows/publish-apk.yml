@@ -108,6 +108,9 @@ jobs:
             --head-sha "$sha"
           mv "$apk" Hermes-Android.apk
           sha256sum Hermes-Android.apk > Hermes-Android.apk.sha256
+          sha256sum --check --strict Hermes-Android.apk.sha256
+          apk_checksum_sidecar_digest=$(sha256sum Hermes-Android.apk.sha256 | awk '{print $1}')
+          release_cert_sidecar_digest=$(sha256sum release-cert.sha256 | awk '{print $1}')
           if gh release view "$TAG" --json isDraft >/dev/null 2>&1; then
             [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]
             gh release edit "$TAG" --target "$sha"
@@ -116,12 +119,20 @@ jobs:
           fi
           digest=$(cut -d ' ' -f1 Hermes-Android.apk.sha256)
           existing=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="Hermes-Android.apk") | .digest')
+          existing_checksum=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="Hermes-Android.apk.sha256") | .digest')
+          existing_cert=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="release-cert.sha256") | .digest')
           manifest_existing=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="artifact-manifest.json") | .digest')
-          if [[ "$existing" != "sha256:$digest" || "$manifest_existing" != "sha256:$manifest_digest" ]]; then
+          if [[ "$existing" != "sha256:$digest" || "$existing_checksum" != "sha256:$apk_checksum_sidecar_digest" || "$existing_cert" != "sha256:$release_cert_sidecar_digest" || "$manifest_existing" != "sha256:$manifest_digest" ]]; then
             gh release upload "$TAG" Hermes-Android.apk Hermes-Android.apk.sha256 release-cert.sha256 artifact-manifest.json --clobber
           fi
           [[ $(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="Hermes-Android.apk" and .state=="uploaded") | .digest') == "sha256:$digest" ]]
+          [[ $(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="Hermes-Android.apk.sha256" and .state=="uploaded") | .digest') == "sha256:$apk_checksum_sidecar_digest" ]]
+          [[ $(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="release-cert.sha256" and .state=="uploaded") | .digest') == "sha256:$release_cert_sidecar_digest" ]]
           [[ $(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="artifact-manifest.json" and .state=="uploaded") | .digest') == "sha256:$manifest_digest" ]]
+          mkdir -p release-readback
+          gh release download "$TAG" --pattern "Hermes-Android.apk.sha256" --pattern "release-cert.sha256" --dir release-readback --clobber
+          cmp --silent Hermes-Android.apk.sha256 release-readback/Hermes-Android.apk.sha256
+          cmp --silent release-cert.sha256 release-readback/release-cert.sha256
           gh api "repos/$GH_REPO/contents/RELEASE_NOTES.md?ref=$sha" --jq .content | base64 -d > release-notes.md
           test -s release-notes.md
           gh release edit "$TAG" --draft=false --latest --notes-file release-notes.md

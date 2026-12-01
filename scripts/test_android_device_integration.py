@@ -530,6 +530,26 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             with self.subTest(required=required):
                 self.assertIn(required, self.publish + self.builder + self.verifier)
 
+    def test_publish_binds_and_reads_back_all_release_sidecars(self):
+        for required in (
+            "Hermes-Android.apk.sha256",
+            "release-cert.sha256",
+            "existing_checksum",
+            "existing_cert",
+            "apk_checksum_sidecar_digest",
+            "release_cert_sidecar_digest",
+            'gh release upload "$TAG" Hermes-Android.apk Hermes-Android.apk.sha256 release-cert.sha256 artifact-manifest.json --clobber',
+            'select(.name=="Hermes-Android.apk.sha256" and .state=="uploaded")',
+            'select(.name=="release-cert.sha256" and .state=="uploaded")',
+            'gh release download "$TAG" --pattern "Hermes-Android.apk.sha256" --pattern "release-cert.sha256"',
+            "cmp --silent Hermes-Android.apk.sha256 release-readback/Hermes-Android.apk.sha256",
+            "cmp --silent release-cert.sha256 release-readback/release-cert.sha256",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, self.publish)
+        self.assertIn('existing_checksum" != "sha256:$apk_checksum_sidecar_digest', self.publish)
+        self.assertIn('existing_cert" != "sha256:$release_cert_sidecar_digest', self.publish)
+
     def test_staging_pr_seams_are_explicit_and_do_not_claim_hardware_results(self):
         for required in (
             "integration/issue-1-all-prs",

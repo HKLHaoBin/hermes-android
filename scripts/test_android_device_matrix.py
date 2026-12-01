@@ -2172,6 +2172,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "receipts"
             root.mkdir()
+            artifact_path = root / "artifact.json"
+            artifact_path.write_text(json.dumps(artifact_fixture()), encoding="utf-8")
             for index in range(matrix._MAX_GATE_RECEIPTS + 8):
                 (root / f"{index:03d}.json").write_text("{}", encoding="utf-8")
             real_load_json = matrix.load_json
@@ -2180,6 +2182,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             def spy_load_json(path):
                 if Path(path).resolve() == matrix.DEFAULT_MATRIX_PATH.resolve():
                     return real_load_json(path)
+                if Path(path).resolve() == artifact_path.resolve():
+                    return artifact_fixture()
                 loaded_receipts.append(Path(path))
                 return {}
 
@@ -2189,6 +2193,10 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                         "gate",
                         "--receipts-dir",
                         str(root),
+                        "--artifact-manifest",
+                        str(artifact_path),
+                        "--expected-run-id",
+                        "12345",
                         "--matrix",
                         str(matrix.DEFAULT_MATRIX_PATH),
                     ]
@@ -2302,9 +2310,55 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 slot_root = root / slot["slot_id"]
                 receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
                 roots.append(slot_root)
-            result = matrix.evaluate_gate(receipts, matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH), receipt_roots=roots)
+            result = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
             self.assertEqual(result["status"], "PASS")
             self.assertTrue(result["eligible"])
+
+    def test_gate_requires_matching_expected_artifact_and_run_identity_and_renders_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = artifact_fixture()
+            receipts = []
+            roots = []
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                slot_root = root / slot["slot_id"]
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"], artifact=artifact))
+                roots.append(slot_root)
+            expected = copy.deepcopy(artifact)
+            expected["build"]["run_id"] = "99999"
+            stale = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=expected,
+                expected_run_id="99999",
+            )
+            self.assertEqual(stale["status"], "BLOCKED")
+            self.assertFalse(stale["eligible"])
+            self.assertTrue(any("expected artifact" in reason or "run identity" in reason for reason in stale["reasons"]), stale)
+
+            matching = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=artifact,
+                expected_run_id="12345",
+            )
+            self.assertEqual(matching["status"], "PASS")
+            self.assertTrue(matching["eligible"])
+            self.assertEqual(matching["artifact"]["build"]["run_id"], "12345")
+            self.assertEqual(matching["expected_run_id"], "12345")
+
+            missing = matrix.evaluate_gate(receipts, matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH), receipt_roots=roots)
+            self.assertEqual(missing["status"], "BLOCKED")
+            self.assertFalse(missing["eligible"])
+            self.assertTrue(any("expected artifact" in reason for reason in missing["reasons"]), missing)
 
     def test_gate_rejects_manufacturer_oem_and_slot_identity_tuple_mismatches(self):
         cases = {
@@ -2487,7 +2541,13 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             receipts.append(optional)
             roots.append(optional_root)
 
-            result = matrix.evaluate_gate(receipts, matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH), receipt_roots=roots)
+            result = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
 
             self.assertEqual(result["status"], "PASS")
             self.assertTrue(result["eligible"])

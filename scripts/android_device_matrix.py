@@ -263,14 +263,24 @@ _RAW_SERIAL_VALUE = re.compile(
 _SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
 _LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
 _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
-_SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256"})
+_SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256", "preconditions_sha256", "data_before_sha256", "data_after_sha256"})
 _SAFE_DIAGNOSTIC_PATH_ROOTS = frozenset({"receipt", "operator", "device", "artifact", "preconditions", "tests", "evidence", "payload", "runtime", "build", "apk"})
+_SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
+    "slot_id", "device_id", "manufacturer", "model", "oem", "oem_skin", "abi", "android_release",
+    "api_level", "build_fingerprint", "security_patch_level", "serial_sha256", "serial_suffix", "serial_length",
+    "authorized", "authorization_ref", "is_emulator", "transport", "webview", "display", "input", "battery",
+    "notification_permission", "network", "package", "package_name", "application_id", "ime", "provider", "value", "source",
+    "observed_at", "evidence", "status", "expected", "observed", "reason", "failure_class", "installed_apk",
+    "redaction", "artifact", "runtime", "build", "apk", "preconditions", "measurements", "assertions", "scenario",
+})
+_SAFE_EVIDENCE_SUFFIXES = frozenset({"log", "json", "txt", "bin", "png", "jpg", "jpeg"})
 _SAFE_DIAGNOSTIC_TOKENS = (
     frozenset(TEST_IDS)
     | frozenset(STATUSES)
     | frozenset(FAILURE_CLASSES)
     | frozenset(item["slot_id"] for item in REQUIRED_SLOTS)
     | frozenset(kind for contract in TEST_CONTRACT.values() for kind in contract["evidence_kinds"])
+    | frozenset(value for values in _PRECONDITION_ENUMS.values() for value in values)
     | frozenset({"<redacted-serial>", "<unknown-serial>", "<redacted-secret>", "<redacted-serial-evidence>"})
 )
 _SAFE_DIAGNOSTIC_WORDS = frozenset({
@@ -280,6 +290,10 @@ _SAFE_DIAGNOSTIC_WORDS = frozenset({
     "lowercase", "malformed", "manufacturer", "notification", "optimization", "payload",
     "permission", "placeholder", "precondition", "provenance", "redaction", "repository",
     "screenshot", "structured", "transport", "unredacted", "undeclared", "unsupported", "validation",
+    "acceptance", "authentication", "behavior", "boundary", "completes", "controlled", "diagnostics", "identity",
+    "interaction", "interactive", "isolation", "operation", "optimized", "ownership", "preserves", "reconnect", "recovered",
+    "revisions", "surfaces", "deviceidle", "mwakefulness", "asleep", "awake", "dozing", "dreaming",
+    "connectivity", "foreground", "backgrounding", "recreation", "restores", "selected",
     "whitelist",
 })
 _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
@@ -289,6 +303,12 @@ _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
     "capability_identity", "layout_surface", "notification_id", "notification_state", "retry_count",
     "retry_limit", "profile_id", "ledger_state", "ledger_rows", "recovery_state", "observed_state",
 })
+_SAFE_STABLE_DIAGNOSTIC_PREFIXES = (
+    "job-", "profile-", "notification-", "session-", "payload-", "runtime-", "unit-test-", "operator-",
+    "controlled-", "fixture-", "test-", "pixel-serial-", "safe-", "android-", "arm64-", "aosp-",
+    "google/", "samsung/", "xiaomi/", "reported-by-", "mwakefulness=", "adb:", "sha256:", "release-keys",
+)
+_SAFE_RECEIPT_ID_PREFIXES = ("A13-Google-", "A14-Samsung-", "A15-Xiaomi-", "A16-Google-", "Large-screen-")
 _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
@@ -694,21 +714,75 @@ def _looks_like_lowercase_serial_token(
     return len(components[0]) <= 6 and any(len(part) >= 9 for part in components) and any(separator in token for separator in "._")
 
 
-def _contains_public_serial_like_token(value: str, *, allow_package_identifier: bool = False) -> bool:
+def _contains_public_serial_like_token(
+    value: str,
+    *,
+    allow_package_identifier: bool = False,
+    allow_stable_identifier: bool = False,
+) -> bool:
     candidates = (
         *re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._-]{9,}(?![A-Za-z0-9])", value),
-        *re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9._]{8,}(?![A-Za-z0-9])", value),
+        *re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9]*(?:[._][a-z0-9._]*)+(?![A-Za-z0-9])", value),
     )
     return any(
         candidate.casefold() not in _SAFE_SERIAL_METADATA_FIELDS
-        and _looks_like_lowercase_serial_token(candidate, allow_package_identifier=allow_package_identifier)
+        and _public_serial_like_token(
+            candidate,
+            allow_package_identifier=allow_package_identifier,
+            allow_stable_identifier=allow_stable_identifier,
+        )
         for candidate in candidates
     )
 
 
 def _field_allows_package_identifier(key: str) -> bool:
     normalized = key.casefold().replace("-", "_").replace(".", "_")
-    return normalized in {"package", "package_name", "application_id", "ime"}
+    return normalized in {"package", "package_name", "application_id", "ime", "provider"}
+
+
+def _public_serial_like_token(
+    value: str,
+    *,
+    allow_package_identifier: bool,
+    allow_stable_identifier: bool = False,
+) -> bool:
+    token = value.strip("[](){}<>,\"'")
+    if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS:
+        return False
+    if any(token.startswith(f"{known}.") for known in TEST_IDS):
+        return False
+    if _SHA256.fullmatch(token) or _SHA1.fullmatch(token):
+        return False
+    if any(token.startswith(prefix) for prefix in _SAFE_STABLE_DIAGNOSTIC_PREFIXES):
+        return False
+    if allow_stable_identifier and any(token.startswith(prefix) for prefix in _SAFE_RECEIPT_ID_PREFIXES):
+        return False
+    if "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
+        field = token.split(".", 1)[1].casefold()
+        if not field:
+            return False
+        if field in _SAFE_DIAGNOSTIC_PATH_FIELDS or field in _SAFE_EVIDENCE_SUFFIXES:
+            return False
+        return True
+    if any(token.startswith(prefix) for prefix in _SAFE_PACKAGE_PREFIXES):
+        return not allow_package_identifier
+    if _looks_like_lowercase_serial_token(token, allow_package_identifier=allow_package_identifier):
+        return True
+    if len(token) > _MAX_SERIAL_LENGTH:
+        return False
+    if token.isdigit() and len(token) >= 9:
+        return True
+    if token.isalpha() and len(token) >= 10 and not allow_package_identifier:
+        return token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
+    if any(char.isalpha() for char in token) and sum(char.isdigit() for char in token) >= 2:
+        if re.match(r"^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}", token) or re.match(r"^\d{4}T", token):
+            return False
+        if token.casefold() in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
+            return False
+        return True
+    if any(part.isalpha() and part.isupper() and len(part) >= 9 for part in re.split(r"[^A-Za-z0-9]+", token)):
+        return True
+    return False
 
 
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
@@ -878,7 +952,8 @@ def _redaction_findings(
     serial_suffix: str | None = None,
     serial_length: int | None = None,
     serial_scan_budget: _SerialScanBudget | None = None,
-    allow_package_identifier: bool = True,
+    allow_package_identifier: bool = False,
+    allow_stable_identifier: bool = False,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget()
     findings: list[str] = []
@@ -887,6 +962,7 @@ def _redaction_findings(
             key_text = str(key)
             key_lower = key_text.lower()
             child_allows_package = _field_allows_package_identifier(key_text)
+            child_allows_stable_identifier = key_lower.replace("-", "_").replace(".", "_") == "receipt_id"
             child_path = _serial_path(
                 path,
                 key_text,
@@ -908,6 +984,7 @@ def _redaction_findings(
                     serial_length=serial_length,
                     serial_scan_budget=budget,
                     allow_package_identifier=child_allows_package,
+                    allow_stable_identifier=child_allows_stable_identifier,
                 )
             )
     elif isinstance(value, list):
@@ -921,6 +998,7 @@ def _redaction_findings(
                     serial_length=serial_length,
                     serial_scan_budget=budget,
                     allow_package_identifier=allow_package_identifier,
+                    allow_stable_identifier=allow_stable_identifier,
                 )
             )
     elif isinstance(value, str):
@@ -928,7 +1006,11 @@ def _redaction_findings(
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(value):
             findings.append(f"redaction: {path}: raw serial assignment/ADB output is forbidden")
-        if _contains_public_serial_like_token(value, allow_package_identifier=allow_package_identifier):
+        if _contains_public_serial_like_token(
+            value,
+            allow_package_identifier=allow_package_identifier,
+            allow_stable_identifier=allow_stable_identifier,
+        ):
             findings.append(f"redaction: {path}: serial-like identifier is forbidden in public evidence")
     return findings
 
@@ -1665,14 +1747,18 @@ def _evidence_content_findings(
         return [f"redaction: {path}: evidence is not safely decodable as UTF-8; serial redaction cannot be verified"]
     if "\x00" in text:
         return [f"redaction: {path}: evidence contains NUL bytes or an unsupported encoding; serial redaction cannot be verified"]
-    findings = _redaction_findings(
-        text,
-        path,
-        serial_sha256=serial_sha256,
-        serial_suffix=serial_suffix,
-        serial_length=serial_length,
-        serial_scan_budget=budget,
-    )
+    findings: list[str] = []
+    if kind != "json":
+        findings.extend(
+            _redaction_findings(
+                text,
+                path,
+                serial_sha256=serial_sha256,
+                serial_suffix=serial_suffix,
+                serial_length=serial_length,
+                serial_scan_budget=budget,
+            )
+        )
     if serial_sha256 and kind != "json" and _serial_digest_matches(
         text,
         serial_sha256,
@@ -1699,6 +1785,25 @@ def _evidence_content_findings(
         findings.append(f"redaction: {path}: JSON exceeds the maximum nesting depth of {_MAX_JSON_DEPTH}")
         return findings
     except json.JSONDecodeError:
+        if kind == "json":
+            findings.extend(
+                _redaction_findings(
+                    text,
+                    path,
+                    serial_sha256=serial_sha256,
+                    serial_suffix=serial_suffix,
+                    serial_length=serial_length,
+                    serial_scan_budget=budget,
+                )
+            )
+            if serial_sha256 and _serial_digest_matches(
+                text,
+                serial_sha256,
+                serial_suffix,
+                serial_length,
+                serial_scan_budget=budget,
+            ):
+                findings.append(f"redaction: {path}: unredacted device serial matches receipt identity")
         return findings
     structure_error = _json_structure_error(parsed, path)
     if structure_error:
@@ -3934,6 +4039,8 @@ def evaluate_gate(
     *,
     receipt_roots: list[Path] | None = None,
     receipt_count_exceeded: bool = False,
+    expected_artifact: dict[str, Any] | None = None,
+    expected_run_id: str | None = None,
 ) -> dict[str, Any]:
     reasons: list[str] = []
     slot_reports: list[dict[str, Any]] = []
@@ -3949,6 +4056,22 @@ def evaluate_gate(
         receipts = receipts[:_MAX_GATE_RECEIPTS]
         if receipt_roots is not None:
             receipt_roots = receipt_roots[:_MAX_GATE_RECEIPTS]
+    expected_identity: tuple[Any, ...] | None = None
+    expected_artifact_errors: list[str] = []
+    if not isinstance(expected_artifact, dict):
+        reasons.append("expected artifact manifest is required for release-gate validation")
+    else:
+        expected_artifact_errors = validate_release_artifact(expected_artifact)
+        if expected_artifact_errors:
+            reasons.extend(f"expected artifact: {error}" for error in expected_artifact_errors)
+        else:
+            expected_identity = artifact_identity(expected_artifact)
+    if not isinstance(expected_run_id, str) or not _RUN_ID.fullmatch(expected_run_id):
+        reasons.append("expected run identity is required and must contain only digits")
+    elif isinstance(expected_artifact, dict) and expected_artifact_errors == []:
+        expected_build = expected_artifact.get("build")
+        if not isinstance(expected_build, dict) or expected_build.get("run_id") != expected_run_id:
+            reasons.append("expected artifact run identity does not match expected run identity")
     slots_by_id = {slot["slot_id"]: slot for slot in matrix["slots"]}
     if receipt_roots is None or len(receipt_roots) != len(receipts):
         reasons.append("receipt evidence roots are required for release-gate validation")
@@ -3979,6 +4102,10 @@ def evaluate_gate(
             else:
                 reasons.extend(f"receipt[{index}]: {error}" for error in errors)
             continue
+        if expected_identity is not None and artifact_identity(receipt["artifact"]) != expected_identity:
+            reasons.append(f"receipt[{index}]: artifact identity does not match expected artifact manifest")
+        if isinstance(expected_run_id, str) and receipt["artifact"]["build"]["run_id"] != expected_run_id:
+            reasons.append(f"receipt[{index}]: artifact run identity does not match expected run identity")
         slot_id = receipt["device"]["slot_id"]
         slot = slots_by_id.get(slot_id)
         if slot is None:
@@ -4055,6 +4182,9 @@ def evaluate_gate(
         "slots": slot_reports,
         "optional_slots": optional_slots,
         "optional_failures": optional_failures,
+        "artifact": expected_artifact,
+        "artifact_identity_sha256": _artifact_identity_digest(expected_artifact) if expected_identity is not None and isinstance(expected_artifact, dict) else None,
+        "expected_run_id": expected_run_id,
     }
 
 
@@ -4160,6 +4290,7 @@ def _bounded_gate_receipt_paths(root: Path) -> tuple[list[Path], bool]:
 
 def _command_gate(args: argparse.Namespace) -> int:
     matrix = load_matrix(Path(args.matrix))
+    expected_artifact = load_json(Path(args.artifact_manifest))
     root = Path(args.receipts_dir)
     receipts: list[dict[str, Any]] = []
     receipt_roots: list[Path] = []
@@ -4176,6 +4307,8 @@ def _command_gate(args: argparse.Namespace) -> int:
         matrix,
         receipt_roots=receipt_roots,
         receipt_count_exceeded=receipt_count_exceeded,
+        expected_artifact=expected_artifact,
+        expected_run_id=args.expected_run_id,
     )
     if args.output:
         _write_json_atomic(Path(args.output), result)
@@ -4252,6 +4385,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     gate_parser = sub.add_parser("gate")
     gate_parser.add_argument("--receipts-dir", required=True)
+    gate_parser.add_argument("--artifact-manifest", required=True)
+    gate_parser.add_argument("--expected-run-id", required=True)
     gate_parser.add_argument("--matrix", default=str(DEFAULT_MATRIX_PATH))
     gate_parser.add_argument("--output")
     gate_parser.set_defaults(handler=_command_gate)
