@@ -2413,6 +2413,40 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn(raw_abi, str(raised.exception))
         self.assertIn("<unknown-serial>", str(raised.exception))
 
+    def test_capture_redacts_structured_getprop_abi_and_slot_oem_errors(self):
+        cases = (
+            ("A13-Google", "foo-Abcdefghi-bar", "Google"),
+            ("A14-Samsung", "arm64-v8a", "foo-Abcdefghi-bar"),
+            ("A14-Samsung", "arm64-v8a", "Bearer api-key-secret"),
+        )
+        for slot_id, abi, manufacturer in cases:
+            with self.subTest(slot_id=slot_id, abi=abi, manufacturer=manufacturer), tempfile.TemporaryDirectory() as tmp:
+                getprop = "\n".join(
+                    (
+                        f"[ro.product.cpu.abilist]: [{abi}]",
+                        "[ro.build.version.sdk]: [33]",
+                        f"[ro.product.manufacturer]: [{manufacturer}]",
+                    )
+                )
+                with patch.object(matrix, "list_adb_devices", return_value=[{"serial": "R58M1234567", "state": "device"}]), \
+                     patch.object(matrix, "_run_adb", return_value=getprop):
+                    with self.assertRaises(matrix.BlockedError) as raised:
+                        matrix.capture_receipt(
+                            artifact=artifact_fixture(),
+                            output=Path(tmp) / "receipt.json",
+                            slot_id=slot_id,
+                            serial="R58M1234567",
+                            adb="adb",
+                            operator_id="operator",
+                            authorization_ref="auth-record",
+                            backend_id="controlled",
+                        )
+                message = str(raised.exception)
+                self.assertNotIn("Abcdefghi", message)
+                self.assertNotIn("foo-Abcdefghi-bar", message)
+                self.assertNotIn("Bearer api-key-secret", message)
+                self.assertTrue("<unknown-serial>" in message or "<redacted-secret>" in message, message)
+
     def test_load_json_rejects_duplicate_keys_in_receipt_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "duplicate.json"
@@ -2706,6 +2740,28 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 receipt_roots=roots,
                 expected_artifact=artifact_fixture(),
                 expected_run_id="12345",
+            )
+            self.assertEqual(result["status"], "PASS")
+            self.assertTrue(result["eligible"])
+
+    def test_gate_accepts_canonical_apk_filename_and_long_actions_run_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = artifact_fixture()
+            artifact["apk"]["filename"] = "hermes-android-0.1.2-12345.apk"
+            artifact["build"]["run_id"] = "123456789"
+            receipts = []
+            roots = []
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                slot_root = root / slot["slot_id"]
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"], artifact=artifact))
+                roots.append(slot_root)
+            result = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=artifact,
+                expected_run_id="123456789",
             )
             self.assertEqual(result["status"], "PASS")
             self.assertTrue(result["eligible"])
@@ -3800,6 +3856,31 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                         backend_id="controlled",
                     )
             self.assertFalse(output.exists())
+
+    def test_fail_json_diagnostic_is_validated_without_pass_proof_envelope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_path = root / "receipt.json"
+            receipt = self._materialize_pass_receipt(root)
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            evidence = root / "failure.json"
+            evidence.write_text(json.dumps({"diagnostic": "allowed failure JSON", "recoverable": False}), encoding="utf-8")
+            updated = matrix.record_test(
+                receipt_path,
+                "RD-ID-01",
+                status="FAIL",
+                observed="The device identity check failed.",
+                reason="The diagnostic JSON recorded the bounded failure.",
+                failure_class="device",
+                evidence_paths=[evidence],
+                evidence_kinds=["json"],
+            )
+            failed = next(item for item in updated["tests"] if item["id"] == "RD-ID-01")
+            self.assertEqual(failed["status"], "FAIL")
+            self.assertEqual(failed["evidence"][0]["kind"], "json")
+            self.assertIsInstance(failed["started_at"], str)
+            self.assertIsInstance(failed["finished_at"], str)
+            self.assertEqual(matrix.validate_receipt(updated, receipt_root=root, check_evidence=True), [])
 
     def test_record_test_hashes_relative_evidence_and_updates_aggregate(self):
         with tempfile.TemporaryDirectory() as tmp:

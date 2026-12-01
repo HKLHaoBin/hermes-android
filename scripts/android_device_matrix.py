@@ -264,6 +264,7 @@ _SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
 _LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
 _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
 _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
+_CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$")
 _SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256", "preconditions_sha256", "data_before_sha256", "data_after_sha256"})
 _SAFE_DIAGNOSTIC_PATH_ROOTS = frozenset({"receipt", "operator", "device", "artifact", "preconditions", "tests", "evidence", "payload", "runtime", "build", "apk"})
 _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
@@ -300,7 +301,7 @@ _SAFE_DIAGNOSTIC_WORDS = frozenset({
     "interaction", "interactive", "isolation", "operation", "optimized", "ownership", "preserves", "reconnect", "recovered",
     "revisions", "surfaces", "deviceidle", "mwakefulness", "asleep", "awake", "dozing", "dreaming",
     "connectivity", "foreground", "backgrounding", "recreation", "restores", "selected",
-    "streaming", "duplicate", "permitted", "succeeded", "completion", "observation",
+    "streaming", "duplicate", "permitted", "succeeded", "completion", "observation", "diagnostic",
     "whitelist",
 })
 _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
@@ -813,6 +814,24 @@ def _field_allows_package_identifier(path: str, key: str) -> bool:
     return False
 
 
+def _canonical_artifact_identifier_allowed(path: str, value: Any) -> bool:
+    segments = _diagnostic_path_segments(path)
+    if segments == ("artifact", "apk", "filename") or (
+        len(segments) >= 5
+        and segments[0] in TEST_IDS
+        and segments[-2:] == ("artifact", "filename")
+        and (segments[1:3] == ("evidence", "bytes") or segments[1:2] == ("structured_evidence",))
+    ):
+        return isinstance(value, str) and _CANONICAL_APK_FILENAME.fullmatch(value) is not None
+    if segments == ("artifact", "build", "run_id"):
+        return isinstance(value, str) and _RUN_ID.fullmatch(value) is not None
+    if segments == ("artifact", "build", "artifact_name"):
+        return value == EXPECTED_ARTIFACT_NAME
+    if segments == ("artifact", "build", "repository"):
+        return value == EXPECTED_REPOSITORY
+    return False
+
+
 def _known_safe_stable_identifier(token: str, *, allow_receipt_id: bool) -> bool:
     if token in _SAFE_STABLE_DIAGNOSTIC_TOKENS or _SAFE_STABLE_NUMERIC_ID.fullmatch(token):
         return True
@@ -946,6 +965,11 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
         if token.casefold() not in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
             return True
+    if any(
+        part.isalpha() and len(part) >= 9 and part.casefold() not in _SAFE_DIAGNOSTIC_WORDS
+        for part in re.split(r"[^A-Za-z0-9]+", token)
+    ):
+        return True
     if ("." in token or "_" in token) and not _known_safe_stable_identifier(token, allow_receipt_id=False):
         return True
     if not _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(token):
@@ -1091,17 +1115,20 @@ def _redaction_findings(
     serial_scan_budget: _SerialScanBudget | None = None,
     allow_package_identifier: bool = False,
     allow_stable_identifier: bool = False,
+    _schema_path: str | None = None,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget()
+    schema_path = path if _schema_path is None else _schema_path
     findings: list[str] = []
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = str(key)
             key_lower = key_text.lower()
-            child_allows_package = _field_allows_package_identifier(path, key_text)
+            child_schema_path = f"{schema_path}.{key_text}"
+            child_allows_package = _field_allows_package_identifier(schema_path, key_text)
             child_allows_stable_identifier = (
                 key_lower.replace("-", "_").replace(".", "_") == "receipt_id"
-                and (path == "$" or path.endswith(".bytes"))
+                and (schema_path == "$" or schema_path.endswith(".bytes"))
             )
             child_path = _serial_path(
                 path,
@@ -1125,6 +1152,7 @@ def _redaction_findings(
                     serial_scan_budget=budget,
                     allow_package_identifier=child_allows_package,
                     allow_stable_identifier=child_allows_stable_identifier,
+                    _schema_path=child_schema_path,
                 )
             )
     elif isinstance(value, list):
@@ -1139,6 +1167,7 @@ def _redaction_findings(
                     serial_scan_budget=budget,
                     allow_package_identifier=allow_package_identifier,
                     allow_stable_identifier=allow_stable_identifier,
+                    _schema_path=f"{schema_path}[{index}]",
                 )
             )
     elif isinstance(value, str):
@@ -1146,7 +1175,7 @@ def _redaction_findings(
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(value):
             findings.append(f"redaction: {path}: raw serial assignment/ADB output is forbidden")
-        if _contains_public_serial_like_token(
+        if not _canonical_artifact_identifier_allowed(schema_path, value) and _contains_public_serial_like_token(
             value,
             allow_package_identifier=allow_package_identifier,
             allow_stable_identifier=allow_stable_identifier,
@@ -2423,7 +2452,7 @@ def _evidence_errors(
                     serial_scan_budget=budget,
                 )
             )
-            if item.get("kind") == "json" and receipt is not None:
+            if item.get("kind") == "json" and receipt is not None and test.get("status") == "PASS":
                 errors.extend(_structured_evidence_errors(data, f"{prefix}.bytes", item=item, test=test, receipt=receipt))
     if test.get("status") == "PASS" and not any(isinstance(item, dict) and item.get("kind") == "json" for item in evidence):
         errors.append(f"{test.get('id', '<unknown>')}.PASS requires a structured JSON evidence proof")
@@ -3905,7 +3934,8 @@ def capture_receipt(
     if slot is None:
         raise HarnessError(f"unknown matrix slot: {slot_id}")
     if slot["api_level"] not in {0, api_level} or slot["oem"] not in {"any", oem}:
-        raise BlockedError(f"device identity does not match slot {slot_id}: oem={oem}, api={api_level}")
+        safe_oem = _redact_unknown_diagnostic_text(oem)
+        raise BlockedError(f"device identity does not match slot {slot_id}: oem={safe_oem}, api={api_level}")
     captured_fields = {
         "manufacturer": manufacturer,
         "model": props.get("ro.product.model", ""),
