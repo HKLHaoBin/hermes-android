@@ -19,6 +19,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         cls.runtime = (KOTLIN / "HermesRuntime.kt").read_text(encoding="utf-8")
         cls.asset_server = (KOTLIN / "AssetServer.kt").read_text(encoding="utf-8")
         cls.runtime_env = (KOTLIN / "RuntimeEnv.kt").read_text(encoding="utf-8")
+        cls.hermes_service = (KOTLIN / "HermesService.kt").read_text(encoding="utf-8")
         cls.relocator = (ROOT / "scripts/relocate_payload.py").read_text(encoding="utf-8")
         cls.terminal_stage = (ROOT / "scripts/stage_android_terminal.py").read_text(encoding="utf-8")
         cls.runtime_fixes = (ROOT / "scripts/android_runtime_fixes.py").read_text(encoding="utf-8")
@@ -120,6 +121,14 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertEqual(snapshot.count("readState(stateFile)"), 1)
         self.assertIn('pathEntriesFromState(context, catalog, state, "path")', snapshot)
         self.assertIn('pathEntriesFromState(context, catalog, state, "ld_library_path")', snapshot)
+
+    def test_runtime_wrapper_uses_post_exec_identity_and_stop_tree_pid(self):
+        self.assertIn("RuntimeEnv.processIdentity(installer.root)", self.hermes_service)
+        self.assertIn("fun processIdentity(root: File)", self.runtime_env)
+        self.assertIn("val script = processIdentity(root)", self.runtime_env)
+        self.assertIn("ProcUtil.findChild(processIdentity)", self.hermes_service)
+        self.assertNotIn("ProcUtil.findChild(cmd[0])", self.hermes_service)
+        self.assertIn("ProcUtil.stopTree(target)", self.hermes_service)
 
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
         for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD"):
@@ -256,6 +265,8 @@ class LocalEnvironment:
         self.assertIn("_sync_resource_aliases", manager)
         self.assertIn("_reconcile_resource_aliases", manager)
         self.assertIn("_resource_alias_generation", manager)
+        self.assertIn("resource_aliases", manager)
+        self.assertIn("_resource_alias_assignments", manager)
         self.assertIn("_resource_alias_reserved_entries", manager)
         self.assertIn("_cleanup_orphaned_resource_aliases", manager)
         self.assertIn("generation resource alias target changed", manager)
@@ -335,6 +346,22 @@ class LocalEnvironment:
         self.assertIn("tryLock(0L, 1L, false)", manager)
         self.assertIn('File(toolchainRoot, ".transaction.lock")', manager)
         self.assertIn("withTransactionLock", manager)
+        self.assertIn("private val transactionMutex = Any()", manager)
+        self.assertIn("return synchronized(transactionMutex)", manager)
+        self.assertIn("Os.lstat(lockPath.absolutePath)", manager)
+        self.assertIn("Os.fstat(randomAccess.fd)", manager)
+        self.assertIn("regularSingleLink(after)", manager)
+        self.assertIn("sameIdentity(after, opened)", manager)
+        lock_scope_start = manager.index("return synchronized(transactionMutex)")
+        lock_open = manager.index('RandomAccessFile(lockPath, "rw")', lock_scope_start)
+        overlap = manager.index("OverlappingFileLockException", lock_open)
+        release = manager.index("lock.release()", overlap)
+        self.assertLess(lock_scope_start, lock_open)
+        self.assertLess(overlap, release)
+        self.assertIn("channel.use", manager[lock_open:release])
+        self.assertIn("if (lock == null)", manager[overlap:release])
+        self.assertIn("st_nlink == 1L", manager)
+        self.assertIn("before != null && !sameIdentity(before, opened)", manager)
         self.assertIn("lockf", python)
         self.assertNotIn("fcntl.flock", python)
         for marker in (
@@ -641,7 +668,8 @@ class LocalEnvironment:
         self.assertIn("tool_root", self.smoke_webui)
         self.assertIn("inventory_path", self.smoke_webui)
         self.assertIn("HERMES_VERSION_0", self.smoke_webui)
-        self.assertIn("HERMES_VERSION_1", self.smoke_webui)
+        self.assertNotIn("HERMES_VERSION_1", self.smoke_webui)
+        self.assertIn("^[ \\t]*HERMES_VERSION_0[ \\t]*$", self.smoke_webui)
         self.assertIn("active_entries", self.smoke_webui)
         self.assertIn("hermes", self.smoke_webui)
         self.assertIn("expected_command_path", self.smoke_webui)
@@ -652,6 +680,21 @@ class LocalEnvironment:
             "python", "node", "npm", "rg", "ffmpeg", "uv", "termux-info", "hermes",
         ):
             self.assertIn(f"'{command}'", self.smoke_webui)
+
+    def test_smoke_webui_terminal_marker_ignores_echoed_failure_text(self):
+        pattern_text = re.search(
+            r"assert re\.search\(r'([^']*HERMES_VERSION_0[^']*)'",
+            self.smoke_webui,
+        )
+        self.assertIsNotNone(pattern_text)
+        pattern = pattern_text.group(1).replace("\\\\", "\\") if pattern_text is not None else ""
+        output = (
+            "sh -c '... HERMES_VERSION_1 ...'\n"
+            "HERMES_VERSION_0\n"
+            "ANDROID_TERM_0\n"
+        )
+        self.assertIsNotNone(re.search(pattern, output, re.MULTILINE))
+        self.assertNotIn("HERMES_VERSION_1", self.smoke_webui)
 
     def test_workflow_preserves_job_ledger_and_adds_toolchain_contracts(self):
         self.assertIn("scripts/test_job_ledger_contract.py", self.workflow)

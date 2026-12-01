@@ -267,13 +267,11 @@ class AndroidToolchainTests(unittest.TestCase):
         captured: dict[str, bytes] = {}
 
         def run_probe(command, **_kwargs):
-            captured["payload"] = WindowsPath(command[0]).read_bytes()
+            captured["payload"] = Path(command[0]).read_bytes()
             return type("Result", (), {"returncode": 0})()
 
-        from pathlib import WindowsPath
-
         executable_bit = module.stat.S_IRUSR
-        with patch.object(module.os, "name", "posix"), patch.object(module, "Path", WindowsPath), patch.object(
+        with patch("android_toolchain._probe_is_windows", return_value=False), patch.object(
             module.stat, "S_IXUSR", executable_bit
         ), patch(
             "android_toolchain.subprocess.run", side_effect=run_probe
@@ -289,13 +287,13 @@ class AndroidToolchainTests(unittest.TestCase):
     def test_windows_executable_probe_writes_real_crlf_script(self):
         captured: dict[str, bytes] = {}
 
-        from pathlib import WindowsPath
-
         def run_probe(command, **_kwargs):
-            captured["payload"] = WindowsPath(command[-1]).read_bytes()
+            captured["payload"] = Path(command[-1]).read_bytes()
             return type("Result", (), {"returncode": 0})()
 
-        with patch("android_toolchain.subprocess.run", side_effect=run_probe):
+        with patch("android_toolchain._probe_is_windows", return_value=True), patch(
+            "android_toolchain.subprocess.run", side_effect=run_probe
+        ):
             self.assertTrue(_probe_executable(self.root / "windows-probe-root"))
 
         newline = bytes((13, 10))
@@ -361,6 +359,29 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertEqual(state["leases"]["consumer-1"]["entry"], first)
         self.assertGreaterEqual(len(generations), 5)
         self.assertTrue((self.root / "tools" / first).is_dir())
+
+    def test_alias_assignment_survives_alias_loss_and_recovery(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            first = store.install("gawk", archive, self.host())["active"]["gawk"]["entry"]
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+        state_path = self.root / "tools" / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        assignments = state.get("resource_aliases", {})
+        alias = next(name for name, entry in assignments.items() if entry == first)
+        state["history"] = [{"entry": first, "version": "1.0.0"}]
+        state["leases"] = {"consumer-1": {"entry": first, "kind": "runtime"}}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        alias_path = self.root / ".t" / alias
+        self.assertTrue(alias_path.is_symlink())
+        alias_path.unlink()
+        recovered = store._state()
+        self.assertTrue((self.root / ".t" / alias).is_symlink())
+        self.assertEqual(recovered["resource_aliases"][alias], first)
+        self.assertEqual(recovered["leases"]["consumer-1"]["entry"], first)
 
     def test_required_bytes_includes_normalized_termux_prefix_copy(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -562,6 +583,31 @@ class AndroidToolchainTests(unittest.TestCase):
             },
         )
         self.assertEqual(self.user_state.read_text(encoding="utf-8"), '{"keep": true}\n')
+
+    def test_artifact_source_replacement_after_snapshot_cannot_change_installed_bytes(self):
+        lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        tool, tool_hash, tool_size = self.archive("tool", "1.0.0", "trusted")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("libfoo", lib, self.host())
+        replacement = self.root / "replacement.zip"
+        with zipfile.ZipFile(replacement, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("bin/tool", "#!/system/bin/sh\necho untrusted\n")
+        original_extract = store._extract
+
+        def replace_source_then_extract(snapshot, destination):
+            tool.write_bytes(replacement.read_bytes())
+            return original_extract(snapshot, destination)
+
+        with patch.object(store, "_extract", side_effect=replace_source_then_extract):
+            result = store.install("tool", tool, self.host())
+        self.assertEqual(result["active"]["tool"]["version"], "1.0.0")
+        installed = self.root / "tools" / result["active"]["tool"]["entry"] / "bin/tool"
+        self.assertIn(b"trusted", installed.read_bytes())
+        self.assertNotIn(b"untrusted", installed.read_bytes())
 
     def test_unsafe_resource_alias_failure_never_changes_active_state(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")

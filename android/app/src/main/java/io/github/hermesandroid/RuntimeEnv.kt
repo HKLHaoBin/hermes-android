@@ -85,13 +85,15 @@ object RuntimeEnv {
         return env
     }
 
+    fun processIdentity(root: File): String = root.absolutePath + "/webui/android_webui.py"
+
     /**
      * Start the WebUI through Android's shell so fd 3 remains an inherited,
      * cwd-independent anchor for app-private package-resource aliases.
      */
     fun command(context: Context, root: File, manifest: JSONObject, port: Int): List<String> {
         val python = root.absolutePath + "/" + manifest.getJSONObject("launcher").getString("python")
-        val script = root.absolutePath + "/webui/android_webui.py"
+        val script = processIdentity(root)
         val filesDir = try {
             context.filesDir.canonicalFile
         } catch (error: java.io.IOException) {

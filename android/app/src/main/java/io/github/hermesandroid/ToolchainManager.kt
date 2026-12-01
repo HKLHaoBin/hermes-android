@@ -22,6 +22,7 @@ object ToolchainManager {
     private const val CATALOG_ASSET = "toolchain/catalog.json"
     private const val SCHEMA_VERSION = 1
     private const val ROOT_NAME = "tools"
+    private val transactionMutex = Any()
 
     private data class SelectionStatus(val state: String, val reason: String = "")
     private data class ResourceAlias(val name: String, val target: File)
@@ -137,31 +138,54 @@ object ToolchainManager {
             return fallback
         }
         val lockPath = File(toolchainRoot, ".transaction.lock")
-        return try {
-            RandomAccessFile(lockPath, "rw").use { randomAccess ->
-                randomAccess.channel.use { channel ->
-                    val lock: FileLock? = try {
-                        // Match Python's fcntl.lockf range: the first byte of
-                        // the stable lock inode is the cross-process boundary.
-                        channel.tryLock(0L, 1L, false)
-                    } catch (_: OverlappingFileLockException) {
-                        null
-                    } catch (_: IOException) {
-                        null
-                    }
-                    if (lock == null) {
-                        fallback
-                    } else {
-                        try {
-                            action(toolchainRoot)
-                        } finally {
-                            lock.release()
+        return synchronized(transactionMutex) {
+            try {
+                val before = try {
+                    Os.lstat(lockPath.absolutePath)
+                } catch (error: ErrnoException) {
+                    if (error.errno == OsConstants.ENOENT) null
+                    else throw IOException("cannot inspect transaction lock", error)
+                }
+                if (before != null && !regularSingleLink(before)) {
+                    fallback
+                } else {
+                    RandomAccessFile(lockPath, "rw").use { randomAccess ->
+                        val opened = Os.fstat(randomAccess.fd)
+                        val after = Os.lstat(lockPath.absolutePath)
+                        if (
+                            !regularSingleLink(opened) ||
+                            !regularSingleLink(after) ||
+                            (before != null && !sameIdentity(before, opened)) ||
+                            !sameIdentity(after, opened)
+                        ) {
+                            fallback
+                        } else {
+                            randomAccess.channel.use { channel ->
+                                val lock: FileLock? = try {
+                                    // Match Python's fcntl.lockf range: the first byte of
+                                    // the stable lock inode is the cross-process boundary.
+                                    channel.tryLock(0L, 1L, false)
+                                } catch (_: OverlappingFileLockException) {
+                                    null
+                                } catch (_: IOException) {
+                                    null
+                                }
+                                if (lock == null) {
+                                    fallback
+                                } else {
+                                    try {
+                                        action(toolchainRoot)
+                                    } finally {
+                                        lock.release()
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            } catch (_: IOException) {
+                fallback
             }
-        } catch (_: IOException) {
-            fallback
         }
     }
 

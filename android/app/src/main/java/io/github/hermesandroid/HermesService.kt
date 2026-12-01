@@ -141,7 +141,10 @@ class HermesService : Service() {
             log("启动：Hermes WebUI，手机本地端口 $port")
             val proc = pb.start()
             process = proc
-            pid = ProcUtil.findChild(cmd[0]) ?: 0
+            // RuntimeEnv.command returns a shell wrapper that execs Python. Use
+            // the stable script identity after exec, not the vanished shell path.
+            val processIdentity = RuntimeEnv.processIdentity(installer.root)
+            pid = ProcUtil.findChild(processIdentity) ?: 0
             HermesRuntime.update { it.copy(pid = pid) }
             val pump = thread(name = "hermes-log") { pumpLog(proc) }
 

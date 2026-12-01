@@ -95,7 +95,7 @@ try:
             'ripgrep': 'ripgrep', 'ffmpeg': 'ffmpeg', 'uv': 'uv', 'termux-tools': 'termux-tools',
         }
         probe = '; '.join(f'printf "{name}="; command -v {command}' for name, command in terminal_commands.items())
-        post('terminal/input', params | {'data': f'if hermes --version >/dev/null 2>&1; then printf "HERMES_VERSION_0\n"; else printf "HERMES_VERSION_1\n"; fi; {probe}; printf "ANDROID_TERM_%s\n" "$?"\r'})
+        post('terminal/input', params | {'data': f'hermes --version >/dev/null 2>&1 && printf "HERMES_VERSION_0\n"; {probe}; printf "ANDROID_TERM_%s\n" "$?"\r'})
         received = ''
         for _ in range(150):
             line = response.readline().decode()
@@ -103,12 +103,11 @@ try:
                 break
             if line.startswith('data: '):
                 received += json.loads(line[6:]).get('text', '')
-                if 'HERMES_VERSION_0' in received and re.search(r'^ANDROID_TERM_0\r?$', received, re.MULTILINE):
+                if re.search(r'^ANDROID_TERM_0\r?$', received, re.MULTILINE):
                     break
-        assert 'HERMES_VERSION_0' in received, repr(received[-1200:])
-        assert 'HERMES_VERSION_1' not in received, repr(received[-1200:])
-        assert 'ANDROID_TERM_0' in received, repr(received[-1200:])
         normalized = received.replace(chr(13), "")
+        assert re.search(r'^[ \t]*HERMES_VERSION_0[ \t]*$', normalized, re.MULTILINE), repr(received[-1200:])
+        assert re.search(r'^[ \t]*ANDROID_TERM_0[ \t]*$', normalized, re.MULTILINE), repr(received[-1200:])
         observed = {}
         for name in terminal_commands:
             match = re.search(rf'(?:^|\n){re.escape(name)}=([^\n]*)', normalized)

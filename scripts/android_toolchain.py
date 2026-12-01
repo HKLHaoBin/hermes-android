@@ -521,6 +521,10 @@ def _writable_probe(root: Path) -> Path:
     return candidate if candidate.exists() else Path.cwd()
 
 
+def _probe_is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _probe_executable(root: Path) -> bool:
     """Execute a fixed probe file on the target mount, not a directory access check."""
     probe_root = _absolute_path(root)
@@ -528,7 +532,7 @@ def _probe_executable(root: Path) -> bool:
     descriptor: int | None = None
     try:
         _ensure_directory_no_follow(probe_root, "toolchain executable probe root")
-        if os.name == "nt":
+        if _probe_is_windows():
             payload = b"@echo off\r\nexit /b 0\r\n"
             suffix = ".cmd"
         else:
@@ -549,7 +553,7 @@ def _probe_executable(root: Path) -> bool:
         metadata = probe.lstat()
         if _is_reparse_or_symlink(probe, metadata) or not stat.S_ISREG(metadata.st_mode):
             return False
-        if os.name != "nt":
+        if not _probe_is_windows():
             if not payload.startswith(b"#!"):
                 return False
             os.chmod(probe, metadata.st_mode | stat.S_IXUSR)
@@ -943,10 +947,11 @@ class ToolchainStore:
             return
         if not alias_root.is_dir():
             raise TransactionError("resource alias directory is unsafe")
+        assignments = self._resource_alias_assignments(state)
         for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
             if _RESOURCE_ALIAS_TEMPORARY.fullmatch(alias.name):
                 continue
-            target = self._validated_resource_alias_target(alias)
+            target = self._validated_resource_alias_target(alias, assignments)
             relative = target.relative_to(self.root).as_posix()
             live = self._resource_alias_target_live(target, alias)
             if relative not in committed or not live:
@@ -1035,7 +1040,11 @@ class ToolchainStore:
         # Materialized aliases may be ahead or behind after a process death, so
         # repair them from the committed active selection before any caller
         # consumes the state.
-        self._reconcile_resource_aliases(state["active"])
+        assignments = self._resource_alias_assignments(state)
+        if assignments:
+            self._reconcile_resource_aliases(state["active"], assignments)
+        else:
+            self._reconcile_resource_aliases(state["active"])
         return state
 
     def _state(self, transaction_lock: TransactionLock | None = None) -> dict[str, Any]:
@@ -1428,6 +1437,63 @@ class ToolchainStore:
             raise TransactionError(f"artifact size mismatch for {spec.name}")
         if _sha256(archive) != spec.artifact.sha256:
             raise TransactionError(f"artifact SHA-256 mismatch for {spec.name}")
+
+    def _snapshot_verified_artifact(self, spec: PackageSpec, archive: Path, snapshot: Path) -> None:
+        """Copy and verify one immutable descriptor before extraction consumes it."""
+        descriptor = _open_no_follow(archive, os.O_RDONLY)
+        try:
+            with os.fdopen(descriptor, "rb") as source:
+                descriptor = -1
+                path_before = archive.lstat()
+                opened_before = os.fstat(source.fileno())
+                if (
+                    not stat.S_ISREG(path_before.st_mode)
+                    or not stat.S_ISREG(opened_before.st_mode)
+                    or getattr(path_before, "st_nlink", 1) != 1
+                    or getattr(opened_before, "st_nlink", 1) != 1
+                    or path_before.st_dev != opened_before.st_dev
+                    or path_before.st_ino != opened_before.st_ino
+                ):
+                    raise TransactionError(f"artifact changed while opening: {spec.name}")
+                digest = hashlib.sha256()
+                total = 0
+                with self._open_archive_output(snapshot) as output:
+                    while True:
+                        block = source.read(1024 * 1024)
+                        if not block:
+                            break
+                        total += len(block)
+                        if total > spec.artifact.size:
+                            raise TransactionError(f"artifact is larger than catalog for {spec.name}")
+                        digest.update(block)
+                        output.write(block)
+                    output.flush()
+                    os.fsync(output.fileno())
+                path_after = archive.lstat()
+                opened_after = os.fstat(source.fileno())
+                if (
+                    not stat.S_ISREG(path_after.st_mode)
+                    or not stat.S_ISREG(opened_after.st_mode)
+                    or getattr(path_after, "st_nlink", 1) != 1
+                    or getattr(opened_after, "st_nlink", 1) != 1
+                    or path_after.st_dev != opened_after.st_dev
+                    or path_after.st_ino != opened_after.st_ino
+                    or path_after.st_dev != path_before.st_dev
+                    or path_after.st_ino != path_before.st_ino
+                ):
+                    raise TransactionError(f"artifact changed while snapshotting: {spec.name}")
+        except Exception:
+            snapshot.unlink(missing_ok=True)
+            raise
+        finally:
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        if total != spec.artifact.size or digest.hexdigest() != spec.artifact.sha256:
+            snapshot.unlink(missing_ok=True)
+            raise TransactionError(f"artifact snapshot does not match catalog for {spec.name}")
 
     def _download_artifact(self, spec: PackageSpec, destination: Path) -> None:
         request = urllib.request.Request(
@@ -1918,12 +1984,22 @@ class ToolchainStore:
         *,
         package: str | None = None,
         ignore_alias: str | None = None,
+        assignments: dict[str, str] | None = None,
     ) -> str:
         """Return a compact, collision-safe identity for one package generation."""
         identity = self._resource_alias_identity(runtime_root)
         if package is None:
             return self._resource_alias_candidate(identity, 0)
         target = Path(runtime_root).resolve(strict=False)
+        try:
+            target_relative = target.relative_to(self.entries.resolve(strict=False)).as_posix()
+        except ValueError:
+            target_relative = None
+        for alias, entry in (assignments or {}).items():
+            if alias == ignore_alias or target_relative is None or entry != target_relative:
+                continue
+            if _RESOURCE_ALIAS_GENERATION.fullmatch(alias) and alias.startswith(f"{package}@"):
+                return alias.split("@", 1)[1]
         alias_root = self._resource_alias_root()
         used: set[str] = set()
         existing: list[str] = []
@@ -1945,7 +2021,7 @@ class ToolchainStore:
                 else:
                     used.add(generation)
         if existing:
-            return sorted(existing)[0]
+            return min(existing)
         for counter in range(0x10000):
             candidate = self._resource_alias_candidate(identity, counter)
             if candidate not in used:
@@ -1958,8 +2034,9 @@ class ToolchainStore:
         entry: Path,
         *,
         ignore_alias: str | None = None,
+        assignments: dict[str, str] | None = None,
     ) -> str:
-        return f"{name}@{self._resource_alias_generation(entry, package=name, ignore_alias=ignore_alias)}"
+        return f"{name}@{self._resource_alias_generation(entry, package=name, ignore_alias=ignore_alias, assignments=assignments)}"
 
     def _binary_resource_alias(
         self,
@@ -2282,19 +2359,27 @@ class ToolchainStore:
             self._resource_alias_target_parts(alias)
             alias.unlink()
 
-    def _validated_resource_alias_target(self, alias: Path) -> Path:
+    def _validated_resource_alias_target(
+        self,
+        alias: Path,
+        assignments: dict[str, str] | None = None,
+    ) -> Path:
         """Return a canonical package-generation target for one alias."""
         target, package = self._resource_alias_target_parts(alias)
         expected_generation_alias = self._resource_alias_name(
             package,
             target,
             ignore_alias=alias.name,
+            assignments=assignments,
         )
         if alias.name not in {package, expected_generation_alias}:
             raise TransactionError(f"resource alias generation does not match target: {alias.name}")
         return target
 
-    def _resource_alias_snapshot(self) -> tuple[bool, dict[str, str | None]]:
+    def _resource_alias_snapshot(
+        self,
+        assignments: dict[str, str] | None = None,
+    ) -> tuple[bool, dict[str, str | None]]:
         self._cleanup_temporary_resource_aliases()
         alias_root = self._resource_alias_root()
         if not alias_root.exists():
@@ -2303,7 +2388,7 @@ class ToolchainStore:
             raise TransactionError("resource alias directory is unsafe")
         snapshot: dict[str, str | None] = {}
         for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
-            self._validated_resource_alias_target(alias)
+            self._validated_resource_alias_target(alias, assignments)
             snapshot[alias.name] = os.readlink(alias)
         return True, snapshot
 
@@ -2318,15 +2403,58 @@ class ToolchainStore:
             return set()
         if not alias_root.is_dir():
             raise TransactionError("resource alias directory is unsafe")
+        assignments = self._resource_alias_assignments(state)
         reserved: set[str] = set()
         for alias in alias_root.iterdir():
-            target = self._validated_resource_alias_target(alias)
+            target = self._validated_resource_alias_target(alias, assignments)
             relative = target.relative_to(self.root).as_posix()
             if relative in committed and self._resource_alias_target_live(target, alias):
                 package = target.relative_to(self.entries).parts[0]
                 self._validate_resource_subpaths(package, target)
                 reserved.add(relative)
         return reserved
+
+    def _resource_alias_assignments(self, state: dict[str, Any]) -> dict[str, str]:
+        """Persist generation aliases for every retained history/lease entry."""
+        assignments: dict[str, str] = {}
+        raw = state.get("resource_aliases", {})
+        if isinstance(raw, dict):
+            for alias, entry in raw.items():
+                if (
+                    isinstance(alias, str)
+                    and _RESOURCE_ALIAS_GENERATION.fullmatch(alias)
+                    and isinstance(entry, str)
+                    and entry.startswith("entries/")
+                ):
+                    assignments[alias] = entry
+        retained = self._state_entry_references(state) or set()
+        used = set(assignments)
+        for entry in sorted(retained):
+            parts = PurePosixPath(entry).parts
+            if len(parts) != 3 or parts[0] != "entries" or parts[1] not in _BINARY_PACKAGE_RUNTIME_SUFFIXES:
+                continue
+            if entry in assignments.values():
+                continue
+            target = self.root / entry
+            if not target.is_dir():
+                continue
+            generation = self._resource_alias_generation(
+                target,
+                package=parts[1],
+                assignments=assignments,
+            )
+            alias = f"{parts[1]}@{generation}"
+            if alias in used:
+                for counter in range(0x10000):
+                    generation = self._resource_alias_candidate(self._resource_alias_identity(target), counter)
+                    alias = f"{parts[1]}@{generation}"
+                    if alias not in used:
+                        break
+                else:
+                    raise TransactionError(f"resource alias generation namespace exhausted: {parts[1]}")
+            assignments[alias] = entry
+            used.add(alias)
+        return assignments
 
     def _restore_resource_aliases(self, snapshot: tuple[bool, dict[str, str | None]]) -> None:
         root_existed, links = snapshot
@@ -2351,6 +2479,7 @@ class ToolchainStore:
         active: dict[str, Any],
         *,
         require_integrity: bool = True,
+        assignments: dict[str, str] | None = None,
     ) -> dict[str, Path]:
         desired: dict[str, Path] = {}
         for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
@@ -2378,16 +2507,27 @@ class ToolchainStore:
         active: dict[str, Any],
         *,
         require_integrity: bool = True,
+        assignments: dict[str, str] | None = None,
     ) -> dict[str, Path]:
+        if assignments is not None:
+            return {
+                alias: self.root / entry
+                for alias, entry in assignments.items()
+                if (self.root / entry).is_dir()
+            }
         return {
             self._resource_alias_name(name, entry): entry
             for name, entry in self._resource_alias_targets(active, require_integrity=require_integrity).items()
         }
 
-    def _resource_aliases_match(self, active: dict[str, Any]) -> bool:
+    def _resource_aliases_match(
+        self,
+        active: dict[str, Any],
+        assignments: dict[str, str] | None = None,
+    ) -> bool:
         self._cleanup_temporary_resource_aliases()
-        desired = self._resource_alias_targets(active)
-        generation_desired = self._resource_generation_alias_targets(active)
+        desired = self._resource_alias_targets(active, assignments=assignments)
+        generation_desired = self._resource_generation_alias_targets(active, assignments=assignments)
         alias_root = self._resource_alias_root()
         if not alias_root.exists():
             return not desired and not generation_desired
@@ -2395,7 +2535,7 @@ class ToolchainStore:
             raise TransactionError("resource alias directory is unsafe")
 
         for alias in alias_root.iterdir():
-            self._validated_resource_alias_target(alias)
+            self._validated_resource_alias_target(alias, assignments)
 
         for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
             alias = alias_root / name
@@ -2422,23 +2562,28 @@ class ToolchainStore:
                 return False
         return True
 
-    def _reconcile_resource_aliases(self, active: dict[str, Any]) -> None:
+    def _reconcile_resource_aliases(
+        self,
+        active: dict[str, Any],
+        assignments: dict[str, str] | None = None,
+    ) -> None:
         self._cleanup_temporary_resource_aliases()
-        if not self._resource_aliases_match(active):
-            self._sync_resource_aliases(active, require_integrity=True)
+        if not self._resource_aliases_match(active, assignments=assignments):
+            self._sync_resource_aliases(active, require_integrity=True, assignments=assignments)
 
     def _sync_resource_aliases(
         self,
         active: dict[str, Any],
         *,
         require_integrity: bool = False,
+        assignments: dict[str, str] | None = None,
     ) -> tuple[bool, dict[str, str | None]]:
-        snapshot = self._resource_alias_snapshot()
+        snapshot = self._resource_alias_snapshot(assignments)
         alias_root = self._resource_alias_root()
         temporary: list[tuple[Path, Path]] = []
         try:
-            desired = self._resource_alias_targets(active, require_integrity=require_integrity)
-            generation_desired = self._resource_generation_alias_targets(active, require_integrity=require_integrity)
+            desired = self._resource_alias_targets(active, require_integrity=require_integrity, assignments=assignments)
+            generation_desired = self._resource_generation_alias_targets(active, require_integrity=require_integrity, assignments=assignments)
             _ensure_directory_no_follow(alias_root, "resource alias directory")
             for name, target in generation_desired.items():
                 alias = alias_root / name
@@ -2594,6 +2739,7 @@ class ToolchainStore:
         if not isinstance(leases, dict):
             raise TransactionError("toolchain state leases are malformed")
         leases = json.loads(json.dumps(leases))
+        resource_aliases = self._resource_alias_assignments({**prior, "active": active, "previous": previous})
         state = {
             "schema_version": INVENTORY_SCHEMA_VERSION,
             "catalog_id": self.catalog.catalog_id,
@@ -2602,9 +2748,10 @@ class ToolchainStore:
             "previous": previous,
             "history": history,
             "leases": leases,
+            "resource_aliases": resource_aliases,
             "facts": facts,
         }
-        alias_snapshot = self._sync_resource_aliases(active)
+        alias_snapshot = self._sync_resource_aliases(active, assignments=resource_aliases)
         try:
             _atomic_json(self.root / "active.json", active)
             _atomic_json(self.root / "previous.json", previous)
@@ -2635,8 +2782,6 @@ class ToolchainStore:
     ) -> None:
         if not preflighted:
             self._preflight_spec(spec.name, host, active, previous)
-        if archive is not None:
-            self._verify_artifact(spec, Path(archive))
         package_transaction = transaction / spec.name
         stage = package_transaction / "package"
         state_for_retention = durable_state or {"active": active, "previous": previous}
@@ -2664,8 +2809,9 @@ class ToolchainStore:
             source = Path(archive) if archive is not None else package_transaction / spec.artifact.filename
             if archive is None:
                 self._download_artifact(spec, source)
-            self._verify_artifact(spec, source)
-            self._extract(source, stage)
+            verified_source = package_transaction / f"verified-{spec.artifact.filename}"
+            self._snapshot_verified_artifact(spec, source, verified_source)
+            self._extract(verified_source, stage)
             self._relocate_entry(stage, spec, runtime_root=entry)
             self._validate_entry(spec, stage)
             entrypoint_hashes = self._write_manifest(spec, stage)
