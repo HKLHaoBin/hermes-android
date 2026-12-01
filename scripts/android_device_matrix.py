@@ -261,6 +261,10 @@ _RAW_SERIAL_VALUE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
+_LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
+_SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
+_SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256"})
+_SAFE_DIAGNOSTIC_PATH_ROOTS = frozenset({"receipt", "operator", "device", "artifact", "preconditions", "tests", "evidence", "payload", "runtime", "build", "apk"})
 _SAFE_DIAGNOSTIC_TOKENS = (
     frozenset(TEST_IDS)
     | frozenset(STATUSES)
@@ -277,6 +281,13 @@ _SAFE_DIAGNOSTIC_WORDS = frozenset({
     "permission", "placeholder", "precondition", "provenance", "redaction", "repository",
     "screenshot", "structured", "transport", "unredacted", "undeclared", "unsupported", "validation",
     "whitelist",
+})
+_SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
+    "data_migration", "job_state", "schema_before", "schema_after", "records_before", "records_after",
+    "pressure_event", "pressure_at", "ledger_preserved", "terminal_state", "pid_before", "pid_after",
+    "recreated_at", "session_before", "session_after", "service_state", "minimum_dimension_dp",
+    "capability_identity", "layout_surface", "notification_id", "notification_state", "retry_count",
+    "retry_limit", "profile_id", "ledger_state", "ledger_rows", "recovery_state", "observed_state",
 })
 _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
@@ -664,6 +675,28 @@ def _secret_like_diagnostic_token(value: str) -> bool:
     )
 
 
+def _looks_like_lowercase_serial_token(value: str) -> bool:
+    token = value.strip("[](){}<>,\"'")
+    if not _LOWERCASE_SERIAL_SHAPED_FIELD.fullmatch(token):
+        return False
+    if token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS:
+        return False
+    if "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
+        return False
+    if any(token.startswith(prefix) for prefix in _SAFE_PACKAGE_PREFIXES):
+        return False
+    components = [part for part in re.split(r"[._]+", token) if part]
+    return len(components[0]) <= 6 and any(len(part) >= 9 for part in components) and any(separator in token for separator in "._")
+
+
+def _contains_public_serial_like_token(value: str) -> bool:
+    return any(
+        candidate.casefold() not in _SAFE_SERIAL_METADATA_FIELDS
+        and _looks_like_lowercase_serial_token(candidate)
+        for candidate in re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._-]{9,}(?![A-Za-z0-9])", value)
+    )
+
+
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     token = value.strip("[](){}<>,\"'")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS:
@@ -671,19 +704,25 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     normalized = token.casefold()
     if normalized in {"redacted-serial", "unknown-serial", "redacted-secret", "redacted-serial-evidence"}:
         return False
+    if token in _SAFE_SERIAL_METADATA_FIELDS:
+        return False
     if any(marker in token for marker in ("<redacted-serial>", "<unknown-serial>", "<redacted-secret>")):
         return False
     if any(token.startswith(f"{known}.") for known in TEST_IDS):
+        return False
+    if "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
         return False
     lowered = token.lower()
     if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}", token):
         return True
     if "." in token and not any(char.isalpha() for char in token) and ":" not in token:
         return False
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", token):
-        return False
     if "serial" in lowered:
         return True
+    if _looks_like_lowercase_serial_token(token):
+        return True
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", token):
+        return False
     if token.isdigit() and len(token) >= 9:
         return True
     if not _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(token):
@@ -871,6 +910,8 @@ def _redaction_findings(
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(value):
             findings.append(f"redaction: {path}: raw serial assignment/ADB output is forbidden")
+        if _contains_public_serial_like_token(value):
+            findings.append(f"redaction: {path}: serial-like identifier is forbidden in public evidence")
     return findings
 
 

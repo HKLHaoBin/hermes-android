@@ -402,6 +402,52 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertNotIn(raw_serial, str(raised.exception))
                 self.assertIn("<redacted-evidence-path>", str(raised.exception))
 
+    def test_public_evidence_redaction_rejects_raw_serials_when_declared_metadata_is_stale(self):
+        dotted_serial = "abc.defghijkl"
+        underscore_serial = "abc_defghijkl"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "A13-Google"
+            receipt = self._materialize_pass_receipt(root)
+            receipt["device"].update(
+                serial_sha256="0" * 64,
+                serial_suffix="SAFE",
+                serial_length=9,
+            )
+            target = next(test for test in receipt["tests"] if test["id"] == "RD-JOB-01")
+            for test in receipt["tests"]:
+                evidence_path = root / test["evidence"][0]["path"]
+                proof = proof_fixture(receipt, test)
+                if test is target:
+                    proof["measurements"]["job_id"] = dotted_serial
+                    proof["measurements"]["profile_id"] = underscore_serial
+                evidence_path.write_text(json.dumps(proof), encoding="utf-8")
+                test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(dotted_serial, rendered)
+            self.assertNotIn(underscore_serial, rendered)
+            self.assertTrue(any("redaction" in error or "serial" in error for error in errors), errors)
+
+    def test_public_diagnostics_redact_lowercase_dotted_and_underscore_serial_like_keys_but_keep_packages(self):
+        for raw_token in ("abc.defghijkl", "abc_defghijkl"):
+            with self.subTest(raw_token=raw_token):
+                receipt = receipt_fixture()
+                receipt["device"].update(serial_sha256=None, serial_suffix=None, serial_length=None)
+                receipt[raw_token] = "undeclared value"
+                rendered = "\n".join(matrix.validate_receipt(receipt))
+                self.assertTrue(rendered)
+                self.assertNotIn(raw_token, rendered)
+                self.assertIn("<redacted-serial>", rendered)
+
+        receipt = receipt_fixture()
+        receipt["device"].update(serial_sha256=None, serial_suffix=None, serial_length=None)
+        package_key = "io.github.hkhaobin.hermeswebui"
+        receipt[package_key] = "catalog identifier"
+        rendered = "\n".join(matrix.validate_receipt(receipt))
+        self.assertIn(package_key, rendered)
+
     def test_public_diagnostics_redact_unknown_sensitive_values_without_serial_metadata(self):
         raw_serial = "R58M1234567"
         bearer = "Bearer diagnostic-secret-123"

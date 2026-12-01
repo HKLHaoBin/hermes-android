@@ -142,11 +142,14 @@ def verify_manifest(
     apk_metadata = read_apk_metadata(aapt_path, apk_path)
     for field in ("application_id", "version_name", "version_code"):
         _compare(errors, f"apk.{field}", apk_manifest[field], apk_metadata[field])
-    signer = signer_sha256.lower().strip()
-    if not _SHA256.fullmatch(signer):
+    signer = signer_sha256
+    if not isinstance(signer, str) or not _SHA256.fullmatch(signer):
         errors.append("downloaded APK signer SHA-256 is not a 64-character lowercase hex digest")
     _compare(errors, "apk.signer_sha256", apk_manifest["signer_sha256"], signer)
-    _compare(errors, "release certificate", _read_text(release_cert_path, "release certificate").lower(), signer)
+    release_certificate = _read_text(release_cert_path, "release certificate")
+    if not _SHA256.fullmatch(release_certificate):
+        errors.append("release certificate is not a 64-character lowercase hex digest")
+    _compare(errors, "release certificate", release_certificate, signer)
 
     runtime_meta = load_json(runtime_meta_path)
     install_stamp = load_json(install_stamp_path)

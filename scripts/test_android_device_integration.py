@@ -363,6 +363,46 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
                     head_sha="c" * 40,
                 )
                 self.assertEqual(verified["runtime"]["payload_id"], payload_id)
+                with self.assertRaisesRegex(matrix.HarnessError, "lowercase"):
+                    artifact_verifier.verify_manifest(
+                        manifest_path=manifest,
+                        apk_path=apk,
+                        payload_manifest_path=payload_manifest,
+                        payload_artifact_manifest_path=payload_artifact_manifest,
+                        payload_zip_path=payload_zip,
+                        runtime_meta_path=runtime_meta,
+                        install_stamp_path=install_stamp,
+                        webui_revision_path=webui,
+                        release_cert_path=cert,
+                        aapt_path=root / "aapt",
+                        signer_sha256="B" * 64,
+                        repository=matrix.EXPECTED_REPOSITORY,
+                        workflow="Build APK",
+                        artifact_name="apk",
+                        run_id="12345",
+                        head_sha="c" * 40,
+                    )
+                cert.write_text("B" * 64, encoding="utf-8")
+                with self.assertRaisesRegex(matrix.HarnessError, "lowercase"):
+                    artifact_verifier.verify_manifest(
+                        manifest_path=manifest,
+                        apk_path=apk,
+                        payload_manifest_path=payload_manifest,
+                        payload_artifact_manifest_path=payload_artifact_manifest,
+                        payload_zip_path=payload_zip,
+                        runtime_meta_path=runtime_meta,
+                        install_stamp_path=install_stamp,
+                        webui_revision_path=webui,
+                        release_cert_path=cert,
+                        aapt_path=root / "aapt",
+                        signer_sha256="b" * 64,
+                        repository=matrix.EXPECTED_REPOSITORY,
+                        workflow="Build APK",
+                        artifact_name="apk",
+                        run_id="12345",
+                        head_sha="c" * 40,
+                    )
+                cert.write_text("b" * 64, encoding="utf-8")
                 artifact["apk"]["version_code"] = 100
                 manifest.write_text(json.dumps(artifact), encoding="utf-8")
                 with self.assertRaisesRegex(matrix.HarnessError, "apk.version_code"):
