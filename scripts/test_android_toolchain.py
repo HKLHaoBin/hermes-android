@@ -23,6 +23,7 @@ from android_toolchain import (
     PreflightError,
     ToolchainStore,
     TransactionError,
+    _probe_executable,
 )
 from fetch_toolchain_artifacts import ArtifactFetchError, _fetch, storage_filename
 
@@ -1713,6 +1714,79 @@ class AndroidToolchainTests(unittest.TestCase):
         with self.assertRaises(TransactionError):
             store._extract_tar(tar_bytes("/system/bin/sh"), destination)
         self.assertFalse((self.root / "outside").exists())
+
+    def test_toolchain_root_rejects_symlinked_root_before_state_creation(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        real_files = self.root / "real-files"
+        real_files.mkdir()
+        linked_root = self.root / "tools"
+        try:
+            linked_root.symlink_to(real_files, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        with self.assertRaisesRegex(TransactionError, "symlink|reparse"):
+            ToolchainStore(linked_root, catalog)
+        self.assertFalse((real_files / "state.json").exists())
+
+    def test_recovery_rejects_symlinked_package_root_without_following_it(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        entries = store.root / "entries"
+        entries.mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        try:
+            (entries / "gawk").symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        with self.assertRaisesRegex(TransactionError, "package root.*symlink"):
+            store.inventory(self.host())
+        self.assertFalse((outside / "1.0.0").exists())
+
+    def test_transaction_lock_rejects_symlink_without_writing_owner_outside_root(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.root.mkdir()
+        outside = self.root / "outside-owner.json"
+        outside.write_bytes(b"outside-owner")
+        try:
+            (store.root / ".transaction.lock").symlink_to(outside)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        with self.assertRaisesRegex(TransactionError, "symlink|without following"):
+            store._acquire_transaction()
+        self.assertEqual(outside.read_bytes(), b"outside-owner")
+
+    def test_exec_probe_executes_a_regular_probe_file_not_directory_access(self):
+        root = self.root / "probe-root"
+        with patch("android_toolchain.os.access", side_effect=AssertionError("directory access is not a probe")) as access:
+            self.assertTrue(_probe_executable(root))
+        access.assert_not_called()
+
+    def test_exec_probe_fails_when_probe_execution_fails(self):
+        result = type("Result", (), {"returncode": 126})()
+        with patch("android_toolchain.subprocess.run", return_value=result) as run:
+            self.assertFalse(_probe_executable(self.root / "probe-root"))
+        command = run.call_args.args[0]
+        self.assertNotEqual(Path(command[-1]), self.root / "probe-root")
 
 
 if __name__ == "__main__":

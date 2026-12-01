@@ -146,7 +146,13 @@ def validate_source_lock(lock: dict[str, Any], observed: dict[str, Any]) -> None
         raise CatalogBuildError("missing repository lock")
     if not observed.get("signature_verified"):
         raise CatalogBuildError("Termux InRelease signature is not verified")
-    if observed.get("key_fingerprint", repository.get("key_fingerprint")).upper() != str(repository.get("key_fingerprint", "")).upper():
+    observed_fingerprint = observed.get("key_fingerprint")
+    locked_fingerprint = repository.get("key_fingerprint")
+    if (
+        not isinstance(observed_fingerprint, str)
+        or not isinstance(locked_fingerprint, str)
+        or observed_fingerprint.upper() != locked_fingerprint.upper()
+    ):
         raise CatalogBuildError("Termux signing key fingerprint mismatch")
     if observed.get("inrelease_sha256") != repository.get("inrelease_sha256"):
         raise CatalogBuildError(
@@ -163,6 +169,45 @@ def validate_source_lock(lock: dict[str, Any], observed: dict[str, Any]) -> None
             raise CatalogBuildError(f"invalid locked {key}")
     if not isinstance(repository.get("key_fingerprint"), str) or not _HEX40.fullmatch(repository["key_fingerprint"]):
         raise CatalogBuildError("invalid locked key fingerprint")
+
+
+def _keyring_fingerprint_map(colon_output: str) -> dict[str, str]:
+    """Map every key/subkey fingerprint to its pinned primary identity."""
+    fingerprints: dict[str, str] = {}
+    primary: str | None = None
+    record_kind: str | None = None
+    for line in colon_output.splitlines():
+        fields = line.split(":")
+        if not fields:
+            continue
+        if fields[0] == "pub":
+            record_kind = "pub"
+            primary = None
+        elif fields[0] == "sub":
+            record_kind = "sub"
+        elif fields[0] != "fpr" or len(fields) <= 9:
+            continue
+        fingerprint = fields[9].strip().upper()
+        if not _HEX40.fullmatch(fingerprint):
+            continue
+        if record_kind == "pub":
+            primary = fingerprint
+            fingerprints[fingerprint] = fingerprint
+        elif record_kind == "sub" and primary is not None:
+            fingerprints[fingerprint] = primary
+    return fingerprints
+
+
+def _gpgv_valid_signers(status_output: str) -> set[str]:
+    """Extract exact signer fingerprints from gpgv's machine-readable status."""
+    signers: set[str] = set()
+    for line in status_output.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0] == "[GNUPG:]" and fields[1] == "VALIDSIG":
+            fingerprint = fields[2].upper()
+            if _HEX40.fullmatch(fingerprint):
+                signers.add(fingerprint)
+    return signers
 
 
 def _entrypoints(name: str) -> list[str]:
@@ -336,17 +381,29 @@ def verify_source(lock: dict[str, Any], work: Path, gpgv: str = "gpgv", gpg: str
             f"locked={repository['packages_index_sha256']}, signed={signed_packages_hash}"
         )
     keyring = _extract_termux_keyring(keyring_deb, work)
-    fingerprint = subprocess.run(
+    keyring_listing = subprocess.run(
         [gpg, "--batch", "--with-colons", "--show-keys", _gpg_path(keyring)],
         check=True, capture_output=True, text=True,
     ).stdout
-    if repository["key_fingerprint"].upper() not in fingerprint.upper():
-        raise CatalogBuildError("Termux keyring fingerprint differs from lock")
+    key_fingerprints = _keyring_fingerprint_map(keyring_listing)
+    locked_fingerprint = str(repository["key_fingerprint"]).upper()
+    if key_fingerprints.get(locked_fingerprint) != locked_fingerprint:
+        raise CatalogBuildError("Termux keyring does not contain the exact locked primary fingerprint")
     (work / "InRelease").write_bytes(inrelease)
-    subprocess.run(
-        [gpgv, "--keyring", _gpg_path(keyring), _gpg_path(work / "InRelease")],
+    verification = subprocess.run(
+        [
+            gpgv,
+            "--status-fd", "1",
+            "--keyring", _gpg_path(keyring),
+            _gpg_path(work / "InRelease"),
+        ],
         check=True, capture_output=True, text=True,
     )
+    signers = _gpgv_valid_signers(verification.stdout)
+    if not signers or any(key_fingerprints.get(signer) != locked_fingerprint for signer in signers):
+        raise CatalogBuildError("Termux InRelease signature is not made by the exact locked key")
+    if not any(key_fingerprints.get(signer) == locked_fingerprint for signer in signers):
+        raise CatalogBuildError("Termux InRelease signature has no locked signer")
     observed = {
         "signature_verified": True,
         "key_fingerprint": repository["key_fingerprint"],

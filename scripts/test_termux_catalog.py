@@ -1,9 +1,15 @@
 """Offline tests for the signed Termux ARM64 catalog builder."""
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fetch_termux_catalog import (
     CatalogBuildError,
@@ -14,6 +20,7 @@ from fetch_termux_catalog import (
     resolve_dependency_closure,
     unconditional_names,
     validate_source_lock,
+    verify_source,
 )
 
 PACKAGES = """\
@@ -134,6 +141,76 @@ class TermuxCatalogTests(unittest.TestCase):
         self.assertEqual(bash["artifact"]["size"], 100)
         self.assertEqual(bash["install_bytes"], 300 * 1024)
         json.dumps(catalog)
+
+    def _signature_fixture(self):
+        primary = "C" * 40
+        subkey = "D" * 40
+        other = "E" * 40
+        packages_data = b"Package: bash\n"
+        packages_gz = gzip.compress(packages_data)
+        packages_hash = hashlib.sha256(packages_gz).hexdigest()
+        inrelease = (
+            f"SHA256:\n {packages_hash}  {len(packages_gz)}  main/binary-aarch64/Packages.gz\n"
+        ).encode("ascii")
+        keyring_deb = b"keyring-bytes"
+        repository = dict(self.lock["repository"])
+        repository.update({
+            "inrelease_url": "https://packages.invalid/InRelease",
+            "packages_index_url": "https://packages.invalid/Packages.gz",
+            "inrelease_sha256": hashlib.sha256(inrelease).hexdigest(),
+            "inrelease_size": len(inrelease),
+            "packages_index_sha256": packages_hash,
+            "packages_index_size": len(packages_gz),
+            "key_fingerprint": primary,
+            "keyring_artifact": {
+                "url": "https://packages.invalid/keyring.deb",
+                "filename": "keyring.deb",
+                "sha256": hashlib.sha256(keyring_deb).hexdigest(),
+                "size": len(keyring_deb),
+            },
+        })
+        lock = dict(self.lock, repository=repository)
+        keyring_listing = "\n".join([
+            "pub:::::::::",
+            f"fpr:::::::::{primary}:",
+            "sub:::::::::",
+            f"fpr:::::::::{subkey}:",
+            "pub:::::::::",
+            f"fpr:::::::::{other}:",
+            "",
+        ])
+        return lock, inrelease, packages_gz, keyring_deb, keyring_listing, primary, subkey, other
+
+    def test_verify_source_requires_the_exact_pinned_signer(self):
+        lock, inrelease, packages_gz, keyring_deb, keyring_listing, primary, subkey, other = self._signature_fixture()
+
+        def fetch(url):
+            return {
+                lock["repository"]["inrelease_url"]: inrelease,
+                lock["repository"]["packages_index_url"]: packages_gz,
+                lock["repository"]["keyring_artifact"]["url"]: keyring_deb,
+            }[url]
+
+        def verify_with(signer):
+            with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
+                with patch("fetch_termux_catalog._fetch", side_effect=fetch), patch(
+                    "fetch_termux_catalog._extract_termux_keyring",
+                    return_value=Path(directory) / "termux-autobuilds.gpg",
+                ), patch(
+                    "fetch_termux_catalog.subprocess.run",
+                    side_effect=[
+                        SimpleNamespace(stdout=keyring_listing),
+                        SimpleNamespace(stdout=f"[GNUPG:] VALIDSIG {signer}\n"),
+                    ],
+                ) as run:
+                    result = verify_source(lock, Path(directory), "gpgv", "gpg")
+                    self.assertIn("--status-fd", run.call_args_list[1].args[0])
+                    return result
+
+        self.assertEqual(verify_with(subkey)[1], b"Package: bash\n")
+        with self.assertRaisesRegex(CatalogBuildError, "exact locked key"):
+            verify_with(other)
+        self.assertNotEqual(primary, subkey)
 
 
 if __name__ == "__main__":

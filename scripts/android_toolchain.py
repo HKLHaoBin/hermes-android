@@ -18,6 +18,7 @@ import shlex
 import shutil
 import stat
 import struct
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -274,9 +275,186 @@ def _tree_bytes(root: Path) -> int:
     return total
 
 
+def _absolute_path(path: Path) -> Path:
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else Path.cwd() / candidate
+
+
+def _is_reparse_or_symlink(path: Path, metadata: os.stat_result | None = None) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    attributes = getattr(metadata, "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _reject_symlink_components(path: Path, label: str) -> Path:
+    """Reject symlink/reparse components without resolving through them."""
+    absolute = _absolute_path(path)
+    current = Path(absolute.anchor)
+    if not current:
+        raise TransactionError(f"{label} must be absolute")
+    for part in absolute.parts[1:]:
+        current /= part
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect {label}: {current}") from exc
+        if _is_reparse_or_symlink(current, metadata):
+            raise TransactionError(f"{label} contains a symlink or reparse point: {current}")
+    return absolute
+
+
+def _ensure_directory_no_follow(path: Path, label: str) -> Path:
+    """Create a directory chain while rejecting links at every component."""
+    absolute = _absolute_path(path)
+    current = Path(absolute.anchor)
+    if not current:
+        raise TransactionError(f"{label} must be absolute")
+    for part in absolute.parts[1:]:
+        current /= part
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            try:
+                os.mkdir(current)
+            except FileExistsError:
+                pass
+            try:
+                metadata = current.lstat()
+            except OSError as exc:
+                raise TransactionError(f"cannot create {label}: {current}") from exc
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect {label}: {current}") from exc
+        if _is_reparse_or_symlink(current, metadata):
+            raise TransactionError(f"{label} contains a symlink or reparse point: {current}")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise TransactionError(f"{label} component is not a directory: {current}")
+    return absolute
+
+
+def _validated_store_root(root: Path) -> tuple[Path, Path]:
+    """Return a canonical tool root and its approved, real filesDir parent."""
+    requested = _reject_symlink_components(Path(root), "toolchain root")
+    approved_files_dir = requested.parent
+    if not approved_files_dir.exists() or not approved_files_dir.is_dir():
+        raise TransactionError("approved filesDir is missing or not a directory")
+    _reject_symlink_components(approved_files_dir, "approved filesDir")
+    try:
+        approved = approved_files_dir.resolve(strict=True)
+        canonical = requested.resolve(strict=False)
+    except OSError as exc:
+        raise TransactionError("cannot canonicalize toolchain root") from exc
+    if canonical == approved or not canonical.is_relative_to(approved):
+        raise TransactionError("toolchain root is outside approved filesDir")
+    if requested.exists() and not requested.is_dir():
+        raise TransactionError("toolchain root is not a directory")
+    return canonical, approved
+
+
+def _open_no_follow(path: Path, flags: int, mode: int = 0o600) -> int:
+    """Open a final path component without accepting a link/reparse target."""
+    try:
+        if path.is_symlink():
+            raise TransactionError(f"refusing symlinked path: {path.name}")
+    except OSError as exc:
+        raise TransactionError(f"cannot inspect path: {path}") from exc
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags | no_follow, mode)
+    except OSError as exc:
+        raise TransactionError(f"cannot open path without following links: {path}") from exc
+    try:
+        metadata = path.lstat()
+        if _is_reparse_or_symlink(path, metadata):
+            raise TransactionError(f"refusing symlinked path: {path.name}")
+        opened = os.fstat(descriptor)
+        if (
+            getattr(metadata, "st_ino", 0)
+            and getattr(opened, "st_ino", 0)
+            and (
+                metadata.st_dev != opened.st_dev
+                or metadata.st_ino != opened.st_ino
+            )
+        ):
+            raise TransactionError(f"path changed while opening: {path.name}")
+        return descriptor
+    except Exception:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
+
+
 def _writable_probe(root: Path) -> Path:
     candidate = root if root.exists() else root.parent
     return candidate if candidate.exists() else Path.cwd()
+
+
+def _probe_executable(root: Path) -> bool:
+    """Execute a fixed probe file on the target mount, not a directory access check."""
+    probe_root = _absolute_path(root)
+    probe: Path | None = None
+    descriptor: int | None = None
+    try:
+        _ensure_directory_no_follow(probe_root, "toolchain executable probe root")
+        if os.name == "nt":
+            payload = b"@echo off\\r\\nexit /b 0\\r\\n"
+            suffix = ".cmd"
+        else:
+            shell = "/system/bin/sh" if Path("/system/bin/sh").is_file() else "/bin/sh"
+            payload = f"#!{shell}\\nexit 0\\n".encode("ascii")
+            suffix = ""
+        descriptor, name = tempfile.mkstemp(
+            prefix=".hermes-exec-probe-",
+            suffix=suffix,
+            dir=str(probe_root),
+        )
+        probe = Path(name)
+        with os.fdopen(descriptor, "wb") as output:
+            descriptor = None
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        metadata = probe.lstat()
+        if _is_reparse_or_symlink(probe, metadata) or not stat.S_ISREG(metadata.st_mode):
+            return False
+        if os.name != "nt":
+            if not payload.startswith(b"#!"):
+                return False
+            os.chmod(probe, metadata.st_mode | stat.S_IXUSR)
+            if not (probe.stat().st_mode & stat.S_IXUSR):
+                return False
+            command = [str(probe)]
+        else:
+            command = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", str(probe)]
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+        return result.returncode == 0
+    except (OSError, TransactionError, subprocess.SubprocessError, ValueError):
+        return False
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if probe is not None:
+            try:
+                probe.unlink()
+            except OSError:
+                pass
 
 
 class Catalog:
@@ -507,7 +685,7 @@ class ToolchainStore:
     _lock = threading.RLock()
 
     def __init__(self, root: Path, catalog: Catalog):
-        self.root = Path(root).resolve()
+        self.root, self.approved_files_dir = _validated_store_root(Path(root))
         self.catalog = catalog
         self.entries = self.root / "entries"
         self.staging = self.root / ".staging"
@@ -517,7 +695,10 @@ class ToolchainStore:
     def _state_entry_references(self, state: dict[str, Any]) -> set[str] | None:
         """Return durable generation references, or None when GC must stop."""
         retained: set[str] = set()
-        entries_root = self.entries.resolve()
+        entries_root = _reject_symlink_components(
+            self.entries,
+            "toolchain entries directory",
+        ).resolve(strict=False)
         invalid = False
 
         def visit(value: Any) -> None:
@@ -582,9 +763,9 @@ class ToolchainStore:
             raise TransactionError("toolchain entries directory is unsafe")
         for package_root in sorted(self.entries.iterdir(), key=lambda item: item.name):
             if package_root.is_symlink():
-                continue
+                raise TransactionError(f"toolchain package root is a symlink: {package_root.name}")
             if not package_root.is_dir():
-                continue
+                raise TransactionError(f"toolchain package root is unsafe: {package_root.name}")
             for generation in sorted(package_root.iterdir(), key=lambda item: item.name):
                 if generation.is_symlink() or not generation.is_dir():
                     continue
@@ -818,16 +999,16 @@ class ToolchainStore:
         return True
 
     def _acquire_transaction(self) -> TransactionLock:
-        self.root.mkdir(parents=True, exist_ok=True)
+        _ensure_directory_no_follow(self.root, "toolchain root")
         lock = self.root / ".transaction.lock"
-        try:
-            # Keep one inode for the lifetime of the store. Unlinking a POSIX
-            # lock path before releasing flock lets a concurrent caller create
-            # and lock a replacement inode while this transaction is still
-            # publishing state.
-            descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
-        except OSError as exc:
-            raise TransactionError("cannot open toolchain transaction lock") from exc
+        # Keep one inode for the lifetime of the store. Unlinking a POSIX lock
+        # path before releasing flock lets a concurrent caller create and lock
+        # a replacement inode while this transaction is still publishing state.
+        descriptor = _open_no_follow(
+            lock,
+            os.O_RDWR | os.O_CREAT,
+            0o600,
+        )
         handle = os.fdopen(descriptor, "r+b")
         if not _try_lock_transaction_handle(handle):
             handle.close()
@@ -2020,7 +2201,9 @@ class ToolchainStore:
                     entry = candidate
                     break
         try:
-            stage.mkdir(parents=True)
+            _ensure_directory_no_follow(self.staging, "toolchain staging directory")
+            _ensure_directory_no_follow(transaction, "toolchain transaction directory")
+            _ensure_directory_no_follow(stage, "toolchain package staging directory")
             source = Path(archive) if archive is not None else package_transaction / spec.artifact.filename
             if archive is None:
                 self._download_artifact(spec, source)
@@ -2029,9 +2212,11 @@ class ToolchainStore:
             self._relocate_entry(stage, spec, runtime_root=entry)
             self._validate_entry(spec, stage)
             self._write_manifest(spec, stage)
-            entry.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_directory_no_follow(entry.parent, f"toolchain package root for {spec.name}")
+            if entry.is_symlink():
+                raise TransactionError(f"toolchain entry is a symlink: {entry}")
             if entry.exists():
-                shutil.rmtree(entry)
+                raise TransactionError(f"toolchain entry already exists: {entry}")
             os.replace(stage, entry)
             created_entries.append(entry)
             active[spec.name] = {
@@ -2379,7 +2564,7 @@ def main(argv: list[str] | None = None) -> int:
     store = ToolchainStore(root, catalog)
     probe = _writable_probe(root)
     free_bytes = args.free_bytes if args.free_bytes is not None else shutil.disk_usage(probe).free
-    host = HostFacts(args.abi, args.api, args.libc, root, free_bytes, os.access(probe, os.X_OK))
+    host = HostFacts(args.abi, args.api, args.libc, root, free_bytes, _probe_executable(root))
     try:
         if args.command == "inventory":
             result = store.inventory(host)
