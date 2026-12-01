@@ -1677,7 +1677,10 @@ class HermesService : Service() {
         synchronized(processWidePublicationLock) {
             val metadata = readProcessOwnerMetadata(root) ?: return
             if (ownerToken == null || metadata.ownerToken != ownerToken) return
-            if (!processOwnerRecord.delete() && FileTools.exists(processOwnerRecord)) {
+            processOwnerRecord.delete()
+            // A failed unlink may mean it was already absent. Only a strict
+            // readback can confirm that; unknown I/O must retain the gate.
+            if (FileTools.exists(processOwnerRecord)) {
                 throw IOException("无法清理 process owner record")
             }
         }

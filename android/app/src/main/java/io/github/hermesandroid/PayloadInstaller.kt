@@ -4,6 +4,7 @@ import android.content.Context
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.system.StructStat
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -106,7 +107,8 @@ class PayloadInstaller(private val context: Context) {
 
     private fun validateSlot(slot: File, expectedManifest: JSONObject?): Boolean {
         return try {
-            if (!slot.isDirectory || FileTools.isSymlink(slot)) false
+            val slotMode = FileTools.lstat(slot)?.st_mode ?: return false
+            if (!OsConstants.S_ISDIR(slotMode)) false
             else {
                 val id = readNoFollowText(slot, ID_FILE)?.trim() ?: return false
                 val installed = readNoFollowText(slot, MANIFEST_FILE)?.let(::JSONObject) ?: return false
@@ -119,7 +121,8 @@ class PayloadInstaller(private val context: Context) {
                 validateManifestEntries(slot, installed)
             }
         } catch (error: IOException) {
-            // Missing or unreadable content is unknown, not a corrupt slot.
+            // Unreadable content is unknown, not a corrupt slot. Only an
+            // explicitly missing path or an integrity mismatch is invalid.
             // Let callers fail closed without rewriting state or deleting it.
             throw error
         } catch (error: ErrnoException) {
@@ -216,17 +219,14 @@ class PayloadInstaller(private val context: Context) {
         return FileTools.exists(safeChild(root, relative))
     }
 
-    private fun hasExecuteBit(file: File): Boolean = try {
-        !FileTools.isSymlink(file) && (Os.lstat(file.absolutePath).st_mode and EXECUTE_BITS) != 0
-    } catch (_: Throwable) {
-        false
+    private fun hasExecuteBit(file: File): Boolean {
+        val mode = FileTools.lstat(file)?.st_mode ?: return false
+        return !OsConstants.S_ISLNK(mode) && (mode and EXECUTE_BITS) != 0
     }
 
-    private fun isRegularNonSymlinkFile(file: File): Boolean = try {
-        val mode = Os.lstat(file.absolutePath).st_mode
-        OsConstants.S_ISREG(mode) && !OsConstants.S_ISLNK(mode) && file.isFile
-    } catch (_: Throwable) {
-        false
+    private fun isRegularNonSymlinkFile(file: File): Boolean {
+        val mode = FileTools.lstat(file)?.st_mode ?: return false
+        return OsConstants.S_ISREG(mode) && !OsConstants.S_ISLNK(mode)
     }
 
     private fun validateSymlinkTarget(
@@ -250,12 +250,8 @@ class PayloadInstaller(private val context: Context) {
             val relative = logicalTargetCanonical.path.removePrefix(logicalRootPath)
             if (relative.isEmpty()) root else safeLink(root, relative)
         }
-        if (!targetFile.exists()) return false
-        val targetMode = try {
-            Os.lstat(targetFile.absolutePath).st_mode
-        } catch (_: Throwable) {
-            return false
-        }
+        if (FileTools.stat(targetFile) == null) return false
+        val targetMode = FileTools.lstat(targetFile)?.st_mode ?: return false
         if (!OsConstants.S_ISREG(targetMode) && !OsConstants.S_ISDIR(targetMode) &&
             !OsConstants.S_ISLNK(targetMode)) return false
         if (target in ALLOWED_SYSTEM_SYMLINK_TARGETS) return true
@@ -1253,18 +1249,38 @@ private fun JSONObject.optStringOrNull(name: String): String? =
 
 
 object FileTools {
-    /** lstat-based existence check that also sees dangling symlinks. */
-    fun exists(file: File): Boolean = try {
-        Os.lstat(file.absolutePath)
-        true
-    } catch (_: ErrnoException) {
-        false
+    /** Only ENOENT proves absence; denied/failed observations must fail closed. */
+    fun lstat(file: File): StructStat? {
+        return try {
+            Os.lstat(file.absolutePath)
+        } catch (error: ErrnoException) {
+            if (error.errno == OsConstants.ENOENT) null
+            else throw IOException("无法读取文件状态", error)
+        } catch (error: SecurityException) {
+            throw IOException("无法读取文件状态", error)
+        }
     }
 
-    fun isSymlink(file: File): Boolean = try {
-        OsConstants.S_ISLNK(Os.lstat(file.absolutePath).st_mode)
-    } catch (_: ErrnoException) {
-        false
+    /** Follow the final link, without collapsing unknown errors into absence. */
+    fun stat(file: File): StructStat? {
+        return try {
+            Os.stat(file.absolutePath)
+        } catch (error: ErrnoException) {
+            if (error.errno == OsConstants.ENOENT) null
+            else throw IOException("无法读取文件状态", error)
+        } catch (error: SecurityException) {
+            throw IOException("无法读取文件状态", error)
+        }
+    }
+
+    /** lstat-based existence check that also sees dangling symlinks. */
+    fun exists(file: File): Boolean {
+        return lstat(file) != null
+    }
+
+    fun isSymlink(file: File): Boolean {
+        val mode = lstat(file)?.st_mode ?: return false
+        return OsConstants.S_ISLNK(mode)
     }
 
     /** Recursive delete that never follows symlinks (File.deleteRecursively would). */

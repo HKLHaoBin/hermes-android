@@ -449,6 +449,20 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("val metadata = readProcessOwnerMetadata(root) ?: return", clear)
         self.assertIn("if (ownerToken == null || metadata.ownerToken != ownerToken) return", clear)
 
+    def test_owner_record_unlink_requires_confirmed_absence(self):
+        require_body(self.service, "clearProcessOwnerRecord", '''
+            synchronized(processWidePublicationLock) {
+                val metadata = readProcessOwnerMetadata(root) ?: return
+                if (ownerToken == null || metadata.ownerToken != ownerToken) return
+                processOwnerRecord.delete()
+                if (FileTools.exists(processOwnerRecord)) {
+                    throw IOException("无法清理 process owner record")
+                }
+            }
+        ''')
+        tools = self.installer[self.installer.index("object FileTools"):]
+        require_body(tools, "exists", "return lstat(file) != null")
+
     def test_post_sweep_cleanup_reuses_persisted_process_lineage(self):
         proc_lineage = method(self.procutil, "captureOwnedLineage")
         candidates = method(self.procutil, "ownedCandidates")
@@ -954,6 +968,52 @@ class ReviewedSourceTests(unittest.TestCase):
             "val validPrevious =",
             "val invalidActive =",
         )
+
+    def test_slot_validation_probes_classify_missing_separately_from_unknown_io(self):
+        validate = method(self.installer, "validateSlot")
+        self.assertIn("val slotMode = FileTools.lstat(slot)?.st_mode ?: return false", validate)
+        self.assertIn("OsConstants.S_ISDIR(slotMode)", validate)
+        self.assertNotIn("slot.isDirectory", validate)
+        require_body(self.installer, "hasExecuteBit", '''
+            val mode = FileTools.lstat(file)?.st_mode ?: return false
+            return !OsConstants.S_ISLNK(mode) && (mode and EXECUTE_BITS) != 0
+        ''')
+        require_body(self.installer, "isRegularNonSymlinkFile", '''
+            val mode = FileTools.lstat(file)?.st_mode ?: return false
+            return OsConstants.S_ISREG(mode) && !OsConstants.S_ISLNK(mode)
+        ''')
+        target = method(self.installer, "validateSymlinkTarget")
+        require_order(tokens(target),
+                      "if (FileTools.stat(targetFile) == null) return false",
+                      "val targetMode = FileTools.lstat(targetFile)?.st_mode ?: return false")
+        self.assertNotIn("targetFile.exists()", target)
+        self.assertNotIn("catch", target)
+        tools = self.installer[self.installer.index("object FileTools"):]
+        require_body(tools, "exists", "return lstat(file) != null")
+        require_body(tools, "isSymlink", '''
+            val mode = lstat(file)?.st_mode ?: return false
+            return OsConstants.S_ISLNK(mode)
+        ''')
+        for name in ("lstat", "stat"):
+            expected = '''
+                return try {
+                    Os.NATIVE(file.absolutePath)
+                } catch (error: ErrnoException) {
+                    if (error.errno == OsConstants.ENOENT) null
+                    else throw IOException("无法读取文件状态", error)
+                } catch (error: SecurityException) {
+                    throw IOException("无法读取文件状态", error)
+                }
+            '''.replace("NATIVE", name)
+            with self.subTest(probe=name):
+                require_body(tools, name, expected)
+                for before, after in (
+                    ("error.errno == OsConstants.ENOENT", "true"),
+                    ('throw IOException("无法读取文件状态", error)', "null"),
+                ):
+                    with self.subTest(mutation=before):
+                        with self.assertRaisesRegex(AssertionError, "production token contract changed"):
+                            require_body(tools.replace(before, after), name, expected)
 
     def test_prune_never_promotes_a_rejected_previous_good_slot(self):
         prune = method(self.installer, "pruneSlots")

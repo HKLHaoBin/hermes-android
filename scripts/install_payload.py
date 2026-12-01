@@ -263,6 +263,10 @@ def main() -> int:
             if reused_previous_good and backup is not None:
                 remove_tree(dest)
                 os.replace(backup, dest)
+                # The destination owns the original previous-good tree again.
+                # If rollback-state publication fails, restore only prior state;
+                # promotion recovery must not delete this already-restored slot.
+                promoted = False
                 backup = None
             else:
                 remove_tree(dest)

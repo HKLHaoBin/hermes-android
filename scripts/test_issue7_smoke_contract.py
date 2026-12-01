@@ -332,6 +332,74 @@ class PayloadSmokeContractTests(unittest.TestCase):
             self.assertFalse(after["reused_previous_good"])
             self.assertTrue((slot_root / "payload-b").is_dir())
 
+    def test_retained_previous_good_survives_failed_rollback_state_commit(self):
+        for publish_before_error in (False, True):
+            with self.subTest(publish_before_error=publish_before_error), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                slot_root = root / "files" / "hermes-agent-slots"
+                state = root / "files" / "hermes-agent.active.json"
+
+                def invoke(payload_id: str, content: str, *extra: str):
+                    archive = root / f"{payload_id}.zip"
+                    manifest = root / f"{payload_id}.json"
+                    with zipfile.ZipFile(archive, "w") as zf:
+                        zf.writestr("bin/hermes", content)
+                    manifest.write_text(json.dumps({
+                        "format": 2, "payload_id": payload_id,
+                        "placeholders": {"root": "@@ROOT@@", "prefix": "@@PREFIX@@"},
+                        "rewrite": [], "symlinks": [], "executables": [],
+                    }), encoding="utf-8")
+                    argv = [
+                        "install_payload.py", "--zip", str(archive), "--manifest", str(manifest),
+                        "--dest", str(slot_root / payload_id),
+                        "--final-root", f"/files/hermes-agent-slots/{payload_id}",
+                        "--slot-root", str(slot_root), "--state", str(state), *extra,
+                    ]
+                    with patch.object(sys, "argv", argv):
+                        return install_payload.main()
+
+                def slot_snapshot():
+                    return {
+                        path.relative_to(slot_root).as_posix():
+                            ("directory", None) if path.is_dir() else ("file", path.read_bytes())
+                        for path in slot_root.rglob("*")
+                    }
+
+                self.assertEqual(invoke("payload-a", "original previous-good bytes"), 0)
+                self.assertEqual(invoke("payload-b", "original active bytes"), 0)
+                before_state = state.read_bytes()
+                before_slots = slot_snapshot()
+                self.assertEqual(json.loads(before_state)["previous_good"], "payload-a")
+                original_replace = install_payload.os.replace
+                observations = []
+
+                def fail_rollback_commit(source, destination):
+                    if Path(destination) == state:
+                        value = json.loads(Path(source).read_text(encoding="utf-8"))
+                        if value.get("rejected") == "payload-a" and not value["pending"] and not observations:
+                            observations.append((value, slot_snapshot()))
+                            if publish_before_error:
+                                original_replace(source, destination)
+                            raise OSError("simulated rollback state commit failure")
+                    return original_replace(source, destination)
+
+                with patch.object(install_payload.os, "replace", side_effect=fail_rollback_commit):
+                    with self.assertRaisesRegex(OSError, "simulated rollback state commit failure"):
+                        invoke("payload-a", "failed replacement bytes", "--simulate-health-failure")
+
+                # The fault is after the original previous-good tree has been
+                # restored, not during extraction or pending-state activation.
+                self.assertEqual(len(observations), 1)
+                attempted_state, slots_at_commit = observations[0]
+                self.assertEqual(attempted_state["active"], "payload-b")
+                self.assertEqual(attempted_state["previous_good"], "payload-a")
+                self.assertFalse(attempted_state["reused_previous_good"])
+                self.assertEqual(slots_at_commit, before_slots)
+                self.assertEqual(state.read_bytes(), before_state)
+                self.assertEqual(slot_snapshot(), before_slots)
+                self.assertEqual({child.name for child in slot_root.iterdir()}, {"payload-a", "payload-b"})
+
 
 if __name__ == "__main__":
     unittest.main()

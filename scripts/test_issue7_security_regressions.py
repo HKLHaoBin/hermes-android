@@ -322,7 +322,7 @@ class SecurityRepairContracts(unittest.TestCase):
         self.assertIn("if (actualSymlinkPaths != symlinkPaths) return false", validate)
         self.assertIn("if (launcher in symlinkPaths) return false", validate)
         self.assertIn("isRegularNonSymlinkFile(launcherFile)", validate)
-        self.assertIn("targetFile.exists()", target)
+        self.assertIn("if (FileTools.stat(targetFile) == null) return false", target)
         self.assertIn("logicalRoot: File = root", target)
         self.assertIn("OsConstants.S_ISREG(targetMode)", target)
         self.assertIn("OsConstants.S_ISLNK(targetMode)", target)
