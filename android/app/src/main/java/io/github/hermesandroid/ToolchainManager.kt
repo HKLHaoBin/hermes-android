@@ -21,8 +21,16 @@ object ToolchainManager {
     private const val ROOT_NAME = "tools"
 
     private data class SelectionStatus(val state: String, val reason: String = "")
+    private data class ResourceAlias(val name: String, val target: File)
     private val storageGenerationSuffix = Regex("^[0-9a-f]{12}$")
     private val sha256Pattern = Regex("^[0-9a-fA-F]{64}$")
+    private val resourceAliasGenerationPattern = Regex("^[a-z0-9][a-z0-9+._-]*@[0-9a-f]{4}$")
+    private val resourceAliasTemporaryPattern = Regex("""^\.[a-z0-9][a-z0-9+._-]*(?:@[0-9a-f]{4})?\.[0-9a-f]{32}\.tmp$""")
+    private val resourceSuffixes = mapOf(
+        "gawk" to listOf("share/awk"),
+        "ncurses" to listOf("etc/termcap", "share/misc/termcap", "share/terminfo"),
+        "openssl" to listOf("etc/tls", "lib/engines-3", "lib/ossl-modules"),
+    )
 
     private fun regularSingleLink(stat: StructStat): Boolean =
         OsConstants.S_ISREG(stat.st_mode) && stat.st_nlink == 1L
@@ -155,6 +163,188 @@ object ToolchainManager {
         }
     }
 
+    private fun lstatOrNull(file: File): StructStat? = try {
+        Os.lstat(file.absolutePath)
+    } catch (error: ErrnoException) {
+        if (error.errno == OsConstants.ENOENT) null
+        else throw IOException("cannot inspect ${file.absolutePath}", error)
+    }
+
+    private fun rejectResourceReparseDescendants(root: File, label: String) {
+        val metadata = lstatOrNull(root) ?: return
+        if (OsConstants.S_ISLNK(metadata.st_mode)) {
+            throw IOException("$label contains a symlink: ${root.absolutePath}")
+        }
+        if (!OsConstants.S_ISDIR(metadata.st_mode)) return
+        val children = root.listFiles() ?: throw IOException("cannot list $label: ${root.absolutePath}")
+        for (child in children) rejectResourceReparseDescendants(child, label)
+    }
+
+    private fun validateResourceSubtrees(packageName: String, entry: File) {
+        val canonicalEntry = entry.canonicalFile
+        for (relative in resourceSuffixes[packageName].orEmpty()) {
+            val candidate = File(canonicalEntry, relative)
+            val canonicalCandidate = candidate.canonicalFile
+            if (!isWithin(canonicalEntry, canonicalCandidate)) {
+                throw IOException("resource subpath escapes selected entry: $packageName/$relative")
+            }
+            rejectResourceReparseDescendants(candidate, "resource subpath $packageName/$relative")
+        }
+    }
+
+    private fun entryRelativeTo(entriesRoot: File, entry: File): String {
+        val rootPath = entriesRoot.canonicalPath
+        val entryPath = entry.canonicalPath
+        val prefix = rootPath + File.separator
+        if (!entryPath.startsWith(prefix)) throw IOException("resource alias target is outside entries")
+        return entryPath.removePrefix(prefix).replace(File.separatorChar, '/')
+    }
+
+    private fun resourceAliasCandidate(identity: String, counter: Int): String {
+        val seed = if (counter == 0) identity else "$identity\u0000$counter"
+        return MessageDigest.getInstance("SHA-256")
+            .digest(seed.toByteArray(Charsets.UTF_8))
+            .take(2)
+            .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+    }
+
+    private fun resourceAliasGeneration(
+        packageName: String,
+        entry: File,
+        entriesRoot: File,
+        aliases: List<ResourceAlias>,
+        ignoreAlias: String? = null,
+    ): String {
+        val identity = entryRelativeTo(entriesRoot, entry)
+        val used = HashSet<String>()
+        for (alias in aliases) {
+            if (alias.name == ignoreAlias || !resourceAliasGenerationPattern.matches(alias.name)) continue
+            if (alias.name.substringBefore('@') != packageName) continue
+            val generation = alias.name.substringAfter('@')
+            if (alias.target.canonicalFile == entry.canonicalFile) return generation
+            used.add(generation)
+        }
+        for (counter in 0..0xffff) {
+            val candidate = resourceAliasCandidate(identity, counter)
+            if (!used.contains(candidate)) return candidate
+        }
+        throw IOException("resource alias generation namespace exhausted: $packageName")
+    }
+
+    private fun readResourceAliases(aliasRoot: File, entriesRoot: File): MutableList<ResourceAlias> {
+        val aliases = mutableListOf<ResourceAlias>()
+        val children = aliasRoot.listFiles() ?: throw IOException("cannot list resource aliases")
+        for (alias in children) {
+            val metadata = lstatOrNull(alias) ?: continue
+            if (resourceAliasTemporaryPattern.matches(alias.name)) {
+                if (!OsConstants.S_ISLNK(metadata.st_mode)) {
+                    throw IOException("temporary resource alias is not a symlink: ${alias.name}")
+                }
+                Os.unlink(alias.absolutePath)
+                continue
+            }
+            if (!OsConstants.S_ISLNK(metadata.st_mode)) {
+                throw IOException("resource alias is not a symlink: ${alias.name}")
+            }
+            val target = alias.canonicalFile
+            val targetMetadata = lstatOrNull(target)
+            if (targetMetadata == null) {
+                Os.unlink(alias.absolutePath)
+                continue
+            }
+            if (!OsConstants.S_ISDIR(targetMetadata.st_mode) || OsConstants.S_ISLNK(targetMetadata.st_mode)) {
+                throw IOException("resource alias target is not a real directory: ${alias.name}")
+            }
+            if (!isWithin(entriesRoot, target)) {
+                throw IOException("resource alias target is outside entries: ${alias.name}")
+            }
+            val relative = entryRelativeTo(entriesRoot, target).split('/')
+            if (relative.size != 2 || !resourceSuffixes.containsKey(relative[0])) {
+                throw IOException("resource alias target is not a package generation: ${alias.name}")
+            }
+            if (alias.name != relative[0] &&
+                (!resourceAliasGenerationPattern.matches(alias.name) || alias.name.substringBefore('@') != relative[0])) {
+                throw IOException("resource alias name does not match target: ${alias.name}")
+            }
+            validateResourceSubtrees(relative[0], target)
+            aliases.add(ResourceAlias(alias.name, target))
+        }
+        for (alias in aliases) {
+            val packageName = entryRelativeTo(entriesRoot, alias.target).substringBefore('/')
+            if (alias.name == packageName) continue
+            val generation = alias.name.substringAfter('@')
+            val expected = resourceAliasGeneration(packageName, alias.target, entriesRoot, aliases, alias.name)
+            if (generation != expected) throw IOException("resource alias generation does not match target: ${alias.name}")
+        }
+        return aliases
+    }
+
+    private fun replaceResourceAlias(alias: File, target: File, generationAlias: Boolean) {
+        val current = lstatOrNull(alias)
+        if (current != null) {
+            if (!OsConstants.S_ISLNK(current.st_mode)) {
+                throw IOException("resource alias is not a symlink: ${alias.name}")
+            }
+            if (alias.canonicalFile == target.canonicalFile) return
+            if (generationAlias) throw IOException("generation resource alias target changed: ${alias.name}")
+            Os.unlink(alias.absolutePath)
+        }
+        val aliasParent = alias.parentFile ?: throw IOException("resource alias has no parent")
+        val temporary = File(aliasParent, ".${alias.name}.${java.util.UUID.randomUUID().toString().replace("-", "")}.tmp")
+        try {
+            Os.symlink(target.absolutePath, temporary.absolutePath)
+            Os.rename(temporary.absolutePath, alias.absolutePath)
+        } finally {
+            if (lstatOrNull(temporary) != null) Os.unlink(temporary.absolutePath)
+        }
+        if (alias.canonicalFile != target.canonicalFile) {
+            throw IOException("resource alias target changed while activating: ${alias.name}")
+        }
+    }
+
+    private fun reconcileResourceAliases(context: Context, catalog: JSONObject, state: JSONObject) {
+        val toolchainRoot = root(context).canonicalFile
+        val entriesRoot = File(toolchainRoot, "entries").canonicalFile
+        val filesDir = toolchainRoot.parentFile ?: throw IOException("toolchain root has no filesDir parent")
+        val aliasRoot = File(filesDir, ".t")
+        val aliasMetadata = lstatOrNull(aliasRoot)
+        if (aliasMetadata != null &&
+            (OsConstants.S_ISLNK(aliasMetadata.st_mode) || !OsConstants.S_ISDIR(aliasMetadata.st_mode))
+        ) {
+            throw IOException("resource alias directory is unsafe")
+        }
+        val aliases = if (aliasMetadata == null) mutableListOf() else readResourceAliases(aliasRoot, entriesRoot)
+        val desiredCurrent = linkedMapOf<String, File>()
+        val desiredGeneration = linkedMapOf<String, File>()
+        val active = state.optJSONObject("active") ?: throw IOException("active state is malformed")
+        val records = catalog.optJSONArray("packages") ?: JSONArray()
+        for (packageName in resourceSuffixes.keys) {
+            val selected = active.optJSONObject(packageName) ?: continue
+            val record = findPackageRecord(records, packageName) ?: continue
+            if (selectionStatus(context, catalog, packageName, record, selected).state != "active") continue
+            val entry = File(toolchainRoot, selected.optString("entry")).canonicalFile
+            validateResourceSubtrees(packageName, entry)
+            desiredCurrent[packageName] = entry
+            val generation = resourceAliasGeneration(packageName, entry, entriesRoot, aliases)
+            desiredGeneration["$packageName@$generation"] = entry
+        }
+        if (aliasMetadata == null) {
+            if (desiredCurrent.isEmpty() && desiredGeneration.isEmpty()) return
+            if (!aliasRoot.mkdirs() && !aliasRoot.isDirectory) throw IOException("cannot create resource alias directory")
+            val created = lstatOrNull(aliasRoot) ?: throw IOException("resource alias directory was not created")
+            if (OsConstants.S_ISLNK(created.st_mode) || !OsConstants.S_ISDIR(created.st_mode)) {
+                throw IOException("resource alias directory changed while creating")
+            }
+        }
+        for (alias in aliases) {
+            if (resourceSuffixes.containsKey(alias.name) && !desiredCurrent.containsKey(alias.name)) {
+                Os.unlink(File(aliasRoot, alias.name).absolutePath)
+            }
+        }
+        for ((name, target) in desiredCurrent) replaceResourceAlias(File(aliasRoot, name), target, generationAlias = false)
+        for ((name, target) in desiredGeneration) replaceResourceAlias(File(aliasRoot, name), target, generationAlias = true)
+    }
+
     fun inventoryJson(context: Context): JSONObject {
         val catalogFile = ensureCatalog(context)
         if (catalogFile == null) {
@@ -176,6 +366,7 @@ object ToolchainManager {
                 readState(stateFile) ?: throw IOException("state.json is malformed")
             }
             if (!validState(state, catalog)) throw IOException("state.json schema, identity, or shape is invalid")
+            reconcileResourceAliases(context, catalog, state)
             val active = state.getJSONObject("active")
             val previous = state.getJSONObject("previous")
             val packages = JSONArray()
@@ -268,6 +459,7 @@ object ToolchainManager {
         if (!stateFile.exists()) return EnvironmentSnapshot(emptyList(), emptyList())
         val state = readState(stateFile) ?: return EnvironmentSnapshot(emptyList(), emptyList())
         if (!validState(state, catalog)) return EnvironmentSnapshot(emptyList(), emptyList())
+        reconcileResourceAliases(context, catalog, state)
         return EnvironmentSnapshot(
             pathEntriesFromState(context, catalog, state, "path"),
             pathEntriesFromState(context, catalog, state, "ld_library_path"),
@@ -460,13 +652,23 @@ object ToolchainManager {
         if (!sameJsonArray(declared, catalogEntrypoints)) {
             return SelectionStatus("corrupt", "package manifest entrypoints do not match catalog")
         }
-        val entrypointHashes = manifest.optJSONObject("entrypoint_sha256")
-            ?: return SelectionStatus("corrupt", "package manifest entrypoint hashes are missing")
-        for (i in 0 until declared.length()) {
-            val entrypoint = declared.optString(i)
+        val committedHashes = selected.optJSONObject("entrypoint_sha256")
+            ?: return SelectionStatus("corrupt", "selection entrypoint hashes are missing")
+        val expectedEntrypoints = ArrayList<String>()
+        for (i in 0 until catalogEntrypoints.length()) {
+            val entrypoint = catalogEntrypoints.optString(i)
             if (entrypoint.isBlank() || entrypoint.startsWith("/") || entrypoint.contains("\\") || entrypoint.split('/').contains("..")) {
-                return SelectionStatus("corrupt", "package manifest entrypoint is unsafe")
+                return SelectionStatus("corrupt", "selection entrypoint is unsafe")
             }
+            expectedEntrypoints.add(entrypoint)
+        }
+        val committedKeys = committedHashes.keys()
+        while (committedKeys.hasNext()) {
+            if (!expectedEntrypoints.contains(committedKeys.next())) {
+                return SelectionStatus("corrupt", "selection entrypoint hashes do not match catalog")
+            }
+        }
+        for (entrypoint in expectedEntrypoints) {
             val file = File(canonicalEntry, entrypoint)
             if (!file.isFile ||
                 !file.canExecute() ||
@@ -476,13 +678,13 @@ object ToolchainManager {
             ) {
                 return SelectionStatus("corrupt", "declared entrypoint is missing, outside toolchain root, or not executable: $entrypoint")
             }
-            val expectedEntrypointHash = entrypointHashes.optString(entrypoint, "")
+            val expectedEntrypointHash = committedHashes.optString(entrypoint, "")
             if (!sha256Pattern.matches(expectedEntrypointHash)) {
-                return SelectionStatus("corrupt", "declared entrypoint hash is invalid: $entrypoint")
+                return SelectionStatus("corrupt", "selected entrypoint hash is invalid: $entrypoint")
             }
             val actualEntrypointHash = stableSha256(file)
             if (actualEntrypointHash == null || !actualEntrypointHash.equals(expectedEntrypointHash, ignoreCase = true)) {
-                return SelectionStatus("corrupt", "declared entrypoint bytes do not match manifest: $entrypoint")
+                return SelectionStatus("corrupt", "declared entrypoint bytes do not match committed artifact: $entrypoint")
             }
         }
         return SelectionStatus("active")

@@ -260,7 +260,7 @@ class AndroidToolchainTests(unittest.TestCase):
             store.preflight("tool", self.host())
         with self.assertRaisesRegex(PreflightError, "space"):
             store.preflight("libfoo", self.host(free_bytes=1))
-        self.assertFalse((self.root / "tools").exists())
+        self.assertTrue((self.root / "tools" / ".transaction.lock").is_file())
 
     def test_required_bytes_includes_normalized_termux_prefix_copy(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -453,7 +453,13 @@ class AndroidToolchainTests(unittest.TestCase):
             store.install("tool", bad, self.host())
         self.assertEqual(
             store.inventory(self.host())["active"],
-            {"libfoo": {"entry": "entries/libfoo/1.0.0", "version": "1.0.0"}},
+            {
+                "libfoo": {
+                    "entry": "entries/libfoo/1.0.0",
+                    "version": "1.0.0",
+                    "entrypoint_sha256": {},
+                }
+            },
         )
         self.assertEqual(self.user_state.read_text(encoding="utf-8"), '{"keep": true}\n')
 
@@ -516,7 +522,16 @@ class AndroidToolchainTests(unittest.TestCase):
         store = ToolchainStore(self.root / "tools", catalog)
         entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
         self.materialize_selection_entry(store, "gawk", entry)
-        active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
+        active = {
+            "gawk": {
+                "entry": "entries/gawk/5.4.2",
+                "version": "5.4.2",
+                "entrypoint_sha256": {
+                    relative: hashlib.sha256((entry / relative).read_bytes()).hexdigest()
+                    for relative in catalog.package("gawk").entrypoints
+                },
+            }
+        }
         state_path = self.root / "tools" / "state.json"
         state_path.parent.mkdir(parents=True, exist_ok=True)
         state_path.write_text(
@@ -592,6 +607,17 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertFalse(orphan_entry.exists())
         self.assertFalse((self.root / "tools" / ".staging" / "crashed-transaction").exists())
         self.assertFalse(historical_alias.exists() or historical_alias.is_symlink())
+
+    def test_recovery_removes_unreferenced_generation_file(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        malformed = store.root / "entries" / "gawk" / "orphaned"
+        malformed.parent.mkdir(parents=True)
+        malformed.write_text("not a generation directory", encoding="utf-8")
+
+        store.inventory(self.host())
+
+        self.assertFalse(malformed.exists())
 
     def test_recovery_sweeps_uncommitted_and_dangling_resource_history_aliases(self):
         catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
@@ -882,6 +908,30 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertTrue(first_entry.is_dir())
         self.assertEqual(store.inventory(self.host())["active"]["gawk"]["entry"], first)
 
+    def test_retained_previous_resource_alias_rejects_reparse_descendant(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            store.install("gawk", archive, self.host())
+            store.install("gawk", archive, self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        previous = self.root / "tools" / store._state()["previous"]["gawk"]["entry"]
+        resource = previous / "share" / "awk"
+        outside = self.root / "outside-retained-resource"
+        resource.mkdir(parents=True)
+        outside.mkdir()
+        nested = resource / "nested"
+        try:
+            nested.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        with self.assertRaisesRegex(TransactionError, "resource subpath"):
+            store.inventory(self.host())
+
     def test_historical_resource_alias_rejects_target_outside_entries(self):
         archive, digest, size = self.archive("gawk", "1.0.0")
         catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
@@ -974,6 +1024,69 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
         self.assertEqual(outside.read_bytes(), entrypoint.read_bytes())
 
+    def test_sha256_no_follow_rechecks_path_identity_after_read(self):
+        module = __import__("android_toolchain")
+        original = self.root / "original.bin"
+        replacement = self.root / "replacement.bin"
+        original.write_bytes(b"original")
+        replacement.write_bytes(b"replacement")
+
+        class PathProbe:
+            def __init__(self):
+                self.calls = 0
+
+            def lstat(self):
+                self.calls += 1
+                return os.stat(original if self.calls == 1 else replacement)
+
+        descriptor = os.open(original, os.O_RDONLY)
+        try:
+            with patch("android_toolchain._open_no_follow", return_value=descriptor):
+                with self.assertRaisesRegex(TransactionError, "changed"):
+                    module._sha256_no_follow(PathProbe())
+        finally:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+    def test_archive_and_relocation_reject_reparse_parent_components(self):
+        module = __import__("android_toolchain")
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+
+        archive = self.root / "reparse-parent.zip"
+        with zipfile.ZipFile(archive, "w") as compressed:
+            compressed.writestr("bin/tool", "#!/system/bin/sh\\n")
+        destination = self.root / "extract"
+        (destination / "bin").mkdir(parents=True)
+        real_check = module._is_reparse_or_symlink
+
+        def reparse_check(path, metadata=None):
+            if Path(path) == destination / "bin":
+                return True
+            return real_check(path, metadata)
+
+        with patch("android_toolchain._is_reparse_or_symlink", side_effect=reparse_check):
+            with self.assertRaisesRegex(TransactionError, "reparse"):
+                with zipfile.ZipFile(archive) as compressed:
+                    store._extract_zip(compressed, destination)
+
+        entry = self.root / "relocate"
+        (entry / "bin").mkdir(parents=True)
+        (entry / "bin" / "tool").write_text("#!/system/bin/sh\\n", encoding="utf-8")
+        reparse_check = lambda path, metadata=None: (
+            True if Path(path) == entry / "bin" else real_check(path, metadata)
+        )
+        with patch("android_toolchain._is_reparse_or_symlink", side_effect=reparse_check):
+            with self.assertRaisesRegex(TransactionError, "reparse"):
+                store._relocate_entry(entry, catalog.package("tool"))
+
     def test_selection_rejects_modified_installed_entrypoint_bytes(self):
         archive, digest, size = self.archive("tool", "1.0.0")
         catalog = self.single_package_catalog("tool", digest, size, "bin/tool")
@@ -985,6 +1098,27 @@ class AndroidToolchainTests(unittest.TestCase):
         row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "tool")
         self.assertEqual(row["state"], "corrupt")
         self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
+
+    def test_selection_rejects_entrypoint_when_manifest_hash_is_rewritten(self):
+        archive, digest, size = self.archive("tool", "1.0.0")
+        catalog = self.single_package_catalog("tool", digest, size, "bin/tool")
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("tool", archive, self.host())
+        entry = self.root / "tools" / "entries" / "tool" / "1.0.0"
+        entrypoint = entry / "bin/tool"
+        original_hash = hashlib.sha256(entrypoint.read_bytes()).hexdigest()
+        tampered = b"#!/system/bin/sh\\necho attacker\\n"
+        entrypoint.write_bytes(tampered)
+        manifest_path = entry / ".hermes-package.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["entrypoint_sha256"]["bin/tool"] = hashlib.sha256(tampered).hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "tool")
+        self.assertEqual(row["state"], "corrupt")
+        self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
+        state = json.loads((self.root / "tools" / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["active"]["tool"]["entrypoint_sha256"]["bin/tool"], original_hash)
 
     def test_install_without_archive_downloads_only_the_locked_artifact(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -1268,6 +1402,20 @@ class AndroidToolchainTests(unittest.TestCase):
         finally:
             if held.handle is not None and not held.handle.closed:
                 store._release_transaction(held)
+
+    def test_empty_state_reconciliation_runs_under_transaction_lock(self):
+        _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
+        _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
+        catalog = self.catalog({
+            "libfoo": (lib_hash, lib_size),
+            "tool": (tool_hash, tool_size),
+        })
+        store = ToolchainStore(self.root / "tools", catalog)
+
+        with patch.object(store, "_acquire_transaction", wraps=store._acquire_transaction) as acquire:
+            store._state()
+
+        self.assertEqual(acquire.call_count, 1)
 
     def test_state_reconciliation_runs_under_transaction_lock(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")

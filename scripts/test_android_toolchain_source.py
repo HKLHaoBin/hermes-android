@@ -484,6 +484,70 @@ class LocalEnvironment:
         self.assertIn("activeTreeValid(context, catalog, records, name, active, HashSet())", exports)
         self.assertNotIn("previous", exports)
 
+    def test_native_entrypoint_integrity_comes_from_committed_selection(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        selection_start = manager.index("    private fun selectionStatus")
+        selection_end = manager.index("    private fun sameJsonArray", selection_start)
+        selection = manager[selection_start:selection_end]
+        self.assertIn('selected.optJSONObject("entrypoint_sha256")', selection)
+        self.assertIn("expectedEntrypointHash", selection)
+        self.assertIn("actualEntrypointHash", selection)
+        self.assertNotIn('manifest.optJSONObject("entrypoint_sha256")', selection)
+        self.assertIn("validState(state, catalog)", manager)
+
+    def test_runtime_fd3_anchor_is_identity_checked_before_launch(self):
+        runtime_env = (KOTLIN / "RuntimeEnv.kt").read_text(encoding="utf-8")
+        self.assertIn("android.system.Os", runtime_env)
+        self.assertIn("Os.stat", runtime_env)
+        self.assertIn("os.fstat(3)", runtime_env)
+        self.assertIn("st_dev", runtime_env)
+        self.assertIn("st_ino", runtime_env)
+        self.assertIn("canonicalFile", runtime_env)
+        self.assertIn("exit 126", runtime_env)
+        self.assertIn("fun command(context: Context", runtime_env)
+
+    def test_native_startup_reconciles_resource_aliases_before_exports(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        self.assertIn("reconcileResourceAliases", manager)
+        self.assertIn("Os.lstat", manager)
+        self.assertIn("Os.symlink", manager)
+        self.assertIn("Os.rename", manager)
+        inventory_start = manager.index("    fun inventoryJson(context: Context)")
+        inventory_end = manager.index("    data class EnvironmentSnapshot", inventory_start)
+        inventory = manager[inventory_start:inventory_end]
+        self.assertIn("reconcileResourceAliases(context, catalog, state)", inventory)
+        snapshot_start = manager.index("    fun environmentSnapshot(context: Context)")
+        snapshot_end = manager.index("    fun pathEntries(", snapshot_start)
+        snapshot = manager[snapshot_start:snapshot_end]
+        self.assertIn("reconcileResourceAliases(context, catalog, state)", snapshot)
+        self.assertLess(
+            snapshot.index("reconcileResourceAliases(context, catalog, state)"),
+            snapshot.index('pathEntriesFromState(context, catalog, state, "path")'),
+        )
+
+    def test_python_extraction_and_relocation_validate_reparse_parents(self):
+        manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        parent_start = manager.index("    def _ensure_parent")
+        parent_end = manager.index("    def _extract_tar", parent_start)
+        parent = manager[parent_start:parent_end]
+        self.assertIn("_ensure_directory_no_follow", parent)
+        self.assertIn("_open_no_follow", parent)
+        relocate_start = manager.index("    def _relocate_entry")
+        relocate_end = manager.index("    def _validate_entry", relocate_start)
+        relocation = manager[relocate_start:relocate_end]
+        self.assertIn("lstat", relocation)
+        self.assertIn("_is_reparse_or_symlink", relocation)
+        self.assertIn("dirnames.remove(name)", relocation)
+
+    def test_python_state_reads_never_bypass_empty_store_transaction_lock(self):
+        manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        state_start = manager.index("    def _state(self")
+        state_end = manager.index("    def _active_bytes", state_start)
+        state = manager[state_start:state_end]
+        self.assertIn("_acquire_transaction", state)
+        self.assertIn("_release_transaction", state)
+        self.assertNotIn("not self.root.exists()", state)
+
     def test_relocator_stages_toolchain_script_catalog_and_manifest_paths(self):
         self.assertIn("toolchain_catalog", self.relocator)
         self.assertIn("toolchain_script", self.relocator)

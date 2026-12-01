@@ -474,11 +474,35 @@ def _sha256_no_follow(path: Path) -> str:
     """Hash one regular file while binding the descriptor to its path inode."""
     descriptor = _open_no_follow(path, os.O_RDONLY)
     try:
-        digest = hashlib.sha256()
         with os.fdopen(descriptor, "rb") as source:
             descriptor = -1
+            path_before = path.lstat()
+            opened_before = os.fstat(source.fileno())
+            if (
+                not stat.S_ISREG(path_before.st_mode)
+                or not stat.S_ISREG(opened_before.st_mode)
+                or getattr(path_before, "st_nlink", 1) != 1
+                or getattr(opened_before, "st_nlink", 1) != 1
+                or path_before.st_dev != opened_before.st_dev
+                or path_before.st_ino != opened_before.st_ino
+            ):
+                raise TransactionError(f"file changed while hashing: {path}")
+            digest = hashlib.sha256()
             for block in iter(lambda: source.read(1024 * 1024), b""):
                 digest.update(block)
+            opened_after = os.fstat(source.fileno())
+            path_after = path.lstat()
+            if (
+                not stat.S_ISREG(path_after.st_mode)
+                or not stat.S_ISREG(opened_after.st_mode)
+                or getattr(path_after, "st_nlink", 1) != 1
+                or getattr(opened_after, "st_nlink", 1) != 1
+                or path_after.st_dev != opened_after.st_dev
+                or path_after.st_ino != opened_after.st_ino
+                or path_after.st_dev != path_before.st_dev
+                or path_after.st_ino != path_before.st_ino
+            ):
+                raise TransactionError(f"file changed while hashing: {path}")
         return digest.hexdigest()
     finally:
         if descriptor >= 0:
@@ -882,9 +906,13 @@ class ToolchainStore:
                 continue
             target = self._validated_resource_alias_target(alias)
             relative = target.relative_to(self.root).as_posix()
-            if relative not in committed or not self._resource_alias_target_live(target, alias):
+            live = self._resource_alias_target_live(target, alias)
+            if relative not in committed or not live:
                 # Unlink only the alias itself; never traverse its target.
                 alias.unlink()
+            else:
+                package = target.relative_to(self.entries).parts[0]
+                self._validate_resource_subpaths(package, target)
 
     def _cleanup_orphaned_entries(self, state: dict[str, Any]) -> None:
         retained = self._state_entry_references(state)
@@ -916,9 +944,17 @@ class ToolchainStore:
                     raise TransactionError(
                         f"toolchain generation contains a symlink or reparse point: {generation.name}"
                     )
-                if not stat.S_ISDIR(generation_metadata.st_mode):
-                    continue
                 relative = generation.relative_to(self.root).as_posix()
+                if not stat.S_ISDIR(generation_metadata.st_mode):
+                    if relative in retained:
+                        raise TransactionError(f"retained toolchain generation is not a directory: {generation.name}")
+                    try:
+                        generation.unlink()
+                    except OSError as exc:
+                        raise TransactionError(
+                            f"cannot remove malformed toolchain generation: {generation.name}"
+                        ) from exc
+                    continue
                 if relative not in retained:
                     # An entry is transactionally complete only once state.json
                     # or a retained historical alias names it. An unreferenced
@@ -959,15 +995,6 @@ class ToolchainStore:
     def _state(self, transaction_lock: TransactionLock | None = None) -> dict[str, Any]:
         """Read and reconcile one state generation under the transaction lock."""
         if transaction_lock is not None:
-            return self._state_locked()
-        if (
-            not self.root.exists()
-            and not self.state_path.exists()
-            and not (self.root.parent / _RESOURCE_ALIAS_DIRECTORY).exists()
-        ):
-            # An empty store has no materialized aliases to reconcile and can
-            # remain a read-only preflight/inventory query without creating the
-            # app-private root or lock file.
             return self._state_locked()
         with self._lock:
             lock = self._acquire_transaction()
@@ -1112,17 +1139,20 @@ class ToolchainStore:
             return False, "package manifest entrypoints are invalid"
         if require_current_version and manifest_entrypoints != list(spec.entrypoints):
             return False, "package manifest entrypoints do not match catalog"
-        entrypoint_hashes = manifest.get("entrypoint_sha256")
-        if not isinstance(entrypoint_hashes, dict):
-            return False, "package manifest entrypoint hashes are missing"
-        for relative in manifest_entrypoints:
+        expected_entrypoint_hashes = selected.get("entrypoint_sha256")
+        if not isinstance(expected_entrypoint_hashes, dict):
+            return False, "selection entrypoint hashes are missing"
+        expected_entrypoints = list(spec.entrypoints)
+        if set(expected_entrypoint_hashes) != set(expected_entrypoints):
+            return False, "selection entrypoint hashes do not match catalog"
+        for relative in expected_entrypoints:
             try:
                 path = self._safe_path(entry, relative)
             except TransactionError as exc:
                 return False, str(exc)
-            expected_hash = entrypoint_hashes.get(relative)
+            expected_hash = expected_entrypoint_hashes.get(relative)
             if not isinstance(expected_hash, str) or not _HEX64.fullmatch(expected_hash):
-                return False, f"declared entrypoint hash is invalid: {relative}"
+                return False, f"selected entrypoint hash is invalid: {relative}"
             try:
                 metadata = path.lstat()
                 if (
@@ -1135,7 +1165,7 @@ class ToolchainStore:
             except (FileNotFoundError, OSError, TransactionError):
                 return False, f"declared entrypoint is missing or unreadable: {relative}"
             if actual_hash != expected_hash:
-                return False, f"declared entrypoint bytes do not match manifest: {relative}"
+                return False, f"declared entrypoint bytes do not match committed artifact: {relative}"
             try:
                 # Windows does not preserve POSIX executable mode bits; Android
                 # runs on POSIX and enforces the bit during real activation.
@@ -1398,12 +1428,27 @@ class ToolchainStore:
 
     def _ensure_parent(self, root: Path, path: Path) -> None:
         relative = path.relative_to(root)
+        _ensure_directory_no_follow(root, "archive staging root")
         current = root
         for part in relative.parts[:-1]:
             current /= part
-            if current.is_symlink():
-                raise TransactionError("archive parent traverses a symlink")
-            current.mkdir(exist_ok=True)
+            _ensure_directory_no_follow(current, "archive parent")
+
+    @staticmethod
+    def _open_archive_output(path: Path) -> Any:
+        descriptor = _open_no_follow(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o666,
+        )
+        try:
+            return os.fdopen(descriptor, "wb")
+        except Exception:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            raise
 
     def _extract_tar(self, stream: Any, destination: Path) -> None:
         with tarfile.open(fileobj=stream, mode="r:*") as archive:
@@ -1412,13 +1457,13 @@ class ToolchainStore:
                 target = self._safe_path(destination, member.name)
                 if member.isdir():
                     self._ensure_parent(destination, target)
-                    target.mkdir(parents=True, exist_ok=True)
+                    _ensure_directory_no_follow(target, "archive directory")
                 elif member.isreg():
                     self._ensure_parent(destination, target)
                     source = archive.extractfile(member)
                     if source is None:
                         raise TransactionError(f"missing archive member: {member.name}")
-                    with target.open("wb") as output:
+                    with source, self._open_archive_output(target) as output:
                         shutil.copyfileobj(source, output)
                     os.chmod(target, stat.S_IMODE(member.mode) | stat.S_IXUSR if member.mode & stat.S_IXUSR else stat.S_IMODE(member.mode))
                 elif member.issym():
@@ -1449,10 +1494,10 @@ class ToolchainStore:
             target = self._safe_path(destination, member.filename)
             if member.is_dir():
                 self._ensure_parent(destination, target)
-                target.mkdir(parents=True, exist_ok=True)
+                _ensure_directory_no_follow(target, "archive directory")
                 continue
             self._ensure_parent(destination, target)
-            with archive.open(member) as source, target.open("wb") as output:
+            with archive.open(member) as source, self._open_archive_output(target) as output:
                 shutil.copyfileobj(source, output)
             mode = (member.external_attr >> 16) & 0o777
             if mode:
@@ -2091,16 +2136,45 @@ class ToolchainStore:
         runtime_root = entry if runtime_root is None else runtime_root
         for dirpath, dirnames, filenames in os.walk(entry, followlinks=False):
             current = Path(dirpath)
-            for name in list(dirnames) + list(filenames):
+            try:
+                current_metadata = current.lstat()
+            except OSError as exc:
+                raise TransactionError(f"cannot inspect package relocation directory: {current}") from exc
+            if _is_reparse_or_symlink(current, current_metadata):
+                raise TransactionError(f"package relocation directory contains a symlink or reparse point: {current}")
+            if not stat.S_ISDIR(current_metadata.st_mode):
+                raise TransactionError(f"package relocation path is not a directory: {current}")
+            for name in list(dirnames):
                 path = current / name
-                if path.is_symlink():
-                    self._relocate_symlink(path, entry)
-                    continue
-                if path.is_file():
-                    self._relocate_shebang(path)
-                    self._relocate_elf_runpath(path, entry)
-                    self._relocate_binary_runtime_literals(path, runtime_root, spec)
-                    self._relocate_runtime_literals(path, entry, spec, runtime_root)
+                try:
+                    metadata = path.lstat()
+                except OSError as exc:
+                    raise TransactionError(f"cannot inspect package relocation parent: {path}") from exc
+                if _is_reparse_or_symlink(path, metadata):
+                    if path.is_symlink():
+                        dirnames.remove(name)
+                        self._relocate_symlink(path, entry)
+                        continue
+                    raise TransactionError(f"package relocation parent contains a symlink or reparse point: {path}")
+                if not stat.S_ISDIR(metadata.st_mode):
+                    raise TransactionError(f"package relocation parent is not a directory: {path}")
+            for name in filenames:
+                path = current / name
+                try:
+                    metadata = path.lstat()
+                except OSError as exc:
+                    raise TransactionError(f"cannot inspect package relocation file: {path}") from exc
+                if _is_reparse_or_symlink(path, metadata):
+                    if path.is_symlink():
+                        self._relocate_symlink(path, entry)
+                        continue
+                    raise TransactionError(f"package relocation file is a reparse point: {path}")
+                if not stat.S_ISREG(metadata.st_mode) or getattr(metadata, "st_nlink", 1) != 1:
+                    raise TransactionError(f"package relocation file is not a regular single-link file: {path}")
+                self._relocate_shebang(path)
+                self._relocate_elf_runpath(path, entry)
+                self._relocate_binary_runtime_literals(path, runtime_root, spec)
+                self._relocate_runtime_literals(path, entry, spec, runtime_root)
 
     def _validate_entry(self, spec: PackageSpec, entry: Path) -> None:
         for relative in spec.entrypoints:
@@ -2121,7 +2195,7 @@ class ToolchainStore:
             except OSError as exc:
                 raise TransactionError(f"cannot make entrypoint executable: {relative}") from exc
 
-    def _write_manifest(self, spec: PackageSpec, entry: Path) -> None:
+    def _write_manifest(self, spec: PackageSpec, entry: Path) -> dict[str, str]:
         entrypoint_hashes = {
             relative: _sha256_no_follow(self._safe_path(entry, relative))
             for relative in spec.entrypoints
@@ -2135,6 +2209,7 @@ class ToolchainStore:
             "entrypoints": list(spec.entrypoints),
             "entrypoint_sha256": entrypoint_hashes,
         })
+        return entrypoint_hashes
 
     @staticmethod
     def _alias_exists(path: Path) -> bool:
@@ -2198,6 +2273,8 @@ class ToolchainStore:
             target = self._validated_resource_alias_target(alias)
             relative = target.relative_to(self.root).as_posix()
             if relative in committed and self._resource_alias_target_live(target, alias):
+                package = target.relative_to(self.entries).parts[0]
+                self._validate_resource_subpaths(package, target)
                 reserved.add(relative)
         return reserved
 
@@ -2219,7 +2296,12 @@ class ToolchainStore:
             except OSError:
                 pass
 
-    def _resource_alias_targets(self, active: dict[str, Any]) -> dict[str, Path]:
+    def _resource_alias_targets(
+        self,
+        active: dict[str, Any],
+        *,
+        require_integrity: bool = True,
+    ) -> dict[str, Path]:
         desired: dict[str, Path] = {}
         for name in sorted(_BINARY_PACKAGE_RUNTIME_SUFFIXES):
             selected = active.get(name)
@@ -2227,9 +2309,10 @@ class ToolchainStore:
                 continue
             if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
                 continue
-            valid, _ = self._selection_status(name, selected)
-            if not valid:
-                continue
+            if require_integrity:
+                valid, _ = self._selection_status(name, selected)
+                if not valid:
+                    continue
             entry, _ = self._selection_entry_identity(
                 name,
                 selected.get("version"),
@@ -2240,10 +2323,15 @@ class ToolchainStore:
                 desired[name] = entry
         return desired
 
-    def _resource_generation_alias_targets(self, active: dict[str, Any]) -> dict[str, Path]:
+    def _resource_generation_alias_targets(
+        self,
+        active: dict[str, Any],
+        *,
+        require_integrity: bool = True,
+    ) -> dict[str, Path]:
         return {
             self._resource_alias_name(name, entry): entry
-            for name, entry in self._resource_alias_targets(active).items()
+            for name, entry in self._resource_alias_targets(active, require_integrity=require_integrity).items()
         }
 
     def _resource_aliases_match(self, active: dict[str, Any]) -> bool:
@@ -2287,15 +2375,20 @@ class ToolchainStore:
     def _reconcile_resource_aliases(self, active: dict[str, Any]) -> None:
         self._cleanup_temporary_resource_aliases()
         if not self._resource_aliases_match(active):
-            self._sync_resource_aliases(active)
+            self._sync_resource_aliases(active, require_integrity=True)
 
-    def _sync_resource_aliases(self, active: dict[str, Any]) -> tuple[bool, dict[str, str | None]]:
+    def _sync_resource_aliases(
+        self,
+        active: dict[str, Any],
+        *,
+        require_integrity: bool = False,
+    ) -> tuple[bool, dict[str, str | None]]:
         snapshot = self._resource_alias_snapshot()
         alias_root = self._resource_alias_root()
         temporary: list[tuple[Path, Path]] = []
         try:
-            desired = self._resource_alias_targets(active)
-            generation_desired = self._resource_generation_alias_targets(active)
+            desired = self._resource_alias_targets(active, require_integrity=require_integrity)
+            generation_desired = self._resource_generation_alias_targets(active, require_integrity=require_integrity)
             _ensure_directory_no_follow(alias_root, "resource alias directory")
             for name, target in generation_desired.items():
                 alias = alias_root / name
@@ -2506,7 +2599,7 @@ class ToolchainStore:
             self._extract(source, stage)
             self._relocate_entry(stage, spec, runtime_root=entry)
             self._validate_entry(spec, stage)
-            self._write_manifest(spec, stage)
+            entrypoint_hashes = self._write_manifest(spec, stage)
             _ensure_directory_no_follow(entry.parent, f"toolchain package root for {spec.name}")
             if entry.is_symlink():
                 raise TransactionError(f"toolchain entry is a symlink: {entry}")
@@ -2517,6 +2610,7 @@ class ToolchainStore:
             active[spec.name] = {
                 "version": spec.version,
                 "entry": entry.relative_to(self.root).as_posix(),
+                "entrypoint_sha256": entrypoint_hashes,
             }
         except (CatalogError, PreflightError, TransactionError):
             raise

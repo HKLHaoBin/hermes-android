@@ -123,7 +123,7 @@ class HermesService : Service() {
             }
             acquireWakeLock()
 
-            val cmd = RuntimeEnv.command(installer.root, manifest, port)
+            val cmd = RuntimeEnv.command(this, installer.root, manifest, port)
             val pb = ProcessBuilder(cmd)
                 .directory(RuntimeEnv.home(this))
                 .redirectErrorStream(true)

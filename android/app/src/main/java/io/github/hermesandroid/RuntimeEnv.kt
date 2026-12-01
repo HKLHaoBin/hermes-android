@@ -1,6 +1,8 @@
 package io.github.hermesandroid
 
 import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
 import org.json.JSONObject
 import java.io.File
 
@@ -87,11 +89,22 @@ object RuntimeEnv {
      * Start the WebUI through Android's shell so fd 3 remains an inherited,
      * cwd-independent anchor for app-private package-resource aliases.
      */
-    fun command(root: File, manifest: JSONObject, port: Int): List<String> {
+    fun command(context: Context, root: File, manifest: JSONObject, port: Int): List<String> {
         val python = root.absolutePath + "/" + manifest.getJSONObject("launcher").getString("python")
         val script = root.absolutePath + "/webui/android_webui.py"
-        val anchor = "$" + "HERMES_ANDROID_TOOLCHAIN_ROOT/.."
-        val shell = "exec 3< \"$anchor\"; \"$python\" -P \"$script\""
+        val filesDir = try {
+            context.filesDir.canonicalFile
+        } catch (error: java.io.IOException) {
+            throw IllegalStateException("cannot resolve filesDir for toolchain alias anchor", error)
+        }
+        val expected = try {
+            Os.stat(filesDir.absolutePath)
+        } catch (error: ErrnoException) {
+            throw IllegalStateException("cannot inspect filesDir for toolchain alias anchor", error)
+        }
+        val anchor = filesDir.absolutePath
+        val guard = "import os,sys; actual=os.fstat(3); expected=os.stat(sys.argv[1]); raise SystemExit(0 if (actual.st_dev,actual.st_ino)==(expected.st_dev,expected.st_ino)==(int(sys.argv[2]),int(sys.argv[3])) else 126)"
+        val shell = "exec 3< \"$anchor\" || exit 126; \"$python\" -c '$guard' \"$anchor\" ${expected.st_dev} ${expected.st_ino} || exit 126; exec \"$python\" -P \"$script\""
         return listOf("/system/bin/sh", "-c", shell)
     }
 
