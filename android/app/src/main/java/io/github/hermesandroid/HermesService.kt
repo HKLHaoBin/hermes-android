@@ -141,6 +141,7 @@ class HermesService : Service() {
         } else {
             null
         }
+        val processWideOwnerHandoff = processWideHandoff?.owner == true
         if (processWideHandoff != null || ((processWideTeardownRequested.get() || processWideTeardownFence.isLocked) &&
             !processWideTeardownFence.isHeldByCurrentThread)) {
             synchronized(lifecycleLock) {
@@ -157,10 +158,10 @@ class HermesService : Service() {
                     }
                     Command.RESTART -> {
                         invalidateTeardownLeaseLocked()
-                        pendingStart = true
-                        pendingRestart = true
+                        pendingStart = !processWideOwnerHandoff
+                        pendingRestart = !processWideOwnerHandoff
                         pendingRestartGeneration = commandGeneration
-                        stopping = teardownInProgress
+                        stopping = processWideOwnerHandoff || teardownInProgress
                         activeTeardownGeneration = commandGeneration
                     }
                     else -> {
@@ -174,7 +175,7 @@ class HermesService : Service() {
                     }
                 }
             }
-            if (processWideHandoff?.owner == true) {
+            if (processWideOwnerHandoff) {
                 synchronized(lifecycleLock) {
                     requestTeardownLocked(startId, restart = command == Command.RESTART,
                         stopSelfWhenDone = command == Command.STOP)

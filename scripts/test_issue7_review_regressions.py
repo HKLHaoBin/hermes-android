@@ -418,6 +418,14 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("consumePendingStart", self.service)
         self.assertIn("processWideCommandGeneration", self.service)
 
+    def test_restart_handoff_claims_teardown_before_publishing_pending_start(self):
+        start = self.service[self.service.index("override fun onStartCommand") : self.service.index("override fun onDestroy")]
+        self.assertIn("val processWideOwnerHandoff = processWideHandoff?.owner == true", start)
+        self.assertIn("pendingStart = !processWideOwnerHandoff", start)
+        owner_branch = start[start.index("if (processWideOwnerHandoff)"):start.index("} else if (processWideHandoff != null)")]
+        self.assertIn("requestTeardownLocked", owner_branch)
+        self.assertNotIn("pendingStart = true", owner_branch)
+
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
         record = method(self.service, "recordProcessCommand")
