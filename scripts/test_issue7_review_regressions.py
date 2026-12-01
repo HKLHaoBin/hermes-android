@@ -516,9 +516,11 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("synchronized(lifecycleLock)", rollback_guard)
         self.assertIn("synchronized(processWidePublicationLock)", rollback_guard)
         self.assertIn("synchronized(processWideCommandLock)", rollback_guard)
-        self.assertIn("stopping || teardownInProgress", rollback_guard)
-        self.assertIn("processWideTeardownOwner !== serviceOwnerToken", rollback_guard)
-        self.assertLess(rollback_guard.index("stopping || teardownInProgress"), rollback_guard.index("installer.rollbackWithCommit"))
+        self.assertIn("rollbackAdmissionCurrentLocked", rollback_guard)
+        self.assertLess(rollback_guard.index("rollbackAdmissionCurrentLocked"), rollback_guard.index("installer.rollbackWithCommit"))
+        admission = method(self.service, "rollbackAdmissionCurrentLocked")
+        self.assertIn("runtimePublicationIsCurrentLocked", admission)
+        self.assertIn("worker !== Thread.currentThread()", admission)
         mark = method(self.service, "markProcessWideTeardownRequested")
         self.assertLess(mark.index("synchronized(processWidePublicationLock)"), mark.index("synchronized(processWideCommandLock)"))
 
@@ -581,6 +583,10 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("if (cancelled())", installer_install)
         activate = method(self.installer, "activateExisting")
         self.assertIn("checkCancelled(cancelled)", activate)
+        self.assertIn("activationLock = activationLock", installer_install)
+        healthy = method(self.installer, "markHealthy")
+        self.assertIn("activationLock: Any?", healthy)
+        self.assertIn("withActivationFence(activationLock)", healthy)
 
     def test_rollback_checks_expected_generation_before_and_after_quiescence(self):
         rollback = method(self.installer, "rollbackWithCommit")

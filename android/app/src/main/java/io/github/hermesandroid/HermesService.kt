@@ -991,6 +991,7 @@ class HermesService : Service() {
                                 processWideTeardownRequested.get()
                         },
                         ::quiescePayload,
+                        processWidePublicationLock,
                     )
                 } catch (cancellation: PayloadInstaller.InstallCancelledException) {
                     if (cancellation.expectedPendingGeneration != null) {
@@ -1006,6 +1007,10 @@ class HermesService : Service() {
                 if (installer.activationPending() && expectedPendingGeneration != null) {
                     val rollback = rollbackIfTeardownFree(
                         installer,
+                        generation,
+                        processCommandGeneration,
+                        attemptedRoot,
+                        launchedOwnerToken,
                         ::quiescePayload,
                         rejectFailed = false,
                         expectedPendingGeneration = expectedPendingGeneration,
@@ -1220,6 +1225,10 @@ class HermesService : Service() {
                     if (activationPending) {
                         val rollback = rollbackIfTeardownFree(
                             installer,
+                            generation,
+                            processCommandGeneration,
+                            attemptedRoot,
+                            launchedOwnerToken,
                             ::quiescePayload,
                             rejectFailed = false,
                             expectedPendingGeneration = expectedPendingGeneration,
@@ -1264,6 +1273,10 @@ class HermesService : Service() {
                 if (activationPending) {
                     val rollback = rollbackIfTeardownFree(
                         installer,
+                        generation,
+                        processCommandGeneration,
+                        attemptedRoot,
+                        launchedOwnerToken,
                         ::quiescePayload,
                         expectedPendingGeneration = expectedPendingGeneration,
                     ) ?: return
@@ -1369,7 +1382,11 @@ class HermesService : Service() {
                 if (!ownerIsCurrentLocked(owner)) {
                     throw UnexpectedRunningPublicationException("Hermes process identity changed before RUNNING publication")
                 }
-                if (!installer.markHealthy(expectedPendingGeneration, ::quiescePayload)) {
+                if (!installer.markHealthy(
+                        expectedPendingGeneration,
+                        ::quiescePayload,
+                        processWidePublicationLock,
+                    )) {
                     throw UnexpectedRunningPublicationException("payload healthy-state CAS failed before RUNNING publication")
                 }
                 applyManifestIdentity(installer, manifest, updateError)
@@ -1459,24 +1476,60 @@ class HermesService : Service() {
 
     private fun rollbackIfTeardownFree(
         installer: PayloadInstaller,
-        beforeDiscard: (String) -> Unit,
+        generation: Long,
+        processCommandGeneration: Long,
+        expectedRoot: String?,
+        expectedOwnerToken: String?,
+        beforeDiscard: (String, () -> Boolean) -> Unit,
         rejectFailed: Boolean = true,
         expectedPendingGeneration: Long? = null,
     ): PayloadInstaller.RollbackResult? = synchronized(lifecycleLock) {
         synchronized(processWidePublicationLock) {
             synchronized(processWideCommandLock) {
-                if (stopping || teardownInProgress ||
-                    (processWideTeardownRequested.get() && processWideTeardownOwner !== serviceOwnerToken)) {
+                if (!rollbackAdmissionCurrentLocked(generation, processCommandGeneration, expectedRoot, expectedOwnerToken)) {
                     null
                 } else {
+                    val guardedBeforeDiscard: (String) -> Unit = { root ->
+                        if (!rollbackAdmissionCurrentLocked(generation, processCommandGeneration, expectedRoot, expectedOwnerToken)) {
+                            throw IOException("rollback admission changed before quiescence")
+                        }
+                        beforeDiscard(root) {
+                            rollbackAdmissionCurrentLocked(generation, processCommandGeneration, expectedRoot, expectedOwnerToken)
+                        }
+                        if (!rollbackAdmissionCurrentLocked(generation, processCommandGeneration, expectedRoot, expectedOwnerToken)) {
+                            throw IOException("rollback admission changed during quiescence")
+                        }
+                    }
                     installer.rollbackWithCommit(
-                        beforeDiscard,
+                        guardedBeforeDiscard,
                         rejectFailed,
                         expectedPendingGeneration,
                     )
                 }
             }
         }
+    }
+
+    private fun rollbackAdmissionCurrentLocked(
+        generation: Long,
+        processCommandGeneration: Long,
+        expectedRoot: String?,
+        expectedOwnerToken: String?,
+    ): Boolean {
+        if (!runtimePublicationIsCurrentLocked(generation, processCommandGeneration, expectedOwnerToken) ||
+            worker !== Thread.currentThread()) {
+            return false
+        }
+        val owner = processOwner
+        val pending = pendingProcessLaunch
+        if (expectedOwnerToken != null) {
+            if (owner != null && (owner.ownerToken != expectedOwnerToken ||
+                    (expectedRoot != null && owner.root != expectedRoot))) return false
+            if (pending != null && (pending.ownerToken != expectedOwnerToken ||
+                    (expectedRoot != null && pending.root != expectedRoot))) return false
+            if (owner == null && pending == null && process != null) return false
+        }
+        return true
     }
 
     private fun recoverPendingIfTeardownFree(

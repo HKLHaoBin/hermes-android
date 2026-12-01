@@ -831,7 +831,9 @@ class PayloadInstaller(private val context: Context) {
     fun markHealthy(
         expectedPendingGeneration: Long? = null,
         beforeDiscard: ((String) -> Unit)? = null,
-    ): Boolean = synchronized(activationStateLock) {
+        activationLock: Any? = null,
+    ): Boolean = withActivationFence(activationLock) {
+        synchronized(activationStateLock) {
         val state = readState()
         if (!state.optBoolean("pending", false)) {
             pruneSlots(beforeDiscard)
@@ -866,6 +868,7 @@ class PayloadInstaller(private val context: Context) {
         progress: (Float, String) -> Unit,
         cancelled: () -> Boolean = { false },
         beforeDiscard: ((String) -> Unit)? = null,
+        activationLock: Any? = null,
     ): Long? {
         val payloadId = manifest.getString("payload_id")
         validateSlotId(payloadId)
@@ -900,7 +903,14 @@ class PayloadInstaller(private val context: Context) {
         }
         if (FileTools.exists(candidate) && previous == payloadId && current != payloadId) {
             checkCancelled(cancelled)
-            val pendingGeneration = activateExisting(payloadId, current, manifest, cancelled, reusedPreviousGood = true)
+            val pendingGeneration = activateExisting(
+                payloadId,
+                current,
+                manifest,
+                cancelled,
+                reusedPreviousGood = true,
+                activationLock = activationLock,
+            )
             progress(1f, "运行环境已就绪")
             return pendingGeneration
         }
@@ -1030,7 +1040,13 @@ class PayloadInstaller(private val context: Context) {
                 FileTools.deleteTree(candidate)
                 throw IOException("candidate slot integrity validation failed")
             }
-            val pendingGeneration = activateExisting(payloadId, current, manifest, cancelled)
+            val pendingGeneration = activateExisting(
+                payloadId,
+                current,
+                manifest,
+                cancelled,
+                activationLock = activationLock,
+            )
             progress(1f, "运行环境已就绪")
             return pendingGeneration
         } catch (t: Throwable) {
@@ -1083,11 +1099,14 @@ class PayloadInstaller(private val context: Context) {
         manifest: JSONObject,
         cancelled: () -> Boolean = { false },
         reusedPreviousGood: Boolean = false,
+        activationLock: Any? = null,
     ): Long {
         checkCancelled(cancelled)
         if (!validateSlot(slotDir(payloadId), manifest)) throw IOException("refusing to activate unverified candidate")
         var pendingGeneration = -1L
-        synchronized(activationStateLock) {
+        withActivationFence(activationLock) {
+            synchronized(activationStateLock) {
+            checkCancelled(cancelled)
             val state = readState()
             val stateActive = state.optStringOrNull("active")
             if (stateActive != current) throw IOException("active slot changed during activation")
@@ -1100,6 +1119,7 @@ class PayloadInstaller(private val context: Context) {
             val previous = stateActive?.takeIf { it != payloadId } ?: retained
             val baseGeneration = state.optLong("generation", 0L)
             pendingGeneration = baseGeneration + 1L
+            checkCancelled(cancelled)
             val committed = writeState(
                 payloadId,
                 previous,
@@ -1110,10 +1130,14 @@ class PayloadInstaller(private val context: Context) {
                 expectedGeneration = baseGeneration,
             )
             if (!committed) throw IOException("active slot changed during activation")
+            }
         }
         checkCancelled(cancelled, pendingGeneration, payloadId)
         return pendingGeneration
     }
+
+    private inline fun <T> withActivationFence(lock: Any?, block: () -> T): T =
+        if (lock == null) block() else synchronized(lock) { block() }
 
     private fun checkCancelled(
         cancelled: () -> Boolean,
