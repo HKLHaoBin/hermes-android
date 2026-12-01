@@ -342,10 +342,32 @@ class LocalEnvironment:
         selection = manager[selection_start:selection_end]
         self.assertIn("canonicalEntry", selection)
         self.assertIn("canonicalPackageRoot", selection)
+        self.assertIn("canonicalExpected", selection)
+        self.assertIn("parts.size != 3", selection)
+        self.assertIn('parts[0] != "entries"', selection)
+        self.assertIn("parts[1] != name", selection)
+        self.assertIn("selectionPathIsExact", selection)
         self.assertIn("entry.absoluteFile", selection)
+        self.assertIn("expectedEntry.absoluteFile", selection)
+        self.assertIn("canonicalEntry != canonicalExpected", selection)
         self.assertIn("packageRoot.absoluteFile", selection)
         self.assertIn("isWithin(packageRoot", selection)
         self.assertIn("isWithin(toolchainRoot", selection)
+
+    def test_python_selection_rejects_package_root_nested_and_generation_aliases(self):
+        manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        start = manager.index("    def _selection_entry_identity")
+        end = manager.index("    def _selection_status", start)
+        selection = manager[start:end]
+        self.assertIn("len(parts) != 3", selection)
+        self.assertIn('parts[0] != "entries"', selection)
+        self.assertIn("parts[1] != name", selection)
+        self.assertIn("_valid_storage_generation", selection)
+        self.assertIn("entry != expected_entry", selection)
+        self.assertIn("canonical_entry != expected_canonical", selection)
+        resource_start = manager.index("    def _resource_alias_targets")
+        resource_end = manager.index("    def _resource_generation_alias_targets", resource_start)
+        self.assertIn("_selection_entry_identity", manager[resource_start:resource_end])
 
     def test_native_host_validation_enforces_package_min_sdk(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")

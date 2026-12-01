@@ -68,6 +68,7 @@ _TERMUX_LITERAL_START = r"(?:(?<![A-Za-z0-9_.+/-])|(?<=-L))"
 _TERMUX_LITERAL_END = r"(?![A-Za-z0-9_.+-])"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX40 = re.compile(r"^[0-9A-Fa-f]{40}$")
+_HEX12 = re.compile(r"^[0-9a-f]{12}$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+._-]*$")
 _RESOURCE_ALIAS_GENERATION = re.compile(r"^(?P<package>[a-z0-9][a-z0-9+._-]*)@(?P<generation>[0-9a-f]{4})$")
 _RESOURCE_ALIAS_TEMPORARY = re.compile(
@@ -228,6 +229,14 @@ def _storage_version(version: str) -> str:
         character if character.isalnum() or character in ".-_+" else f"%{ord(character):02X}"
         for character in version
     )
+
+
+def _valid_storage_generation(version: str, generation: str) -> bool:
+    expected = _storage_version(version)
+    if generation == expected:
+        return True
+    prefix = expected + "-"
+    return generation.startswith(prefix) and _HEX12.fullmatch(generation[len(prefix):]) is not None
 
 
 def _atomic_json(path: Path, data: Any) -> None:
@@ -904,6 +913,68 @@ class ToolchainStore:
         normalized_copy = spec.install_bytes
         return spec.artifact.size + spec.install_bytes + normalized_copy + 16 * 1024 * 1024
 
+    def _selection_entry_identity(
+        self,
+        name: str,
+        version: Any,
+        entry_name: Any,
+    ) -> tuple[Path | None, str]:
+        """Return only the exact, canonical package generation named by state."""
+        if not isinstance(version, str) or not version:
+            return None, "selection version is missing"
+        if not isinstance(entry_name, str) or not entry_name or "\\" in entry_name:
+            return None, "selection entry is unsafe"
+        relative = PurePosixPath(entry_name)
+        parts = relative.parts
+        if (
+            relative.is_absolute()
+            or len(parts) != 3
+            or parts[0] != "entries"
+            or parts[1] != name
+            or not _valid_storage_generation(version, parts[2])
+            or entry_name != f"entries/{name}/{parts[2]}"
+        ):
+            return None, "selection entry is not the exact package generation path"
+
+        generation = parts[2]
+        expected_entry = self.entries / name / generation
+        try:
+            entry = self._safe_path(self.root, entry_name)
+            if entry != expected_entry or entry.absolute() != expected_entry.absolute():
+                return None, "selection entry is not the exact package generation path"
+            root_canonical = self.root.resolve(strict=True)
+            entries_canonical = self.entries.resolve(strict=True)
+            package_canonical = expected_entry.parent.resolve(strict=True)
+            expected_canonical = expected_entry.resolve(strict=True)
+            for candidate, label in (
+                (self.entries, "entries directory"),
+                (expected_entry.parent, "package slot"),
+                (expected_entry, "generation"),
+            ):
+                metadata = candidate.lstat()
+                if _is_reparse_or_symlink(candidate, metadata):
+                    return None, f"selection {label} is a symlink or reparse point"
+                if not stat.S_ISDIR(metadata.st_mode):
+                    return None, f"selection {label} is not a directory"
+            canonical_entry = entry.resolve(strict=True)
+        except FileNotFoundError:
+            return None, "active entry is missing"
+        except (OSError, TransactionError, ValueError) as exc:
+            return None, f"selection entry is unsafe: {exc}"
+
+        if (
+            canonical_entry != expected_canonical
+            or entry.absolute() != canonical_entry
+            or expected_entry.absolute() != expected_canonical
+            or expected_entry.parent.absolute() != package_canonical
+            or not package_canonical.is_relative_to(entries_canonical)
+            or not canonical_entry.is_relative_to(root_canonical)
+            or not canonical_entry.is_relative_to(entries_canonical)
+            or not canonical_entry.is_relative_to(package_canonical)
+        ):
+            return None, "selection entry is not the exact canonical package generation"
+        return entry, ""
+
     def _selection_status(
         self,
         name: str,
@@ -918,20 +989,13 @@ class ToolchainStore:
         except CatalogError:
             return False, "package is not present in the current catalog"
         version = selected.get("version")
-        entry_name = selected.get("entry")
         if not isinstance(version, str) or not version:
             return False, "selection version is missing"
         if require_current_version and version != spec.version:
             return False, f"active version {version} is outdated; catalog requires {spec.version}"
-        if not isinstance(entry_name, str) or not entry_name or "\\" in entry_name:
-            return False, "selection entry is unsafe"
-        try:
-            entry = self._safe_path(self.root, entry_name)
-            expected_root = (self.entries / name).resolve()
-            if not entry.resolve().is_relative_to(expected_root):
-                return False, "selection entry is outside the package slot"
-        except (TransactionError, OSError, ValueError) as exc:
-            return False, f"selection entry is unsafe: {exc}"
+        entry, entry_reason = self._selection_entry_identity(name, version, selected.get("entry"))
+        if entry is None:
+            return False, entry_reason
         if not entry.is_dir():
             return False, "active entry is missing"
         manifest_path = entry / ".hermes-package.json"
@@ -1994,15 +2058,13 @@ class ToolchainStore:
                 continue
             if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
                 continue
-            try:
-                entry = self._safe_path(self.root, selected["entry"])
-                expected_root = (self.entries / name).resolve()
-                resolved = entry.resolve()
-            except (OSError, TransactionError, ValueError):
-                continue
-            if not resolved.is_relative_to(expected_root) or not entry.is_dir():
-                continue
-            desired[name] = entry
+            entry, _ = self._selection_entry_identity(
+                name,
+                selected.get("version"),
+                selected.get("entry"),
+            )
+            if entry is not None:
+                desired[name] = entry
         return desired
 
     def _resource_generation_alias_targets(self, active: dict[str, Any]) -> dict[str, Path]:
@@ -2445,18 +2507,17 @@ class ToolchainStore:
         """Return an export only when it stays inside its selected generation."""
         if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
             return None
+        entry, _ = self._selection_entry_identity(
+            name,
+            selected.get("version"),
+            selected.get("entry"),
+        )
+        if entry is None:
+            return None
         try:
-            entry = self._safe_path(self.root, selected["entry"])
             selected_entry = entry.resolve()
-            package_root = (self.entries / name).resolve()
-            if (
-                not entry.is_dir()
-                or not selected_entry.is_relative_to(self.root)
-                or not selected_entry.is_relative_to(package_root)
-            ):
-                return None
             exported = self._safe_path(self.root, relative).resolve()
-            if not exported.is_relative_to(self.root) or not exported.is_relative_to(selected_entry):
+            if not exported.is_relative_to(self.root.resolve()) or not exported.is_relative_to(selected_entry):
                 return None
             return str(exported)
         except (OSError, TransactionError, ValueError):

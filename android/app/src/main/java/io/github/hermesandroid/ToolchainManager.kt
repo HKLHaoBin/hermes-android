@@ -15,6 +15,7 @@ object ToolchainManager {
     private const val ROOT_NAME = "tools"
 
     private data class SelectionStatus(val state: String, val reason: String = "")
+    private val storageGenerationSuffix = Regex("^[0-9a-f]{12}$")
 
     fun root(context: Context): File {
         val filesDir = context.filesDir
@@ -253,6 +254,27 @@ object ToolchainManager {
         return null
     }
 
+    private fun storageVersion(version: String): String = buildString {
+        version.forEach { character ->
+            if (character.isLetterOrDigit() || character in ".-_+") {
+                append(character)
+            } else {
+                append('%')
+                append(character.code.toString(16).uppercase().padStart(2, '0'))
+            }
+        }
+    }
+
+    private fun generationMatches(version: String, generation: String): Boolean {
+        val expected = storageVersion(version)
+        if (generation == expected) return true
+        val prefix = "$expected-"
+        return generation.startsWith(prefix) && storageGenerationSuffix.matches(generation.removePrefix(prefix))
+    }
+
+    private fun selectionPathIsExact(relative: String, name: String, version: String, generation: String): Boolean =
+        relative == "entries/$name/$generation" && generationMatches(version, generation)
+
     private fun selectionStatus(
         context: Context,
         catalog: JSONObject,
@@ -278,9 +300,18 @@ object ToolchainManager {
         if (relative.isBlank() || relative.startsWith("/") || relative.contains("\\") || relative.split('/').contains("..")) {
             return SelectionStatus("corrupt", "active entry is unsafe")
         }
+        val parts = relative.split('/')
+        if (parts.size != 3 || parts[0] != "entries" || parts[1] != name) {
+            return SelectionStatus("corrupt", "active entry is not an exact package generation path")
+        }
+        val generation = parts[2]
+        if (!selectionPathIsExact(relative, name, version, generation)) {
+            return SelectionStatus("corrupt", "active entry generation does not match selection")
+        }
         val toolchainRoot = root(context).canonicalFile
         val entry = File(toolchainRoot, relative)
         val packageRoot = File(toolchainRoot, "entries/$name")
+        val expectedEntry = File(packageRoot, generation)
         val canonicalEntry = try {
             entry.canonicalFile
         } catch (_: IOException) {
@@ -291,8 +322,17 @@ object ToolchainManager {
         } catch (_: IOException) {
             return SelectionStatus("corrupt", "active package slot cannot be canonicalized")
         }
+        val canonicalExpected = try {
+            expectedEntry.canonicalFile
+        } catch (_: IOException) {
+            return SelectionStatus("corrupt", "active generation cannot be canonicalized")
+        }
         if (
+            relative != "entries/$name/$generation" ||
+            entry.absoluteFile != expectedEntry.absoluteFile ||
             entry.absoluteFile != canonicalEntry ||
+            expectedEntry.absoluteFile != canonicalExpected ||
+            canonicalEntry != canonicalExpected ||
             packageRoot.absoluteFile != canonicalPackageRoot ||
             !canonicalEntry.isDirectory ||
             !canonicalPackageRoot.isDirectory ||

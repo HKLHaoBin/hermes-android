@@ -673,8 +673,8 @@ class AndroidToolchainTests(unittest.TestCase):
         seen = {}
         collision = None
         for index in range(100_000):
-            name = f"generation-{index}"
-            key = hashlib.sha256(name.encode("utf-8")).hexdigest()[:4]
+            name = f"5.4.2-{index:012x}"
+            key = hashlib.sha256(f"gawk/{name}".encode("utf-8")).hexdigest()[:4]
             if key in seen:
                 collision = (seen[key], name)
                 break
@@ -704,11 +704,11 @@ class AndroidToolchainTests(unittest.TestCase):
         store = ToolchainStore(self.root / "tools", catalog)
         spec = catalog.package("gawk")
         first_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
-        second_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2-reinstall"
+        second_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2-000000000001"
         first_entry.mkdir(parents=True)
         second_entry.mkdir(parents=True)
         first_active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
-        second_active = {"gawk": {"entry": "entries/gawk/5.4.2-reinstall", "version": "5.4.2"}}
+        second_active = {"gawk": {"entry": "entries/gawk/5.4.2-000000000001", "version": "5.4.2"}}
         try:
             store._sync_resource_aliases(first_active)
             binary = self.root / "gawk-generation.elf"
@@ -1359,6 +1359,47 @@ class AndroidToolchainTests(unittest.TestCase):
         shutil.rmtree(self.root / "tools" / "entries" / "libfoo" / "1.0.0")
         row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "libfoo")
         self.assertEqual(row["state"], "corrupt")
+
+    def test_malformed_active_entry_identity_never_materializes_or_exports(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            store.install("gawk", archive, self.host())
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        state_path = self.root / "tools" / "state.json"
+        baseline = json.loads(state_path.read_text(encoding="utf-8"))
+        valid_entry = self.root / "tools" / "entries" / "gawk" / "1.0.0"
+        manifest = (valid_entry / ".hermes-package.json").read_bytes()
+        executable = valid_entry / "bin" / "gawk"
+        cases = {
+            "package-root": ("entries/gawk", self.root / "tools" / "entries" / "gawk"),
+            "nested": (
+                "entries/gawk/1.0.0/nested",
+                self.root / "tools" / "entries" / "gawk" / "1.0.0" / "nested",
+            ),
+        }
+        for label, (entry_name, forged_entry) in cases.items():
+            with self.subTest(label=label):
+                store._sync_resource_aliases(baseline["active"])
+                forged_entry.mkdir(parents=True, exist_ok=True)
+                (forged_entry / ".hermes-package.json").write_bytes(manifest)
+                forged_executable = forged_entry / "bin" / "gawk"
+                forged_executable.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(executable, forged_executable)
+
+                state = json.loads(json.dumps(baseline))
+                state["active"]["gawk"]["entry"] = entry_name
+                state["facts"]["packages"]["gawk"]["entry"] = entry_name
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+
+                row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "gawk")
+                self.assertEqual(row["state"], "corrupt")
+                self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
+                alias = self.root / ".t" / "gawk"
+                self.assertFalse(alias.exists() or alias.is_symlink())
 
     def test_path_traversal_archive_is_rejected_without_execution(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
