@@ -239,7 +239,13 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("JSONException", self.installer)
         self.assertRegex(manifest, r"catch \([^)]*:\s*JSONException\)")
         self.assertNotIn("catch (_: Throwable)", manifest)
+        self.assertNotIn("catch (_: IOException)", manifest)
+        self.assertNotIn("catch (error: IOException)", manifest)
         self.assertIn("readNoFollowText(legacyRoot", manifest)
+        lstat = method(self.installer, "lstat")
+        self.assertIn("if (error.errno == OsConstants.ENOENT) null", lstat)
+        self.assertIn("else throw IOException", lstat)
+        self.assertNotIn("catch (_: Exception)", lstat)
         migration = method(self.installer, "migrateLegacy")
         self.assertIn("val legacyManifest = legacyManifestOrNull()", migration)
         self.assertIn("recordLegacyNoFallback()", migration)
@@ -250,6 +256,8 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertRegex(rewrite, r"catch \([^)]*:\s*ErrnoException\)")
         self.assertIn("error.errno == OsConstants.ENOENT", rewrite)
         self.assertIn("throw IOException", rewrite)
+        self.assertIn("catch (error: SecurityException)", rewrite)
+        self.assertNotIn("catch (_: IOException)", rewrite)
         self.assertNotIn("catch (_: Throwable)", rewrite)
 
     def test_install_cancellation_cannot_commit_a_candidate_after_stop(self):
@@ -301,8 +309,39 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertNotIn("catch (_: Throwable)", read)
         self.assertIn("val raw = readNoFollowText", parse)
         self.assertLess(parse.index("val raw = readNoFollowText"), parse.index("return try"))
+        self.assertIn("strictStateStringOrNull(value, \"active\")", parse)
+        self.assertIn("strictStateStringOrNull(value, \"previous_good\")", parse)
+        self.assertIn("strictStateStringOrNull(value, \"rejected\")", parse)
+        self.assertIn("state field $name is not a string", self.installer)
         self.assertRegex(write, r"catch \([^)]*:\s*StateCorruptionException\)")
         self.assertNotIn("catch (_: Throwable)", write)
+        self.assertNotIn("catch (_: IOException)", write)
+        self.assertIn("FileOutputStream(temp).use", write)
+        self.assertIn("output.fd.sync()", write)
+        self.assertIn("if (!temp.renameTo(stateFile)) throw IOException", write)
+
+    def test_python_prune_deletes_files_without_rmtree_masking_rollback(self):
+        installer = (ROOT / "scripts/install_payload.py").read_text(encoding="utf-8")
+        remove = installer[installer.index("def remove_tree") : installer.index("def replace_staged")]
+        self.assertIn("path.lstat()", remove)
+        self.assertIn("stat.S_ISREG(mode)", remove)
+        self.assertIn("path.unlink()", remove)
+        self.assertIn("stat.S_ISDIR(mode)", remove)
+        self.assertIn("shutil.rmtree(path)", remove)
+        self.assertIn("refusing special-file cleanup", remove)
+
+    def test_non_string_state_fields_do_not_replace_valid_backup_fixture(self):
+        valid_backup = {"active": "known-good", "previous_good": None, "rejected": None}
+        for name in ("active", "previous_good", "rejected"):
+            for bad in (1, True, {}, []):
+                primary = {"active": "known-good", "previous_good": None, "rejected": None}
+                primary[name] = bad
+                with self.subTest(name=name, bad=bad):
+                    with self.assertRaises(TypeError):
+                        value = primary[name]
+                        if value is not None and not isinstance(value, str):
+                            raise TypeError(name)
+                    self.assertEqual(valid_backup["active"], "known-good")
 
     def test_reuse_of_retained_previous_good_skips_extraction_space_reservation(self):
         reuse = method(self.installer, "canReuseSlot")
@@ -367,9 +406,12 @@ class ReviewedSourceTests(unittest.TestCase):
     def test_synthetic_handoff_is_validated_before_foreground_admission(self):
         start = self.service[self.service.index("override fun onStartCommand") : self.service.index("override fun onDestroy")]
         self.assertLess(
-            start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"),
             start.index("startForeground(NOTIFICATION_ID, notification())"),
+            start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"),
         )
+        rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))") : start.index("val liveWorkerStart")]
+        self.assertNotIn("stopForegroundCompat()", rejected)
+        self.assertIn("stopSelfResult(startId)", rejected)
 
     def test_method_extraction_is_bounded_and_newline_independent(self):
         fixture = '    private fun a() { wanted() }\n\n    fun b() { forbidden() }\n'

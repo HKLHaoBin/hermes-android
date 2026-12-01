@@ -16,6 +16,61 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PayloadSmokeContractTests(unittest.TestCase):
+    def test_remove_tree_unlinks_regular_state_and_receipt_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "hermes-agent.active.json"
+            receipt = root / "payload.receipt.json"
+            directory = root / "slot"
+            directory.mkdir()
+            (directory / "payload").write_bytes(b"payload")
+            state.write_text("{\"pending\":true}\n", encoding="utf-8")
+            receipt.write_text("{\"status\":\"backup-cleanup-pending\"}\n", encoding="utf-8")
+
+            install_payload.remove_tree(state)
+            install_payload.remove_tree(receipt)
+            install_payload.remove_tree(directory)
+
+            self.assertFalse(state.exists())
+            self.assertFalse(receipt.exists())
+            self.assertFalse(directory.exists())
+
+    def test_first_install_rollback_preserves_original_state_write_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "payload.zip"
+            manifest = root / "payload.json"
+            dest = root / "files" / "hermes-agent-slots" / "payload-a"
+            state = root / "files" / "hermes-agent.active.json"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("bin/hermes", "first-install")
+            manifest.write_text(json.dumps({
+                "format": 2,
+                "payload_id": "payload-a",
+                "placeholders": {"root": "@@ROOT@@", "prefix": "@@PREFIX@@"},
+                "rewrite": [], "symlinks": [], "executables": [],
+            }), encoding="utf-8")
+            original_write_state = install_payload.write_state
+            calls = 0
+
+            def fail_final_state(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("original final state failure")
+                return original_write_state(*args, **kwargs)
+
+            argv = [
+                "install_payload.py", "--zip", str(archive), "--manifest", str(manifest),
+                "--dest", str(dest), "--final-root", "/files/hermes-agent-slots/payload-a",
+                "--slot-root", str(root / "files" / "hermes-agent-slots"), "--state", str(state),
+            ]
+            with patch.object(sys, "argv", argv), patch.object(install_payload, "write_state", side_effect=fail_final_state):
+                with self.assertRaisesRegex(OSError, "original final state failure"):
+                    install_payload.main()
+            self.assertFalse(dest.exists())
+            self.assertFalse(state.exists())
+
     def test_installer_fixture_writes_versioned_slot_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

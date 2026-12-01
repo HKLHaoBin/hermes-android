@@ -120,6 +120,7 @@ class HermesService : Service() {
             ACTION_RESTART -> Command.RESTART
             else -> Command.START
         }
+        startForeground(NOTIFICATION_ID, notification())
         val syntheticHandoff = intent?.getBooleanExtra(EXTRA_TEARDOWN_HANDOFF, false) == true
         if (syntheticHandoff && !acceptTeardownHandoff(intent)) {
             // A rejected delayed start still consumes its own start id. The
@@ -128,7 +129,6 @@ class HermesService : Service() {
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        startForeground(NOTIFICATION_ID, notification())
         val liveWorkerStart = command == Command.START && !syntheticHandoff && synchronized(lifecycleLock) {
             worker?.isAlive == true && !workerRetiring && process?.isAliveCompat() != false &&
                 !stopping && !teardownInProgress &&

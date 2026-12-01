@@ -37,10 +37,22 @@ def write_state(path: Path, *, active: str | None, previous_good: str | None,
 
 
 def remove_tree(path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    info = path.lstat()
     if path.is_symlink():
         path.unlink()
-    elif path.exists():
+        return
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if getattr(info, "st_file_attributes", 0) & reparse:
+        raise OSError(f"refusing reparse-point cleanup: {path}")
+    mode = info.st_mode
+    if stat.S_ISDIR(mode):
         shutil.rmtree(path)
+    elif stat.S_ISREG(mode):
+        path.unlink()
+    else:
+        raise OSError(f"refusing special-file cleanup: {path}")
 
 
 def replace_staged(staging: Path, dest: Path) -> Path | None:

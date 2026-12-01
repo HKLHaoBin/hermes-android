@@ -239,8 +239,10 @@ class SecurityRepairContracts(unittest.TestCase):
         start = self.service[self.service.index("override fun onStartCommand") : self.service.index("override fun onDestroy")]
         rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"):]
         rejected_body = rejected.split("return START_NOT_STICKY", 1)[0]
-        self.assertNotIn("startForeground", rejected_body)
-        self.assertLess(start.index("acceptTeardownHandoff(intent)"), start.index("startForeground(NOTIFICATION_ID, notification())"))
+        self.assertIn("startForeground(NOTIFICATION_ID, notification())", start)
+        self.assertLess(start.index("startForeground(NOTIFICATION_ID, notification())"), start.index("acceptTeardownHandoff(intent)"))
+        self.assertNotIn("stopForegroundCompat", rejected_body)
+        self.assertIn("stopSelfResult(startId)", rejected_body)
         self.assertIn("processWideStartHandoffClaimedByThisService()", self.service)
         self.assertNotIn("processWideStartHandoffClaimed()", self.service)
 

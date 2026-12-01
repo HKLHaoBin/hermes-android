@@ -1128,13 +1128,13 @@ class PayloadInstaller(private val context: Context) {
                 (value.has("reused_previous_good") && value.get("reused_previous_good") !is Boolean)) {
                 throw StateCorruptionException("invalid payload state")
             }
-            value.optStringOrNull("active")?.let {
+            strictStateStringOrNull(value, "active")?.let {
                 if (!isSafeSlotId(it)) throw StateCorruptionException("invalid payload state")
             }
-            value.optStringOrNull("previous_good")?.let {
+            strictStateStringOrNull(value, "previous_good")?.let {
                 if (!isSafeSlotId(it)) throw StateCorruptionException("invalid payload state")
             }
-            value.optStringOrNull("rejected")?.let {
+            strictStateStringOrNull(value, "rejected")?.let {
                 if (!isSafeSlotId(it)) throw StateCorruptionException("invalid payload state")
             }
             value
@@ -1143,6 +1143,13 @@ class PayloadInstaller(private val context: Context) {
         } catch (error: JSONException) {
             throw StateCorruptionException("invalid payload state", error)
         }
+    }
+
+    private fun strictStateStringOrNull(value: JSONObject, name: String): String? {
+        if (!value.has(name) || value.isNull(name)) return null
+        val raw = value.get(name)
+        if (raw !is String) throw StateCorruptionException("state field $name is not a string")
+        return raw.takeIf { it.isNotBlank() }
     }
 
     private fun writeState(
