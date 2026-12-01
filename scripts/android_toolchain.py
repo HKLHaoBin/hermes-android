@@ -354,6 +354,36 @@ def _reject_symlink_components(path: Path, label: str) -> Path:
     return absolute
 
 
+def _reject_reparse_descendants(path: Path, label: str) -> None:
+    """Reject symlink/reparse descendants without traversing through them."""
+    root = Path(path)
+    try:
+        metadata = root.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TransactionError(f"cannot inspect {label}: {root}") from exc
+    pending: list[tuple[Path, os.stat_result]] = [(root, metadata)]
+    while pending:
+        current, current_metadata = pending.pop()
+        if _is_reparse_or_symlink(current, current_metadata):
+            raise TransactionError(f"{label} contains a symlink or reparse point: {current}")
+        if not stat.S_ISDIR(current_metadata.st_mode):
+            continue
+        try:
+            children = sorted(current.iterdir(), key=lambda item: item.name, reverse=True)
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect {label}: {current}") from exc
+        for child in children:
+            try:
+                child_metadata = child.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise TransactionError(f"cannot inspect {label}: {child}") from exc
+            pending.append((child, child_metadata))
+
+
 def _ensure_directory_no_follow(path: Path, label: str) -> Path:
     """Create a directory chain while rejecting links at every component."""
     absolute = _absolute_path(path)
@@ -438,6 +468,24 @@ def _open_no_follow(path: Path, flags: int, mode: int = 0o600) -> int:
         except OSError:
             pass
         raise
+
+
+def _sha256_no_follow(path: Path) -> str:
+    """Hash one regular file while binding the descriptor to its path inode."""
+    descriptor = _open_no_follow(path, os.O_RDONLY)
+    try:
+        digest = hashlib.sha256()
+        with os.fdopen(descriptor, "rb") as source:
+            descriptor = -1
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    finally:
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 def _writable_probe(root: Path) -> Path:
@@ -805,12 +853,45 @@ class ToolchainStore:
             else:
                 child.unlink(missing_ok=True)
 
+    def _resource_alias_target_live(self, target: Path, alias: Path) -> bool:
+        try:
+            metadata = target.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect resource alias target: {alias.name}") from exc
+        if _is_reparse_or_symlink(target, metadata):
+            raise TransactionError(f"resource alias target is a symlink or reparse point: {alias.name}")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise TransactionError(f"resource alias target is not a directory: {alias.name}")
+        return True
+
+    def _cleanup_orphaned_resource_aliases(self, state: dict[str, Any]) -> None:
+        """Remove aliases not backed by a live generation named by state."""
+        committed = self._state_entry_references(state)
+        if committed is None:
+            # A malformed state must not turn alias recovery into destructive GC.
+            return
+        alias_root = self._resource_alias_root()
+        if not alias_root.exists():
+            return
+        if not alias_root.is_dir():
+            raise TransactionError("resource alias directory is unsafe")
+        for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
+            if _RESOURCE_ALIAS_TEMPORARY.fullmatch(alias.name):
+                continue
+            target = self._validated_resource_alias_target(alias)
+            relative = target.relative_to(self.root).as_posix()
+            if relative not in committed or not self._resource_alias_target_live(target, alias):
+                # Unlink only the alias itself; never traverse its target.
+                alias.unlink()
+
     def _cleanup_orphaned_entries(self, state: dict[str, Any]) -> None:
         retained = self._state_entry_references(state)
         if retained is None:
             # A malformed selection must not turn recovery into destructive GC.
             return
-        retained.update(self._resource_alias_reserved_entries())
+        retained.update(self._resource_alias_reserved_entries(state))
         try:
             entries_metadata = self.entries.lstat()
         except FileNotFoundError:
@@ -848,6 +929,7 @@ class ToolchainStore:
     def _reconcile_storage(self, state: dict[str, Any]) -> None:
         self._cleanup_temporary_resource_aliases()
         self._cleanup_staging_transactions()
+        self._cleanup_orphaned_resource_aliases(state)
         self._cleanup_orphaned_entries(state)
 
     def _state_locked(self) -> dict[str, Any]:
@@ -1000,8 +1082,17 @@ class ToolchainStore:
             return False, "active entry is missing"
         manifest_path = entry / ".hermes-package.json"
         try:
+            manifest_metadata = manifest_path.lstat()
+            if (
+                _is_reparse_or_symlink(manifest_path, manifest_metadata)
+                or not stat.S_ISREG(manifest_metadata.st_mode)
+                or getattr(manifest_metadata, "st_nlink", 1) != 1
+            ):
+                return False, "package manifest is not a regular single-link file"
             manifest = _read_json(manifest_path, None)
         except TransactionError:
+            return False, "package manifest is unreadable"
+        except OSError:
             return False, "package manifest is unreadable"
         if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
             return False, "package manifest is missing or invalid"
@@ -1021,17 +1112,34 @@ class ToolchainStore:
             return False, "package manifest entrypoints are invalid"
         if require_current_version and manifest_entrypoints != list(spec.entrypoints):
             return False, "package manifest entrypoints do not match catalog"
+        entrypoint_hashes = manifest.get("entrypoint_sha256")
+        if not isinstance(entrypoint_hashes, dict):
+            return False, "package manifest entrypoint hashes are missing"
         for relative in manifest_entrypoints:
             try:
                 path = self._safe_path(entry, relative)
             except TransactionError as exc:
                 return False, str(exc)
-            if not path.is_file():
-                return False, f"declared entrypoint missing: {relative}"
+            expected_hash = entrypoint_hashes.get(relative)
+            if not isinstance(expected_hash, str) or not _HEX64.fullmatch(expected_hash):
+                return False, f"declared entrypoint hash is invalid: {relative}"
+            try:
+                metadata = path.lstat()
+                if (
+                    _is_reparse_or_symlink(path, metadata)
+                    or not stat.S_ISREG(metadata.st_mode)
+                    or getattr(metadata, "st_nlink", 1) != 1
+                ):
+                    return False, f"declared entrypoint is not a regular single-link file: {relative}"
+                actual_hash = _sha256_no_follow(path)
+            except (FileNotFoundError, OSError, TransactionError):
+                return False, f"declared entrypoint is missing or unreadable: {relative}"
+            if actual_hash != expected_hash:
+                return False, f"declared entrypoint bytes do not match manifest: {relative}"
             try:
                 # Windows does not preserve POSIX executable mode bits; Android
                 # runs on POSIX and enforces the bit during real activation.
-                if os.name != "nt" and not (path.stat().st_mode & stat.S_IXUSR):
+                if os.name != "nt" and not (metadata.st_mode & stat.S_IXUSR):
                     return False, f"declared entrypoint is not executable: {relative}"
             except OSError:
                 return False, f"declared entrypoint cannot be inspected: {relative}"
@@ -1660,7 +1768,9 @@ class ToolchainStore:
                 raise TransactionError(
                     f"resource subpath is unsafe: {package}/{relative.as_posix()}"
                 ) from exc
-            _reject_symlink_components(candidate, f"resource subpath {package}/{relative.as_posix()}")
+            label = f"resource subpath {package}/{relative.as_posix()}"
+            _reject_symlink_components(candidate, label)
+            _reject_reparse_descendants(candidate, label)
             try:
                 canonical = candidate.resolve(strict=False)
             except (OSError, ValueError) as exc:
@@ -1677,12 +1787,17 @@ class ToolchainStore:
         alias_root = self._resource_alias_root()
         if alias.parent != alias_root:
             raise TransactionError(f"resource alias is outside alias directory: {alias.name}")
-        if not alias.is_symlink():
+        try:
+            alias_metadata = alias.lstat()
+        except OSError as exc:
+            raise TransactionError(f"resource alias is unreadable: {alias.name}") from exc
+        if not alias.is_symlink() or not _is_reparse_or_symlink(alias, alias_metadata):
             raise TransactionError(f"resource alias is not a symlink: {alias.name}")
         try:
+            entries_path = _reject_symlink_components(self.entries, "toolchain entries directory")
             target = alias.resolve(strict=False)
             root = self.root.resolve()
-            entries_root = self.entries.resolve()
+            entries_root = entries_path.resolve(strict=False)
             relative = target.relative_to(entries_root)
         except (OSError, ValueError) as exc:
             raise TransactionError(f"resource alias target is unsafe: {alias.name}") from exc
@@ -1692,6 +1807,14 @@ class ToolchainStore:
             or relative.parts[0] not in _BINARY_PACKAGE_RUNTIME_SUFFIXES
         ):
             raise TransactionError(f"resource alias target is unsafe: {alias.name}")
+        try:
+            target_metadata = target.lstat()
+        except FileNotFoundError:
+            target_metadata = None
+        except OSError as exc:
+            raise TransactionError(f"resource alias target is unreadable: {alias.name}") from exc
+        if target_metadata is not None and _is_reparse_or_symlink(target, target_metadata):
+            raise TransactionError(f"resource alias target is a symlink or reparse point: {alias.name}")
         return target, relative.parts[0]
 
     def _resource_alias_generation(
@@ -1982,16 +2105,27 @@ class ToolchainStore:
     def _validate_entry(self, spec: PackageSpec, entry: Path) -> None:
         for relative in spec.entrypoints:
             path = self._safe_path(entry, relative)
-            if not path.is_file():
-                raise TransactionError(f"declared entrypoint missing: {spec.name}/{relative}")
             try:
-                mode = path.stat().st_mode
+                metadata = path.lstat()
+                if (
+                    _is_reparse_or_symlink(path, metadata)
+                    or not stat.S_ISREG(metadata.st_mode)
+                    or getattr(metadata, "st_nlink", 1) != 1
+                ):
+                    raise TransactionError(
+                        f"declared entrypoint is not a regular single-link file: {spec.name}/{relative}"
+                    )
+                mode = metadata.st_mode
                 if not (mode & stat.S_IXUSR):
                     os.chmod(path, mode | stat.S_IXUSR)
             except OSError as exc:
                 raise TransactionError(f"cannot make entrypoint executable: {relative}") from exc
 
     def _write_manifest(self, spec: PackageSpec, entry: Path) -> None:
+        entrypoint_hashes = {
+            relative: _sha256_no_follow(self._safe_path(entry, relative))
+            for relative in spec.entrypoints
+        }
         _atomic_json(entry / ".hermes-package.json", {
             "schema_version": 1,
             "name": spec.name,
@@ -1999,6 +2133,7 @@ class ToolchainStore:
             "artifact_sha256": spec.artifact.sha256,
             "target": self.catalog.target["triple"],
             "entrypoints": list(spec.entrypoints),
+            "entrypoint_sha256": entrypoint_hashes,
         })
 
     @staticmethod
@@ -2047,8 +2182,11 @@ class ToolchainStore:
             snapshot[alias.name] = os.readlink(alias)
         return True, snapshot
 
-    def _resource_alias_reserved_entries(self) -> set[str]:
-        """Return package-generation roots retained by any historical alias."""
+    def _resource_alias_reserved_entries(self, state: dict[str, Any]) -> set[str]:
+        """Return live alias targets also named by committed state."""
+        committed = self._state_entry_references(state)
+        if committed is None:
+            return set()
         self._cleanup_temporary_resource_aliases()
         alias_root = self._resource_alias_root()
         if not alias_root.exists():
@@ -2058,7 +2196,9 @@ class ToolchainStore:
         reserved: set[str] = set()
         for alias in alias_root.iterdir():
             target = self._validated_resource_alias_target(alias)
-            reserved.add(target.relative_to(self.root).as_posix())
+            relative = target.relative_to(self.root).as_posix()
+            if relative in committed and self._resource_alias_target_live(target, alias):
+                reserved.add(relative)
         return reserved
 
     def _restore_resource_aliases(self, snapshot: tuple[bool, dict[str, str | None]]) -> None:
@@ -2346,7 +2486,7 @@ class ToolchainStore:
             for selected in selection.values()
             if isinstance(selected, dict)
         }
-        reserved.update(self._resource_alias_reserved_entries())
+        reserved.update(self._resource_alias_reserved_entries({"active": active, "previous": previous}))
         entry = self.entries / spec.name / _storage_version(spec.version)
         if entry.relative_to(self.root).as_posix() in reserved:
             while True:

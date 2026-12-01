@@ -2,11 +2,17 @@ package io.github.hermesandroid
 
 import android.content.Context
 import android.os.Build
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 
 /** App-private bridge for the versioned Android toolchain catalog and facts. */
 object ToolchainManager {
@@ -16,6 +22,69 @@ object ToolchainManager {
 
     private data class SelectionStatus(val state: String, val reason: String = "")
     private val storageGenerationSuffix = Regex("^[0-9a-f]{12}$")
+    private val sha256Pattern = Regex("^[0-9a-fA-F]{64}$")
+
+    private fun regularSingleLink(stat: StructStat): Boolean =
+        OsConstants.S_ISREG(stat.st_mode) && stat.st_nlink == 1L
+
+    private fun sameIdentity(left: StructStat, right: StructStat): Boolean =
+        left.st_dev == right.st_dev && left.st_ino == right.st_ino
+
+    /** Read a regular single-link file while binding the descriptor to its path. */
+    private fun stableFileBytes(file: File): ByteArray? {
+        val before = try {
+            Os.lstat(file.absolutePath)
+        } catch (error: ErrnoException) {
+            if (error.errno == OsConstants.ENOENT) return null
+            throw IOException("cannot inspect ${file.absolutePath}", error)
+        }
+        if (!regularSingleLink(before)) throw IOException("file is not a regular single-link file: ${file.name}")
+        return try {
+            FileInputStream(file).use { input ->
+                val opened = Os.fstat(input.fd)
+                if (!regularSingleLink(opened) || !sameIdentity(before, opened)) {
+                    throw IOException("file changed while opening: ${file.name}")
+                }
+                val bytes = input.readBytes()
+                val after = Os.lstat(file.absolutePath)
+                if (!regularSingleLink(after) || !sameIdentity(before, after)) {
+                    throw IOException("file changed while reading: ${file.name}")
+                }
+                bytes
+            }
+        } catch (error: ErrnoException) {
+            throw IOException("cannot read ${file.absolutePath}", error)
+        }
+    }
+
+    private fun stableSha256(file: File): String? {
+        val before = try {
+            Os.lstat(file.absolutePath)
+        } catch (_: ErrnoException) {
+            return null
+        }
+        if (!regularSingleLink(before)) return null
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { input ->
+                val opened = Os.fstat(input.fd)
+                if (!regularSingleLink(opened) || !sameIdentity(before, opened)) return null
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            val after = Os.lstat(file.absolutePath)
+            if (!regularSingleLink(after) || !sameIdentity(before, after)) return null
+            digest.digest().joinToString("") { byte ->
+                "%02x".format(byte.toInt() and 0xff)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun root(context: Context): File {
         val filesDir = context.filesDir
@@ -49,14 +118,35 @@ object ToolchainManager {
     /** Copy the APK-verified catalog into the durable app-private tool root. */
     fun ensureCatalog(context: Context): File? {
         return try {
-            val destination = File(root(context), "catalog.json")
+            val toolchainRoot = root(context)
+            val destination = File(toolchainRoot, "catalog.json")
+            val canonicalDestination = destination.canonicalFile
+            if (
+                destination.absoluteFile != canonicalDestination ||
+                !isWithin(toolchainRoot, canonicalDestination)
+            ) {
+                throw IOException("toolchain catalog escapes app-private root")
+            }
             val bytes = context.assets.open(CATALOG_ASSET).use { it.readBytes() }
-            if (!destination.isFile || !destination.readBytes().contentEquals(bytes)) {
-                val temporary = File(destination.parentFile, ".catalog-${System.nanoTime()}.tmp")
+            val existing = stableFileBytes(destination)
+            if (existing == null || !existing.contentEquals(bytes)) {
+                val temporary = File(toolchainRoot, ".catalog-${System.nanoTime()}.tmp")
+                if (stableFileBytes(temporary) != null) {
+                    throw IOException("toolchain catalog temporary path already exists")
+                }
                 FileOutputStream(temporary).use { it.write(bytes) }
+                val written = stableFileBytes(temporary)
+                if (written == null || !written.contentEquals(bytes)) {
+                    temporary.delete()
+                    throw IOException("toolchain catalog temporary file changed")
+                }
                 if (!temporary.renameTo(destination)) {
                     temporary.delete()
                     throw IOException("cannot activate toolchain catalog")
+                }
+                val activated = stableFileBytes(destination)
+                if (activated == null || !activated.contentEquals(bytes)) {
+                    throw IOException("activated toolchain catalog changed")
                 }
             }
             destination
@@ -77,7 +167,8 @@ object ToolchainManager {
             }
         }
         return try {
-            val catalog = JSONObject(catalogFile.readText(Charsets.UTF_8))
+            val catalogBytes = stableFileBytes(catalogFile) ?: throw IOException("catalog is missing")
+            val catalog = JSONObject(String(catalogBytes, Charsets.UTF_8))
             val stateFile = File(root(context), "state.json")
             val state = if (!stateFile.exists()) {
                 emptyState(catalog)
@@ -168,7 +259,8 @@ object ToolchainManager {
     fun environmentSnapshot(context: Context): EnvironmentSnapshot {
         val catalogFile = ensureCatalog(context) ?: return EnvironmentSnapshot(emptyList(), emptyList())
         val catalog = try {
-            JSONObject(catalogFile.readText(Charsets.UTF_8))
+            val catalogBytes = stableFileBytes(catalogFile) ?: return EnvironmentSnapshot(emptyList(), emptyList())
+            JSONObject(String(catalogBytes, Charsets.UTF_8))
         } catch (_: Exception) {
             return EnvironmentSnapshot(emptyList(), emptyList())
         }
@@ -346,8 +438,9 @@ object ToolchainManager {
         }
         val manifestFile = File(canonicalEntry, ".hermes-package.json")
         val manifest = try {
-            if (!manifestFile.isFile) return SelectionStatus("corrupt", "package manifest is missing")
-            JSONObject(manifestFile.readText(Charsets.UTF_8))
+            val manifestBytes = stableFileBytes(manifestFile)
+                ?: return SelectionStatus("corrupt", "package manifest is missing")
+            JSONObject(String(manifestBytes, Charsets.UTF_8))
         } catch (_: Exception) {
             return SelectionStatus("corrupt", "package manifest is unreadable")
         }
@@ -367,6 +460,8 @@ object ToolchainManager {
         if (!sameJsonArray(declared, catalogEntrypoints)) {
             return SelectionStatus("corrupt", "package manifest entrypoints do not match catalog")
         }
+        val entrypointHashes = manifest.optJSONObject("entrypoint_sha256")
+            ?: return SelectionStatus("corrupt", "package manifest entrypoint hashes are missing")
         for (i in 0 until declared.length()) {
             val entrypoint = declared.optString(i)
             if (entrypoint.isBlank() || entrypoint.startsWith("/") || entrypoint.contains("\\") || entrypoint.split('/').contains("..")) {
@@ -380,6 +475,14 @@ object ToolchainManager {
                 !isWithin(canonicalEntry, file)
             ) {
                 return SelectionStatus("corrupt", "declared entrypoint is missing, outside toolchain root, or not executable: $entrypoint")
+            }
+            val expectedEntrypointHash = entrypointHashes.optString(entrypoint, "")
+            if (!sha256Pattern.matches(expectedEntrypointHash)) {
+                return SelectionStatus("corrupt", "declared entrypoint hash is invalid: $entrypoint")
+            }
+            val actualEntrypointHash = stableSha256(file)
+            if (actualEntrypointHash == null || !actualEntrypointHash.equals(expectedEntrypointHash, ignoreCase = true)) {
+                return SelectionStatus("corrupt", "declared entrypoint bytes do not match manifest: $entrypoint")
             }
         }
         return SelectionStatus("active")

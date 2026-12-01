@@ -150,8 +150,12 @@ class AndroidToolchainSourceTests(unittest.TestCase):
     def test_direct_agent_launcher_propagates_resource_alias_fd(self):
         self.assertIn("tools/environments/local.py", self.runtime_fixes)
         self.assertIn("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD", self.runtime_fixes)
+        self.assertIn("HERMES_ANDROID_TOOLCHAIN_ROOT", self.runtime_fixes)
         self.assertIn("_toolchain_alias_pass_fds", self.runtime_fixes)
+        self.assertIn("os.stat", self.runtime_fixes)
         self.assertIn("os.fstat(3)", self.runtime_fixes)
+        self.assertIn("st_dev", self.runtime_fixes)
+        self.assertIn("st_ino", self.runtime_fixes)
         self.assertIn("os.set_inheritable(3, True)", self.runtime_fixes)
         self.assertIn("pass_fds=_toolchain_alias_pass_fds", self.runtime_fixes)
         self.assertIn('run_env.get("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD")', self.runtime_fixes)
@@ -205,20 +209,36 @@ class LocalEnvironment:
 '''
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
             stage = Path(temp)
+            (stage / "files/tools").mkdir(parents=True)
             target = stage / "app/tools/environments/local.py"
             target.parent.mkdir(parents=True)
             target.write_text(source, encoding="utf-8")
             patch_agent_launcher(stage)
             patched = target.read_text(encoding="utf-8")
             namespace = {}
-            with patch.dict(os.environ, {}, clear=True), patch("os.fstat"), patch("os.set_inheritable"), patch(
-                "subprocess.Popen"
-            ) as popen:
+            expected = type("Stat", (), {"st_dev": 11, "st_ino": 22})()
+            with patch.dict(os.environ, {}, clear=True), patch("os.fstat", return_value=expected) as fstat, patch(
+                "os.stat", return_value=expected
+            ) as stat_call, patch("os.set_inheritable"), patch("subprocess.Popen") as popen:
                 exec(compile(patched, str(target), "exec"), namespace)
                 namespace["LocalEnvironment"]()._run_bash(
-                    ["sh"], {"HERMES_ANDROID_TOOLCHAIN_ALIAS_FD": "3"}
+                    ["sh"], {
+                        "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD": "3",
+                        "HERMES_ANDROID_TOOLCHAIN_ROOT": str(stage / "files/tools"),
+                    }
                 )
                 self.assertEqual(popen.call_args.kwargs["pass_fds"], (3,))
+                self.assertTrue(fstat.called)
+                self.assertTrue(stat_call.called)
+                popen.reset_mock()
+                fstat.return_value = type("Stat", (), {"st_dev": 33, "st_ino": 44})()
+                namespace["LocalEnvironment"]()._run_bash(
+                    ["sh"], {
+                        "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD": "3",
+                        "HERMES_ANDROID_TOOLCHAIN_ROOT": str(stage / "files/tools"),
+                    }
+                )
+                self.assertEqual(popen.call_args.kwargs["pass_fds"], ())
                 popen.reset_mock()
                 namespace["LocalEnvironment"]()._run_bash(["sh"], {})
                 self.assertEqual(popen.call_args.kwargs["pass_fds"], ())
@@ -237,6 +257,7 @@ class LocalEnvironment:
         self.assertIn("_reconcile_resource_aliases", manager)
         self.assertIn("_resource_alias_generation", manager)
         self.assertIn("_resource_alias_reserved_entries", manager)
+        self.assertIn("_cleanup_orphaned_resource_aliases", manager)
         self.assertIn("generation resource alias target changed", manager)
         self.assertIn("_state_locked", manager)
         for label in ("MODULESDIR", "ENGINESDIR", "OPENSSLDIR"):
@@ -256,7 +277,15 @@ class LocalEnvironment:
         self.assertIn("selectionStatus", manager)
         self.assertIn(".hermes-package.json", manager)
         self.assertIn("artifact_sha256", manager)
+        self.assertIn("entrypoint_sha256", manager)
         self.assertIn("entrypoints", manager)
+        self.assertIn("MessageDigest", manager)
+        self.assertIn("FileInputStream", manager)
+        self.assertIn("Os.lstat", manager)
+        self.assertIn("Os.fstat", manager)
+        self.assertIn("st_nlink", manager)
+        self.assertIn("st_dev", manager)
+        self.assertIn("st_ino", manager)
         self.assertIn('SelectionStatus("outdated"', manager)
         self.assertIn("activeTreeValid", manager)
         self.assertIn("hostCompatible(context, catalog, record)", manager)
@@ -335,6 +364,20 @@ class LocalEnvironment:
         self.assertIn("canonicalRoot == canonicalFilesDir", root)
         self.assertIn("throw", root)
 
+    def test_native_catalog_copy_rejects_links_and_binds_stable_file_identity(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        catalog_start = manager.index("    fun ensureCatalog(context: Context)")
+        catalog_end = manager.index("\n\n    fun inventoryJson", catalog_start)
+        catalog = manager[catalog_start:catalog_end]
+        self.assertIn("canonicalFile", catalog)
+        self.assertIn("isWithin", catalog)
+        self.assertIn("Os.lstat", manager)
+        self.assertIn("Os.fstat", manager)
+        self.assertIn("OsConstants.S_ISREG", manager)
+        self.assertIn("st_nlink", manager)
+        self.assertIn("st_dev", manager)
+        self.assertIn("st_ino", manager)
+
     def test_native_selection_rejects_lexical_aliases_before_generation_checks(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
         selection_start = manager.index("    private fun selectionStatus")
@@ -382,8 +425,16 @@ class LocalEnvironment:
         validation_end = manager.index("    def _resource_alias_target_parts", validation_start)
         validation = manager[validation_start:validation_end]
         self.assertIn("_reject_symlink_components", validation)
+        self.assertIn("_reject_reparse_descendants", validation)
         self.assertIn("resolve(strict=False)", validation)
         self.assertIn("is_relative_to", validation)
+
+        selection_start = manager.index("    def _selection_status")
+        selection_end = manager.index("    def _active_tree_valid", selection_start)
+        selection = manager[selection_start:selection_end]
+        self.assertIn("entrypoint_sha256", selection)
+        self.assertIn("_sha256_no_follow", selection)
+        self.assertIn("st_nlink", selection)
 
     def test_native_host_validation_enforces_package_min_sdk(self):
         manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")

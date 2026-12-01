@@ -65,7 +65,17 @@ def patch_agent_launcher(stage):
         '''        _toolchain_alias_pass_fds = ()
         if not _IS_WINDOWS and run_env.get("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD") == "3":
             try:
-                os.fstat(3)
+                toolchain_root = run_env.get("HERMES_ANDROID_TOOLCHAIN_ROOT")
+                if not toolchain_root:
+                    raise OSError("toolchain alias root is missing")
+                files_dir = os.path.dirname(os.path.abspath(toolchain_root))
+                expected = os.stat(files_dir)
+                actual = os.fstat(3)
+                if (
+                    not os.path.isdir(files_dir)
+                    or (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
+                ):
+                    raise OSError("toolchain alias fd is not the filesDir anchor")
                 os.set_inheritable(3, True)
             except OSError:
                 pass

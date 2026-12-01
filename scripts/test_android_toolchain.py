@@ -508,6 +508,7 @@ class AndroidToolchainTests(unittest.TestCase):
         recovered.inventory(self.host())
 
         self.assertFalse(alias.exists() or alias.is_symlink())
+        self.assertFalse(entry.exists())
         self.assertEqual(recovered._state()["active"], {})
 
     def test_crash_left_temporary_resource_alias_is_reconciled_on_startup(self):
@@ -587,11 +588,46 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertTrue(active_entry.is_dir())
         self.assertTrue(previous_entry.is_dir())
         self.assertTrue(pending_entry.is_dir())
-        self.assertTrue(historical_entry.is_dir())
+        self.assertFalse(historical_entry.exists())
         self.assertFalse(orphan_entry.exists())
         self.assertFalse((self.root / "tools" / ".staging" / "crashed-transaction").exists())
-        self.assertTrue(historical_alias.is_symlink())
-        self.assertEqual(historical_alias.resolve(), historical_entry.resolve())
+        self.assertFalse(historical_alias.exists() or historical_alias.is_symlink())
+
+    def test_recovery_sweeps_uncommitted_and_dangling_resource_history_aliases(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        committed_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        orphan_entry = self.root / "tools" / "entries" / "gawk" / "orphaned"
+        orphan_entry.mkdir(parents=True)
+        (orphan_entry / "marker").write_text("orphan", encoding="utf-8")
+        dangling_entry = self.root / "tools" / "entries" / "gawk" / "dangling"
+        alias_root = self.root / ".t"
+        alias_root.mkdir()
+        orphan_alias = alias_root / store._resource_alias_name("gawk", orphan_entry)
+        dangling_alias = alias_root / store._resource_alias_name("gawk", dangling_entry)
+        try:
+            orphan_alias.symlink_to(orphan_entry, target_is_directory=True)
+            dangling_alias.symlink_to(dangling_entry, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+        state_path = self.root / "tools" / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "catalog_id": catalog.catalog_id,
+                "active": {},
+                "previous": {},
+            }),
+            encoding="utf-8",
+        )
+
+        ToolchainStore(self.root / "tools", catalog).inventory(self.host())
+
+        self.assertFalse(orphan_alias.exists() or orphan_alias.is_symlink())
+        self.assertFalse(dangling_alias.exists() or dangling_alias.is_symlink())
+        self.assertFalse(orphan_entry.exists())
+        self.assertFalse(committed_entry.exists())
 
     def test_recovery_rejects_reparse_staging_transaction_before_removal(self):
         catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
@@ -669,6 +705,49 @@ class AndroidToolchainTests(unittest.TestCase):
 
         active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
         with self.assertRaisesRegex(TransactionError, "resource subpath"):
+            store._sync_resource_aliases(active)
+        alias = self.root / ".t" / "gawk"
+        self.assertFalse(alias.exists() or alias.is_symlink())
+
+    def test_resource_alias_rejects_nested_symlinked_resource_descendant_before_publication(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        self.materialize_selection_entry(store, "gawk", entry)
+        nested = entry / "share" / "awk" / "nested"
+        outside = self.root / "outside-resource"
+        nested.parent.mkdir(parents=True)
+        outside.mkdir()
+        try:
+            nested.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
+        with self.assertRaisesRegex(TransactionError, "resource subpath"):
+            store._sync_resource_aliases(active)
+        alias = self.root / ".t" / "gawk"
+        self.assertFalse(alias.exists() or alias.is_symlink())
+
+    def test_resource_alias_rejects_nested_reparse_shaped_resource_descendant_before_publication(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        self.materialize_selection_entry(store, "gawk", entry)
+        nested = entry / "share" / "awk" / "nested"
+        nested.mkdir(parents=True)
+        module = __import__("android_toolchain")
+        real_check = module._is_reparse_or_symlink
+
+        def reparse_check(path, metadata=None):
+            if Path(path) == nested:
+                return True
+            return real_check(path, metadata)
+
+        active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
+        with patch("android_toolchain._is_reparse_or_symlink", side_effect=reparse_check), self.assertRaisesRegex(
+            TransactionError, "resource subpath"
+        ):
             store._sync_resource_aliases(active)
         alias = self.root / ".t" / "gawk"
         self.assertFalse(alias.exists() or alias.is_symlink())
@@ -801,7 +880,7 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertTrue(first_alias.is_symlink())
         self.assertEqual(first_alias.resolve(), first_entry.resolve())
         self.assertTrue(first_entry.is_dir())
-        self.assertNotEqual(store.inventory(self.host())["active"]["gawk"]["entry"], first)
+        self.assertEqual(store.inventory(self.host())["active"]["gawk"]["entry"], first)
 
     def test_historical_resource_alias_rejects_target_outside_entries(self):
         archive, digest, size = self.archive("gawk", "1.0.0")
@@ -873,6 +952,39 @@ class AndroidToolchainTests(unittest.TestCase):
             self.skipTest(f"symlink test unavailable: {exc}")
 
         self.assertNotIn(str(exported), store.environment(self.host())["path"])
+
+    def test_selection_rejects_hard_linked_entrypoint_and_does_not_export_it(self):
+        archive, digest, size = self.archive("tool", "1.0.0")
+        catalog = self.single_package_catalog("tool", digest, size, "bin/tool")
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("tool", archive, self.host())
+        entrypoint = self.root / "tools" / "entries" / "tool" / "1.0.0" / "bin" / "tool"
+        outside = self.root / "outside-executable"
+        outside.write_bytes(entrypoint.read_bytes())
+        if os.name != "nt":
+            outside.chmod(outside.stat().st_mode | 0o100)
+        try:
+            entrypoint.unlink()
+            os.link(outside, entrypoint)
+        except OSError as exc:
+            self.skipTest(f"hard-link test unavailable: {exc}")
+
+        row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "tool")
+        self.assertEqual(row["state"], "corrupt")
+        self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
+        self.assertEqual(outside.read_bytes(), entrypoint.read_bytes())
+
+    def test_selection_rejects_modified_installed_entrypoint_bytes(self):
+        archive, digest, size = self.archive("tool", "1.0.0")
+        catalog = self.single_package_catalog("tool", digest, size, "bin/tool")
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("tool", archive, self.host())
+        entrypoint = self.root / "tools" / "entries" / "tool" / "1.0.0" / "bin" / "tool"
+        entrypoint.write_bytes(b"#!/system/bin/sh\necho tampered\n")
+
+        row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "tool")
+        self.assertEqual(row["state"], "corrupt")
+        self.assertEqual(store.environment(self.host()), {"path": [], "ld_library_path": []})
 
     def test_install_without_archive_downloads_only_the_locked_artifact(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -1509,8 +1621,8 @@ class AndroidToolchainTests(unittest.TestCase):
         row = next(item for item in store.inventory(self.host())["packages"] if item["name"] == "gawk")
         self.assertEqual(row["state"], "outdated")
         self.assertFalse(current_alias.exists() or current_alias.is_symlink())
-        self.assertTrue(generation_alias.is_symlink())
-        self.assertEqual(generation_alias.resolve(), entry.resolve())
+        self.assertFalse(generation_alias.exists() or generation_alias.is_symlink())
+        self.assertFalse(entry.exists())
 
     def test_path_traversal_archive_is_rejected_without_execution(self):
         lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
