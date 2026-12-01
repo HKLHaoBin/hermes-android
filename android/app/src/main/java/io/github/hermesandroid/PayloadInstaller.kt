@@ -1165,8 +1165,11 @@ class PayloadInstaller(private val context: Context) {
         ensureSlotsRoot()
         val active = state.optStringOrNull("active")
         val previous = state.optStringOrNull("previous_good")
-        val validActive = active?.takeIf { validateSlot(slotDir(it), null) }
-        val validPrevious = previous?.takeIf { it != validActive && validateSlot(slotDir(it), null) }
+        val rejected = state.optStringOrNull("rejected")
+        val validActive = active?.takeIf { it != rejected && validateSlot(slotDir(it), null) }
+        val validPrevious = previous?.takeIf {
+            it != validActive && it != rejected && validateSlot(slotDir(it), null)
+        }
         val invalidActive = active != null && validActive == null
         val invalidPrevious = previous != null && validPrevious == null
         val newActive = validActive ?: validPrevious

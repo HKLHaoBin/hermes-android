@@ -907,6 +907,28 @@ class ReviewedSourceTests(unittest.TestCase):
         teardown = method(self.service, "teardownLoop")
         self.assertIn("if (stopSelfResult(teardownStartId)) stopForegroundCompat()", teardown)
 
+    def test_unresolved_lineage_clears_after_every_persisted_identity_is_proven_gone(self):
+        candidates = method(self.procutil, "ownedCandidates")
+        unresolved = tokens(candidates[candidates.index("if (lineage?.unresolved == true)"):])
+        self.assertNotIn("lineage.identities.isEmpty()", unresolved)
+        require_order(
+            unresolved,
+            "if (lineage.unresolvedIdentities.isNotEmpty())",
+            'throw IOException("process owner lineage is unresolved")',
+            "lineage.unresolved = false",
+        )
+
+    def test_prune_never_promotes_a_rejected_previous_good_slot(self):
+        prune = method(self.installer, "pruneSlots")
+        prune_tokens = tokens(prune)
+        require_order(
+            prune_tokens,
+            'val rejected = state.optStringOrNull("rejected")',
+            'val validPrevious = previous?.takeIf { it != validActive && it != rejected && validateSlot(slotDir(it), null) }',
+            "val newActive = validActive ?: validPrevious",
+        )
+        self.assertIn('rejected = state.optStringOrNull("rejected")', prune)
+
     def test_reused_pid_is_reconciled_without_dropping_unknown_live_safety(self):
         candidates = method(self.procutil, "ownedCandidates")
         self.assertIn("if (current.startTime <= 0L)", candidates)

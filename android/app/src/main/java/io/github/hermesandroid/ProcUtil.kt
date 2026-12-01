@@ -285,9 +285,11 @@ object ProcUtil {
             tracked += current
         }
         if (lineage?.unresolved == true) {
-            if (lineage.identities.isEmpty() || lineage.unresolvedIdentities.isNotEmpty()) {
+            if (lineage.unresolvedIdentities.isNotEmpty()) {
                 throw IOException("process owner lineage is unresolved")
             }
+            // Every previously unresolved identity was proven gone or reused;
+            // do not keep a durable teardown gate once no unresolved identity remains.
             lineage.unresolved = false
         }
         val exactOwners = snapshot
