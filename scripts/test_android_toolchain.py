@@ -2625,6 +2625,12 @@ class AndroidToolchainTests(unittest.TestCase):
         with self.assertRaises(TransactionError):
             store._extract_tar(tar_bytes(r"..\..\..\..\..\..\..\..\outside"), destination)
         with self.assertRaises(TransactionError):
+            store._extract_tar(tar_bytes(r"C:..\..\outside"), destination)
+        with self.assertRaises(TransactionError):
+            store._extract_tar(tar_bytes(r"\outside"), destination)
+        with self.assertRaises(TransactionError):
+            store._extract_tar(tar_bytes(r"\\server\share\outside"), destination)
+        with self.assertRaises(TransactionError):
             store._extract_tar(tar_bytes("/system/bin/sh"), destination)
         self.assertFalse((self.root / "outside").exists())
 

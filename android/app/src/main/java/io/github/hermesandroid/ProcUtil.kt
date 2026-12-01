@@ -39,15 +39,20 @@ object ProcUtil {
                 if (File("/proc/$pid").exists()) complete = false
                 continue
             }
-            val uid = try {
+            val status = try {
                 File("/proc/$pid/status").readLines()
-                    .firstOrNull { it.startsWith("Uid:") }
-                    ?.trim()
-                    ?.split(Regex("\\s+"))
-                    ?.getOrNull(1)
-                    ?.toIntOrNull()
             } catch (_: Exception) {
-                null
+                if (File("/proc/$pid").exists()) complete = false
+                continue
+            }
+            val uid = status.firstOrNull { it.startsWith("Uid:") }
+                ?.trim()
+                ?.split(Regex("\\s+"))
+                ?.getOrNull(1)
+                ?.toIntOrNull()
+            if (uid == null) {
+                if (File("/proc/$pid").exists()) complete = false
+                continue
             }
             val cmd = try {
                 File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).replace('\u0000', ' ').trim()
@@ -111,6 +116,7 @@ object ProcUtil {
             }
             observed.processes.firstOrNull {
                 it.ppid == Process.myPid() &&
+                    it.uid == Process.myUid() &&
                     it.cmdline.contains(exe) &&
                     (launchMarker == null || launchMarkerState(it.pid, launchMarker) == true)
             }?.let { return it.pid }
@@ -124,17 +130,25 @@ object ProcUtil {
         if (!observed.complete) return false
         return observed.processes.any {
             it.pid == pid &&
-                it.ppid == Process.myPid() &&
+            it.ppid == Process.myPid() &&
+                it.uid == Process.myUid() &&
                 it.cmdline.contains(exe) &&
                 launchMarkerState(it.pid, launchMarker) == true
         }
     }
 
-    private fun launchProcesses(launchMarker: String): ProcessSnapshot {
+    private fun launchProcesses(launchMarker: String, processIdentity: String? = null): ProcessSnapshot {
         val observed = snapshot()
         if (!observed.complete) return ProcessSnapshot(emptyList(), false)
         val matches = ArrayList<Proc>()
-        for (proc in observed.processes.filter { it.uid == Process.myUid() }) {
+        for (proc in observed.processes) {
+            if (proc.uid == null) {
+                val markerState = launchMarkerState(proc.pid, launchMarker)
+                if (markerState != false) return ProcessSnapshot(emptyList(), false)
+                continue
+            }
+            if (proc.uid != Process.myUid()) continue
+            if (processIdentity != null && !proc.cmdline.contains(processIdentity)) continue
             val markerState = launchMarkerState(proc.pid, launchMarker)
                 ?: return ProcessSnapshot(emptyList(), false)
             if (markerState) matches.add(proc)
@@ -142,17 +156,17 @@ object ProcUtil {
         return ProcessSnapshot(matches, true)
     }
 
-    fun hasLaunchProcesses(launchMarker: String): Boolean {
-        val observed = launchProcesses(launchMarker)
+    fun hasLaunchProcesses(launchMarker: String, processIdentity: String? = null): Boolean {
+        val observed = launchProcesses(launchMarker, processIdentity)
         return !observed.complete || observed.processes.isNotEmpty()
     }
 
-    fun stopMatchingLaunch(launchMarker: String): Boolean {
-        val matches = launchProcesses(launchMarker)
+    fun stopMatchingLaunch(launchMarker: String, processIdentity: String? = null): Boolean {
+        val matches = launchProcesses(launchMarker, processIdentity)
         if (!matches.complete) return false
         if (matches.processes.isEmpty()) return true
         val stopped = matches.processes.firstOrNull()?.let { stopTree(it.pid, launchMarker) } == true
-        val remaining = launchProcesses(launchMarker)
+        val remaining = launchProcesses(launchMarker, processIdentity)
         return stopped && remaining.complete && remaining.processes.isEmpty()
     }
 
@@ -161,6 +175,7 @@ object ProcUtil {
         if (!observed.complete) return -1
         val matches = observed.processes.filter {
             it.ppid == Process.myPid() &&
+                it.uid == Process.myUid() &&
                 it.cmdline.contains(exe) &&
                 launchMarkerState(it.pid, launchMarker) == true
         }
@@ -178,13 +193,16 @@ object ProcUtil {
         }
     }
 
-    private fun signalVerified(proc: Proc, launchMarker: String, sig: Int) {
+    private fun signalVerified(proc: Proc, launchMarker: String, sig: Int, requireMarker: Boolean = true) {
         val observed = snapshot()
         if (!observed.complete) return
         val current = observed.processes.firstOrNull {
             it.pid == proc.pid &&
+                it.uid == Process.myUid() &&
                 it.startTime == proc.startTime &&
-                launchMarkerState(it.pid, launchMarker) == true
+                (launchMarkerState(it.pid, launchMarker)?.let { markerState ->
+                    markerState || !requireMarker
+                } == true)
         } ?: return
         signal(current.pid, sig)
     }
@@ -194,26 +212,33 @@ object ProcUtil {
         val firstSnapshot = snapshot()
         if (!firstSnapshot.complete) return false
         val root = firstSnapshot.processes.firstOrNull {
-            it.pid == pid && launchMarkerState(it.pid, launchMarker) == true
+            it.pid == pid &&
+                it.uid == Process.myUid() &&
+                launchMarkerState(it.pid, launchMarker) == true
         } ?: return false
         val expectedStarts = linkedMapOf(pid to root.startTime)
         fun currentOwned(): ProcessSnapshot {
             val current = snapshot()
             if (!current.complete) return ProcessSnapshot(emptyList(), false)
-            val candidatePids = linkedSetOf(pid)
-            candidatePids.addAll(descendants(pid, current.processes))
-            candidatePids.addAll(expectedStarts.keys)
+            val descendantPids = descendants(pid, current.processes).toSet()
             val owned = ArrayList<Proc>()
             for (proc in current.processes) {
-                if (!candidatePids.contains(proc.pid)) continue
+                val isRoot = proc.pid == pid
+                val isKnown = expectedStarts.containsKey(proc.pid)
+                val isDescendant = descendantPids.contains(proc.pid)
+                if (!isRoot && !isKnown && !isDescendant) continue
+                if (proc.uid != Process.myUid()) return ProcessSnapshot(emptyList(), false)
                 val markerState = launchMarkerState(proc.pid, launchMarker)
                     ?: return ProcessSnapshot(emptyList(), false)
-                if (!markerState) continue
+                if (isRoot && !markerState) return ProcessSnapshot(emptyList(), false)
                 val expected = expectedStarts[proc.pid]
                 if (expected == null) {
                     expectedStarts[proc.pid] = proc.startTime
                     owned.add(proc)
                 } else if (expected == proc.startTime) {
+                    owned.add(proc)
+                } else if (isDescendant) {
+                    expectedStarts[proc.pid] = proc.startTime
                     owned.add(proc)
                 }
             }
@@ -221,19 +246,25 @@ object ProcUtil {
         }
         var owned = currentOwned()
         if (!owned.complete) return false
-        owned.processes.forEach { signalVerified(it, launchMarker, OsConstants.SIGTERM) }
+        owned.processes.forEach {
+            signalVerified(it, launchMarker, OsConstants.SIGTERM, requireMarker = it.pid == root.pid)
+        }
         val deadline = System.currentTimeMillis() + graceMs
         while (owned.processes.isNotEmpty() && System.currentTimeMillis() < deadline) {
             owned = currentOwned()
             if (!owned.complete) return false
-            owned.processes.forEach { signalVerified(it, launchMarker, OsConstants.SIGTERM) }
+            owned.processes.forEach {
+                signalVerified(it, launchMarker, OsConstants.SIGTERM, requireMarker = it.pid == root.pid)
+            }
             Thread.sleep(100)
         }
         repeat(3) {
             owned = currentOwned()
             if (!owned.complete) return false
             if (owned.processes.isEmpty()) return true
-            owned.processes.forEach { signalVerified(it, launchMarker, OsConstants.SIGKILL) }
+            owned.processes.forEach {
+                signalVerified(it, launchMarker, OsConstants.SIGKILL, requireMarker = it.pid == root.pid)
+            }
             Thread.sleep(100)
         }
         owned = currentOwned()
@@ -246,9 +277,9 @@ object ProcUtil {
             val observed = snapshot()
             if (!observed.complete) return emptyList<Pair<Proc, String>>() to false
             val result = ArrayList<Pair<Proc, String>>()
-            for (proc in observed.processes.filter {
-                it.uid == Process.myUid() && it.cmdline.contains(rootPath)
-            }) {
+            for (proc in observed.processes.filter { it.cmdline.contains(rootPath) }) {
+                if (proc.uid == null) return emptyList<Pair<Proc, String>>() to false
+                if (proc.uid != Process.myUid()) continue
                 val marker = launchMarkerValue(proc.pid) ?: return emptyList<Pair<Proc, String>>() to false
                 result.add(proc to marker)
             }

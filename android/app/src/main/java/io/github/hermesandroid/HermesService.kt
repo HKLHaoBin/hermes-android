@@ -65,9 +65,10 @@ class HermesService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 pendingStart = null
+                val teardownToken = beginTeardown()
                 thread(name = "hermes-stop") {
                     while (true) {
-                        when (stopRuntime(commandGeneration)) {
+                        when (stopRuntime(commandGeneration, teardownToken)) {
                             TeardownResult.COMPLETE -> {
                                 synchronized(this@HermesService) {
                                     if (lifecycleGeneration.get() == commandGeneration && stopSelfResult(startId)) {
@@ -85,9 +86,10 @@ class HermesService : Service() {
             }
             ACTION_RESTART -> {
                 pendingStart = null
+                val teardownToken = beginTeardown()
                 thread(name = "hermes-restart") {
                     while (true) {
-                        when (stopRuntime(commandGeneration)) {
+                        when (stopRuntime(commandGeneration, teardownToken)) {
                             TeardownResult.COMPLETE -> {
                                 synchronized(this@HermesService) {
                                     if (lifecycleGeneration.get() == commandGeneration) {
@@ -106,6 +108,15 @@ class HermesService : Service() {
             else -> launch(commandGeneration, startId)
         }
         return START_STICKY
+    }
+
+    private fun beginTeardown(): Any? {
+        stopping = true
+        teardownIncomplete = true
+        autoRelaunchPending = false
+        val token = HermesCleanupOwner.reserveTeardown(lifecycleGeneration.get())
+        if (token != null) teardownOwnerToken = token
+        return token
     }
 
     override fun onDestroy() {
@@ -156,8 +167,9 @@ class HermesService : Service() {
                 false
             } else {
                 val oldMarker = launchMarker
-                if (oldMarker != null && ProcUtil.hasLaunchProcesses(oldMarker) &&
-                    (!ProcUtil.stopMatchingLaunch(oldMarker) || ProcUtil.hasLaunchProcesses(oldMarker))
+                val oldIdentity = processIdentity
+                if (oldMarker != null && ProcUtil.hasLaunchProcesses(oldMarker, oldIdentity) &&
+                    (!ProcUtil.stopMatchingLaunch(oldMarker, oldIdentity) || ProcUtil.hasLaunchProcesses(oldMarker, oldIdentity))
                 ) {
                     teardownIncomplete = true
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "等待旧运行时清理…") }
@@ -412,19 +424,24 @@ class HermesService : Service() {
 
     private fun stopRuntime(expectedGeneration: Long?, cleanupToken: Any? = null): TeardownResult {
         val token: Any
+        val ownership: RuntimeOwnership
         synchronized(this) {
             if (expectedGeneration != null && lifecycleGeneration.get() != expectedGeneration) {
-                if (cleanupToken == null) teardownOwnerToken?.let { HermesCleanupOwner.release(it) }
-                teardownOwnerToken = null
-                return TeardownResult.STALE
+                if (cleanupToken == null || !HermesCleanupOwner.isOwner(cleanupToken, expectedGeneration)) {
+                    if (cleanupToken != null && HermesCleanupOwner.cancelReservation(cleanupToken, expectedGeneration)) {
+                        if (teardownOwnerToken === cleanupToken) teardownOwnerToken = null
+                    }
+                    return TeardownResult.STALE
+                }
             }
-            token = HermesCleanupOwner.acquireTeardown(cleanupToken ?: teardownOwnerToken)
+            token = HermesCleanupOwner.acquireTeardown(cleanupToken, expectedGeneration)
                 ?: return TeardownResult.RETRY
             teardownOwnerToken = token
             stopping = true
+            ownership = RuntimeOwnership(process, pid, processIdentity, launchMarker, worker)
         }
         val result = try {
-            stopRuntimeOwned()
+            stopRuntimeOwned(ownership)
         } catch (error: Throwable) {
             synchronized(this) {
                 teardownIncomplete = true
@@ -433,6 +450,13 @@ class HermesService : Service() {
             TeardownResult.RETRY
         }
         synchronized(this) {
+            if (!HermesCleanupOwner.isOwner(token, expectedGeneration)) return TeardownResult.STALE
+            val stillOwnsRuntime = sameRuntime(ownership)
+            if (!stillOwnsRuntime) {
+                if (teardownOwnerToken === token) teardownOwnerToken = null
+                HermesCleanupOwner.release(token, expectedGeneration)
+                return TeardownResult.STALE
+            }
             if (result == TeardownResult.COMPLETE) {
                 teardownIncomplete = false
                 process = null
@@ -442,7 +466,7 @@ class HermesService : Service() {
                 worker = null
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", pid = 0) }
                 teardownOwnerToken = null
-                HermesCleanupOwner.release(token)
+                HermesCleanupOwner.release(token, expectedGeneration)
             } else if (result == TeardownResult.RETRY) {
                 teardownIncomplete = true
             }
@@ -450,10 +474,14 @@ class HermesService : Service() {
         return result
     }
 
-    private fun stopRuntimeOwned(): TeardownResult {
-        val ownership = synchronized(this) {
-            RuntimeOwnership(process, pid, processIdentity, launchMarker, worker)
-        }
+    private fun sameRuntime(ownership: RuntimeOwnership): Boolean =
+        process === ownership.process &&
+            pid == ownership.pid &&
+            processIdentity == ownership.identity &&
+            launchMarker == ownership.marker &&
+            worker === ownership.worker
+
+    private fun stopRuntimeOwned(ownership: RuntimeOwnership): TeardownResult {
         val proc = ownership.process
         if (proc != null || ownership.pid > 0 || ownership.marker != null) {
             HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
@@ -473,7 +501,7 @@ class HermesService : Service() {
                 }
             } else {
                 val treeStopped = if (ownership.marker != null) {
-                    ProcUtil.stopMatchingLaunch(ownership.marker)
+                    ProcUtil.stopMatchingLaunch(ownership.marker, ownership.identity)
                 } else {
                     proc == null || !proc.isAliveCompat()
                 }
@@ -497,7 +525,7 @@ class HermesService : Service() {
             return TeardownResult.RETRY
         }
         val marker = ownership.marker
-        if (marker != null && ProcUtil.hasLaunchProcesses(marker)) {
+        if (marker != null && ProcUtil.hasLaunchProcesses(marker, ownership.identity)) {
             HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "仍有运行时子进程，拒绝报告已停止") }
             return TeardownResult.RETRY
         }
@@ -651,27 +679,66 @@ private fun java.lang.Process.isAliveCompat(): Boolean = try {
 private object HermesCleanupOwner {
     @Volatile private var active = false
     @Volatile private var activeToken: Any? = null
+    @Volatile private var activeThread: Thread? = null
+    @Volatile private var activeGeneration: Long? = null
     @Volatile var primaryError: Throwable? = null
         private set
 
     fun isActive(): Boolean = active
 
     @Synchronized
-    fun acquireTeardown(existing: Any?): Any? {
-        if (active) return if (activeToken === existing) existing else null
-        val token = existing ?: Any()
+    fun reserveTeardown(generation: Long?): Any? {
+        if (active) return null
+        val token = Any()
         active = true
         activeToken = token
+        activeThread = null
+        activeGeneration = generation
+        primaryError = null
         return token
     }
 
     @Synchronized
-    fun release(token: Any) {
-        if (activeToken === token) {
+    fun acquireTeardown(existing: Any?, generation: Long?): Any? {
+        if (active) {
+            if (existing == null || activeToken !== existing || activeGeneration != generation) return null
+            val current = Thread.currentThread()
+            if (activeThread != null && activeThread !== current) return null
+            activeThread = current
+            return existing
+        }
+        if (existing != null) return null
+        val token = Any()
+        active = true
+        activeToken = token
+        activeThread = Thread.currentThread()
+        activeGeneration = generation
+        primaryError = null
+        return token
+    }
+
+    @Synchronized
+    fun release(token: Any, generation: Long?) {
+        if (activeToken === token && activeGeneration == generation && activeThread === Thread.currentThread()) {
             activeToken = null
+            activeThread = null
+            activeGeneration = null
             active = false
         }
     }
+
+    @Synchronized
+    fun cancelReservation(token: Any, generation: Long?): Boolean {
+        if (activeToken !== token || activeGeneration != generation || activeThread != null) return false
+        activeToken = null
+        activeGeneration = null
+        active = false
+        return true
+    }
+
+    @Synchronized
+    fun isOwner(token: Any, generation: Long?): Boolean =
+        active && activeToken === token && activeGeneration == generation && activeThread === Thread.currentThread()
 
     @Synchronized
     fun admitStart(action: () -> Boolean): Boolean {
@@ -685,8 +752,13 @@ private object HermesCleanupOwner {
         val token = Any()
         active = true
         activeToken = token
+        activeThread = null
+        activeGeneration = null
         primaryError = null
         thread(name = "hermes-cleanup-owner") {
+            synchronized(this@HermesCleanupOwner) {
+                if (activeToken === token) activeThread = Thread.currentThread()
+            }
             var firstError: Throwable? = null
             while (true) {
                 try {
@@ -708,8 +780,12 @@ private object HermesCleanupOwner {
             }
             synchronized(this) {
                 primaryError = firstError
-                activeToken = null
-                active = false
+                if (activeToken === token && activeThread === Thread.currentThread()) {
+                    activeToken = null
+                    activeThread = null
+                    activeGeneration = null
+                    active = false
+                }
             }
         }
     }

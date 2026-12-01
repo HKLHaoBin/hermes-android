@@ -1723,7 +1723,11 @@ class ToolchainStore:
                 elif member.issym():
                     target_text = member.linkname
                     normalized_target = target_text.replace("\\", "/")
-                    if "\x00" in normalized_target or re.match(r"^[A-Za-z]:/", normalized_target):
+                    if (
+                        "\x00" in normalized_target
+                        or normalized_target.startswith("//")
+                        or re.match(r"^[A-Za-z]:", normalized_target)
+                    ):
                         raise TransactionError(f"unsafe symlink target: {member.name}")
                     member_rel = PurePosixPath(member.name)
                     link_target = normalized_target
