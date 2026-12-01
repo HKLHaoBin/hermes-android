@@ -230,12 +230,9 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
 
     def test_late_bound_cancel_uses_the_actual_state_revision_and_settles_after_proof(self):
         late_cancel = operation(COORDINATOR, "requestLateBoundCancellationLocked")
-        self.assertIn(
-            "latest.state,\n                            latest.updatedAt,\n                            JobState.CANCELLED",
-            late_cancel,
-        )
         self.assertIn("latest.state,", late_cancel)
         self.assertIn("latest.updatedAt,", late_cancel)
+        self.assertIn("JobState.CANCELLED", late_cancel)
         self.assertNotIn(
             "JobState.CANCELLED,\n                        latest.updatedAt,\n                        \"late bind cancellation delivery uncertain",
             late_cancel,
@@ -267,6 +264,41 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         mark_recovery = operation(LEDGER, "markRecoveryNeeded")
         self.assertIn("if (expected.isTerminal) return null", mark_recovery)
 
+    def test_not_active_completed_journal_wins_over_cancel_and_resume_branches(self):
+        resume = operation(COORDINATOR, "resumeJob")
+        self.assertIn("val cancellation = client.cancel(remoteIdentity)", resume)
+        self.assertIn("CancelResult.NOT_ACTIVE", resume)
+        self.assertIn(
+            "terminalOutcome(client.streamStatus(candidate.payload.sessionId, remoteIdentity))",
+            resume,
+        )
+        self.assertIn("settleTerminalOutcomeLocked", resume)
+        self.assertLess(resume.index("settleTerminalOutcomeLocked"), resume.index("mode = AgentJobMode.NATIVE"))
+
+        control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
+        self.assertIn("terminalOutcome(client.streamStatus(payload.sessionId, expectedIdentity))", control)
+        self.assertIn("settleTerminalOutcomeLocked", control)
+        self.assertLess(control.index("if (settled != null)"), control.index("cancellation == AgentJobClient.CancelResult.NOT_ACTIVE"))
+
+        execute = operation(COORDINATOR, "execute")
+        self.assertIn("terminalOutcome(client.streamStatus(boundPayload.sessionId, runIdentity))", execute)
+        self.assertIn("settleTerminalOutcomeLocked", execute)
+        self.assertLess(execute.index("val settled"), execute.index("cancellation == AgentJobClient.CancelResult.NOT_ACTIVE"))
+
+    def test_terminal_journal_settlement_uses_the_expected_state_revision(self):
+        settle = operation(LEDGER, "settleTerminal")
+        self.assertIn("expectedUpdatedAt: Long", settle)
+        self.assertIn("findVersion(profileId, jobId, expected, expectedUpdatedAt)", settle)
+        self.assertIn("expectedUpdatedAt.toString()", settle)
+        self.assertIn("settleTerminal", COORDINATOR)
+
+    def test_late_bound_cancel_retry_key_is_released_even_when_cleanup_throws(self):
+        late_cancel = operation(COORDINATOR, "requestLateBoundCancellationLocked")
+        finally_start = late_cancel.rfind("finally {")
+        self.assertGreater(finally_start, late_cancel.index("Thread({"))
+        self.assertIn("controlJobs.remove(controlId)", late_cancel[finally_start:])
+        self.assertNotIn("controlJobs.remove(controlId)", late_cancel[late_cancel.index("val result"):finally_start])
+
     def test_bound_queued_controls_cancel_the_exact_stream_off_the_shared_mutation_gate(self):
         for name in ("cancelJob", "pauseJob"):
             self.assertIn("requestQueuedBoundActionLocked(current, JobAction.", operation(COORDINATOR, name))
@@ -282,14 +314,15 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("controlJobs.clear()", operation(COORDINATOR, "invalidateWorkerLocked"))
         self.assertIn("if (record.jobId in controlJobs) continue", operation(COORDINATOR, "tick"))
 
-    def test_known_completed_bound_control_takes_a_legal_running_completion_edge(self):
+    def test_known_completed_bound_control_settles_through_the_revision_guard(self):
         control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
-        settled = control[control.index("else if (settled != null)"):]
-        self.assertIn("if (settled == JobState.SUCCEEDED)", settled)
-        self.assertIn("JobState.QUEUED, latest.updatedAt, JobState.RUNNING", settled)
-        self.assertIn("workerId =", settled)
+        settled = control[control.index("if (settled != null)"):]
+        self.assertIn("settleTerminalOutcomeLocked", settled)
         self.assertIn("CancelResult.NOT_ACTIVE", control)
-        self.assertLess(settled.index("JobState.RUNNING"), settled.index("finish("))
+        self.assertNotIn("JobState.QUEUED, latest.updatedAt, JobState.RUNNING", settled)
+        ledger = operation(LEDGER, "settleTerminal")
+        self.assertIn("expectedUpdatedAt", ledger)
+        self.assertIn("job_id = ? AND profile_id = ? AND state = ? AND updated_at = ?", ledger)
 
     def test_alarm_receiver_guards_nullable_intent_before_reading_extras(self):
         receiver = source("AgentJobAlarmReceiver")
@@ -503,7 +536,8 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("identity?.hasSafeOwnerTuple == true", cancel)
         self.assertIn("requestLateBoundCancellationLocked(current, schedule, payload, identity)", cancel)
         late_cancel = operation(COORDINATOR, "requestLateBoundCancellationLocked")
-        self.assertIn("AgentJobClient { snapshot }.cancel(identity)", late_cancel)
+        self.assertIn("client.cancel(identity)", late_cancel)
+        self.assertIn("terminalOutcome(client.streamStatus(payload.sessionId, identity))", late_cancel)
         self.assertIn("CancelResult.CONFIRMED", late_cancel)
         self.assertIn("CancelResult.NOT_ACTIVE", late_cancel)
         self.assertIn("pendingAction = \"cancel\"", late_cancel)
@@ -683,6 +717,39 @@ class Issue10SQLiteTransactionTests(unittest.TestCase):
                     ).fetchone(),
                     ("cancelled", 20, 0),
                 )
+
+    def test_completed_journal_settlement_preserves_retry_count_and_rejects_stale_revision(self):
+        settle = operation(LEDGER, "settleTerminal")
+        predicate = re.search(
+            r'"(job_id = \? AND profile_id = \? AND state = \? AND updated_at = \?)"',
+            settle,
+        )
+        self.assertIsNotNone(predicate)
+        assert predicate is not None
+        for state in ("queued", "paused", "failed"):
+            with self.subTest(state=state):
+                job_id = "journal-complete-" + state
+                self.insert_late_bound_job(job_id, state)
+                with self.db:
+                    changed = self.db.execute(
+                        "UPDATE jobs SET state='succeeded', started_at=20, updated_at=20, "
+                        "finished_at=20, worker_id=NULL, recovery_needed=0 WHERE " + predicate.group(1),
+                        (job_id, "default", state, 10),
+                    ).rowcount
+                self.assertEqual(changed, 1)
+                self.assertEqual(
+                    self.db.execute(
+                        "SELECT state, retry_count, started_at, finished_at, recovery_needed FROM jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone(),
+                    ("succeeded", 0, 20, 20, 0),
+                )
+                with self.db:
+                    stale = self.db.execute(
+                        "UPDATE jobs SET state='cancelled', updated_at=30 WHERE " + predicate.group(1),
+                        (job_id, "default", state, 10),
+                    ).rowcount
+                self.assertEqual(stale, 0)
 
     def test_late_cancel_uncertainty_marks_the_actual_state_not_cancelled(self):
         recovery = operation(LEDGER, "markRecoveryNeeded")

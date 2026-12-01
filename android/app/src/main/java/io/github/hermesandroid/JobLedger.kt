@@ -318,6 +318,57 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    /** Apply a journal-proven terminal outcome without consuming a recovery retry. */
+    @Synchronized
+    fun settleTerminal(
+        profileId: String,
+        jobId: String,
+        expected: JobState,
+        expectedUpdatedAt: Long,
+        next: JobState,
+        now: Long = System.currentTimeMillis(),
+        error: String? = null,
+    ): JobRecord? {
+        require(next == JobState.SUCCEEDED || next == JobState.FAILED || next == JobState.CANCELLED) {
+            "terminal outcome must be succeeded, failed or cancelled"
+        }
+        val current = findVersion(profileId, jobId, expected, expectedUpdatedAt) ?: return null
+        if (current.state == next) return current
+        if (current.state.isTerminal) return null
+        val effectiveNow = maxOf(now, current.updatedAt + 1)
+        val values = ContentValues().apply {
+            put("state", next.value)
+            put("updated_at", effectiveNow)
+            putNull("worker_id")
+            putNullableLong("heartbeat_at", current.heartbeatAt)
+            put("recovery_needed", 0)
+            if (current.startedAt == null) put("started_at", effectiveNow)
+            if (next.isTerminal) {
+                require(current.startedAt == null || effectiveNow >= current.startedAt) { "finished_at precedes started_at" }
+                put("finished_at", effectiveNow)
+            } else {
+                putNull("finished_at")
+            }
+            if (next == JobState.FAILED) putNullable("last_error", safeError(error))
+            else putNull("last_error")
+        }
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val changed = db.update(
+                TABLE,
+                values,
+                "job_id = ? AND profile_id = ? AND state = ? AND updated_at = ?",
+                arrayOf(jobId, profileId, expected.value, expectedUpdatedAt.toString()),
+            )
+            val result = if (changed == 1) findVersion(profileId, jobId, next, effectiveNow) else null
+            db.setTransactionSuccessful()
+            return result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     /** Refresh the worker lease without changing the job state. */
     @Synchronized
     fun heartbeat(
