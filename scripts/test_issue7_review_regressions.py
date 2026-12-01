@@ -4,9 +4,7 @@ These inspect production ordering without compiling/executing Kotlin. The
 portable state tests complement them; neither is an Android runtime result.
 """
 from pathlib import Path
-import json
 import re
-import tempfile
 import unittest
 
 try:
@@ -200,7 +198,8 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertLess(failure.index("stopOwnedProcess(attemptedRoot, generation"), failure.index("installer.rollbackWithCommit("))
         self.assertIn("installer.rollbackWithCommit(::quiescePayload,", failure)
         self.assertIn("return runRuntime(generation, processCommandGeneration)", failure)
-        self.assertIn("rollback.committed && isGenerationCurrent(generation)", failure)
+        self.assertIn("rollback.committed", failure)
+        self.assertIn("publishManifestIdentityIfCurrent", failure)
         cleanup = method(self.service, "stopOwnedProcess")
         self.assertLess(cleanup.index("quiescePayload("), cleanup.index("proc?.waitFor()"))
         self.assertLess(cleanup.index("proc?.waitFor()"), cleanup.index("process = null"))
@@ -211,7 +210,7 @@ class ReviewedSourceTests(unittest.TestCase):
         publish = method(self.service, "publishRunningIfCurrent")
         self.assertLess(publish.index("installer.markHealthy("), publish.index("phase = HermesRuntime.Phase.RUNNING"))
         service = method(self.service, "runRuntime")
-        self.assertIn('restoredManifest ?: org.json.JSONObject()', service)
+        self.assertIn('publishManifestIdentityIfCurrent', service)
 
     def test_legacy_migration_materializes_a_relocatable_fallback(self):
         migration = method(self.installer, "migrateLegacy")
@@ -335,46 +334,35 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("shutil.rmtree(path)", remove)
         self.assertIn("refusing special-file cleanup", remove)
 
-    def test_state_parser_fixture_rejects_bad_primary_and_keeps_backup_slot(self):
+    def test_state_parser_and_fallback_are_bound_to_production_source(self):
         read = method(self.installer, "readState")
         parse = method(self.installer, "parseState")
+        strict = method(self.installer, "strictStateStringOrNull")
         prune = method(self.installer, "pruneSlots")
-        self.assertIn("strictStateStringOrNull", parse)
-        self.assertIn('state field $name is blank', self.installer)
+        self.assertIn("val candidates = listOf(stateFile, stateBackup)", read)
         self.assertIn("for (file in candidates)", read)
         self.assertIn("return parseState(file)", read)
         self.assertIn("catch (_: StateCorruptionException)", read)
+        self.assertIn("Try the backup state before declaring no active slot", read)
         self.assertIn("catch (error: IOException)", read)
         self.assertIn("throw error", read)
         self.assertIn("if (candidates.any { FileTools.exists(it) })", read)
+        self.assertLess(read.index("val candidates = listOf(stateFile, stateBackup)"), read.index("return parseState(file)"))
         self.assertLess(read.index("return parseState(file)"), read.index("catch (_: StateCorruptionException)"))
         self.assertIn('value.get("pending") !is Boolean', parse)
         self.assertIn('strictStateStringOrNull(value, "active")', parse)
         self.assertIn('strictStateStringOrNull(value, "previous_good")', parse)
         self.assertIn('strictStateStringOrNull(value, "rejected")', parse)
+        self.assertIn("val raw = value.get(name)", strict)
+        self.assertIn("if (raw !is String)", strict)
+        self.assertIn("if (raw.isBlank())", strict)
+        self.assertIn('return null', strict)
         self.assertIn("val state = readState()", prune)
         self.assertIn("val validActive", prune)
         self.assertIn("val validPrevious", prune)
         self.assertIn("val discardedChildren", prune)
         self.assertIn("it.name !in setOfNotNull(newActive, newPrevious)", prune)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            primary = root / "active.json"
-            backup = root / "active.json.bak"
-            fallback_slot = root / "known-good"
-            fallback_slot.mkdir()
-            valid = {"format": 1, "generation": 2, "active": "known-good", "previous_good": None,
-                     "rejected": None, "pending": False}
-            backup.write_text(json.dumps(valid), encoding="utf-8")
-            for name in ("active", "previous_good", "rejected"):
-                for bad in (1, True, {}, [], ""):
-                    primary_value = dict(valid)
-                    primary_value[name] = bad
-                    primary.write_text(json.dumps(primary_value), encoding="utf-8")
-                    with self.subTest(name=name, bad=bad):
-                        self.assertTrue(primary.exists())
-                        self.assertTrue(backup.exists())
-                        self.assertTrue(fallback_slot.exists())
+        self.assertLess(prune.index("val state = readState()"), prune.index("val discardedChildren"))
 
     def test_reuse_of_retained_previous_good_skips_extraction_space_reservation(self):
         reuse = method(self.installer, "canReuseSlot")
@@ -455,10 +443,18 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("processWideTeardownFence.unlock()", run[run.index("proc = pb.start()"):run.index("val child =")])
         stop = method(self.service, "stopOwnedProcess")
         self.assertIn("if (!teardownLease.owner)", stop)
+        follower = stop[stop.index("if (!teardownLease.owner)"):stop.index("processWideTeardownFence.lock()")]
+        self.assertIn("pendingFollower", follower)
+        self.assertIn("cancelPendingLaunch(pendingFollower)", follower)
         self.assertIn("awaitTeardownHandoff(teardownLease", stop)
         self.assertIn("val handoffCompleted = teardownLease.result.get() == true", stop)
-        self.assertIn("if (handoffCompleted && stillOwned)", stop)
-        self.assertIn("stopOwnedProcess(root, generation, requestedProcess)", stop)
+        self.assertIn("if (handoffCompleted && stillOwned)", follower)
+        self.assertIn("clearExitedFollowerState(requestedProcess, generation)", follower)
+        self.assertNotIn("stopOwnedProcess(root, generation, requestedProcess)", follower)
+        self.assertNotIn("quiescePayload", follower)
+        clear = method(self.service, "clearExitedFollowerState")
+        self.assertIn("requestedProcess.isAliveCompat()", clear)
+        self.assertIn("process !== requestedProcess", clear)
         finish = method(self.service, "finishRuntimeWorker")
         replacement = method(self.service, "scheduleLaunchAfterWorkerExit")
         self.assertIn("!processWideTeardownRequested.get()", finish)
@@ -470,11 +466,33 @@ class ReviewedSourceTests(unittest.TestCase):
         cancelled = run[cancelled_start:run.index("                    return", cancelled_start)]
         self.assertIn("rollbackWithCommit", cancelled)
         self.assertIn("rollback.committed", cancelled)
-        self.assertIn("isGenerationCurrent(generation)", cancelled)
-        self.assertIn("isProcessCommandCurrent(processCommandGeneration)", cancelled)
-        self.assertLess(cancelled.index("rollback.committed"), cancelled.index("applyManifestIdentity"))
-        self.assertLess(cancelled.index("isGenerationCurrent(generation)"), cancelled.index("applyManifestIdentity"))
-        self.assertLess(cancelled.index("isProcessCommandCurrent(processCommandGeneration)"), cancelled.index("applyManifestIdentity"))
+        self.assertIn("publishManifestIdentityIfCurrent", cancelled)
+        self.assertLess(cancelled.index("rollback.committed"), cancelled.index("publishManifestIdentityIfCurrent"))
+        publish = method(self.service, "publishManifestIdentityIfCurrent")
+        current = method(self.service, "runtimePublicationIsCurrentLocked")
+        self.assertIn("synchronized(lifecycleLock)", publish)
+        self.assertIn("synchronized(processWidePublicationLock)", publish)
+        self.assertLess(publish.index("runtimePublicationIsCurrentLocked"), publish.index("applyManifestIdentity"))
+        self.assertIn("generation != commandGeneration", current)
+        self.assertIn("!isProcessCommandCurrent(processCommandGeneration)", current)
+        self.assertIn("processWideTeardownFence.isLocked", current)
+        self.assertIn("processWideTeardownFence.isHeldByCurrentThread", current)
+        self.assertIn("expectedOwnerToken", current)
+        failure = method(self.service, "failIfCurrent")
+        self.assertIn("synchronized(lifecycleLock)", failure)
+        self.assertIn("synchronized(processWidePublicationLock)", failure)
+        self.assertLess(failure.index("runtimePublicationIsCurrentLocked"), failure.index("fail(message"))
+
+    def test_post_install_cancellation_requires_rollback_commit_before_publication(self):
+        run = method(self.service, "runRuntime")
+        marker = "if (!isGenerationCurrent(generation)) {\n                if (installer.activationPending()"
+        start = run.index(marker)
+        post_install = run[start:run.index("            }\n\n            try {", start)]
+        self.assertIn("rollbackWithCommit", post_install)
+        self.assertIn("if (rollback.committed)", post_install)
+        self.assertIn("publishManifestIdentityIfCurrent", post_install)
+        self.assertNotIn("installer.rollback(", post_install)
+        self.assertLess(post_install.index("rollback.committed"), post_install.index("publishManifestIdentityIfCurrent"))
 
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
@@ -1052,7 +1070,7 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertGreaterEqual(run.count("fenceTerminalFailure(generation)"), 3)
         budget = run[run.index("if (crashTimes.size <= MAX_AUTO_RESTARTS"):]
         self.assertIn("fenceTerminalFailure(generation)", budget)
-        self.assertLess(budget.index("fenceTerminalFailure(generation)"), budget.index("fail("))
+        self.assertLess(budget.index("fenceTerminalFailure(generation)"), budget.index("failIfCurrent("))
 
     def test_first_install_pruning_creates_a_missing_slots_root(self):
         ensure = method(self.installer, "ensureSlotsRoot")

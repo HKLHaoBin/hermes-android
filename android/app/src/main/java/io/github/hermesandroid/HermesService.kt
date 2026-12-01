@@ -884,6 +884,7 @@ class HermesService : Service() {
         var launchedProcess: java.lang.Process? = null
         var pump: Thread? = null
         var expectedPendingGeneration: Long? = null
+        var launchedOwnerToken: String? = null
         try {
             requireGeneration(generation)
             if (!isProcessCommandCurrent(processCommandGeneration)) throw PayloadInstaller.InstallCancelledException()
@@ -913,7 +914,15 @@ class HermesService : Service() {
                 log("跳过已拒绝的 APK payload，继续使用 previous-good")
             }
             val payloadId = manifest.getString("payload_id")
-            applyManifestIdentity(installer, manifest, updateError)
+            if (!publishManifestIdentityIfCurrent(
+                    installer,
+                    manifest,
+                    updateError,
+                    generation,
+                    processCommandGeneration,
+                )) {
+                throw PayloadInstaller.InstallCancelledException()
+            }
             HermesRuntime.update { it.copy(exitCode = null) }
 
             quiescePayload(installer.root.absolutePath)
@@ -933,7 +942,11 @@ class HermesService : Service() {
                 if (free < need) {
                     if (!isGenerationCurrent(generation)) return
                     fenceTerminalFailure(generation)
-                    fail("存储空间不足：需要约 ${need / 1_000_000} MB，当前可用 ${free / 1_000_000} MB")
+                    failIfCurrent(
+                        "存储空间不足：需要约 ${need / 1_000_000} MB，当前可用 ${free / 1_000_000} MB",
+                        generation,
+                        processCommandGeneration,
+                    )
                     return
                 }
             }
@@ -955,18 +968,38 @@ class HermesService : Service() {
                 }
                 requireGeneration(generation)
                 attemptedRoot = installer.root.absolutePath
-                applyManifestIdentity(installer, manifest, updateError)
-                log("运行环境已安装：$payloadId")
+                if (publishManifestIdentityIfCurrent(
+                        installer,
+                        manifest,
+                        updateError,
+                        generation,
+                        processCommandGeneration,
+                    )) {
+                    log("运行环境已安装：$payloadId")
+                } else {
+                    throw PayloadInstaller.InstallCancelledException()
+                }
             }
             if (!isGenerationCurrent(generation)) {
                 if (installer.activationPending() && expectedPendingGeneration != null) {
-                    val restored = installer.rollback(
+                    val rollback = installer.rollbackWithCommit(
                         ::quiescePayload,
                         rejectFailed = false,
                         expectedPendingGeneration = expectedPendingGeneration,
                     )
-                    applyManifestIdentity(installer, installer.installedManifest() ?: org.json.JSONObject(), "payload-install-cancelled")
-                    if (restored != null) log("停止期间取消运行环境激活，恢复 previous-good：$restored")
+                    if (rollback.committed) {
+                        val published = publishManifestIdentityIfCurrent(
+                            installer,
+                            installer.installedManifest() ?: org.json.JSONObject(),
+                            "payload-install-cancelled",
+                            generation,
+                            processCommandGeneration,
+                            launchedOwnerToken,
+                        )
+                        if (published && rollback.slotId != null) {
+                            log("停止期间取消运行环境激活，恢复 previous-good：${rollback.slotId}")
+                        }
+                    }
                 }
                 return
             }
@@ -979,6 +1012,7 @@ class HermesService : Service() {
             val port = choosePort(Prefs.port(this))
             val token = newToken()
             val ownerToken = UUID.randomUUID().toString()
+            launchedOwnerToken = ownerToken
             HermesRuntime.update {
                 it.copy(phase = HermesRuntime.Phase.STARTING, progress = -1f, port = port, token = "", webCookie = "",
                     message = "正在启动 Hermes…", startedAt = System.currentTimeMillis())
@@ -1126,7 +1160,13 @@ class HermesService : Service() {
                     return
                 }
                 fenceTerminalFailure(generation)
-                fail("Hermes 进程意外退出（代码 $code$hint），请查看日志", code)
+                failIfCurrent(
+                    "Hermes 进程意外退出（代码 $code$hint），请查看日志",
+                    generation,
+                    processCommandGeneration,
+                    code,
+                    expectedOwnerToken = launchedOwnerToken,
+                )
             }
         } catch (t: Throwable) {
             log("错误：${t}")
@@ -1146,14 +1186,28 @@ class HermesService : Service() {
                     if (installer.activationPending() && expectedPendingGeneration != null) {
                         val rollback = installer.rollbackWithCommit(::quiescePayload, rejectFailed = false,
                             expectedPendingGeneration = expectedPendingGeneration)
-                        if (rollback.committed && isGenerationCurrent(generation) &&
-                            isProcessCommandCurrent(processCommandGeneration)) {
-                            val restoredManifest = installer.installedManifest()
-                            applyManifestIdentity(installer, restoredManifest ?: org.json.JSONObject(), "payload-install-cancelled")
-                            if (rollback.slotId != null) log("运行环境安装已取消，恢复 previous-good：${rollback.slotId}")
+                        if (rollback.committed) {
+                            val published = publishManifestIdentityIfCurrent(
+                                installer,
+                                installer.installedManifest() ?: org.json.JSONObject(),
+                                "payload-install-cancelled",
+                                generation,
+                                processCommandGeneration,
+                                launchedOwnerToken,
+                            )
+                            if (published && rollback.slotId != null) {
+                                log("运行环境安装已取消，恢复 previous-good：${rollback.slotId}")
+                            }
                         }
-                    } else if (isGenerationCurrent(generation) && isProcessCommandCurrent(processCommandGeneration)) {
-                        applyManifestIdentity(installer, installer.installedManifest() ?: org.json.JSONObject(), "payload-install-cancelled")
+                    } else {
+                        publishManifestIdentityIfCurrent(
+                            installer,
+                            installer.installedManifest() ?: org.json.JSONObject(),
+                            "payload-install-cancelled",
+                            generation,
+                            processCommandGeneration,
+                            launchedOwnerToken,
+                        )
                     }
                     return
                 }
@@ -1162,19 +1216,32 @@ class HermesService : Service() {
                         ::quiescePayload,
                         expectedPendingGeneration = expectedPendingGeneration,
                     )
-                    if (rollback.committed && isGenerationCurrent(generation) &&
-                        isProcessCommandCurrent(processCommandGeneration)) {
+                    if (rollback.committed) {
                         val restoredManifest = installer.installedManifest()
                         if (restoredManifest != null) {
-                            applyManifestIdentity(installer, restoredManifest, "payload-activation-rollback")
-                            if (rollback.slotId != null) {
+                            val published = publishManifestIdentityIfCurrent(
+                                installer,
+                                restoredManifest,
+                                "payload-activation-rollback",
+                                generation,
+                                processCommandGeneration,
+                                launchedOwnerToken,
+                            )
+                            if (published && rollback.slotId != null) {
                                 log("运行环境激活失败，已回滚到 ${rollback.slotId}，重新启动 previous-good")
                                 return runRuntime(generation, processCommandGeneration)
                             }
                         }
                     }
-                } else if (isGenerationCurrent(generation) && isProcessCommandCurrent(processCommandGeneration)) {
-                    applyManifestIdentity(installer, installer.installedManifest() ?: org.json.JSONObject(), "payload-activation-failed")
+                } else {
+                    publishManifestIdentityIfCurrent(
+                        installer,
+                        installer.installedManifest() ?: org.json.JSONObject(),
+                        "payload-activation-failed",
+                        generation,
+                        processCommandGeneration,
+                        launchedOwnerToken,
+                    )
                 }
             } catch (recoveryFailure: Throwable) {
                 // Do not activate another slot while quiescence or state durability is uncertain.
@@ -1199,11 +1266,23 @@ class HermesService : Service() {
                     }
                 }
                 if (!preservedStart) fenceTerminalFailure(generation)
-                fail("运行环境清理或回滚未完成，请查看日志", updateError = "payload-recovery-failed")
+                failIfCurrent(
+                    "运行环境清理或回滚未完成，请查看日志",
+                    generation,
+                    processCommandGeneration,
+                    updateError = "payload-recovery-failed",
+                    expectedOwnerToken = launchedOwnerToken,
+                )
                 return
             }
             fenceTerminalFailure(generation)
-            fail(t.message ?: t.toString(), updateError = "payload-activation-failed")
+            failIfCurrent(
+                t.message ?: t.toString(),
+                generation,
+                processCommandGeneration,
+                updateError = "payload-activation-failed",
+                expectedOwnerToken = launchedOwnerToken,
+            )
         } finally {
             readyFile?.let { it.delete(); File(it.parentFile, "${it.nameWithoutExtension}.tmp").delete() }
             releaseWakeLock()
@@ -1310,6 +1389,76 @@ class HermesService : Service() {
         }
     }
 
+    private fun publishManifestIdentityIfCurrent(
+        installer: PayloadInstaller,
+        manifest: org.json.JSONObject,
+        updateError: String,
+        generation: Long,
+        processCommandGeneration: Long,
+        expectedOwnerToken: String? = null,
+    ): Boolean {
+        synchronized(lifecycleLock) {
+            synchronized(processWidePublicationLock) {
+                if (!runtimePublicationIsCurrentLocked(generation, processCommandGeneration, expectedOwnerToken)) {
+                    return false
+                }
+                applyManifestIdentity(installer, manifest, updateError)
+                return true
+            }
+        }
+    }
+
+    private fun runtimePublicationIsCurrentLocked(
+        generation: Long,
+        processCommandGeneration: Long,
+        expectedOwnerToken: String? = null,
+    ): Boolean = synchronized(processWideCommandLock) {
+        if (generation != commandGeneration || stopping || !isProcessCommandCurrent(processCommandGeneration)) {
+            return@synchronized false
+        }
+        val teardownOwnedHere = processWideTeardownOwner === serviceOwnerToken
+        if (processWideTeardownRequested.get() && !teardownOwnedHere) {
+            return@synchronized false
+        }
+        if (processWideTeardownFence.isLocked && !processWideTeardownFence.isHeldByCurrentThread) {
+            return@synchronized false
+        }
+        if (expectedOwnerToken != null) {
+            val owner = processOwner
+            val pending = pendingProcessLaunch
+            if (owner != null && (owner.ownerToken != expectedOwnerToken || owner.generation != generation)) {
+                return@synchronized false
+            }
+            if (owner == null && pending != null &&
+                (pending.ownerToken != expectedOwnerToken || pending.generation != generation)) {
+                return@synchronized false
+            }
+            if (owner == null && pending == null && process != null) {
+                return@synchronized false
+            }
+        }
+        true
+    }
+
+    private fun failIfCurrent(
+        message: String,
+        generation: Long,
+        processCommandGeneration: Long,
+        code: Int? = null,
+        updateError: String = "",
+        expectedOwnerToken: String? = null,
+    ): Boolean {
+        synchronized(lifecycleLock) {
+            synchronized(processWidePublicationLock) {
+                if (!runtimePublicationIsCurrentLocked(generation, processCommandGeneration, expectedOwnerToken)) {
+                    return false
+                }
+                fail(message, code, updateError)
+                return true
+            }
+        }
+    }
+
     private fun applyManifestIdentity(installer: PayloadInstaller, manifest: org.json.JSONObject, updateError: String = "") {
         val runtime = manifest.optJSONObject("runtime")
         val webui = manifest.optJSONObject("webui")
@@ -1372,6 +1521,23 @@ class HermesService : Service() {
         if (interrupted) Thread.currentThread().interrupt()
     }
 
+    private fun clearExitedFollowerState(requestedProcess: java.lang.Process?, generation: Long?) {
+        if (requestedProcess == null || requestedProcess.isAliveCompat()) return
+        synchronized(lifecycleLock) {
+            if (process !== requestedProcess ||
+                (generation != null && processGeneration != generation) ||
+                requestedProcess.isAliveCompat()) {
+                return
+            }
+            process = null
+            pendingProcessLaunch = null
+            processGeneration = null
+            processRoot = null
+            if (processOwner?.process === requestedProcess) processOwner = null
+            pid = 0
+        }
+    }
+
     /** Stop the process before changing the slot it was executing from. */
     private fun stopOwnedProcess(
         root: String?,
@@ -1404,17 +1570,20 @@ class HermesService : Service() {
         }
         val teardownLease = markProcessWideTeardownRequested(generation)
         if (!teardownLease.owner) {
+            val pendingFollower = synchronized(lifecycleLock) {
+                pendingProcessLaunch?.takeIf { process === requestedProcess && processOwner == null }
+            }
+            if (pendingFollower != null) cancelPendingLaunch(pendingFollower)
             awaitTeardownHandoff(teardownLease, 0, stopSelfWhenDone = false)
             // The active owner may have swept a different service instance's
-            // fields. Re-check this exact Process handle after handoff and
-            // acquire a fresh lease if anything remains, so a blocked shell or
-            // owner cannot be stranded behind a completed teardown.
+            // fields. Reconcile only an exited exact handle; never acquire a
+            // fresh lease or quiesce a durable successor from stale fields.
             val handoffCompleted = teardownLease.result.get() == true
             val stillOwned = synchronized(lifecycleLock) {
                 process === requestedProcess || pendingProcessLaunch?.process === requestedProcess
             }
             if (handoffCompleted && stillOwned) {
-                stopOwnedProcess(root, generation, requestedProcess)
+                clearExitedFollowerState(requestedProcess, generation)
             }
             return
         }
