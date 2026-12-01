@@ -251,8 +251,7 @@ object AgentJobCoordinator {
         }
         val remoteSettled = remoteIdentity == null ||
             remoteCancellation?.second != null ||
-            remoteCancellation?.first == AgentJobClient.CancelResult.CONFIRMED ||
-            remoteCancellation?.first == AgentJobClient.CancelResult.NOT_ACTIVE
+            remoteCancellation?.first == AgentJobClient.CancelResult.CONFIRMED
         if (!remoteSettled) return false
 
         return synchronized(lock) {
@@ -418,7 +417,9 @@ object AgentJobCoordinator {
                 val client = AgentJobClient { snapshot }
                 val result = runCatching { client.cancel(identity) }
                     .getOrDefault(AgentJobClient.CancelResult.DELIVERY_UNCERTAIN)
-                val settled = if (result == AgentJobClient.CancelResult.CONFIRMED) {
+                val inspectJournal = result == AgentJobClient.CancelResult.NOT_ACTIVE ||
+                    result == AgentJobClient.CancelResult.DELIVERY_UNCERTAIN
+                val settled = if (!inspectJournal) {
                     null
                 } else {
                     runCatching {
@@ -439,8 +440,7 @@ object AgentJobCoordinator {
                             currentSchedule,
                             currentPayload,
                         )
-                    } else if (result == AgentJobClient.CancelResult.CONFIRMED ||
-                        result == AgentJobClient.CancelResult.NOT_ACTIVE) {
+                    } else if (result == AgentJobClient.CancelResult.CONFIRMED) {
                         val settled = if (latest.state == JobState.CANCELLED) {
                             latest
                         } else {
@@ -534,7 +534,9 @@ object AgentJobCoordinator {
                     snapshot
                 }
                 val cancellation = client.cancel(expectedIdentity)
-                val settled = if (cancellation == AgentJobClient.CancelResult.CONFIRMED) {
+                val inspectJournal = cancellation == AgentJobClient.CancelResult.NOT_ACTIVE ||
+                    cancellation == AgentJobClient.CancelResult.DELIVERY_UNCERTAIN
+                val settled = if (!inspectJournal) {
                     null
                 } else {
                     runCatching {
@@ -555,8 +557,7 @@ object AgentJobCoordinator {
                             currentSchedule,
                             currentPayload,
                         )
-                    } else if (cancellation == AgentJobClient.CancelResult.CONFIRMED ||
-                        cancellation == AgentJobClient.CancelResult.NOT_ACTIVE) {
+                    } else if (cancellation == AgentJobClient.CancelResult.CONFIRMED) {
                         val requested = actions[record.jobId] ?: action
                         val cleanupReady = if (requested == JobAction.CANCEL) {
                             val currentSchedule = ledger?.scheduleForJob(latest.profileId, latest.jobId)
@@ -1005,7 +1006,9 @@ object AgentJobCoordinator {
                 }
                 if (action != null) {
                     val cancellation = client.cancel(runIdentity)
-                    val settled = if (cancellation == AgentJobClient.CancelResult.CONFIRMED) {
+                    val inspectJournal = cancellation == AgentJobClient.CancelResult.NOT_ACTIVE ||
+                        cancellation == AgentJobClient.CancelResult.DELIVERY_UNCERTAIN
+                    val settled = if (!inspectJournal) {
                         null
                     } else {
                         runCatching {
@@ -1023,8 +1026,7 @@ object AgentJobCoordinator {
                                 boundPayload,
                             )
                         }
-                    } else if (cancellation == AgentJobClient.CancelResult.CONFIRMED ||
-                        cancellation == AgentJobClient.CancelResult.NOT_ACTIVE) {
+                    } else if (cancellation == AgentJobClient.CancelResult.CONFIRMED) {
                         finish(
                             generation,
                             current,

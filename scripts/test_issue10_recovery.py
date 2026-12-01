@@ -278,12 +278,12 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
         self.assertIn("terminalOutcome(client.streamStatus(payload.sessionId, expectedIdentity))", control)
         self.assertIn("settleTerminalOutcomeLocked", control)
-        self.assertLess(control.index("if (settled != null)"), control.index("cancellation == AgentJobClient.CancelResult.NOT_ACTIVE"))
+        self.assertLess(control.index("if (settled != null)"), control.index("else if (cancellation == AgentJobClient.CancelResult.CONFIRMED)"))
 
         execute = operation(COORDINATOR, "execute")
         self.assertIn("terminalOutcome(client.streamStatus(boundPayload.sessionId, runIdentity))", execute)
         self.assertIn("settleTerminalOutcomeLocked", execute)
-        self.assertLess(execute.index("val settled"), execute.index("cancellation == AgentJobClient.CancelResult.NOT_ACTIVE"))
+        self.assertLess(execute.index("val settled"), execute.index("else if (cancellation == AgentJobClient.CancelResult.CONFIRMED)"))
 
     def test_terminal_journal_settlement_uses_the_expected_state_revision(self):
         settle = operation(LEDGER, "settleTerminal")
@@ -297,7 +297,10 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         finally_start = late_cancel.rfind("finally {")
         self.assertGreater(finally_start, late_cancel.index("Thread({"))
         self.assertIn("controlJobs.remove(controlId)", late_cancel[finally_start:])
-        self.assertNotIn("controlJobs.remove(controlId)", late_cancel[late_cancel.index("val result"):finally_start])
+        catch_start = late_cancel.index("} catch (_: Throwable)")
+        self.assertIn("enableScheduleLocked", late_cancel[catch_start:finally_start])
+        self.assertIn("wakeService()", late_cancel[catch_start:finally_start])
+        self.assertNotIn("controlJobs.remove(controlId)", late_cancel[late_cancel.index("val result"):catch_start])
 
     def test_bound_queued_controls_cancel_the_exact_stream_off_the_shared_mutation_gate(self):
         for name in ("cancelJob", "pauseJob"):
