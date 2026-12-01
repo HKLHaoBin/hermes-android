@@ -74,6 +74,8 @@ The gate requires every required M0 API slot, the required `Large-screen` slot, 
 
 Failure classes are `app`, `service`, `job`, `notification`, `webview`, `network`, `oem`, `artifact`, `device`, `operator`, and `unknown`.
 
+When a `FAIL` row uses JSON evidence, the object must contain exactly `failure_class` and non-empty `message`, with optional `observed`, `reason`, and `details`. `failure_class` must match the receipt row; `observed` and `reason`, when present, must match the row; `details` may contain only scalar `context`, `expected`, `actual`, `source`, or `error_code` fields. PASS proof fields, nested objects/arrays, malformed JSON, undeclared properties, secrets and serial-like values are rejected.
+
 ## Receipt identity
 
 A valid receipt must include all fields defined in `docs/android-device-receipt.schema.json` and checked by the Python harness.

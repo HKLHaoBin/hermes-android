@@ -282,6 +282,7 @@ _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
     "install_mode", "screen_state", "network_mode", "battery_optimization", "backend_id", "notification_permission",
 })
 _SAFE_EVIDENCE_SUFFIXES = frozenset({"log", "json", "txt", "bin", "png", "jpg", "jpeg"})
+_FAILURE_DETAIL_FIELDS = frozenset({"context", "expected", "actual", "source", "error_code"})
 _SAFE_DIAGNOSTIC_TOKENS = (
     frozenset(TEST_IDS)
     | frozenset(STATUSES)
@@ -2515,8 +2516,32 @@ def _failure_evidence_errors(
     for field in ("observed", "reason"):
         if field in envelope and envelope[field] != test.get(field):
             errors.append(f"{test.get('id')}.failure_evidence.{field} must match the FAIL receipt row")
-    if "details" in envelope and not isinstance(envelope["details"], dict):
-        errors.append(f"{test.get('id')}.failure_evidence.details must be an object when present")
+    if "details" in envelope:
+        details = envelope["details"]
+        if not isinstance(details, dict):
+            errors.append(f"{test.get('id')}.failure_evidence.details must be an object when present")
+        else:
+            errors.extend(_failure_detail_errors(details, f"{test.get('id')}.failure_evidence.details"))
+    return errors
+
+
+def _failure_detail_errors(value: Any, path: str) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(value, dict):
+        return [f"{path} must be an object"]
+    for key, child in value.items():
+        key_text = str(key)
+        child_path = f"{path}.{_diagnostic_field_name(key_text)}"
+        if key_text not in _FAILURE_DETAIL_FIELDS:
+            errors.append(f"{path} contains undeclared field {_diagnostic_field_name(key_text)}")
+            continue
+        if isinstance(child, (dict, list)) or child is None:
+            errors.append(f"{child_path} must be a scalar string, number or boolean")
+        elif isinstance(child, str):
+            if not child.strip():
+                errors.append(f"{child_path} must be non-empty text")
+            if _SECRET_VALUE.search(child) or _contains_public_serial_like_token(child):
+                errors.append(f"{child_path} contains secret-like or serial-like content")
     return errors
 
 
@@ -4343,14 +4368,23 @@ def evaluate_gate(
             else:
                 reasons.extend(f"receipt[{index}]: {error}" for error in errors)
             continue
-        if expected_identity is not None and artifact_identity(receipt["artifact"]) != expected_identity:
-            reasons.append(f"receipt[{index}]: artifact identity does not match expected artifact manifest")
-        if isinstance(expected_run_id, str) and receipt["artifact"]["build"]["run_id"] != expected_run_id:
-            reasons.append(f"receipt[{index}]: artifact run identity does not match expected run identity")
         slot_id = receipt["device"]["slot_id"]
         slot = slots_by_id.get(slot_id)
         if slot is None:
             reasons.append(f"receipt[{index}]: unknown matrix slot: {slot_id}")
+            continue
+        identity_errors: list[str] = []
+        if expected_identity is not None and artifact_identity(receipt["artifact"]) != expected_identity:
+            identity_errors.append("artifact identity does not match expected artifact manifest")
+        if isinstance(expected_run_id, str) and receipt["artifact"]["build"]["run_id"] != expected_run_id:
+            identity_errors.append("artifact run identity does not match expected run identity")
+        if identity_errors:
+            if slot["required"]:
+                reasons.extend(f"receipt[{index}]: {error}" for error in identity_errors)
+            else:
+                report = {"slot_id": slot_id, "status": "BLOCKED", "reasons": identity_errors}
+                optional_slots.append(report)
+                optional_failures.append(report)
             continue
         if slot_id in valid_receipts:
             if slot["required"]:

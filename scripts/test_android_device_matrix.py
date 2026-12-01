@@ -3142,6 +3142,35 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(result["optional_failures"][0]["slot_id"], "OEM-stress")
             self.assertEqual(result["optional_failures"][0]["status"], "FAIL")
 
+    def test_optional_identity_mismatch_does_not_block_required_release_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            expected_artifact = artifact_fixture()
+            receipts = []
+            roots = []
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                slot_root = root / slot["slot_id"]
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"], artifact=expected_artifact))
+                roots.append(slot_root)
+            optional_artifact = copy.deepcopy(expected_artifact)
+            optional_artifact["build"]["run_id"] = "99999"
+            optional_root = root / "OEM-stress"
+            receipts.append(self._materialize_pass_receipt(optional_root, "OEM-stress", artifact=optional_artifact))
+            roots.append(optional_root)
+            result = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=expected_artifact,
+                expected_run_id="12345",
+            )
+            self.assertEqual(result["status"], "PASS")
+            self.assertTrue(result["eligible"])
+            self.assertEqual(result["reasons"], [])
+            self.assertEqual(result["optional_failures"][0]["slot_id"], "OEM-stress")
+            self.assertEqual(result["optional_failures"][0]["status"], "BLOCKED")
+            self.assertTrue(any("identity" in reason for reason in result["optional_failures"][0]["reasons"]))
+
     def test_record_test_scans_evidence_bytes_before_setting_redaction_checked(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3999,6 +4028,33 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
                 self.assertTrue(errors)
                 self.assertTrue(any("evidence" in error or "failure_evidence" in error or "missing field" in error for error in errors), errors)
+
+    def test_fail_json_rejects_malicious_nested_details_and_stale_serial_properties(self):
+        raw_serial = "R58M1234567"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = self._materialize_pass_receipt(root)
+            failed = receipt["tests"][0]
+            failed.update(
+                status="FAIL",
+                observed="The device identity check failed.",
+                reason="The failure details were rejected.",
+                failure_class="device",
+            )
+            receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=9)
+            evidence_path = root / "failure.json"
+            evidence_path.write_text(json.dumps({
+                "failure_class": "device",
+                "message": "The device identity check failed.",
+                "details": {raw_serial: {"nested": "PASS-style proof"}},
+            }), encoding="utf-8")
+            failed["evidence"] = [{"path": evidence_path.name, "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(), "kind": "json"}]
+            receipt["aggregate_status"] = "FAIL"
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(raw_serial, rendered)
+            self.assertTrue(any("details" in error or "undeclared" in error for error in errors), errors)
 
     def test_record_test_hashes_relative_evidence_and_updates_aggregate(self):
         with tempfile.TemporaryDirectory() as tmp:
