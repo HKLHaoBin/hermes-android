@@ -21,6 +21,85 @@ from test_android_device_matrix import receipt_fixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Independent oracle: these values are copied from the published acceptance
+# contract, not imported from the executable validator.  The parity suite must
+# still fail if runtime constants and the schema are weakened together.
+CANONICAL_TEST_IDS = (
+    "RD-ID-01", "RD-INSTALL-01", "RD-INSTALL-02", "RD-COLD-01", "RD-UPGRADE-01",
+    "RD-MIGRATION-01", "RD-ROLLBACK-01", "RD-RUNTIME-01", "RD-RUNTIME-02",
+    "RD-RUNTIME-03", "RD-RUNTIME-04", "RD-RUNTIME-05", "RD-JOB-01", "RD-JOB-02",
+    "RD-WEB-01", "RD-WEB-02", "RD-STREAM-01", "RD-STREAM-02", "RD-TERM-01",
+    "RD-SAF-01", "RD-SAF-02", "RD-SAF-03", "RD-SAF-04", "RD-SAF-05",
+    "RD-BG-01", "RD-BG-02", "RD-BG-03", "RD-BG-04", "RD-MEMORY-01",
+    "RD-PROCESS-01", "RD-LARGE-01", "RD-UX-01", "RD-UX-02", "RD-UX-03", "RD-UX-04",
+)
+CANONICAL_TEST_CONTRACT = {
+    "RD-ID-01": ("Authorized physical device identity matches the assigned matrix slot.", ("device-metadata", "json")),
+    "RD-INSTALL-01": ("Exact signed APK installs without clearing application data.", ("apk-install", "log", "json")),
+    "RD-INSTALL-02": ("Installed package reports the exact artifact application and version identity.", ("apk-install", "json")),
+    "RD-COLD-01": ("Cold start reaches the expected ready state.", ("runtime-status", "log", "json")),
+    "RD-UPGRADE-01": ("Same-signer upgrade preserves application data and starts.", ("apk-upgrade", "log", "json")),
+    "RD-MIGRATION-01": ("Existing application data migrates to the expected current schema without loss.", ("migration", "json", "log")),
+    "RD-ROLLBACK-01": ("Declared rollback path restores the previous known-good application state.", ("rollback", "log", "json")),
+    "RD-RUNTIME-01": ("Runtime launches with the manifest payload and reaches ready state.", ("runtime-status", "log", "json")),
+    "RD-RUNTIME-02": ("Hermes runtime and WebUI report the expected pinned revisions.", ("runtime-status", "json")),
+    "RD-RUNTIME-03": ("Capability diagnostics report the expected Android API and ABI.", ("capabilities", "json")),
+    "RD-RUNTIME-04": ("Runtime restart preserves the expected session and service state.", ("runtime-status", "log", "json")),
+    "RD-RUNTIME-05": ("Unsupported capability is reported with an explicit bounded state.", ("capabilities", "json")),
+    "RD-JOB-01": ("An actual integrated Agent job completes with durable ledger state.", ("job-ledger", "notification", "log", "json")),
+    "RD-JOB-02": ("A recovered job resumes or fails with bounded retry and notification state.", ("job-ledger", "notification", "log", "json")),
+    "RD-WEB-01": ("WebView origin and feature isolation remain within the expected boundary.", ("webview", "screenshot", "log", "json")),
+    "RD-WEB-02": ("WebView authentication and CSRF behavior match the expected policy.", ("webview", "network", "log", "json")),
+    "RD-STREAM-01": ("Streaming response reaches the expected terminal state.", ("stream", "log", "json")),
+    "RD-STREAM-02": ("Network loss and reconnect preserve the expected stream and session state.", ("stream", "network", "log", "json")),
+    "RD-TERM-01": ("Terminal authentication and transport controls enforce the expected policy.", ("terminal", "log", "json")),
+    "RD-SAF-01": ("Scoped-storage picker imports the selected file with an exact receipt.", ("file-import", "json")),
+    "RD-SAF-02": ("Unsupported or failed picker input produces the expected visible failure.", ("file-import", "log", "json")),
+    "RD-SAF-03": ("Duplicate import handling preserves the expected file identity.", ("file-import", "json")),
+    "RD-SAF-04": ("Image import preserves the expected metadata and ownership.", ("file-import", "json")),
+    "RD-SAF-05": ("Large or non-image import remains within the expected storage boundary.", ("file-import", "log", "json")),
+    "RD-BG-01": ("Locked-screen foreground operation preserves the expected job state.", ("job-ledger", "notification", "log", "json")),
+    "RD-BG-02": ("Backgrounding preserves the expected service and job state.", ("job-ledger", "notification", "log", "json")),
+    "RD-BG-03": ("Process death recovery produces the expected durable job state.", ("job-ledger", "log", "json")),
+    "RD-BG-04": ("OEM battery policy and task removal produce the expected explicit outcome.", ("job-ledger", "notification", "log", "json")),
+    "RD-MEMORY-01": ("Memory pressure preserves or recovers the expected runtime and job state.", ("memory-pressure", "job-ledger", "log", "json")),
+    "RD-PROCESS-01": ("System process recreation restores the expected service and session state.", ("process-recreation", "job-ledger", "log", "json")),
+    "RD-LARGE-01": ("Large-screen or foldable layout exposes every required surface at the expected usable size.", ("large-screen", "layout", "screenshot", "json")),
+    "RD-UX-01": ("TalkBack exposes the expected labels and focus order.", ("accessibility", "screenshot", "json")),
+    "RD-UX-02": ("The selected IME produces the expected input and focus behavior.", ("ime", "screenshot", "json")),
+    "RD-UX-03": ("Rotation and font scale preserve the expected layout and interaction state.", ("layout", "screenshot", "json")),
+    "RD-UX-04": ("Large-screen or split-screen layout preserves the expected usable surfaces.", ("layout", "screenshot", "json")),
+}
+CANONICAL_PRECONDITION_ENUMS = {
+    "install_mode": ("installed",),
+    "notification_permission": ("allow", "deny", "default"),
+    "battery_optimization": ("optimized", "exempt"),
+    "network_mode": ("connected", "disconnected", "airplane"),
+    "screen_state": ("interactive", "non-interactive"),
+}
+CANONICAL_KNOWN_IDENTITY_PATTERN = (
+    r"^(?!.*[\x00-\x1f\x7f-\x9f])"
+    r"(?!.*[uU][nN][kK][nN][oO][wW][nN])"
+    r"(?!.*(?:^|[^A-Za-z0-9])[aA][nN][yY](?:$|[^A-Za-z0-9]))"
+    r"(?!.*(?:^|[-_\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|"
+    r"[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|"
+    r"[nN][oO][tT][-_ ]+[aA][vV][aA][iI][lL][aA][bB][lL][eE]|"
+    r"[oO][pP][eE][rR][aA][tT][oO][rR]-[sS][eE][tT]-[bB][eE][fF][oO][rR][eE]-[rR][uU][nN])(?:$|[-_\s]))"
+    r"(?=\S)(?=.*\S$).+(?![\s\S])"
+)
+CANONICAL_INSTALLED_PATH_PATTERN = r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])"
+CANONICAL_EVIDENCE_PATH_PATTERN = r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])"
+CANONICAL_RELEASE_APK_FILENAME_PATTERN = r"^hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+\.apk(?![\s\S])"
+CANONICAL_OEM_SOURCE_PATTERN = (
+    r"^adb:oem-policy:"
+    r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"
+    r"(?![oO][pP][eE][rR][aA][tT][oO][rR](?:$|[-_.]))"
+    r"(?![A-Za-z0-9_.-]*[dD][eE][vV][iI][cC][eE](?:[^\w]|_)*[iI][dD][lL][eE])"
+    r"[A-Za-z0-9_.-]+(?![\s\S])"
+)
+CANONICAL_OEM_EVIDENCE_PATTERN = r"^sha256:[0-9a-f]{64}(?![\s\S])"
+CANONICAL_REPOSITORY_PATTERN = r"^[^/\s\x00-\x1f\x7f]+/[^/\s\x00-\x1f\x7f]+(?![\s\S])"
 _STRICT_TYPE_CHECKER = Draft202012Validator.TYPE_CHECKER.redefine(
     "integer", lambda _checker, instance: type(instance) is int
 )
@@ -47,7 +126,8 @@ class ReceiptSchemaParityTests(unittest.TestCase):
         self.assert_both(fixtures.AndroidDeviceMatrixTests()._pass_receipt(), True)
 
     def test_every_enum_value_has_the_same_schema_and_runtime_language(self):
-        for field, values in matrix._PRECONDITION_ENUMS.items():
+        self.assertEqual(matrix._PRECONDITION_ENUMS, CANONICAL_PRECONDITION_ENUMS)
+        for field, values in CANONICAL_PRECONDITION_ENUMS.items():
             self.assertEqual(self.schema["$defs"]["preconditions"]["properties"][field]["properties"]["value"]["enum"], list(values))
             for value in values:
                 with self.subTest(field=field, value=value):
@@ -154,13 +234,30 @@ class ReceiptSchemaParityTests(unittest.TestCase):
                 self.assertEqual(not errors, accepted)
 
     def test_precondition_and_path_regexes_are_shared_exactly(self):
-        self.assertEqual(self.schema["$defs"]["known_precondition"]["pattern"], matrix._KNOWN_PRECONDITION_PATTERN)
-        self.assertEqual(self.schema["$defs"]["known_precondition"]["pattern"], matrix._KNOWN_IDENTITY_PATTERN)
-        self.assertEqual(self.schema["$defs"]["installed_path"]["pattern"], matrix._INSTALLED_PATH.pattern)
-        self.assertEqual(self.schema["$defs"]["evidence"]["properties"]["path"]["pattern"], matrix._EVIDENCE_PATH.pattern)
-        self.assertEqual(self.schema["$defs"]["oem_policy_observation"]["properties"]["source"]["pattern"], matrix._OEM_POLICY_SOURCE_PATTERN)
-        self.assertEqual(self.schema["$defs"]["oem_policy_observation"]["properties"]["evidence"]["pattern"], matrix._OEM_POLICY_EVIDENCE_PATTERN)
-        self.assertEqual(self.schema["$defs"]["artifact"]["properties"]["build"]["properties"]["repository"]["pattern"], matrix._REPOSITORY_PATTERN)
+        self.assertEqual(self.schema["$defs"]["known_precondition"]["pattern"], CANONICAL_KNOWN_IDENTITY_PATTERN)
+        self.assertEqual(self.schema["$defs"]["installed_path"]["pattern"], CANONICAL_INSTALLED_PATH_PATTERN)
+        self.assertEqual(self.schema["$defs"]["evidence"]["properties"]["path"]["pattern"], CANONICAL_EVIDENCE_PATH_PATTERN)
+        self.assertEqual(self.schema["$defs"]["artifact"]["properties"]["apk"]["properties"]["filename"]["pattern"], CANONICAL_RELEASE_APK_FILENAME_PATTERN)
+        self.assertEqual(self.schema["$defs"]["oem_policy_observation"]["properties"]["source"]["pattern"], CANONICAL_OEM_SOURCE_PATTERN)
+        self.assertEqual(self.schema["$defs"]["oem_policy_observation"]["properties"]["evidence"]["pattern"], CANONICAL_OEM_EVIDENCE_PATTERN)
+        self.assertEqual(self.schema["$defs"]["artifact"]["properties"]["build"]["properties"]["repository"]["pattern"], CANONICAL_REPOSITORY_PATTERN)
+        self.assertEqual(matrix._KNOWN_PRECONDITION_PATTERN, CANONICAL_KNOWN_IDENTITY_PATTERN)
+        self.assertEqual(matrix._KNOWN_IDENTITY_PATTERN, CANONICAL_KNOWN_IDENTITY_PATTERN)
+        self.assertEqual(matrix._INSTALLED_PATH.pattern, CANONICAL_INSTALLED_PATH_PATTERN)
+        self.assertEqual(matrix._EVIDENCE_PATH.pattern, CANONICAL_EVIDENCE_PATH_PATTERN)
+        self.assertEqual(matrix._RELEASE_APK_FILENAME_PATTERN, CANONICAL_RELEASE_APK_FILENAME_PATTERN)
+        self.assertEqual(matrix._OEM_POLICY_SOURCE_PATTERN, CANONICAL_OEM_SOURCE_PATTERN)
+        self.assertEqual(matrix._OEM_POLICY_EVIDENCE_PATTERN, CANONICAL_OEM_EVIDENCE_PATTERN)
+        self.assertEqual(matrix._REPOSITORY_PATTERN, CANONICAL_REPOSITORY_PATTERN)
+
+    def test_independent_identity_oracle_rejects_embedded_c0_c1_controls(self):
+        for control in ("\x00", "\x1f", "\x7f", "\x80", "\x9f"):
+            with self.subTest(control=ord(control)):
+                value = f"Pixel{control}8"
+                self.assertIsNone(re.fullmatch(CANONICAL_KNOWN_IDENTITY_PATTERN, value))
+                receipt = receipt_fixture()
+                receipt["device"]["model"] = value
+                self.assert_both(receipt, False)
 
     def test_oem_deviceidle_components_are_rejected_but_other_vendor_names_are_accepted(self):
         for source in (
@@ -223,13 +320,18 @@ class ReceiptSchemaParityTests(unittest.TestCase):
 
     def test_per_test_expected_observed_and_evidence_kinds_match_runtime(self):
         branches = self.schema["$defs"]["test_contract"]["oneOf"]
-        self.assertEqual(len(branches), len(matrix.TEST_IDS))
-        for branch, test_id in zip(branches, matrix.TEST_IDS):
+        self.assertEqual(tuple(CANONICAL_TEST_CONTRACT), CANONICAL_TEST_IDS)
+        self.assertEqual(tuple(matrix.TEST_IDS), CANONICAL_TEST_IDS)
+        self.assertEqual(len(branches), len(CANONICAL_TEST_IDS))
+        for branch, test_id in zip(branches, CANONICAL_TEST_IDS):
+            expected, evidence_kinds = CANONICAL_TEST_CONTRACT[test_id]
             contract = matrix.TEST_CONTRACT[test_id]
             self.assertEqual(branch["properties"]["id"]["const"], test_id)
-            self.assertEqual(branch["properties"]["expected"]["const"], contract["expected"])
-            self.assertEqual(branch["then"]["properties"]["observed"]["const"], contract["expected"])
-            self.assertEqual(branch["properties"]["evidence"]["items"]["properties"]["kind"]["enum"], list(contract["evidence_kinds"]))
+            self.assertEqual(branch["properties"]["expected"]["const"], expected)
+            self.assertEqual(branch["then"]["properties"]["observed"]["const"], expected)
+            self.assertEqual(branch["properties"]["evidence"]["items"]["properties"]["kind"]["enum"], list(evidence_kinds))
+            self.assertEqual(contract["expected"], expected)
+            self.assertEqual(tuple(contract["evidence_kinds"]), evidence_kinds)
         for test_id in ("RD-ID-01", "RD-MIGRATION-01", "RD-MEMORY-01", "RD-PROCESS-01", "RD-LARGE-01"):
             for field in ("expected", "observed", "kind"):
                 with self.subTest(test_id=test_id, field=field):

@@ -60,6 +60,40 @@ def read_apk_metadata(aapt: Path, apk: Path) -> dict[str, Any]:
     return parse_aapt_badging(completed.stdout)
 
 
+def validate_payload_sources(
+    payload: dict[str, Any],
+    *,
+    runtime_version: Any,
+    runtime_sha256: Any,
+    runtime_source_commit: Any,
+) -> None:
+    upstream = payload.get("upstream") if isinstance(payload, dict) else None
+    if not isinstance(upstream, dict):
+        raise HarnessError("payload upstream must be an object")
+    upstream_deb = upstream.get("deb")
+    upstream_stamp = upstream.get("stamp")
+    if not isinstance(upstream_deb, dict):
+        raise HarnessError("payload upstream.deb must be an object")
+    if not isinstance(upstream_stamp, dict):
+        raise HarnessError("payload upstream.stamp must be an object")
+    if upstream_deb.get("version") != runtime_version:
+        raise HarnessError("payload upstream runtime version differs from runtime meta")
+    if upstream_deb.get("sha256") != runtime_sha256:
+        raise HarnessError("payload upstream runtime SHA-256 differs from runtime meta")
+    if upstream_stamp.get("commit") != runtime_source_commit:
+        raise HarnessError("payload upstream source commit differs from install stamp")
+
+
+def derive_payload_id(runtime_version: str, runtime_sha256: str, payload_zip_path: Path) -> str:
+    try:
+        payload_zip_size = payload_zip_path.stat().st_size
+    except OSError as exc:
+        raise HarnessError(f"cannot stat payload zip: {_safe_path_diagnostic(payload_zip_path)}: {type(exc).__name__}") from exc
+    if payload_zip_size <= 0:
+        raise HarnessError("payload zip must be non-empty")
+    return f"{runtime_version}-{runtime_sha256[:12]}-webui-{sha256_file(payload_zip_path)[:16]}"
+
+
 def _compare(errors: list[str], label: str, expected: Any, actual: Any) -> None:
     if expected != actual:
         errors.append(f"{label} mismatch: manifest={expected!r}, downloaded={actual!r}")
@@ -117,6 +151,12 @@ def verify_manifest(
     runtime_meta = load_json(runtime_meta_path)
     install_stamp = load_json(install_stamp_path)
     payload = load_json(payload_manifest_path)
+    validate_payload_sources(
+        payload,
+        runtime_version=runtime_meta.get("version"),
+        runtime_sha256=runtime_meta.get("sha256"),
+        runtime_source_commit=install_stamp.get("commit"),
+    )
     try:
         payload_digest = hashlib.sha256(payload_manifest_path.read_bytes()).hexdigest()
     except OSError as exc:
@@ -132,13 +172,7 @@ def verify_manifest(
     _compare(errors, "runtime.sha256", runtime["sha256"], runtime_meta.get("sha256"))
     _compare(errors, "runtime.source_commit", runtime["source_commit"], install_stamp.get("commit"))
     _compare(errors, "runtime.payload_id", runtime["payload_id"], payload.get("payload_id"))
-    upstream = payload.get("upstream", {})
-    if isinstance(upstream, dict):
-        upstream_deb = upstream.get("deb", {})
-        upstream_stamp = upstream.get("stamp", {})
-        _compare(errors, "payload.upstream.deb.version", runtime_meta.get("version"), upstream_deb.get("version"))
-        _compare(errors, "payload.upstream.deb.sha256", runtime_meta.get("sha256"), upstream_deb.get("sha256"))
-        _compare(errors, "payload.upstream.stamp.commit", install_stamp.get("commit"), upstream_stamp.get("commit"))
+
     webui_revision = _read_text(webui_revision_path, "WebUI revision")
     _compare(errors, "webui_revision", manifest["webui_revision"], webui_revision)
 
@@ -146,13 +180,12 @@ def verify_manifest(
         payload_zip_size = payload_zip_path.stat().st_size
     except OSError as exc:
         raise HarnessError(f"cannot stat payload zip: {_safe_path_diagnostic(payload_zip_path)}: {type(exc).__name__}") from exc
+    if type(payload.get("zip_bytes")) is not int or payload["zip_bytes"] <= 0:
+        errors.append("payload manifest zip_bytes must be a positive integer")
     if payload_zip_size != payload.get("zip_bytes"):
         errors.append("payload zip size differs from payload manifest")
     if isinstance(runtime_meta.get("version"), str) and isinstance(runtime_meta.get("sha256"), str):
-        expected_payload_id = (
-            f"{runtime_meta['version']}-{runtime_meta['sha256'][:12]}-webui-"
-            f"{sha256_file(payload_zip_path)[:16]}"
-        )
+        expected_payload_id = derive_payload_id(runtime_meta["version"], runtime_meta["sha256"], payload_zip_path)
         _compare(errors, "payload_id derived from runtime/WebUI payload", payload.get("payload_id"), expected_payload_id)
 
     if errors:

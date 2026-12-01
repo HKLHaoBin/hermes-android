@@ -143,6 +143,8 @@ SCENARIO_CONTRACT = {
 SCENARIO_CONTRACT.update(
     {
         "RD-MIGRATION-01": {"name": "migration", "assertions": ("data_migration", "schema_version")},
+        "RD-JOB-01": {"name": "agent-job-completion", "assertions": ("job_started", "job_ledger", "notification")},
+        "RD-JOB-02": {"name": "agent-job-recovery", "assertions": ("recovery_observed", "retry_bound", "notification")},
         "RD-MEMORY-01": {"name": "memory-pressure", "assertions": ("memory_pressure", "job_state")},
         "RD-PROCESS-01": {"name": "process-recreation", "assertions": ("process_recreation", "service_state")},
         "RD-LARGE-01": {"name": "large-screen", "assertions": ("capability_identity", "minimum_dimension_dp", "layout_surface")},
@@ -178,12 +180,14 @@ _MAX_SERIAL_LENGTH = 256
 _SERIAL_SCAN_CANDIDATE_MAX = 1024
 _SERIAL_SCAN_TOKEN_MAX = 4096
 _SERIAL_SCAN_INPUT_MAX = 64 * 1024
-_SERIAL_SCAN_HASH_BUDGET = 250_000
+_SERIAL_SCAN_HASH_BUDGET = 1_000_000
 _SERIAL_SCAN_CACHE_MAX = 4096
 _MAX_EVIDENCE_FILES = 256
 _MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
+_MAX_GATE_RECEIPTS = 64
 _MAX_JSON_INPUT_BYTES = 4 * 1024 * 1024
 _MAX_JSON_DEPTH = 64
+_MAX_IMAGE_DECODE_BYTES = 64 * 1024 * 1024
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _JPEG_SIGNATURE = b"\xff\xd8\xff"
 _SERIAL_SUFFIX_PATTERN = r"^[^\s\x00-\x1f\x7f-\x9f]{1,8}(?![\s\S])"
@@ -267,7 +271,8 @@ _SAFE_DIAGNOSTIC_TOKENS = (
 _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
-    r"^(?!.*[uU][nN][kK][nN][oO][wW][nN])"
+    r"^(?!.*[\x00-\x1f\x7f-\x9f])"
+    r"(?!.*[uU][nN][kK][nN][oO][wW][nN])"
     r"(?!.*(?:^|[^A-Za-z0-9])[aA][nN][yY](?:$|[^A-Za-z0-9]))"
     r"(?!.*(?:^|[-_\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|"
     r"[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|"
@@ -276,6 +281,8 @@ _KNOWN_PRECONDITION_PATTERN = (
     r"(?=\S)(?=.*\S$).+(?![\s\S])"
 )
 _KNOWN_IDENTITY_PATTERN = _KNOWN_PRECONDITION_PATTERN
+_RELEASE_APK_FILENAME_PATTERN = r"^hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+\.apk(?![\s\S])"
+_RELEASE_APK_FILENAME = re.compile(_RELEASE_APK_FILENAME_PATTERN)
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -294,14 +301,15 @@ class BlockedError(HarnessError):
 class _SerialScanBudget:
     """Bound serial-digest work across one public validation operation."""
 
-    __slots__ = ("limit", "attempts", "exhausted", "cache", "shared")
+    __slots__ = ("limit", "attempts", "exhausted", "cache", "shared", "aggregate")
 
-    def __init__(self, limit: int | None = None, *, shared: bool = False) -> None:
+    def __init__(self, limit: int | None = None, *, shared: bool = False, aggregate: bool = False) -> None:
         self.limit = _SERIAL_SCAN_HASH_BUDGET if limit is None else max(0, limit)
         self.attempts = 0
         self.exhausted = False
         self.cache: OrderedDict[tuple[str, str, str | None, int | None, bool], bool] = OrderedDict()
         self.shared = shared
+        self.aggregate = aggregate
 
     def take(self) -> bool:
         if self.attempts >= self.limit:
@@ -639,7 +647,11 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     if any(token.startswith(f"{known}.") for known in TEST_IDS):
         return False
     lowered = token.lower()
-    if "." in token:
+    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}", token):
+        return True
+    if "." in token and not any(char.isalpha() for char in token) and ":" not in token:
+        return False
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", token):
         return False
     if "serial" in lowered:
         return True
@@ -841,6 +853,11 @@ def _png_screenshot_error(data: bytes) -> str | None:
     saw_idat = False
     idat_bytes = 0
     saw_iend = False
+    idat_parts: list[bytes] = []
+    last_was_idat = False
+    palette: bytes | None = None
+    transparency: bytes | None = None
+    width = height = bit_depth = color_type = interlace = 0
     while offset < len(data):
         if len(data) - offset < 12:
             return "PNG screenshot is truncated inside a chunk"
@@ -875,9 +892,23 @@ def _png_screenshot_error(data: bytes) -> str | None:
             saw_ihdr = True
         elif not saw_ihdr:
             return "PNG screenshot is missing its image header"
+        elif chunk_type == b"PLTE":
+            if saw_idat or length == 0 or length > 768 or length % 3:
+                return "PNG screenshot has an invalid palette"
+            palette = payload
+        elif chunk_type == b"tRNS":
+            if saw_idat:
+                return "PNG screenshot has transparency metadata after image data"
+            transparency = payload
         if chunk_type == b"IDAT":
+            if saw_iend or (saw_idat and not last_was_idat):
+                return "PNG screenshot contains non-consecutive image data chunks"
             saw_idat = True
             idat_bytes += length
+            idat_parts.append(payload)
+            last_was_idat = True
+        elif saw_idat and chunk_type != b"IEND":
+            last_was_idat = False
         if chunk_type == b"IEND":
             if length != 0:
                 return "PNG screenshot has an invalid end marker"
@@ -888,7 +919,135 @@ def _png_screenshot_error(data: bytes) -> str | None:
         offset = chunk_end
     if not saw_ihdr or not saw_idat or idat_bytes == 0 or not saw_iend:
         return "PNG screenshot is missing image data or a complete IEND marker"
+    if interlace != 0:
+        return "PNG screenshot interlace mode is not supported by the bounded decoder"
+    if color_type == 3:
+        if palette is None or not 1 <= len(palette) // 3 <= min(256, 1 << bit_depth):
+            return "PNG screenshot palette is missing or inconsistent with its color depth"
+    elif palette is not None and not 1 <= len(palette) // 3 <= 256:
+        return "PNG screenshot contains an invalid palette"
+    if transparency is not None:
+        if color_type == 3 and len(transparency) > len(palette or b"") // 3:
+            return "PNG screenshot transparency table exceeds its palette"
+        if color_type == 0 and len(transparency) != 2:
+            return "PNG screenshot grayscale transparency metadata is malformed"
+        if color_type == 2 and len(transparency) != 6:
+            return "PNG screenshot RGB transparency metadata is malformed"
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if channels is None:
+        return "PNG screenshot has an unsupported color type"
+    row_bytes = (width * channels * bit_depth + 7) // 8
+    decoded_size = (row_bytes + 1) * height
+    if decoded_size <= 0 or decoded_size > _MAX_IMAGE_DECODE_BYTES:
+        return "PNG screenshot decoded image exceeds the bounded size"
+    try:
+        inflater = zlib.decompressobj()
+        decoded = inflater.decompress(b"".join(idat_parts), decoded_size + 1)
+        if inflater.unconsumed_tail or not inflater.eof or inflater.unused_data:
+            return "PNG screenshot image data is not one complete zlib stream"
+        decoded += inflater.flush()
+    except (MemoryError, OverflowError, zlib.error):
+        return "PNG screenshot image data failed bounded zlib inflation"
+    if len(decoded) != decoded_size:
+        return "PNG screenshot inflated scanlines have an inconsistent size"
+    for row in range(height):
+        filter_type = decoded[row * (row_bytes + 1)]
+        if filter_type > 4:
+            return "PNG screenshot contains an invalid scanline filter"
     return None
+
+
+def _png_metadata_texts(data: bytes) -> list[bytes]:
+    """Extract bounded PNG textual metadata for the redaction pass."""
+    if not data.startswith(_PNG_SIGNATURE):
+        return []
+    texts: list[bytes] = []
+    offset = len(_PNG_SIGNATURE)
+    while offset + 12 <= len(data):
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        chunk_type = data[offset + 4:offset + 8]
+        chunk_end = offset + 12 + length
+        if chunk_end > len(data):
+            break
+        payload = data[offset + 8:offset + 8 + length]
+        if chunk_type == b"tEXt":
+            separator = payload.find(b"\x00")
+            if separator >= 0:
+                texts.append(payload[separator + 1:])
+        elif chunk_type == b"zTXt":
+            separator = payload.find(b"\x00")
+            if separator >= 0 and separator + 2 <= len(payload) and payload[separator + 1] == 0:
+                try:
+                    inflater = zlib.decompressobj()
+                    decoded = inflater.decompress(payload[separator + 2:], _MAX_JSON_INPUT_BYTES + 1)
+                    if not inflater.unconsumed_tail and inflater.eof and not inflater.unused_data:
+                        decoded += inflater.flush()
+                        if len(decoded) <= _MAX_JSON_INPUT_BYTES:
+                            texts.append(decoded)
+                except (MemoryError, OverflowError, zlib.error):
+                    pass
+        elif chunk_type == b"iTXt":
+            parts = payload.split(b"\x00", 4)
+            if len(parts) == 5:
+                _keyword, flag, method, _language, text = parts
+                if flag == b"0":
+                    texts.append(text)
+                elif flag == b"1" and method == b"0":
+                    try:
+                        inflater = zlib.decompressobj()
+                        decoded = inflater.decompress(text, _MAX_JSON_INPUT_BYTES + 1)
+                        if not inflater.unconsumed_tail and inflater.eof and not inflater.unused_data:
+                            decoded += inflater.flush()
+                            if len(decoded) <= _MAX_JSON_INPUT_BYTES:
+                                texts.append(decoded)
+                    except (MemoryError, OverflowError, zlib.error):
+                        pass
+        if chunk_type == b"IEND":
+            break
+        offset = chunk_end
+    return texts
+
+
+def _binary_archive_serial_match(
+    data: bytes,
+    serial_sha256: str | None,
+    serial_suffix: str | None,
+    serial_length: int | None,
+    budget: _SerialScanBudget,
+) -> bool:
+    if (
+        not isinstance(serial_sha256, str)
+        or not _SHA256.fullmatch(serial_sha256)
+        or not isinstance(serial_suffix, str)
+        or not _SERIAL_SUFFIX.fullmatch(serial_suffix)
+        or type(serial_length) is not int
+        or not 9 <= serial_length <= _MAX_SERIAL_LENGTH
+    ):
+        return False
+    suffix = serial_suffix.encode("utf-8")
+    search_from = 0
+    while True:
+        suffix_start = data.find(suffix, search_from)
+        if suffix_start < 0:
+            return False
+        end = suffix_start + len(suffix)
+        start = end - serial_length
+        before = data[start - 1] if start > 0 else None
+        after = data[end] if end < len(data) else None
+        if start >= 0 and (before is None or not (chr(before).isalnum() or before == ord("_"))) and (
+            after is None or not (chr(after).isalnum() or after == ord("_"))
+        ):
+            candidate = data[start:end]
+            try:
+                candidate.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+            else:
+                if not budget.take():
+                    return True
+                if hashlib.sha256(candidate).hexdigest() == serial_sha256:
+                    return True
+        search_from = suffix_start + 1
 
 
 def _jpeg_screenshot_error(data: bytes) -> str | None:
@@ -896,82 +1055,308 @@ def _jpeg_screenshot_error(data: bytes) -> str | None:
         return "screenshot must be PNG or JPEG binary data"
     if len(data) < 4:
         return "JPEG screenshot is truncated before its first segment"
+    quant_tables: dict[int, tuple[int, ...]] = {}
+    huffman_tables: dict[tuple[int, int], dict[tuple[int, int], int]] = {}
+    frame: dict[str, Any] | None = None
+    restart_interval = 0
     offset = 2
-    saw_frame = False
     saw_scan = False
-    saw_scan_data = False
-    in_scan = False
-    saw_eoi = False
-    width = height = 0
+
+    def build_huffman(counts: bytes, symbols: bytes) -> dict[tuple[int, int], int] | None:
+        if len(counts) != 16 or sum(counts) != len(symbols):
+            return None
+        table: dict[tuple[int, int], int] = {}
+        code = 0
+        symbol_offset = 0
+        for bits in range(1, 17):
+            count = counts[bits - 1]
+            if code + count > (1 << bits):
+                return None
+            for symbol in symbols[symbol_offset:symbol_offset + count]:
+                key = (bits, code)
+                if key in table:
+                    return None
+                table[key] = symbol
+                code += 1
+            symbol_offset += count
+            code <<= 1
+        return table
+
+    def split_entropy(start: int) -> tuple[list[bytearray], int | None, str | None]:
+        segments: list[bytearray] = [bytearray()]
+        position = start
+        saw_data = False
+        while position < len(data):
+            value = data[position]
+            if value != 0xFF:
+                segments[-1].append(value)
+                saw_data = True
+                position += 1
+                continue
+            marker_position = position
+            position += 1
+            while position < len(data) and data[position] == 0xFF:
+                position += 1
+            if position >= len(data):
+                return segments, None, "JPEG screenshot is truncated inside scan data"
+            marker = data[position]
+            position += 1
+            if marker == 0x00:
+                segments[-1].append(0xFF)
+                saw_data = True
+            elif 0xD0 <= marker <= 0xD7:
+                if not segments[-1]:
+                    return segments, None, "JPEG screenshot has an empty restart interval"
+                segments.append(bytearray())
+            elif marker == 0xD9:
+                if not saw_data or not segments[-1]:
+                    return segments, None, "JPEG screenshot scan contains no entropy-coded data"
+                return segments, marker_position, None
+            else:
+                return segments, None, "JPEG screenshot contains an invalid marker inside scan entropy"
+        return segments, None, "JPEG screenshot is missing an EOI marker"
+
+    class BitReader:
+        def __init__(self, raw: bytes | bytearray):
+            self.raw = raw
+            self.position = 0
+            self.buffer = 0
+            self.bits = 0
+
+        def read(self, count: int) -> int:
+            value = 0
+            for _ in range(count):
+                if self.bits == 0:
+                    if self.position >= len(self.raw):
+                        raise ValueError("entropy stream ended")
+                    self.buffer = self.raw[self.position]
+                    self.position += 1
+                    self.bits = 8
+                self.bits -= 1
+                value = (value << 1) | ((self.buffer >> self.bits) & 1)
+            return value
+
+        def decode(self, table: dict[tuple[int, int], int]) -> int:
+            code = 0
+            for bits in range(1, 17):
+                code = (code << 1) | self.read(1)
+                symbol = table.get((bits, code))
+                if symbol is not None:
+                    return symbol
+            raise ValueError("invalid Huffman code")
+
+        def only_one_padding_remains(self) -> bool:
+            if self.position != len(self.raw):
+                return False
+            return self.bits == 0 or (self.buffer & ((1 << self.bits) - 1)) == (1 << self.bits) - 1
+
+    def decode_block(reader: BitReader, dc_table: dict[tuple[int, int], int], ac_table: dict[tuple[int, int], int]) -> None:
+        dc_size = reader.decode(dc_table)
+        if dc_size > 11:
+            raise ValueError("invalid JPEG DC category")
+        reader.read(dc_size)
+        coefficient = 0
+        while coefficient < 63:
+            symbol = reader.decode(ac_table)
+            if symbol == 0:
+                return
+            if symbol == 0xF0:
+                coefficient += 16
+                if coefficient > 63:
+                    raise ValueError("JPEG AC zero run exceeds block")
+                continue
+            run, size = symbol >> 4, symbol & 0x0F
+            if size == 0 or size > 10 or coefficient + run >= 63:
+                raise ValueError("invalid JPEG AC coefficient")
+            reader.read(size)
+            coefficient += run + 1
+
+    def validate_scan(payload: bytes, segments: list[bytearray]) -> str | None:
+        if frame is None:
+            return "JPEG screenshot is missing an image frame before its scan"
+        components = frame["components"]
+        if not components or len(payload) < 6 or payload[0] != len(components):
+            return "JPEG screenshot scan components do not match the frame"
+        scan_ids: list[int] = []
+        for index in range(payload[0]):
+            component_id = payload[1 + index * 2]
+            selectors = payload[2 + index * 2]
+            if component_id in scan_ids or component_id not in frame["by_id"]:
+                return "JPEG screenshot scan references an inconsistent component"
+            scan_ids.append(component_id)
+            dc_id, ac_id = selectors >> 4, selectors & 0x0F
+            if (0, dc_id) not in huffman_tables or (1, ac_id) not in huffman_tables:
+                return "JPEG screenshot scan references missing Huffman tables"
+            frame["by_id"][component_id]["dc_id"] = dc_id
+            frame["by_id"][component_id]["ac_id"] = ac_id
+        if payload[-3:] != b"\x00\x3f\x00":
+            return "JPEG screenshot uses an unsupported progressive scan"
+        if set(scan_ids) != set(frame["by_id"]):
+            return "JPEG screenshot must encode every frame component in one scan"
+        max_h = max(component["h"] for component in components)
+        max_v = max(component["v"] for component in components)
+        mcu_columns = (frame["width"] + 8 * max_h - 1) // (8 * max_h)
+        mcu_rows = (frame["height"] + 8 * max_v - 1) // (8 * max_v)
+        blocks_per_mcu = sum(component["h"] * component["v"] for component in components)
+        total_blocks = mcu_columns * mcu_rows * blocks_per_mcu
+        block_components = [
+            component
+            for component in components
+            for _ in range(component["h"] * component["v"])
+        ]
+        if total_blocks <= 0 or total_blocks > _MAX_IMAGE_DECODE_BYTES // 8:
+            return "JPEG screenshot exceeds the bounded entropy work limit"
+        if len(segments) > 1 and restart_interval <= 0:
+            return "JPEG screenshot uses restart markers without a restart interval"
+        remaining = total_blocks
+        for segment_index, raw in enumerate(segments):
+            target = remaining
+            if restart_interval > 0 and segment_index < len(segments) - 1:
+                target = restart_interval * blocks_per_mcu
+            if target <= 0 or target > remaining:
+                return "JPEG screenshot restart intervals are inconsistent with image components"
+            reader = BitReader(raw)
+            for block_index in range(target):
+                component = block_components[block_index % blocks_per_mcu]
+                dc_table = huffman_tables[(0, component["dc_id"])]
+                ac_table = huffman_tables[(1, component["ac_id"])]
+                try:
+                    decode_block(reader, dc_table, ac_table)
+                except (KeyError, ValueError):
+                    return "JPEG screenshot contains invalid Huffman entropy data"
+            if not reader.only_one_padding_remains():
+                return "JPEG screenshot contains trailing entropy or invalid padding"
+            remaining -= target
+        if remaining:
+            return "JPEG screenshot entropy did not cover every expected block"
+        return None
+
     while offset < len(data):
-        if in_scan:
-            if data[offset] != 0xFF:
-                saw_scan_data = True
-                offset += 1
-                continue
-            while offset < len(data) and data[offset] == 0xFF:
-                offset += 1
-            if offset >= len(data):
-                return "JPEG screenshot is truncated inside scan data"
-            marker = data[offset]
+        if data[offset] != 0xFF:
+            return "JPEG screenshot contains bytes outside a segment"
+        marker_position = offset
+        while offset < len(data) and data[offset] == 0xFF:
             offset += 1
-            if marker == 0x00:
-                saw_scan_data = True
-                continue
-            if 0xD0 <= marker <= 0xD7:
-                continue
-            if marker == 0xD9:
-                saw_eoi = True
-                if offset != len(data):
-                    return "JPEG screenshot contains trailing bytes after EOI"
-                break
-            in_scan = False
-        else:
-            if data[offset] != 0xFF:
-                return "JPEG screenshot contains bytes outside a segment"
-            while offset < len(data) and data[offset] == 0xFF:
-                offset += 1
-            if offset >= len(data):
-                return "JPEG screenshot is truncated after a marker prefix"
-            marker = data[offset]
-            offset += 1
-            if marker == 0x00:
-                return "JPEG screenshot contains an invalid stuffed byte outside scan data"
-            if marker == 0xD9:
-                saw_eoi = True
-                if offset != len(data):
-                    return "JPEG screenshot contains trailing bytes after EOI"
-                break
-        if marker == 0xD8 or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+        if offset >= len(data):
+            return "JPEG screenshot is truncated after a marker prefix"
+        marker = data[offset]
+        offset += 1
+        if marker == 0x00:
+            return "JPEG screenshot contains an invalid stuffed byte outside scan data"
+        if marker == 0xD9:
+            if not saw_scan or offset != len(data):
+                return "JPEG screenshot contains a truncated or trailing EOI marker"
+            return None
+        if marker == 0xD8:
+            return "JPEG screenshot contains a duplicate SOI marker"
+        if marker == 0xDD:
+            if offset + 4 > len(data) or int.from_bytes(data[offset:offset + 2], "big") != 4:
+                return "JPEG screenshot has a malformed restart interval"
+            restart_interval = int.from_bytes(data[offset + 2:offset + 4], "big")
+            if restart_interval <= 0:
+                return "JPEG screenshot has an invalid restart interval"
+            offset += 4
             continue
+        if marker in (0x01,) or 0xD0 <= marker <= 0xD7:
+            return "JPEG screenshot contains a misplaced standalone marker"
         if offset + 2 > len(data):
             return "JPEG screenshot is truncated before a segment length"
         segment_length = int.from_bytes(data[offset:offset + 2], "big")
         if segment_length < 2 or offset + segment_length > len(data):
             return "JPEG screenshot is truncated inside a segment"
-        payload = data[offset + 2:offset + segment_length]
+        payload_start = offset + 2
+        payload = data[payload_start:offset + segment_length]
         offset += segment_length
-        if 0xC0 <= marker <= 0xC3 or 0xC5 <= marker <= 0xC7 or 0xC9 <= marker <= 0xCB or 0xCD <= marker <= 0xCF:
-            if len(payload) < 6:
-                return "JPEG screenshot has an incomplete image header"
+        if marker == 0xDB:
+            cursor = 0
+            while cursor < len(payload):
+                if cursor >= len(payload):
+                    return "JPEG screenshot has an incomplete quantization table"
+                precision_and_id = payload[cursor]
+                cursor += 1
+                precision, table_id = precision_and_id >> 4, precision_and_id & 0x0F
+                if precision not in (0, 1) or table_id > 3:
+                    return "JPEG screenshot has an invalid quantization table"
+                value_size = 2 if precision else 1
+                if cursor + 64 * value_size > len(payload):
+                    return "JPEG screenshot has an incomplete quantization table"
+                values = []
+                for _ in range(64):
+                    value = int.from_bytes(payload[cursor:cursor + value_size], "big")
+                    cursor += value_size
+                    if value == 0:
+                        return "JPEG screenshot quantization tables cannot contain zero values"
+                    values.append(value)
+                quant_tables[table_id] = tuple(values)
+            continue
+        if marker == 0xC4:
+            cursor = 0
+            while cursor < len(payload):
+                if cursor + 17 > len(payload):
+                    return "JPEG screenshot has an incomplete Huffman table"
+                table_class_and_id = payload[cursor]
+                cursor += 1
+                table_class, table_id = table_class_and_id >> 4, table_class_and_id & 0x0F
+                if table_class not in (0, 1) or table_id > 3:
+                    return "JPEG screenshot has an invalid Huffman table"
+                counts = payload[cursor:cursor + 16]
+                cursor += 16
+                symbol_count = sum(counts)
+                if symbol_count == 0 or cursor + symbol_count > len(payload):
+                    return "JPEG screenshot Huffman table has an invalid symbol count"
+                table = build_huffman(counts, payload[cursor:cursor + symbol_count])
+                if table is None:
+                    return "JPEG screenshot Huffman table is oversubscribed or malformed"
+                huffman_tables[(table_class, table_id)] = table
+                cursor += symbol_count
+            continue
+        if marker == 0xC0:
+            if len(payload) < 6 or payload[0] != 8:
+                return "JPEG screenshot supports only 8-bit baseline frames"
             height, width = struct.unpack(">HH", payload[1:5])
-            components = payload[5]
-            if width <= 0 or height <= 0 or components <= 0 or len(payload) < 6 + 3 * components:
-                return "JPEG screenshot must declare positive dimensions and complete frame components"
-            saw_frame = True
-        elif marker == 0xDA:
-            if len(payload) < 4:
-                return "JPEG screenshot has an incomplete scan header"
-            components = payload[0]
-            if components <= 0 or len(payload) < 4 + 2 * components:
-                return "JPEG screenshot has an incomplete scan header"
+            component_count = payload[5]
+            if width <= 0 or height <= 0 or component_count <= 0 or len(payload) != 6 + 3 * component_count:
+                return "JPEG screenshot has inconsistent frame dimensions or components"
+            components = []
+            by_id: dict[int, dict[str, Any]] = {}
+            cursor = 6
+            for _ in range(component_count):
+                component_id = payload[cursor]
+                sampling = payload[cursor + 1]
+                quant_id = payload[cursor + 2]
+                cursor += 3
+                horizontal, vertical = sampling >> 4, sampling & 0x0F
+                if component_id in by_id or horizontal == 0 or vertical == 0 or quant_id > 3:
+                    return "JPEG screenshot has inconsistent frame component tables"
+                component = {"id": component_id, "h": horizontal, "v": vertical, "quant_id": quant_id}
+                components.append(component)
+                by_id[component_id] = component
+            frame = {"width": width, "height": height, "components": components, "by_id": by_id}
+            continue
+        if marker == 0xDA:
+            if saw_scan or frame is None or len(payload) < 6:
+                return "JPEG screenshot has an invalid or repeated scan header"
+            component_count = payload[0]
+            if len(payload) != 4 + 2 * component_count or component_count == 0:
+                return "JPEG screenshot has an inconsistent scan header"
+            for component in frame["components"]:
+                if component["quant_id"] not in quant_tables:
+                    return "JPEG screenshot references a missing quantization table"
+            segments, next_marker, split_error = split_entropy(offset)
+            if split_error is not None or next_marker is None:
+                return split_error or "JPEG screenshot scan is incomplete"
+            scan_error = validate_scan(payload, segments)
+            if scan_error is not None:
+                return scan_error
             saw_scan = True
-            in_scan = True
-    if not saw_frame or width <= 0 or height <= 0:
-        return "JPEG screenshot is missing positive image dimensions"
-    if not saw_scan or not saw_scan_data or not saw_eoi:
-        return "JPEG screenshot is missing a complete scan or EOI marker"
-    return None
+            offset = next_marker
+            continue
+        # APPn, COM, and other non-progressive metadata segments are bounded by
+        # the segment length and do not affect baseline entropy validation.
+        if 0xC1 <= marker <= 0xCF and marker not in (0xC4,):
+            return "JPEG screenshot uses an unsupported progressive or arithmetic frame"
+        del marker_position
+    return "JPEG screenshot is missing a complete baseline frame, scan, or EOI marker"
 
 
 def _screenshot_structure_error(data: bytes) -> str | None:
@@ -997,9 +1382,39 @@ def _evidence_content_findings(
         return [f"redaction: {path}: evidence exceeds the bounded JSON input limit"]
     if kind == "screenshot":
         screenshot_error = _screenshot_structure_error(data)
-        if screenshot_error is None:
-            return []
-        return [f"evidence: {path}: {screenshot_error}"]
+        if screenshot_error is not None:
+            return [f"evidence: {path}: {screenshot_error}"]
+        findings: list[str] = []
+        metadata = _png_metadata_texts(data) if data.startswith(_PNG_SIGNATURE) else []
+        for index, raw_text in enumerate(metadata):
+            text = raw_text.decode("utf-8", errors="replace")
+            metadata_path = f"{path}.metadata[{index}]"
+            findings.extend(
+                _redaction_findings(
+                    text,
+                    metadata_path,
+                    serial_sha256=serial_sha256,
+                    serial_suffix=serial_suffix,
+                    serial_length=serial_length,
+                    serial_scan_budget=budget,
+                )
+            )
+            if serial_sha256 and _serial_digest_matches(
+                text,
+                serial_sha256,
+                serial_suffix,
+                serial_length,
+                serial_scan_budget=budget,
+            ):
+                findings.append(f"redaction: {metadata_path}: unredacted device serial matches receipt identity")
+        if _binary_archive_serial_match(data, serial_sha256, serial_suffix, serial_length, budget):
+            findings.append(f"redaction: {path}: binary archive contains the unredacted device serial")
+        archive_text = data.decode("latin-1")
+        if _SECRET_VALUE.search(archive_text):
+            findings.append(f"redaction: {path}: binary archive contains a secret-like value")
+        if _RAW_SERIAL_VALUE.search(archive_text):
+            findings.append(f"redaction: {path}: binary archive contains a raw serial assignment or ADB output")
+        return findings
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -1192,6 +1607,25 @@ def _serial_digest_matches_uncached(
                     return True
             search_from = suffix_start + 1
 
+    def scan_declared_suffix(token: str, suffix: str, length: int) -> bool:
+        search_from = 0
+        while True:
+            suffix_start = token.find(suffix, search_from)
+            if suffix_start < 0:
+                return False
+            end = suffix_start + len(suffix)
+            start = end - length
+            if start >= 0:
+                before = token[start - 1] if start else ""
+                after = token[end] if end < len(token) else ""
+                if (not before or not (before.isalnum() or before == "_")) and (
+                    not after or not (after.isalnum() or after == "_")
+                ) and matches(token[start:end]):
+                    return True
+                if budget_exhausted:
+                    return True
+            search_from = suffix_start + 1
+
     def scan_all(token: str, max_length: int) -> bool:
         for start in range(len(token)):
             for end in range(start + 9, min(len(token), start + max_length) + 1):
@@ -1204,6 +1638,13 @@ def _serial_digest_matches_uncached(
     def scan_token(token: str) -> bool:
         if len(token) > _SERIAL_SCAN_TOKEN_MAX:
             return True
+        suffix = serial_suffix if isinstance(serial_suffix, str) and _SERIAL_SUFFIX.fullmatch(serial_suffix) else None
+        if budget.aggregate and declared_length is not None and suffix is not None:
+            # Gate validation shares one aggregate budget across all receipts.
+            # A valid suffix is the bounded anchor for the only candidate that
+            # can be the declared serial; ordinary JSON/hash tokens do not get
+            # an O(n) substring-hash scan for every receipt.
+            return scan_declared_suffix(token, suffix, declared_length)
         # serial_length is receipt metadata, not proof. Use it as a fast path,
         # then derive candidate lengths from the observed digest if it misses.
         if declared_length is not None and scan_fixed_length(token, declared_length):
@@ -1214,12 +1655,11 @@ def _serial_digest_matches_uncached(
             return True
         if budget_exhausted:
             return True
-        suffix = serial_suffix if isinstance(serial_suffix, str) and _SERIAL_SUFFIX.fullmatch(serial_suffix) else None
         if suffix and scan_suffix_anchored(token, suffix, _SERIAL_SCAN_CANDIDATE_MAX):
             return True
         if budget_exhausted:
             return True
-        if suffix and serial_scan_budget is not None and serial_scan_budget.shared and declared_length is not None:
+        if suffix and serial_scan_budget is not None and serial_scan_budget.aggregate and declared_length is not None:
             # A valid receipt suffix is the bounded anchor for its serial.  Do
             # not spend the global fallback budget scanning every substring of
             # ordinary hash/log tokens; malformed metadata still takes the
@@ -1639,6 +2079,8 @@ def _scenario_measurement_errors(test_id: str, measurements: Any, receipt: dict[
     errors: list[str] = []
     required_by_test = {
         "RD-MIGRATION-01": {"schema_before", "schema_after", "records_before", "records_after", "data_before_sha256", "data_after_sha256"},
+        "RD-JOB-01": {"job_id", "profile_id", "ledger_state", "ledger_rows", "notification_id", "notification_state", "retry_count", "terminal_state"},
+        "RD-JOB-02": {"job_id", "profile_id", "recovery_state", "ledger_state", "retry_count", "retry_limit", "notification_id", "notification_state", "terminal_state"},
         "RD-MEMORY-01": {"pressure_event", "pressure_at", "job_id", "ledger_preserved", "terminal_state"},
         "RD-PROCESS-01": {"pid_before", "pid_after", "recreated_at", "session_before", "session_after", "service_state"},
         "RD-LARGE-01": {"minimum_dimension_dp", "surfaces"},
@@ -1658,6 +2100,32 @@ def _scenario_measurement_errors(test_id: str, measurements: Any, receipt: dict[
             _sha(measurements[field], f"{test_id}.measurements.{field}", errors)
         if measurements["data_before_sha256"] != measurements["data_after_sha256"]:
             errors.append(f"{test_id}.measurements must preserve the migrated data digest")
+    elif test_id == "RD-JOB-01":
+        _known_precondition(measurements["job_id"], f"{test_id}.measurements.job_id", errors)
+        _known_precondition(measurements["profile_id"], f"{test_id}.measurements.profile_id", errors)
+        _known_precondition(measurements["notification_id"], f"{test_id}.measurements.notification_id", errors)
+        if measurements["ledger_state"] != "succeeded" or measurements["terminal_state"] != "succeeded":
+            errors.append(f"{test_id}.measurements must show a completed durable ledger job")
+        if type(measurements["ledger_rows"]) is not int or measurements["ledger_rows"] <= 0:
+            errors.append(f"{test_id}.measurements.ledger_rows must be a positive durable row count")
+        if measurements["notification_state"] != "posted":
+            errors.append(f"{test_id}.measurements.notification_state must show a posted job notification")
+        if type(measurements["retry_count"]) is not int or not 0 <= measurements["retry_count"] <= 3:
+            errors.append(f"{test_id}.measurements.retry_count must be bounded from 0 through 3")
+    elif test_id == "RD-JOB-02":
+        _known_precondition(measurements["job_id"], f"{test_id}.measurements.job_id", errors)
+        _known_precondition(measurements["profile_id"], f"{test_id}.measurements.profile_id", errors)
+        _known_precondition(measurements["notification_id"], f"{test_id}.measurements.notification_id", errors)
+        if measurements["recovery_state"] not in {"resumed", "failed"}:
+            errors.append(f"{test_id}.measurements.recovery_state must show an observed recovery outcome")
+        if measurements["ledger_state"] not in {"succeeded", "failed"} or measurements["terminal_state"] not in {"succeeded", "failed"}:
+            errors.append(f"{test_id}.measurements must show a durable recovered terminal outcome")
+        if type(measurements["retry_count"]) is not int or not 1 <= measurements["retry_count"] <= 3:
+            errors.append(f"{test_id}.measurements.retry_count must show a bounded recovery retry")
+        if measurements["retry_limit"] != 3:
+            errors.append(f"{test_id}.measurements.retry_limit must equal the documented limit of 3")
+        if measurements["notification_state"] not in {"posted", "updated"}:
+            errors.append(f"{test_id}.measurements.notification_state must show recovery notification state")
     elif test_id == "RD-MEMORY-01":
         if measurements["pressure_event"] not in ("trim-memory-running-critical", "low-memory-kill"):
             errors.append(f"{test_id}.measurements requires an actual memory-pressure event")
@@ -1880,7 +2348,7 @@ def validate_release_artifact(artifact: Any) -> list[str]:
             errors.append(f"artifact.build.artifact_name must be {EXPECTED_ARTIFACT_NAME}")
     if isinstance(apk, dict):
         filename = apk.get("filename")
-        if not isinstance(filename, str) or not re.fullmatch(r"hermes-android-[^/\\]+\.apk", filename):
+        if not isinstance(filename, str) or not _RELEASE_APK_FILENAME.fullmatch(filename):
             errors.append("artifact.apk.filename must be the expected hermes-android APK file")
         if apk.get("application_id") != EXPECTED_APPLICATION_ID:
             errors.append(f"artifact.apk.application_id must be {EXPECTED_APPLICATION_ID}")
@@ -2125,6 +2593,24 @@ def _validate_test(
     return errors
 
 
+def _assigned_slot_errors(receipt: Any, matrix: dict[str, Any]) -> list[str]:
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("device"), dict):
+        return []
+    device = receipt["device"]
+    slot_id = device.get("slot_id")
+    slot = next((item for item in matrix.get("slots", []) if isinstance(item, dict) and item.get("slot_id") == slot_id), None)
+    if slot is None:
+        return ["device.slot_id must identify a slot in the supplied acceptance matrix"]
+    errors: list[str] = []
+    if slot.get("api_level") and device.get("api_level") != slot["api_level"]:
+        errors.append(f"device identity does not match assigned slot {slot_id}: api level")
+    if slot.get("oem") != "any" and device.get("oem") != slot.get("oem"):
+        errors.append(f"device identity does not match assigned slot {slot_id}: OEM")
+    if device.get("abi") != slot.get("abi"):
+        errors.append(f"device identity does not match assigned slot {slot_id}: ABI")
+    return errors
+
+
 def validate_receipt(
     receipt: Any,
     matrix: dict[str, Any] | None = None,
@@ -2148,7 +2634,8 @@ def validate_receipt(
         serial_suffix = device.get("serial_suffix")
         serial_length = device.get("serial_length")
     structural_shared = budget.shared
-    budget.shared = False
+    if not budget.aggregate:
+        budget.shared = False
     try:
         errors = _redaction_findings(
             receipt,
@@ -2159,7 +2646,8 @@ def validate_receipt(
         )
         errors.extend(_receipt_serial_findings(receipt, serial_scan_budget=budget))
     finally:
-        budget.shared = structural_shared
+        if not budget.aggregate:
+            budget.shared = structural_shared
     required = {
         "receipt_kind",
         "schema_version",
@@ -2193,7 +2681,7 @@ def validate_receipt(
         _known_identity(operator.get("id"), "operator.id", errors)
         _known_identity(operator.get("authorization_ref"), "operator.authorization_ref", errors)
     errors.extend(validate_device(receipt.get("device"), serial_scan_budget=budget))
-    errors.extend(validate_artifact(receipt.get("artifact")))
+    errors.extend(validate_release_artifact(receipt.get("artifact")))
     preconditions = receipt.get("preconditions")
     if _object_shape(
         preconditions,
@@ -2240,8 +2728,12 @@ def validate_receipt(
     tests = receipt.get("tests")
     if not isinstance(tests, list):
         return _redact_diagnostics(errors + ["tests must be an array"], receipt, serial_scan_budget=budget)
-    if matrix is not None and validate_matrix(matrix):
-        errors.append("matrix must satisfy the canonical acceptance contract")
+    if matrix is not None:
+        matrix_errors = validate_matrix(matrix)
+        if matrix_errors:
+            errors.append("matrix must satisfy the canonical acceptance contract")
+        else:
+            errors.extend(_assigned_slot_errors(receipt, matrix))
     expected_ids = TEST_IDS
     by_id: dict[str, Any] = {}
     for index, test in enumerate(tests):
@@ -3181,10 +3673,17 @@ def evaluate_gate(
     optional_failures: list[dict[str, Any]] = []
     valid_receipts: dict[str, dict[str, Any]] = {}
     required_has_fail = False
+    if len(receipts) > _MAX_GATE_RECEIPTS:
+        reasons.append(f"gate receipt count exceeds aggregate limit of {_MAX_GATE_RECEIPTS}")
+        receipts = receipts[:_MAX_GATE_RECEIPTS]
+        if receipt_roots is not None:
+            receipt_roots = receipt_roots[:_MAX_GATE_RECEIPTS]
     slots_by_id = {slot["slot_id"]: slot for slot in matrix["slots"]}
     if receipt_roots is None or len(receipt_roots) != len(receipts):
         reasons.append("receipt evidence roots are required for release-gate validation")
         receipt_roots = [Path("")] * len(receipts)
+    gate_serial_budget = _SerialScanBudget(shared=True, aggregate=True)
+    gate_evidence_budget = _EvidenceScanBudget()
     for index, receipt in enumerate(receipts):
         root = receipt_roots[index]
         candidate_slot_id = receipt.get("device", {}).get("slot_id") if isinstance(receipt, dict) and isinstance(receipt.get("device"), dict) else None
@@ -3192,7 +3691,14 @@ def evaluate_gate(
         if not root or not root.is_dir():
             errors = ["receipt evidence root is missing or is not a directory"]
         else:
-            errors = validate_receipt(receipt, matrix, receipt_root=root, check_evidence=True)
+            errors = validate_receipt(
+                receipt,
+                matrix,
+                receipt_root=root,
+                check_evidence=True,
+                serial_scan_budget=gate_serial_budget,
+                evidence_scan_budget=gate_evidence_budget,
+            )
             errors.extend(validate_release_artifact(receipt.get("artifact")))
         if errors:
             if candidate_slot is not None and not candidate_slot["required"]:

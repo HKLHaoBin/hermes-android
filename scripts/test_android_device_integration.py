@@ -77,6 +77,7 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             "build/deb/meta.json",
             "build/deb/root/data/data/com.termux/files/usr/lib/hermes-agent/app/install-stamp.json",
             "build/payload/payload.json",
+            "build/payload/payload.zip",
             "build/webui/ANDROID_WEBUI_REVISION",
             "cp build/deb/meta.json dist/runtime-meta.json",
             "cp build/deb/root/data/data/com.termux/files/usr/lib/hermes-agent/app/install-stamp.json dist/install-stamp.json",
@@ -89,6 +90,8 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             '--version-name "$APP_VERSION_NAME"',
             '--version-code "$APP_VERSION_CODE"',
             "--repository \"$GITHUB_REPOSITORY\"",
+            "--payload-zip build/payload/payload.zip",
+            "--aapt \"$AAPT\"",
             "--workflow \"$GITHUB_WORKFLOW\"",
             "--artifact-name apk",
             "--run-id \"$GITHUB_RUN_ID\"",
@@ -109,15 +112,28 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             "install_stamp",
             "payload_manifest",
             "payload_id",
+            "aapt",
+            "payload_zip",
+            "authoritative aapt badging",
+            "payload ZIP and runtime metadata",
             "upstream runtime SHA-256 differs from runtime meta",
             "upstream source commit differs from install stamp",
         ):
             with self.subTest(required=required):
-                self.assertIn(required, self.builder)
+                self.assertIn(required, self.builder + self.verifier)
         self.assertIn("ANDROID_WEBUI_REVISION", self.build)
         for required in ("artifact_name", "run_id", "head_sha", "payload_id", "webui_revision"):
             with self.subTest(required=required):
                 self.assertIn(required, self.harness)
+
+    def test_manifest_verifier_rejects_non_object_upstream_sections(self):
+        for required in (
+            "payload upstream must be an object",
+            "payload upstream.deb must be an object",
+            "payload upstream.stamp must be an object",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, self.verifier)
 
     def test_manifest_builder_reads_exact_sources_and_rejects_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,9 +145,13 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             install_stamp = root / "install-stamp.json"
             install_stamp.write_text(json.dumps({"commit": "e" * 40}), encoding="utf-8")
             payload_manifest = root / "payload.json"
+            payload_zip = root / "payload.zip"
+            payload_zip.write_bytes(b"synthetic payload zip")
+            payload_id = f"runtime-test-{'d' * 12}-webui-{matrix.sha256_file(payload_zip)[:16]}"
             payload_manifest.write_text(json.dumps({
-                "payload_id": "payload-test",
-                "upstream": {"deb": {"sha256": "d" * 64}, "stamp": {"commit": "e" * 40}},
+                "payload_id": payload_id,
+                "zip_bytes": payload_zip.stat().st_size,
+                "upstream": {"deb": {"version": "runtime-test", "sha256": "d" * 64}, "stamp": {"commit": "e" * 40}},
             }), encoding="utf-8")
             webui_revision = root / "ANDROID_WEBUI_REVISION"
             webui_revision.write_text("f" * 40, encoding="utf-8")
@@ -143,6 +163,8 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
                 runtime_meta=runtime_meta,
                 install_stamp=install_stamp,
                 payload_manifest=payload_manifest,
+                payload_zip=payload_zip,
+                aapt=root / "aapt",
                 webui_revision_file=webui_revision,
                 signer_file=signer,
                 application_id="io.github.hkhaobin.hermeswebui",
@@ -154,15 +176,95 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
                 run_id="12345",
                 head_sha="c" * 40,
             )
-            manifest = artifact_builder.create_manifest(args)
+            with patch.object(
+                artifact_builder,
+                "read_apk_metadata",
+                return_value={"application_id": "io.github.hkhaobin.hermeswebui", "version_name": "0.1.2", "version_code": 99},
+            ):
+                manifest = artifact_builder.create_manifest(args)
             self.assertEqual(matrix.validate_artifact(manifest), [])
-            self.assertEqual(manifest["runtime"]["payload_id"], "payload-test")
+            self.assertEqual(manifest["runtime"]["payload_id"], payload_id)
             payload_manifest.write_text(json.dumps({
-                "payload_id": "payload-test",
-                "upstream": {"deb": {"sha256": "0" * 64}, "stamp": {"commit": "e" * 40}},
+                "payload_id": payload_id,
+                "zip_bytes": payload_zip.stat().st_size,
+                "upstream": {"deb": {"version": "runtime-test", "sha256": "0" * 64}, "stamp": {"commit": "e" * 40}},
             }), encoding="utf-8")
             with self.assertRaisesRegex(matrix.HarnessError, "runtime SHA-256"):
-                artifact_builder.create_manifest(args)
+                with patch.object(
+                    artifact_builder,
+                    "read_apk_metadata",
+                    return_value={"application_id": "io.github.hkhaobin.hermeswebui", "version_name": "0.1.2", "version_code": 99},
+                ):
+                    artifact_builder.create_manifest(args)
+
+    def test_manifest_builder_derives_apk_and_payload_identity_from_authoritative_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / "hermes-android-runtime.apk"
+            apk.write_bytes(b"synthetic APK bytes")
+            payload_zip = root / "payload.zip"
+            payload_zip.write_bytes(b"authoritative payload bytes")
+            runtime_meta = root / "meta.json"
+            runtime_meta.write_text(json.dumps({"version": "runtime-test", "sha256": "d" * 64}), encoding="utf-8")
+            install_stamp = root / "install-stamp.json"
+            install_stamp.write_text(json.dumps({"commit": "e" * 40}), encoding="utf-8")
+            payload_id = f"runtime-test-{'d' * 12}-webui-{matrix.sha256_file(payload_zip)[:16]}"
+            payload_manifest = root / "payload.json"
+            payload_manifest.write_text(json.dumps({
+                "payload_id": payload_id,
+                "zip_bytes": payload_zip.stat().st_size,
+                "upstream": {
+                    "deb": {"version": "runtime-test", "sha256": "d" * 64},
+                    "stamp": {"commit": "e" * 40},
+                },
+            }), encoding="utf-8")
+            webui_revision = root / "ANDROID_WEBUI_REVISION"
+            webui_revision.write_text("f" * 40, encoding="utf-8")
+            signer = root / "release-cert.sha256"
+            signer.write_text("b" * 64, encoding="utf-8")
+            args = argparse.Namespace(
+                apk=apk,
+                output=root / "artifact-manifest.json",
+                runtime_meta=runtime_meta,
+                install_stamp=install_stamp,
+                payload_manifest=payload_manifest,
+                payload_zip=payload_zip,
+                aapt=root / "aapt",
+                webui_revision_file=webui_revision,
+                signer_file=signer,
+                application_id="caller.example.false",
+                version_name="caller-version",
+                version_code=1,
+                repository=matrix.EXPECTED_REPOSITORY,
+                workflow=matrix.EXPECTED_WORKFLOW,
+                artifact_name=matrix.EXPECTED_ARTIFACT_NAME,
+                run_id="12345",
+                head_sha="c" * 40,
+            )
+            with patch.object(
+                artifact_builder,
+                "read_apk_metadata",
+                return_value={
+                    "application_id": matrix.EXPECTED_APPLICATION_ID,
+                    "version_name": "0.1.2",
+                    "version_code": 99,
+                },
+            ):
+                with self.assertRaisesRegex(matrix.HarnessError, "APK application_id"):
+                    artifact_builder.create_manifest(args)
+                args.application_id = matrix.EXPECTED_APPLICATION_ID
+                args.version_name = "0.1.2"
+                args.version_code = 99
+                payload_manifest.write_text(json.dumps({
+                    "payload_id": "caller-supplied-payload-id",
+                    "zip_bytes": payload_zip.stat().st_size,
+                    "upstream": {
+                        "deb": {"version": "runtime-test", "sha256": "d" * 64},
+                        "stamp": {"commit": "e" * 40},
+                    },
+                }), encoding="utf-8")
+                with self.assertRaisesRegex(matrix.HarnessError, "payload_id"):
+                    artifact_builder.create_manifest(args)
 
     def test_public_file_diagnostics_redact_caller_paths(self):
         raw_token = "ABCDEFGHIJKL"

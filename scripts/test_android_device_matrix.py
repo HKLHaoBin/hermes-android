@@ -45,13 +45,37 @@ def _png_1x1(idat_payload: bytes | None = None) -> bytes:
     )
 
 
-def _jpeg_1x1(scan_data: bytes = b"\x00") -> bytes:
+def _png_1x1_with_text(text: bytes) -> bytes:
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        + chunk(b"tEXt", b"Comment\x00" + text)
+        + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00\xff"))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _jpeg_1x1(scan_data: bytes = b"\x3f") -> bytes:
     def segment(marker: int, payload: bytes) -> bytes:
         return b"\xff" + bytes([marker]) + struct.pack(">H", len(payload) + 2) + payload
+
+    quant = bytes([0]) + bytes([1]) * 64
+    dc_table = bytes([0]) + bytes([1]) + bytes(15) + bytes([0])
+    ac_table = bytes([0x10]) + bytes([1]) + bytes(15) + bytes([0])
 
     return (
         b"\xff\xd8"
         + segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00")
+        + segment(0xDB, quant)
+        + segment(0xC4, dc_table + ac_table)
         + segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00")
         + segment(0xDA, b"\x01\x01\x00\x00\x3f\x00")
         + scan_data
@@ -114,6 +138,12 @@ def proof_fixture(receipt, test):
     measurements = {
         "RD-MIGRATION-01": {"schema_before": 1, "schema_after": 2, "records_before": 3, "records_after": 3,
                             "data_before_sha256": "4" * 64, "data_after_sha256": "4" * 64},
+        "RD-JOB-01": {"job_id": "job-123", "profile_id": "profile-123", "ledger_state": "succeeded",
+                      "ledger_rows": 1, "notification_id": "notification-123", "notification_state": "posted",
+                      "retry_count": 0, "terminal_state": "succeeded"},
+        "RD-JOB-02": {"job_id": "job-456", "profile_id": "profile-123", "recovery_state": "resumed",
+                      "ledger_state": "succeeded", "retry_count": 1, "retry_limit": 3,
+                      "notification_id": "notification-456", "notification_state": "updated", "terminal_state": "succeeded"},
         "RD-MEMORY-01": {"pressure_event": "trim-memory-running-critical", "pressure_at": "2026-11-26T00:00:30Z",
                          "job_id": "job-123", "ledger_preserved": True, "terminal_state": "running"},
         "RD-PROCESS-01": {"pid_before": 101, "pid_after": 102, "recreated_at": "2026-11-26T00:00:30Z",
@@ -431,6 +461,18 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn(raw_serial, rendered)
         self.assertIn("<redacted-serial>", rendered)
 
+    def test_public_diagnostics_redact_dotted_tcp_serials_and_dotted_serial_like_keys(self):
+        dotted_values = ("192.168.1.1:5555", "serial.R58M.1234567")
+        for raw_value in dotted_values:
+            with self.subTest(raw_value=raw_value):
+                receipt = receipt_fixture()
+                receipt["device"].update(serial_sha256=None, serial_suffix=None, serial_length=None)
+                receipt[raw_value] = "undeclared value"
+                rendered = "\n".join(matrix.validate_receipt(receipt))
+                self.assertTrue(rendered)
+                self.assertNotIn(raw_value, rendered)
+                self.assertTrue(any("unknown-serial" in error or "redacted-serial" in error for error in rendered.splitlines()), rendered)
+
     def test_public_load_and_validation_outputs_redact_caller_supplied_paths(self):
         raw_token = "ABCDEFGHIJKL"
         with tempfile.TemporaryDirectory() as tmp:
@@ -728,6 +770,30 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             }]
             errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
             self.assertTrue(any("structured" in error or "bound" in error or "scenario" in error for error in errors))
+
+    def test_integrated_job_passes_reject_generic_observed_state_proofs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "A13-Google"
+            receipt = self._materialize_pass_receipt(root)
+            for test_id in ("RD-JOB-01", "RD-JOB-02"):
+                test = next(item for item in receipt["tests"] if item["id"] == test_id)
+                evidence_path = root / test["evidence"][0]["path"]
+                proof = json.loads(evidence_path.read_text(encoding="utf-8"))
+                proof["scenario"] = {"name": f"issue14:{test_id}"}
+                proof["assertions"] = [{
+                    "name": f"{test_id}:expected-state",
+                    "expected": test["expected"],
+                    "observed": test["expected"],
+                    "passed": True,
+                }]
+                proof["measurements"] = {"observed_state": test["expected"]}
+                evidence_path.write_text(json.dumps(proof), encoding="utf-8")
+                test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            self.assertTrue(
+                any("scenario contract" in error or "required field" in error or "expected-state" in error for error in errors),
+                errors,
+            )
 
     def test_large_screen_slot_requires_measurable_capability_identity(self):
         receipt = self._pass_receipt("Large-screen")
@@ -1196,6 +1262,34 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
             self.assertTrue(any("PNG" in error or "JPEG" in error or "screenshot" in error.lower() for error in errors), errors)
 
+    def test_screenshot_redaction_scans_png_metadata_and_archive_bytes(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        data = _png_1x1_with_text(
+            f"serial={raw_serial}; Authorization: Bearer diagnostic-secret-123".encode("ascii")
+        )
+        findings = matrix._evidence_content_findings(
+            data,
+            "evidence.bytes",
+            serial_digest,
+            raw_serial[-4:],
+            len(raw_serial),
+            kind="screenshot",
+        )
+        self.assertTrue(findings)
+        rendered = "\n".join(findings)
+        self.assertNotIn(raw_serial, rendered)
+        self.assertTrue(any("redaction" in finding.lower() for finding in findings), findings)
+
+    def test_screenshot_validation_rejects_invalid_png_inflate_and_jpeg_entropy(self):
+        invalid_png = _png_1x1(b"not-a-zlib-stream")
+        png_findings = matrix._evidence_content_findings(invalid_png, "png", kind="screenshot")
+        self.assertTrue(any("PNG" in finding or "inflate" in finding or "zlib" in finding for finding in png_findings), png_findings)
+
+        invalid_jpeg = _jpeg_1x1(b"\x00")
+        jpeg_findings = matrix._evidence_content_findings(invalid_jpeg, "jpeg", kind="screenshot")
+        self.assertTrue(any("JPEG" in finding or "entropy" in finding or "Huffman" in finding for finding in jpeg_findings), jpeg_findings)
+
     def test_public_paths_reject_truncated_image_screenshot_evidence(self):
         cases = (
             ("png", _png_1x1()[:-1]),
@@ -1490,6 +1584,34 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(result["status"], "BLOCKED")
             self.assertFalse(result["eligible"])
 
+    def test_gate_shares_serial_and_evidence_budgets_across_duplicate_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first_root = root / "first"
+            second_root = root / "second"
+            first = self._materialize_pass_receipt(first_root)
+            second = self._materialize_pass_receipt(second_root)
+            serial_budget_type = matrix._SerialScanBudget
+            evidence_budget_type = matrix._EvidenceScanBudget
+            serial_instances = []
+            evidence_instances = []
+
+            class SpySerialBudget(serial_budget_type):
+                def __init__(self, *args, **kwargs):
+                    serial_instances.append(self)
+                    super().__init__(*args, **kwargs)
+
+            class SpyEvidenceBudget(evidence_budget_type):
+                def __init__(self, *args, **kwargs):
+                    evidence_instances.append(self)
+                    super().__init__(*args, **kwargs)
+
+            with patch.object(matrix, "_SerialScanBudget", SpySerialBudget), patch.object(matrix, "_EvidenceScanBudget", SpyEvidenceBudget):
+                result = matrix.evaluate_gate([first, second], matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH), receipt_roots=[first_root, second_root])
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertEqual(len(serial_instances), 1)
+            self.assertEqual(len(evidence_instances), 1)
+
     def test_gate_rejects_mixed_artifact_identity_across_required_slots(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1535,6 +1657,29 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             result = matrix.evaluate_gate([receipt], matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH), receipt_roots=[root])
             self.assertEqual(result["status"], "BLOCKED")
             self.assertFalse(result["eligible"])
+
+    def test_public_receipt_validation_enforces_release_artifact_and_assigned_slot_identity(self):
+        matrix_data = matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH)
+        foreign_artifact = receipt_fixture()
+        foreign_artifact["artifact"]["build"].update(
+            repository="OtherOwner/other-repo",
+            workflow="Other workflow",
+            artifact_name="other",
+        )
+        foreign_artifact["artifact"]["apk"]["filename"] = "other.apk"
+        errors = matrix.validate_receipt(foreign_artifact, matrix_data)
+        self.assertTrue(any("repository" in error or "workflow" in error or "filename" in error for error in errors), errors)
+
+        mismatched_slot = receipt_fixture()
+        mismatched_slot["device"].update(
+            api_level=34,
+            oem="Samsung",
+            manufacturer="Samsung",
+            android_release="14",
+            build_fingerprint="samsung/test/test:14/2026/1234567:user/release-keys",
+        )
+        errors = matrix.validate_receipt(mismatched_slot, matrix_data)
+        self.assertTrue(any("slot" in error.lower() or "matrix" in error.lower() for error in errors), errors)
 
     def test_gate_accepts_required_slots_only_with_one_artifact_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1953,6 +2098,17 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 receipt = receipt_fixture()
                 receipt["device"]["serial_suffix"] = suffix
                 self.assertTrue(any("serial_suffix" in error for error in matrix.validate_receipt(receipt)))
+
+    def test_release_identity_rejects_embedded_controls_and_unsafe_apk_filename(self):
+        for control in ("\x00", "\x1f", "\x7f", "\x80", "\x9f"):
+            with self.subTest(control=ord(control)):
+                receipt = receipt_fixture()
+                receipt["device"]["model"] = f"Pixel{control}8"
+                self.assertTrue(matrix.validate_receipt(receipt))
+
+                artifact = artifact_fixture()
+                artifact["apk"]["filename"] = f"hermes-android-x{control}.apk"
+                self.assertTrue(matrix.validate_release_artifact(artifact))
 
     def test_unknown_battery_notification_and_oem_preconditions_are_not_release_valid(self):
         receipt = self._pass_receipt()

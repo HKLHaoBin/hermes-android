@@ -204,12 +204,15 @@ jobs:
 
       - name: Create Actions artifact identity receipt
         run: |
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
           python3 scripts/create_android_artifact_manifest.py \
             --apk "dist/${{ steps.apk.outputs.name }}" \
             --output dist/artifact-manifest.json \
             --runtime-meta build/deb/meta.json \
             --install-stamp build/deb/root/data/data/com.termux/files/usr/lib/hermes-agent/app/install-stamp.json \
             --payload-manifest build/payload/payload.json \
+            --payload-zip build/payload/payload.zip \
+            --aapt "$AAPT" \
             --webui-revision-file build/webui/ANDROID_WEBUI_REVISION \
             --signer-file android/release-cert.sha256 \
             --application-id io.github.hkhaobin.hermeswebui \

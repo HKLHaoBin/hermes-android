@@ -92,7 +92,7 @@
     },
     "known_precondition": {
       "type": "string", "minLength": 1,
-      "pattern": "^(?!.*[uU][nN][kK][nN][oO][wW][nN])(?!.*(?:^|[^A-Za-z0-9])[aA][nN][yY](?:$|[^A-Za-z0-9]))(?!.*(?:^|[-_\\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|[nN][oO][tT][-_ ]+[aA][vV][aA][iI][lL][aA][bB][lL][eE]|[oO][pP][eE][rR][aA][tT][oO][rR]-[sS][eE][tT]-[bB][eE][fF][oO][rR][eE]-[rR][uU][nN])(?:$|[-_\\s]))(?=\\S)(?=.*\\S$).+(?![\\s\\S])"
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f])(?!.*[uU][nN][kK][nN][oO][wW][nN])(?!.*(?:^|[^A-Za-z0-9])[aA][nN][yY](?:$|[^A-Za-z0-9]))(?!.*(?:^|[-_\\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|[nN][oO][tT][-_ ]+[aA][vV][aA][iI][lL][aA][bB][lL][eE]|[oO][pP][eE][rR][aA][tT][oO][rR]-[sS][eE][tT]-[bB][eE][fF][oO][rR][eE]-[rR][uU][nN])(?:$|[-_\\s]))(?=\\S)(?=.*\\S$).+(?![\\s\\S])"
     },
     "oem_policy_observation": {
       "type": "object",
@@ -267,7 +267,7 @@
           "additionalProperties": false,
           "required": ["filename", "sha256", "size_bytes", "application_id", "version_name", "version_code", "signer_sha256"],
           "properties": {
-            "filename": { "$ref": "#/$defs/known_precondition" },
+            "filename": { "allOf": [{ "$ref": "#/$defs/known_precondition" }], "pattern": "^hermes-android-[^/\\\\\\x00-\\x1f\\x7f-\\x9f]+\\.apk(?![\\s\\S])" },
             "sha256": { "$ref": "#/$defs/sha256" },
             "size_bytes": { "type": "integer", "minimum": 1 },
             "application_id": { "$ref": "#/$defs/known_precondition" },

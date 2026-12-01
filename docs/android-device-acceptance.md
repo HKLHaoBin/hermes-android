@@ -224,6 +224,8 @@ Identity digests use SHA-256 over UTF-8 `json.dumps(value, ensure_ascii=True, so
 | Test | Required measurements checked for PASS |
 |---|---|
 | `RD-MIGRATION-01` | Positive integer `schema_before`, greater `schema_after`, positive preserved `records_before`/`records_after`, and equal lowercase `data_before_sha256`/`data_after_sha256` over canonical application records excluding schema metadata. Seed actual authorized data; an empty fixture is not a migration result. |
+| `RD-JOB-01` | Known `job_id`, `profile_id`, and `notification_id`; `ledger_state=succeeded`, positive `ledger_rows`, `notification_state=posted`, `retry_count` from 0 through 3, and `terminal_state=succeeded`. The proof must show an actual integrated Agent job and durable ledger/notification readback. |
+| `RD-JOB-02` | Known `job_id`, `profile_id`, and `notification_id`; `recovery_state=resumed` or `recovery_state=failed`, `ledger_state`/`terminal_state` both terminal, `retry_count` from 1 through 3, `retry_limit=3`, and `notification_state=posted` or `notification_state=updated`. Generic `observed_state` is not sufficient. |
 | `RD-MEMORY-01` | `pressure_event` = `trim-memory-running-critical` or `low-memory-kill`, `pressure_at` within the test interval, known actual `job_id`, boolean `ledger_preserved=true`, `terminal_state` = `running` or `succeeded`. |
 | `RD-PROCESS-01` | Distinct positive `pid_before`/`pid_after`, `recreated_at` within the interval, equal known `session_before`/`session_after`, and `service_state=ready`. |
 | `RD-LARGE-01` | Exact measured `minimum_dimension_dp` at least 600, matching capability identity, and boolean true for each usable surface `messages`, `composer`, `tabs`, `console-frame`. |
