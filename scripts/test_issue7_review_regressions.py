@@ -781,7 +781,7 @@ class ReviewedSourceTests(unittest.TestCase):
             'throw IOException("process owner identity is unresolved")',
         )
 
-    def test_quiesce_persists_lineage_even_when_capture_throws(self):
+    def test_quiesce_persists_lineage_even_when_late_scan_throws(self):
         start = self.service.index("private fun quiescePayload(root: String, permit")
         end = self.service.index("    /** Capture lineage", start)
         quiesce_source = self.service[start:end]
@@ -791,14 +791,61 @@ class ReviewedSourceTests(unittest.TestCase):
             "val lineage = persistedLineage ?: ProcUtil.OwnedLineage(root, ownerToken)",
             "try",
             "ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)",
-            "} finally {",
-            "persistProcessOwnerLineage(root, ownerToken, lineage)",
             "val owners = ProcUtil.ownedCandidates(root, ownerToken, initialSnapshot, lineage)",
+            "ProcUtil.sweep(root, ownerToken = ownerToken, lineage = lineage, permit = permit)",
+            "val remaining = ProcUtil.ownedCandidates(root, ownerToken, lineage = lineage)",
+            "clearProcessOwnerRecord(root, ownerToken)",
+            "} finally {",
         )
-        self.assertNotIn(
-            "val lineage = ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, persistedLineage)",
-            quiesce_source,
+        finally_pos = position(quiesce, "} finally {")
+        persist_tokens = tokens("persistProcessOwnerLineage(root, ownerToken, lineage)")
+        persist_positions = [
+            index for index in range(len(quiesce) - len(persist_tokens) + 1)
+            if quiesce[index:index + len(persist_tokens)] == persist_tokens
+        ]
+        self.assertTrue(persist_positions)
+        self.assertGreater(persist_positions[-1], finally_pos)
+        self.assertIn("if (ownerToken != null && readProcessOwnerRecord(root) != null)", quiesce_source)
+
+    def test_unresolved_lineage_allows_verified_owner_cleanup_after_unknown_exit(self):
+        candidates = method(self.procutil, "ownedCandidates")
+        self.assertIn("unresolvedIdentities", candidates)
+        self.assertNotIn("unresolvedProcessPresent", candidates)
+        self.assertIn("lineage.unresolvedIdentities += pid", candidates)
+        self.assertIn("lineage?.unresolvedIdentities?.remove(pid)", candidates)
+        self.assertIn("lineage.unresolvedIdentities.isNotEmpty()", candidates)
+        self.assertIn("lineage.unresolved = false", candidates)
+
+        write = method(self.service, "writeProcessOwnerRecord")
+        metadata = method(self.service, "readProcessOwnerMetadata")
+        lineage = method(self.service, "readProcessOwnerLineage")
+        persist = method(self.service, "persistProcessOwnerLineage")
+        self.assertIn('put("unresolved_pids"', write)
+        self.assertIn('optJSONArray("unresolved_pids")', metadata)
+        self.assertIn("record.unresolvedIdentities", lineage)
+        self.assertIn("lineage.unresolvedIdentities", persist)
+
+    def test_teardown_requires_the_durable_owner_root_when_memory_owner_is_lost(self):
+        stop = method(self.service, "stopRuntime")
+        self.assertIn("val processRootSnapshot: String?", stop)
+        self.assertIn("val durableRoot = readDurableProcessOwnerRoot()", stop)
+        self.assertIn("durable process owner root changed during teardown", stop)
+        self.assertIn("pending?.takeIf { owner == null }?.root", stop)
+        self.assertNotIn("PayloadInstaller(this).root", stop)
+        require_order(
+            tokens(stop),
+            "val durableRoot = readDurableProcessOwnerRoot()",
+            "if (owner != null && durableRoot != owner.root)",
+            "val cleanupRoot = durableRoot ?: pending?.takeIf { owner == null }?.root",
+            "if (cleanupRoot == null",
+            "quiescePayload(cleanupRoot)",
         )
+
+    def test_prune_fails_closed_when_slot_enumeration_is_unavailable(self):
+        prune = method(self.installer, "pruneSlots")
+        self.assertIn("val children = slotsDir.listFiles()?.toList()", prune)
+        self.assertIn('?: throw IOException("无法读取 payload slots")', prune)
+        self.assertNotIn("listFiles()?.toList().orEmpty()", prune)
 
     def test_stale_synthetic_handoff_acknowledges_its_start_id(self):
         start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]

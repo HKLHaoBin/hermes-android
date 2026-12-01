@@ -19,7 +19,8 @@ from pathlib import Path
 
 
 def write_state(path: Path, *, active: str | None, previous_good: str | None,
-                pending: bool, generation: int, rejected: str | None = None) -> None:
+                pending: bool, generation: int, rejected: str | None = None,
+                reused_previous_good: bool = False) -> None:
     value = {
         "format": 1,
         "generation": generation,
@@ -27,6 +28,7 @@ def write_state(path: Path, *, active: str | None, previous_good: str | None,
         "previous_good": previous_good,
         "pending": pending,
         "rejected": rejected,
+        "reused_previous_good": reused_previous_good,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
@@ -189,6 +191,7 @@ def main() -> int:
             pending=bool(prior_state.get("pending", False)),
             generation=int(prior_state.get("generation", 0)),
             rejected=prior_state.get("rejected"),
+            reused_previous_good=bool(prior_state.get("reused_previous_good", False)),
         )
 
     try:
@@ -252,22 +255,22 @@ def main() -> int:
             remove_tree(dest)
             write_state(state_path, active=previous, previous_good=None,
                         pending=False, generation=generation + 2, rejected=payload_id)
-            activated = False
-            committed = True
             if backup is not None:
                 remove_tree(backup)
                 backup = None
+            activated = False
+            committed = True
             print(f"simulated health rollback {payload_id} -> {previous or 'none'}")
             return 0
 
         if state_path is not None and slot_root is not None:
             write_state(state_path, active=payload_id, previous_good=previous,
                         pending=False, generation=generation + 1)
-            activated = False
-            committed = True
             if backup is not None:
                 remove_tree(backup)
                 backup = None
+            activated = False
+            committed = True
             keep = {payload_id}
             if previous:
                 keep.add(previous)
@@ -275,10 +278,10 @@ def main() -> int:
                 if child.name not in keep:
                     remove_tree(child)
         else:
-            committed = True
             if backup is not None:
                 remove_tree(backup)
                 backup = None
+            committed = True
 
         print(f"installed {payload_id}: {len(m['rewrite'])} rewritten, "
               f"{len(m['symlinks'])} links, {len(m['executables'])} executables")

@@ -4,9 +4,13 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
+
+import install_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,6 +45,7 @@ class PayloadSmokeContractTests(unittest.TestCase):
             data = json.loads(state.read_text(encoding="utf-8"))
             self.assertEqual(data["active"], "payload-a")
             self.assertFalse(data["pending"])
+            self.assertFalse(data["reused_previous_good"])
             self.assertTrue((dest / ".payload_manifest.json").is_file())
             integrity = json.loads((dest / ".payload_integrity.json").read_text(encoding="utf-8"))
             self.assertEqual(integrity["format"], 1)
@@ -80,6 +85,8 @@ class PayloadSmokeContractTests(unittest.TestCase):
         self.assertIn("tempfile.mkdtemp", installer)
         self.assertIn("replace_staged(staging, dest)", installer)
         self.assertIn("restore_replaced(dest, backup)", installer)
+        self.assertIn("reused_previous_good", installer)
+        self.assertIn("reused_previous_good=bool(prior_state.get", installer)
         self.assertNotIn("remove_tree(dest)\n        dest.mkdir(parents=True)", installer)
 
     def test_versioned_smoke_state_rejects_failed_candidate(self):
@@ -213,6 +220,68 @@ class PayloadSmokeContractTests(unittest.TestCase):
             final = json.loads(state.read_text(encoding="utf-8"))
             self.assertEqual(final["active"], "payload-a")
             self.assertEqual(final["previous_good"], "payload-b")
+    def test_backup_cleanup_failure_rolls_back_state_and_preserves_all_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slot_root = root / "files" / "hermes-agent-slots"
+            state = root / "files" / "hermes-agent.active.json"
+
+            def make_payload(payload_id: str, content: str | None = None):
+                archive = root / f"{payload_id}.zip"
+                manifest = root / f"{payload_id}.json"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr("bin/hermes", content or payload_id)
+                manifest.write_text(json.dumps({
+                    "format": 2,
+                    "payload_id": payload_id,
+                    "placeholders": {"root": "@@ROOT@@", "prefix": "@@PREFIX@@"},
+                    "rewrite": [], "symlinks": [], "executables": [],
+                }), encoding="utf-8")
+                return archive, manifest
+
+            def run_install(payload_id: str):
+                archive, manifest = make_payload(payload_id)
+                return subprocess.run([
+                    "python3", str(ROOT / "scripts/install_payload.py"),
+                    "--zip", str(archive), "--manifest", str(manifest),
+                    "--dest", str(slot_root / payload_id),
+                    "--final-root", f"/files/hermes-agent-slots/{payload_id}",
+                    "--slot-root", str(slot_root), "--state", str(state),
+                ], capture_output=True, text=True)
+
+            self.assertEqual(run_install("payload-old").returncode, 0)
+            prior = json.loads(state.read_text(encoding="utf-8"))
+            prior["rejected"] = "prior-rejected"
+            prior["reused_previous_good"] = True
+            state.write_text(json.dumps(prior, separators=(",", ":")) + "\n", encoding="utf-8")
+            prior = json.loads(state.read_text(encoding="utf-8"))
+            old_bytes = (slot_root / "payload-old" / "bin" / "hermes").read_bytes()
+            archive, manifest = make_payload("payload-old", "replacement-bytes")
+
+            original_remove_tree = install_payload.remove_tree
+
+            def fail_backup_cleanup(path: Path) -> None:
+                if path.name.startswith(".backup-"):
+                    raise OSError("simulated helper backup cleanup failure")
+                original_remove_tree(path)
+
+            argv = [
+                "install_payload.py", "--zip", str(archive), "--manifest", str(manifest),
+                "--dest", str(slot_root / "payload-old"),
+                "--final-root", "/files/hermes-agent-slots/payload-old",
+                "--slot-root", str(slot_root), "--state", str(state),
+            ]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(install_payload, "remove_tree", side_effect=fail_backup_cleanup):
+                with self.assertRaisesRegex(OSError, "simulated helper backup cleanup failure"):
+                    install_payload.main()
+
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8")), prior)
+            self.assertEqual((slot_root / "payload-old" / "bin" / "hermes").read_bytes(), old_bytes)
+            self.assertEqual(
+                {child.name for child in slot_root.iterdir()},
+                {"payload-old"},
+            )
 
 
 if __name__ == "__main__":

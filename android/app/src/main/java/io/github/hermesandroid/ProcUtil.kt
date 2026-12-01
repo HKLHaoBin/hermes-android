@@ -25,6 +25,7 @@ object ProcUtil {
         val ownerToken: String?,
         val identities: MutableMap<Int, Long> = linkedMapOf(),
         var unresolved: Boolean = false,
+        val unresolvedIdentities: MutableSet<Int> = linkedSetOf(),
     )
 
     data class Proc(
@@ -233,6 +234,8 @@ object ProcUtil {
             if (it.rootPath != rootPath || it.ownerToken != ownerToken) {
                 throw IOException("process owner lineage does not match owner record")
             }
+            it.unresolvedIdentities.retainAll(it.identities.keys)
+            if (it.unresolvedIdentities.isNotEmpty()) it.unresolved = true
         }
         if (ownerToken.isNullOrBlank()) {
             if (lineage?.identities?.isNotEmpty() == true) {
@@ -247,27 +250,30 @@ object ProcUtil {
             return emptyList()
         }
         val tracked = ArrayList<Proc>()
-        var unresolvedProcessPresent = false
         lineage?.identities?.toMap()?.forEach { (pid, expectedStartTime) ->
             val current = snapshot.firstOrNull { it.pid == pid }
             if (current == null) {
                 if (!procEntryGone(pid)) {
                     throw IOException("tracked process identity is unresolved")
                 }
+                lineage?.unresolvedIdentities?.remove(pid)
                 return@forEach
             }
             if (current.startTime != expectedStartTime) {
                 throw IOException("tracked process identity changed")
             }
-            if (lineage?.unresolved == true) unresolvedProcessPresent = true
             if (expectedStartTime <= 0L || !current.ownerTokenKnown || current.ownerToken != ownerToken) {
-                if (lineage != null) lineage.unresolved = true
+                if (lineage != null) {
+                    lineage.unresolvedIdentities += pid
+                    lineage.unresolved = true
+                }
                 throw IOException("tracked process owner identity is unresolved")
             }
+            lineage?.unresolvedIdentities?.remove(pid)
             tracked += current
         }
         if (lineage?.unresolved == true) {
-            if (lineage.identities.isEmpty() || unresolvedProcessPresent) {
+            if (lineage.identities.isEmpty() || lineage.unresolvedIdentities.isNotEmpty()) {
                 throw IOException("process owner lineage is unresolved")
             }
             lineage.unresolved = false
@@ -290,12 +296,14 @@ object ProcUtil {
                 if (lineage != null) {
                     if (proc.pid > 0 && proc.startTime > 0L) {
                         lineage.identities[proc.pid] = proc.startTime
+                        lineage.unresolvedIdentities += proc.pid
                     }
                     lineage.unresolved = true
                 }
                 throw IOException("process owner identity is unresolved")
             }
             lineage?.identities?.put(proc.pid, proc.startTime)
+            lineage?.unresolvedIdentities?.remove(proc.pid)
             true
         }
         tracked += currentCandidates

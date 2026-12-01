@@ -1159,7 +1159,8 @@ class PayloadInstaller(private val context: Context) {
         val invalidPrevious = previous != null && validPrevious == null
         val newActive = validActive ?: validPrevious
         val newPrevious = if (validActive == null) null else validPrevious
-        val children = slotsDir.listFiles()?.toList().orEmpty()
+        val children = slotsDir.listFiles()?.toList()
+            ?: throw IOException("无法读取 payload slots")
         val discardedChildren = children.filter { it.name !in setOfNotNull(newActive, newPrevious) }
         val discardedRoots = LinkedHashSet<String>()
         if (invalidActive) discardedRoots += slotDir(active!!).absolutePath

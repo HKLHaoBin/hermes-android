@@ -56,6 +56,7 @@ class HermesService : Service() {
         val ownerToken: String,
         val lineage: MutableMap<Int, Long>,
         val lineageUnresolved: Boolean,
+        val unresolvedIdentities: MutableSet<Int>,
     )
     private data class TeardownLease(
         val epoch: Long,
@@ -1522,9 +1523,11 @@ class HermesService : Service() {
         ownerToken: String,
         lineage: Map<Int, Long>,
         lineageUnresolved: Boolean = false,
+        unresolvedIdentities: Set<Int> = emptySet(),
     ) {
         synchronized(processWidePublicationLock) {
-            if (root.isBlank() || ownerToken.isBlank() || lineage.isEmpty() || lineage.any { it.key <= 0 || it.value <= 0L }) {
+            if (root.isBlank() || ownerToken.isBlank() || lineage.isEmpty() || lineage.any { it.key <= 0 || it.value <= 0L } ||
+                unresolvedIdentities.any { it <= 0 || it !in lineage.keys }) {
                 throw IOException("process owner record identity is invalid")
             }
             filesDir.mkdirs()
@@ -1543,6 +1546,9 @@ class HermesService : Service() {
                 .put("root", root)
                 .put("owner_token", ownerToken)
                 .put("lineage_unresolved", lineageUnresolved)
+                .put("unresolved_pids", org.json.JSONArray().apply {
+                    unresolvedIdentities.toSortedSet().forEach { put(it) }
+                })
                 .put("lineage", org.json.JSONArray().apply {
                     lineage.toSortedMap().forEach { (pid, startTime) ->
                         put(org.json.JSONObject().put("pid", pid).put("start_time", startTime))
@@ -1559,7 +1565,7 @@ class HermesService : Service() {
         }
     }
 
-    private fun readProcessOwnerMetadata(root: String): ProcessOwnerRecord? {
+    private fun readProcessOwnerMetadata(root: String? = null): ProcessOwnerRecord? {
         if (!FileTools.exists(processOwnerRecord)) return null
         if (FileTools.isSymlink(processOwnerRecord) || !processOwnerRecord.isFile) {
             throw IOException("process owner record is not a regular file")
@@ -1572,11 +1578,16 @@ class HermesService : Service() {
         if (value.optInt("format", -1) != 1) {
             throw IOException("process owner record format is invalid")
         }
-        if (value.optString("root") != root) return null
+        val recordedRoot = value.optString("root").takeIf { it.isNotBlank() }
+            ?: throw IOException("process owner record has no root")
+        if (root != null && recordedRoot != root) return null
         val ownerToken = value.optString("owner_token").takeIf { it.isNotBlank() }
             ?: throw IOException("process owner record has no owner token")
         if (value.has("lineage_unresolved") && value.get("lineage_unresolved") !is Boolean) {
             throw IOException("process owner record lineage status is invalid")
+        }
+        if (value.has("unresolved_pids") && value.get("unresolved_pids") !is org.json.JSONArray) {
+            throw IOException("process owner record unresolved identities are invalid")
         }
         val lineageUnresolved = value.optBoolean("lineage_unresolved", false)
         val lineage = linkedMapOf<Int, Long>()
@@ -1589,16 +1600,30 @@ class HermesService : Service() {
                 lineage[pid] = startTime
             }
         }
+        val unresolvedIdentities = linkedSetOf<Int>()
+        value.optJSONArray("unresolved_pids")?.let { entries ->
+            for (i in 0 until entries.length()) {
+                val pid = entries.getInt(i)
+                if (pid <= 0 || pid !in lineage) {
+                    throw IOException("process owner record has invalid unresolved identity")
+                }
+                unresolvedIdentities += pid
+            }
+        }
         return ProcessOwnerRecord(
-            root,
+            recordedRoot,
             ownerToken,
             lineage,
             lineageUnresolved,
+            unresolvedIdentities,
         )
     }
 
     private fun readProcessOwnerRecord(root: String): String? =
         readProcessOwnerMetadata(root)?.ownerToken
+
+    private fun readDurableProcessOwnerRoot(): String? =
+        readProcessOwnerMetadata()?.root
 
     private fun readProcessOwnerLineage(root: String, ownerToken: String?): ProcUtil.OwnedLineage? {
         val record = readProcessOwnerMetadata(root) ?: return null
@@ -1608,7 +1633,13 @@ class HermesService : Service() {
         if (record.lineage.isEmpty()) {
             throw IOException("process owner lineage is unavailable")
         }
-        return ProcUtil.OwnedLineage(record.root, record.ownerToken, record.lineage, record.lineageUnresolved)
+        return ProcUtil.OwnedLineage(
+            record.root,
+            record.ownerToken,
+            record.lineage,
+            record.lineageUnresolved,
+            record.unresolvedIdentities,
+        )
     }
 
     private fun persistProcessOwnerLineage(
@@ -1622,7 +1653,13 @@ class HermesService : Service() {
                 readProcessOwnerRecord(root) != ownerToken) {
                 throw IOException("process owner lineage changed during cleanup")
             }
-            writeProcessOwnerRecord(root, ownerToken, lineage.identities, lineage.unresolved)
+            writeProcessOwnerRecord(
+                root,
+                ownerToken,
+                lineage.identities,
+                lineage.unresolved,
+                lineage.unresolvedIdentities,
+            )
         }
     }
 
@@ -1646,37 +1683,39 @@ class HermesService : Service() {
         val lineage = persistedLineage ?: ProcUtil.OwnedLineage(root, ownerToken)
         try {
             ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)
+            val owners = ProcUtil.ownedCandidates(root, ownerToken, initialSnapshot, lineage)
+            owners.forEach {
+                if (!permit()) return
+                ProcUtil.stopTree(
+                    it.pid,
+                    graceMs = 0,
+                    expectedStartTime = it.startTime,
+                    ownerToken = ownerToken,
+                    rootPath = root,
+                    permit = permit,
+                )
+            }
+            if (!permit()) return
+            ProcUtil.sweep(root, ownerToken = ownerToken, lineage = lineage, permit = permit)
+            persistProcessOwnerLineage(root, ownerToken, lineage)
+            val deadline = android.os.SystemClock.elapsedRealtime() + 5000L
+            while (true) {
+                val remaining = ProcUtil.ownedCandidates(root, ownerToken, lineage = lineage)
+                if (remaining.isEmpty()) break
+                persistProcessOwnerLineage(root, ownerToken, lineage)
+                if (!permit()) return
+                if (android.os.SystemClock.elapsedRealtime() >= deadline) throw IOException("payload process cleanup timed out")
+                Thread.sleep(50)
+            }
+            clearProcessOwnerRecord(root, ownerToken)
         } finally {
-            // Persist newly observed identities before an unresolved descendant
-            // can make capture fail closed. The next retry must retain the
-            // durable marker instead of treating the root as quiescent.
-            persistProcessOwnerLineage(root, ownerToken, lineage)
+            // Persist every lineage mutation, including mutations made by a
+            // later sweep or reconciliation scan before it fails closed. Do
+            // not recreate a record after successful quiescence cleared it.
+            if (ownerToken != null && readProcessOwnerRecord(root) != null) {
+                persistProcessOwnerLineage(root, ownerToken, lineage)
+            }
         }
-        val owners = ProcUtil.ownedCandidates(root, ownerToken, initialSnapshot, lineage)
-        owners.forEach {
-            if (!permit()) return
-            ProcUtil.stopTree(
-                it.pid,
-                graceMs = 0,
-                expectedStartTime = it.startTime,
-                ownerToken = ownerToken,
-                rootPath = root,
-                permit = permit,
-            )
-        }
-        if (!permit()) return
-        ProcUtil.sweep(root, ownerToken = ownerToken, lineage = lineage, permit = permit)
-        persistProcessOwnerLineage(root, ownerToken, lineage)
-        val deadline = android.os.SystemClock.elapsedRealtime() + 5000L
-        while (true) {
-            val remaining = ProcUtil.ownedCandidates(root, ownerToken, lineage = lineage)
-            if (remaining.isEmpty()) break
-            persistProcessOwnerLineage(root, ownerToken, lineage)
-            if (!permit()) return
-            if (android.os.SystemClock.elapsedRealtime() >= deadline) throw IOException("payload process cleanup timed out")
-            Thread.sleep(50)
-        }
-        clearProcessOwnerRecord(root, ownerToken)
     }
 
     /** Capture lineage while the owner is alive, before forked children can orphan. */
@@ -1780,6 +1819,7 @@ class HermesService : Service() {
             val proc: java.lang.Process?
             val owner: ProcessOwner?
             val pending: PendingProcessLaunch?
+            val processRootSnapshot: String?
             val target: Int
             synchronized(lifecycleLock) {
                 if (!teardownGenerationOwns(generation)) return false
@@ -1787,6 +1827,7 @@ class HermesService : Service() {
                 proc = process
                 owner = processOwner
                 pending = pendingProcessLaunch
+                processRootSnapshot = processRoot
                 target = owner?.pid ?: 0
                 if (proc != null || target > 0 || worker?.isAlive == true) {
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "正在停止…") }
@@ -1830,8 +1871,17 @@ class HermesService : Service() {
             processWideTeardownFence.lock()
             fenceHeld = true
             if (!teardownGenerationOwns(generation)) return false
-            val cleanupRoot = owner?.root ?: pending?.root ?: runCatching { PayloadInstaller(this).root.absolutePath }.getOrNull()
-            if (cleanupRoot == null) throw IOException("无法确定 payload root，拒绝发布 STOPPED")
+            val durableRoot = readDurableProcessOwnerRoot()
+            if (owner != null && durableRoot != owner.root) {
+                throw IOException("durable process owner root changed during teardown")
+            }
+            if (pending != null && durableRoot != null && durableRoot != pending.root) {
+                throw IOException("durable process owner root changed during pending teardown")
+            }
+            val cleanupRoot = durableRoot ?: pending?.takeIf { owner == null }?.root
+            if (cleanupRoot == null || (processRootSnapshot != null && cleanupRoot != processRootSnapshot)) {
+                throw IOException("无法确定 durable payload root，拒绝发布 STOPPED")
+            }
             quiescePayload(cleanupRoot) { teardownGenerationOwns(generation) }
             if (!teardownGenerationOwns(generation)) return false
             synchronized(lifecycleLock) {
