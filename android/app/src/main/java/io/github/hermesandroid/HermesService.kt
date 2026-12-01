@@ -60,9 +60,20 @@ class HermesService : Service() {
     @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, notification())
-        val commandGeneration = lifecycleGeneration.incrementAndGet()
+        val action = intent?.action
+        val preserveActiveStart = action != ACTION_STOP && action != ACTION_RESTART &&
+            worker?.isAlive == true &&
+            !stopping &&
+            !teardownIncomplete &&
+            !autoRelaunchPending &&
+            !HermesCleanupOwner.isActive()
+        val commandGeneration = if (preserveActiveStart) {
+            lifecycleGeneration.get()
+        } else {
+            lifecycleGeneration.incrementAndGet()
+        }
         latestStartId = startId
-        when (intent?.action) {
+        when (action) {
             ACTION_STOP -> {
                 pendingStart = null
                 val teardownToken = beginTeardown()
@@ -446,16 +457,22 @@ class HermesService : Service() {
         val token: Any
         val ownership: RuntimeOwnership
         synchronized(this) {
+            val acquired: Any?
             if (expectedGeneration != null && lifecycleGeneration.get() != expectedGeneration) {
-                if (cleanupToken == null || !HermesCleanupOwner.isOwner(cleanupToken, expectedGeneration)) {
+                acquired = cleanupToken?.let {
+                    HermesCleanupOwner.acquireTeardown(it, expectedGeneration)
+                }
+                if (acquired == null) {
                     if (cleanupToken != null && HermesCleanupOwner.cancelReservation(cleanupToken, expectedGeneration)) {
                         if (teardownOwnerToken === cleanupToken) teardownOwnerToken = null
                     }
                     return TeardownResult.STALE
                 }
+            } else {
+                acquired = HermesCleanupOwner.acquireTeardown(cleanupToken, expectedGeneration)
+                    ?: return TeardownResult.RETRY
             }
-            token = HermesCleanupOwner.acquireTeardown(cleanupToken, expectedGeneration)
-                ?: return TeardownResult.RETRY
+            token = acquired ?: return TeardownResult.STALE
             teardownOwnerToken = token
             stopping = true
             ownership = RuntimeOwnership(process, pid, processIdentity, launchMarker, worker)
@@ -478,7 +495,10 @@ class HermesService : Service() {
                 return TeardownResult.STALE
             }
             if (result == TeardownResult.COMPLETE) {
+                val handoffToQueuedStart = pendingStart?.generation == lifecycleGeneration.get() &&
+                    expectedGeneration != lifecycleGeneration.get()
                 teardownIncomplete = false
+                if (handoffToQueuedStart) stopping = false
                 process = null
                 pid = 0
                 processIdentity = null

@@ -293,8 +293,7 @@ object ProcUtil {
                 discovered.add(proc to marker)
             }
         }
-        val roots = discovered.filter { it.first.cmdline.contains(rootPath) }
-        val seeds = if (roots.isNotEmpty()) roots else discovered
+        val seeds = discovered
         if (seeds.isEmpty()) return SweepResult(0, true)
 
         val seedMarkers = seeds.associate { it.first.pid to it.second }
