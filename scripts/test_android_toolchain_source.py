@@ -327,6 +327,46 @@ class LocalEnvironment:
         self.assertIn("!isWithin(toolchainRoot, file)", selection)
         self.assertIn("!isWithin(entry, file)", selection)
 
+    def test_native_toolchain_reconciliation_uses_python_transaction_lock(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        python = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        self.assertIn("RandomAccessFile", manager)
+        self.assertIn("FileLock", manager)
+        self.assertIn("tryLock(0L, 1L, false)", manager)
+        self.assertIn('File(toolchainRoot, ".transaction.lock")', manager)
+        self.assertIn("withTransactionLock", manager)
+        self.assertIn("lockf", python)
+        self.assertNotIn("fcntl.flock", python)
+        for marker in (
+            "fun ensureCatalog(context: Context)",
+            "fun inventoryJson(context: Context)",
+            "fun environmentSnapshot(context: Context)",
+        ):
+            start = manager.index(marker)
+            end = manager.find("\n    fun ", start + len(marker))
+            block = manager[start:] if end < 0 else manager[start:end]
+            self.assertIn("withTransactionLock", block)
+        inventory_start = manager.index("fun inventoryJson(context: Context)")
+        inventory_end = manager.index("    data class EnvironmentSnapshot", inventory_start)
+        self.assertIn("reconcileResourceAliases(context, catalog, state)", manager[inventory_start:inventory_end])
+
+    def test_native_resource_validation_covers_python_declared_package_subtrees(self):
+        manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        start = manager.index("private val resourceSuffixes")
+        end = manager.index("\n\n    private fun regularSingleLink", start)
+        resource_contract = manager[start:end]
+        for suffix in ("lib/gawk", "share/awk", "share/locale"):
+            self.assertIn(f'"{suffix}"', resource_contract)
+        self.assertIn("validateResourceSubtrees(relative[0], target)", manager)
+        self.assertIn("readResourceAliases", manager)
+
+    def test_python_commits_history_and_preserves_consumer_leases(self):
+        manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        self.assertIn('"history"', manager)
+        self.assertIn('"leases"', manager)
+        self.assertIn("_state_entry_references", manager)
+        self.assertIn("before", manager[manager.index("def _commit"):manager.index("    def _stage_package", manager.index("def _commit"))])
+
     def test_python_lock_open_rejects_reparse_and_hard_link_targets(self):
         manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
         start = manager.index("def _open_no_follow")

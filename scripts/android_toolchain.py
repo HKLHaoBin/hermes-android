@@ -189,7 +189,11 @@ def _try_lock_transaction_handle(handle: Any) -> bool:
     import fcntl
 
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Android's native bridge uses java.nio FileChannel locks, which map to
+        # POSIX byte-range locks. Use lockf on the same first byte rather than
+        # flock so Python installs and native status/reconciliation exclude one
+        # another across processes.
+        fcntl.lockf(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0, os.SEEK_SET)
         return True
     except (BlockingIOError, OSError):
         return False
@@ -208,7 +212,7 @@ def _unlock_transaction_handle(handle: Any) -> None:
     import fcntl
 
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        fcntl.lockf(handle.fileno(), fcntl.LOCK_UN, 1, 0, os.SEEK_SET)
     except OSError:
         pass
 
@@ -525,11 +529,11 @@ def _probe_executable(root: Path) -> bool:
     try:
         _ensure_directory_no_follow(probe_root, "toolchain executable probe root")
         if os.name == "nt":
-            payload = b"@echo off\\r\\nexit /b 0\\r\\n"
+            payload = b"@echo off\r\nexit /b 0\r\n"
             suffix = ".cmd"
         else:
             shell = "/system/bin/sh" if Path("/system/bin/sh").is_file() else "/bin/sh"
-            payload = f"#!{shell}\\nexit 0\\n".encode("ascii")
+            payload = f"#!{shell}\nexit 0\n".encode("ascii")
             suffix = ""
         descriptor, name = tempfile.mkstemp(
             prefix=".hermes-exec-probe-",
@@ -848,12 +852,50 @@ class ToolchainStore:
                     visit(child)
 
         # These fields are selection records, not arbitrary facts. Keep the
-        # optional pending/history envelopes so recovery cannot reclaim a
-        # generation that is still part of a durable transition.
-        for field in ("active", "previous", "pending", "historical", "history"):
+        # optional pending/history/lease envelopes so recovery cannot reclaim a
+        # generation that is still part of a durable transition or consumer.
+        for field in ("active", "previous", "pending", "historical", "history", "leases"):
             if field in state:
                 visit(state[field])
         return None if invalid else retained
+
+    def _history_for_commit(self, before: dict[str, Any]) -> list[Any]:
+        """Append prior selections to durable history without reusing entries."""
+        history = before.get("history", [])
+        if not isinstance(history, list):
+            raise TransactionError("toolchain state history is malformed")
+        retained = json.loads(json.dumps(history))
+        seen: set[str] = set()
+
+        def collect(value: Any) -> None:
+            if isinstance(value, dict):
+                entry = value.get("entry")
+                if isinstance(entry, str):
+                    seen.add(entry)
+                for child in value.values():
+                    collect(child)
+            elif isinstance(value, list):
+                for child in value:
+                    collect(child)
+
+        collect(retained)
+        for field in ("active", "previous"):
+            selection = before.get(field, {})
+            if not isinstance(selection, dict):
+                raise TransactionError(f"toolchain state field is malformed: {field}")
+            for package, selected in selection.items():
+                if not isinstance(selected, dict) or not isinstance(selected.get("entry"), str):
+                    continue
+                entry = selected["entry"]
+                if entry in seen:
+                    continue
+                retained.append({
+                    "package": package,
+                    "version": selected.get("version", ""),
+                    "entry": entry,
+                })
+                seen.add(entry)
+        return retained
 
     def _cleanup_staging_transactions(self) -> None:
         try:
@@ -982,6 +1024,10 @@ class ToolchainStore:
         for key in ("active", "previous"):
             if not isinstance(state.get(key), dict):
                 raise TransactionError(f"invalid toolchain state field: {key}")
+        if "history" in state and not isinstance(state["history"], list):
+            raise TransactionError("invalid toolchain state field: history")
+        if "leases" in state and not isinstance(state["leases"], dict):
+            raise TransactionError("invalid toolchain state field: leases")
         # state.json is authoritative. Reconcile crashed temporary aliases,
         # staging transactions, and unreferenced generations while the caller
         # still holds the cross-process transaction lock.
@@ -1436,12 +1482,16 @@ class ToolchainStore:
 
     @staticmethod
     def _open_archive_output(path: Path) -> Any:
+        # Validate the existing inode before truncating it. Opening with
+        # O_TRUNC first would destroy a hard-linked external target before
+        # _open_no_follow can reject the archive output.
         descriptor = _open_no_follow(
             path,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            os.O_WRONLY | os.O_CREAT,
             0o666,
         )
         try:
+            os.ftruncate(descriptor, 0)
             return os.fdopen(descriptor, "wb")
         except Exception:
             try:
@@ -2529,14 +2579,29 @@ class ToolchainStore:
         finally:
             visiting.remove(name)
 
-    def _commit(self, active: dict[str, Any], previous: dict[str, Any], operation: str) -> None:
+    def _commit(
+        self,
+        active: dict[str, Any],
+        previous: dict[str, Any],
+        operation: str,
+        *,
+        before: dict[str, Any] | None = None,
+    ) -> None:
         facts = self._facts(active)
+        prior = before or {}
+        history = self._history_for_commit(prior) if before is not None else []
+        leases = prior.get("leases", {})
+        if not isinstance(leases, dict):
+            raise TransactionError("toolchain state leases are malformed")
+        leases = json.loads(json.dumps(leases))
         state = {
             "schema_version": INVENTORY_SCHEMA_VERSION,
             "catalog_id": self.catalog.catalog_id,
             "operation": operation,
             "active": active,
             "previous": previous,
+            "history": history,
+            "leases": leases,
             "facts": facts,
         }
         alias_snapshot = self._sync_resource_aliases(active)
@@ -2566,6 +2631,7 @@ class ToolchainStore:
         created_entries: list[Path],
         *,
         preflighted: bool = False,
+        durable_state: dict[str, Any] | None = None,
     ) -> None:
         if not preflighted:
             self._preflight_spec(spec.name, host, active, previous)
@@ -2573,13 +2639,16 @@ class ToolchainStore:
             self._verify_artifact(spec, Path(archive))
         package_transaction = transaction / spec.name
         stage = package_transaction / "package"
-        reserved = {
-            selected.get("entry")
-            for selection in (active, previous)
-            for selected in selection.values()
-            if isinstance(selected, dict)
-        }
-        reserved.update(self._resource_alias_reserved_entries({"active": active, "previous": previous}))
+        state_for_retention = durable_state or {"active": active, "previous": previous}
+        retained = self._state_entry_references(state_for_retention)
+        if retained is None:
+            raise TransactionError("toolchain state history or leases are malformed")
+        reserved = set(retained)
+        for selection in (active, previous):
+            for selected in selection.values():
+                if isinstance(selected, dict) and isinstance(selected.get("entry"), str):
+                    reserved.add(selected["entry"])
+        reserved.update(self._resource_alias_reserved_entries(state_for_retention))
         entry = self.entries / spec.name / _storage_version(spec.version)
         if entry.relative_to(self.root).as_posix() in reserved:
             while True:
@@ -2641,8 +2710,9 @@ class ToolchainStore:
                     transaction,
                     created_entries,
                     preflighted=True,
+                    durable_state=before,
                 )
-                self._commit(active, before["active"], "install")
+                self._commit(active, before["active"], "install", before=before)
                 created_entries.clear()
                 return self.inventory(
                     self._sample_host_free_bytes(host),
@@ -2726,12 +2796,13 @@ class ToolchainStore:
                         transaction,
                         created_entries,
                         preflighted=True,
+                        durable_state=before,
                     )
                 for package_name in requested:
                     if not self._host_tree_valid(package_name, active, host):
                         raise TransactionError(f"host-compatible dependency closure is invalid for {package_name}")
                 if active != before["active"]:
-                    self._commit(active, before["active"], "install-closure")
+                    self._commit(active, before["active"], "install-closure", before=before)
                 created_entries.clear()
                 return self.inventory(
                     self._sample_host_free_bytes(host),
@@ -2822,7 +2893,7 @@ class ToolchainStore:
                                 changed = True
                 for package_name in remove:
                     active.pop(package_name, None)
-                self._commit(active, before["active"], "remove")
+                self._commit(active, before["active"], "remove", before=before)
                 return {"active": active, "removed": sorted(remove)}
             finally:
                 self._release_transaction(transaction_lock)
@@ -2841,7 +2912,7 @@ class ToolchainStore:
                         raise TransactionError(f"rollback requires the current catalog for {name}: {reason}")
                     if not self._host_tree_valid(name, previous, host):
                         raise TransactionError(f"rollback dependency closure is invalid for {name}")
-                self._commit(previous, state["active"], "rollback")
+                self._commit(previous, state["active"], "rollback", before=state)
                 return {"active": previous, "previous": state["active"]}
             finally:
                 self._release_transaction(transaction_lock)

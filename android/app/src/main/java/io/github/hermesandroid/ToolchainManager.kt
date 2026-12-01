@@ -12,6 +12,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.security.MessageDigest
 
 /** App-private bridge for the versioned Android toolchain catalog and facts. */
@@ -27,7 +30,7 @@ object ToolchainManager {
     private val resourceAliasGenerationPattern = Regex("^[a-z0-9][a-z0-9+._-]*@[0-9a-f]{4}$")
     private val resourceAliasTemporaryPattern = Regex("""^\.[a-z0-9][a-z0-9+._-]*(?:@[0-9a-f]{4})?\.[0-9a-f]{32}\.tmp$""")
     private val resourceSuffixes = mapOf(
-        "gawk" to listOf("share/awk"),
+        "gawk" to listOf("lib/gawk", "share/awk", "share/locale"),
         "ncurses" to listOf("etc/termcap", "share/misc/termcap", "share/terminfo"),
         "openssl" to listOf("etc/tls", "lib/engines-3", "lib/ossl-modules"),
     )
@@ -123,10 +126,53 @@ object ToolchainManager {
         return canonicalRoot
     }
 
-    /** Copy the APK-verified catalog into the durable app-private tool root. */
-    fun ensureCatalog(context: Context): File? {
+    private fun <T> withTransactionLock(
+        context: Context,
+        fallback: T,
+        action: (File) -> T,
+    ): T {
+        val toolchainRoot = try {
+            root(context)
+        } catch (_: RuntimeException) {
+            return fallback
+        }
+        val lockPath = File(toolchainRoot, ".transaction.lock")
         return try {
-            val toolchainRoot = root(context)
+            RandomAccessFile(lockPath, "rw").use { randomAccess ->
+                randomAccess.channel.use { channel ->
+                    val lock: FileLock? = try {
+                        // Match Python's fcntl.lockf range: the first byte of
+                        // the stable lock inode is the cross-process boundary.
+                        channel.tryLock(0L, 1L, false)
+                    } catch (_: OverlappingFileLockException) {
+                        null
+                    } catch (_: IOException) {
+                        null
+                    }
+                    if (lock == null) {
+                        fallback
+                    } else {
+                        try {
+                            action(toolchainRoot)
+                        } finally {
+                            lock.release()
+                        }
+                    }
+                }
+            }
+        } catch (_: IOException) {
+            fallback
+        }
+    }
+
+    /** Copy the APK-verified catalog into the durable app-private tool root. */
+    fun ensureCatalog(context: Context): File? =
+        withTransactionLock<File?>(context, null) { toolchainRoot ->
+            ensureCatalogLocked(context, toolchainRoot)
+        }
+
+    private fun ensureCatalogLocked(context: Context, toolchainRoot: File): File? {
+        return try {
             val destination = File(toolchainRoot, "catalog.json")
             val canonicalDestination = destination.canonicalFile
             if (
@@ -345,8 +391,21 @@ object ToolchainManager {
         for ((name, target) in desiredGeneration) replaceResourceAlias(File(aliasRoot, name), target, generationAlias = true)
     }
 
-    fun inventoryJson(context: Context): JSONObject {
-        val catalogFile = ensureCatalog(context)
+    fun inventoryJson(context: Context): JSONObject =
+        withTransactionLock(
+            context,
+            JSONObject().apply {
+                put("schema_version", SCHEMA_VERSION)
+                put("state", "unavailable")
+                put("reason", "toolchain transaction is busy or unavailable")
+                put("packages", JSONArray())
+            },
+        ) { toolchainRoot ->
+            inventoryJsonLocked(context, toolchainRoot)
+        }
+
+    private fun inventoryJsonLocked(context: Context, toolchainRoot: File): JSONObject {
+        val catalogFile = ensureCatalogLocked(context, toolchainRoot)
         if (catalogFile == null) {
             return JSONObject().apply {
                 put("schema_version", SCHEMA_VERSION)
@@ -359,7 +418,7 @@ object ToolchainManager {
         return try {
             val catalogBytes = stableFileBytes(catalogFile) ?: throw IOException("catalog is missing")
             val catalog = JSONObject(String(catalogBytes, Charsets.UTF_8))
-            val stateFile = File(root(context), "state.json")
+            val stateFile = File(toolchainRoot, "state.json")
             val state = if (!stateFile.exists()) {
                 emptyState(catalog)
             } else {
@@ -415,7 +474,7 @@ object ToolchainManager {
                 put("target", catalog.optJSONObject("target") ?: hostJson(context))
                 put("host", hostJson(context))
                 put("repository", catalog.optJSONObject("repository") ?: JSONObject())
-                put("root", root(context).absolutePath)
+                put("root", toolchainRoot.absolutePath)
                 put("active", active)
                 put("previous", previous)
                 put("packages", packages)
@@ -447,15 +506,24 @@ object ToolchainManager {
      * immutable JSON object. The Python store publishes state.json by atomic
      * replacement, so this object is the environment generation boundary.
      */
-    fun environmentSnapshot(context: Context): EnvironmentSnapshot {
-        val catalogFile = ensureCatalog(context) ?: return EnvironmentSnapshot(emptyList(), emptyList())
+    fun environmentSnapshot(context: Context): EnvironmentSnapshot =
+        withTransactionLock(
+            context,
+            EnvironmentSnapshot(emptyList(), emptyList()),
+        ) { toolchainRoot ->
+            environmentSnapshotLocked(context, toolchainRoot)
+        }
+
+    private fun environmentSnapshotLocked(context: Context, toolchainRoot: File): EnvironmentSnapshot {
+        val catalogFile = ensureCatalogLocked(context, toolchainRoot)
+        if (catalogFile == null) return EnvironmentSnapshot(emptyList(), emptyList())
         val catalog = try {
             val catalogBytes = stableFileBytes(catalogFile) ?: return EnvironmentSnapshot(emptyList(), emptyList())
             JSONObject(String(catalogBytes, Charsets.UTF_8))
         } catch (_: Exception) {
             return EnvironmentSnapshot(emptyList(), emptyList())
         }
-        val stateFile = File(root(context), "state.json")
+        val stateFile = File(toolchainRoot, "state.json")
         if (!stateFile.exists()) return EnvironmentSnapshot(emptyList(), emptyList())
         val state = readState(stateFile) ?: return EnvironmentSnapshot(emptyList(), emptyList())
         if (!validState(state, catalog)) return EnvironmentSnapshot(emptyList(), emptyList())

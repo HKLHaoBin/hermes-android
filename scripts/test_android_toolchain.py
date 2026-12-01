@@ -262,6 +262,106 @@ class AndroidToolchainTests(unittest.TestCase):
             store.preflight("libfoo", self.host(free_bytes=1))
         self.assertTrue((self.root / "tools" / ".transaction.lock").is_file())
 
+    def test_executable_probe_writes_real_posix_script_newlines(self):
+        module = __import__("android_toolchain")
+        captured: dict[str, bytes] = {}
+
+        def run_probe(command, **_kwargs):
+            captured["payload"] = WindowsPath(command[0]).read_bytes()
+            return type("Result", (), {"returncode": 0})()
+
+        from pathlib import WindowsPath
+
+        executable_bit = module.stat.S_IRUSR
+        with patch.object(module.os, "name", "posix"), patch.object(module, "Path", WindowsPath), patch.object(
+            module.stat, "S_IXUSR", executable_bit
+        ), patch(
+            "android_toolchain.subprocess.run", side_effect=run_probe
+        ):
+            self.assertTrue(_probe_executable(self.root / "probe-root"))
+
+        self.assertEqual(
+            captured["payload"].split(bytes((10,)), 1)[1],
+            b"exit 0" + bytes((10,)),
+        )
+        self.assertNotIn(bytes((92, 110)), captured["payload"])
+
+    def test_windows_executable_probe_writes_real_crlf_script(self):
+        captured: dict[str, bytes] = {}
+
+        from pathlib import WindowsPath
+
+        def run_probe(command, **_kwargs):
+            captured["payload"] = WindowsPath(command[-1]).read_bytes()
+            return type("Result", (), {"returncode": 0})()
+
+        with patch("android_toolchain.subprocess.run", side_effect=run_probe):
+            self.assertTrue(_probe_executable(self.root / "windows-probe-root"))
+
+        newline = bytes((13, 10))
+        self.assertEqual(captured["payload"], b"@echo off" + newline + b"exit /b 0" + newline)
+
+    def test_archive_output_rejects_hard_link_before_truncating_external_target(self):
+        module = __import__("android_toolchain")
+        destination = self.root / "staging"
+        destination.mkdir()
+        outside = self.root / "outside-owner.bin"
+        outside.write_bytes(b"must remain intact")
+        target = destination / "member.bin"
+        try:
+            os.link(outside, target)
+        except OSError as exc:
+            self.skipTest(f"hard-link test unavailable: {exc}")
+
+        with self.assertRaisesRegex(TransactionError, "hard link"):
+            module.ToolchainStore._open_archive_output(target)
+        self.assertEqual(outside.read_bytes(), b"must remain intact")
+
+    def test_committed_history_prevents_generation_reuse_after_alias_recovery(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            first = store.install("gawk", archive, self.host())["active"]["gawk"]["entry"]
+            generations = {first}
+            for _ in range(4):
+                generations.add(store.install("gawk", archive, self.host())["active"]["gawk"]["entry"])
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        state = json.loads((self.root / "tools" / "state.json").read_text(encoding="utf-8"))
+        self.assertIn(first, json.dumps(state.get("history", []), sort_keys=True))
+        self.assertGreaterEqual(len(generations), 5)
+        self.assertTrue((self.root / "tools" / first).is_dir())
+        historical_alias = self.root / ".t" / store._resource_alias_name("gawk", self.root / "tools" / first)
+        self.assertTrue(historical_alias.is_symlink())
+        self.assertEqual(historical_alias.resolve(), (self.root / "tools" / first).resolve())
+
+    def test_consumer_lease_keeps_generation_reserved_during_recovery(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            first = store.install("gawk", archive, self.host())["active"]["gawk"]["entry"]
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+        state_path = self.root / "tools" / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["leases"] = {"consumer-1": {"entry": first, "kind": "runtime"}}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        generations = {first}
+        try:
+            for _ in range(4):
+                generations.add(store.install("gawk", archive, self.host())["active"]["gawk"]["entry"])
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["leases"]["consumer-1"]["entry"], first)
+        self.assertGreaterEqual(len(generations), 5)
+        self.assertTrue((self.root / "tools" / first).is_dir())
+
     def test_required_bytes_includes_normalized_termux_prefix_copy(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")
@@ -906,7 +1006,9 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertTrue(first_alias.is_symlink())
         self.assertEqual(first_alias.resolve(), first_entry.resolve())
         self.assertTrue(first_entry.is_dir())
-        self.assertEqual(store.inventory(self.host())["active"]["gawk"]["entry"], first)
+        current = store.inventory(self.host())
+        self.assertNotEqual(current["active"]["gawk"]["entry"], first)
+        self.assertIn(first, json.dumps(store._state().get("history", []), sort_keys=True))
 
     def test_retained_previous_resource_alias_rejects_reparse_descendant(self):
         archive, digest, size = self.archive("gawk", "1.0.0")
