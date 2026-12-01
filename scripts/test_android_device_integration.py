@@ -541,9 +541,11 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             'gh release upload "$TAG" Hermes-Android.apk Hermes-Android.apk.sha256 release-cert.sha256 artifact-manifest.json --clobber',
             'select(.name=="Hermes-Android.apk.sha256" and .state=="uploaded")',
             'select(.name=="release-cert.sha256" and .state=="uploaded")',
-            'gh release download "$TAG" --pattern "Hermes-Android.apk.sha256" --pattern "release-cert.sha256"',
+            'gh release download "$TAG" --pattern "Hermes-Android.apk" --pattern "Hermes-Android.apk.sha256" --pattern "release-cert.sha256" --pattern "artifact-manifest.json"',
+            "cmp --silent Hermes-Android.apk release-readback/Hermes-Android.apk",
             "cmp --silent Hermes-Android.apk.sha256 release-readback/Hermes-Android.apk.sha256",
             "cmp --silent release-cert.sha256 release-readback/release-cert.sha256",
+            "cmp --silent artifact-manifest.json release-readback/artifact-manifest.json",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, self.publish)

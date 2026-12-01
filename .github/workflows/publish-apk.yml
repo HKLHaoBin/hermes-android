@@ -130,9 +130,11 @@ jobs:
           [[ $(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="release-cert.sha256" and .state=="uploaded") | .digest') == "sha256:$release_cert_sidecar_digest" ]]
           [[ $(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="artifact-manifest.json" and .state=="uploaded") | .digest') == "sha256:$manifest_digest" ]]
           mkdir -p release-readback
-          gh release download "$TAG" --pattern "Hermes-Android.apk.sha256" --pattern "release-cert.sha256" --dir release-readback --clobber
+          gh release download "$TAG" --pattern "Hermes-Android.apk" --pattern "Hermes-Android.apk.sha256" --pattern "release-cert.sha256" --pattern "artifact-manifest.json" --dir release-readback --clobber
+          cmp --silent Hermes-Android.apk release-readback/Hermes-Android.apk
           cmp --silent Hermes-Android.apk.sha256 release-readback/Hermes-Android.apk.sha256
           cmp --silent release-cert.sha256 release-readback/release-cert.sha256
+          cmp --silent artifact-manifest.json release-readback/artifact-manifest.json
           gh api "repos/$GH_REPO/contents/RELEASE_NOTES.md?ref=$sha" --jq .content | base64 -d > release-notes.md
           test -s release-notes.md
           gh release edit "$TAG" --draft=false --latest --notes-file release-notes.md

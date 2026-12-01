@@ -271,7 +271,10 @@ _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
     "authorized", "authorization_ref", "is_emulator", "transport", "webview", "display", "input", "battery",
     "notification_permission", "network", "package", "package_name", "application_id", "ime", "provider", "value", "source",
     "observed_at", "evidence", "status", "expected", "observed", "reason", "failure_class", "installed_apk",
-    "redaction", "artifact", "runtime", "build", "apk", "preconditions", "measurements", "assertions", "scenario",
+    "redaction", "artifact", "runtime", "build", "apk", "preconditions", "measurements", "assertions", "scenario", "bytes", "metadata",
+    "name", "kind", "test_id", "receipt_id", "passed", "evidence_schema_version", "started_at", "finished_at", "preconditions_sha256",
+    "capability", "identity_sha256", "sha256", "filename", "version", "version_name", "version_code", "size_bytes",
+    "device", "operator", "tests", "test", "receipt", "webview", "input", "screen_capability", "display", "network", "structured_evidence", "proof",
 })
 _SAFE_EVIDENCE_SUFFIXES = frozenset({"log", "json", "txt", "bin", "png", "jpg", "jpeg"})
 _SAFE_DIAGNOSTIC_TOKENS = (
@@ -303,12 +306,18 @@ _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
     "capability_identity", "layout_surface", "notification_id", "notification_state", "retry_count",
     "retry_limit", "profile_id", "ledger_state", "ledger_rows", "recovery_state", "observed_state",
 })
-_SAFE_STABLE_DIAGNOSTIC_PREFIXES = (
-    "job-", "profile-", "notification-", "session-", "payload-", "runtime-", "unit-test-", "operator-",
-    "controlled-", "fixture-", "test-", "pixel-serial-", "safe-", "android-", "arm64-", "aosp-",
-    "google/", "samsung/", "xiaomi/", "reported-by-", "mwakefulness=", "adb:", "sha256:", "release-keys",
+_SAFE_STABLE_DIAGNOSTIC_TOKENS = frozenset({
+    "operator-01", "unit-test-authorization", "fixture-receipt", "pixel-serial-redacted",
+    "payload-test", "runtime-test", "controlled-lab", "arm64-v8a", "aosp-2026", "release-keys",
+    "reported-by-deviceidle", "reported-by-deviceidle-whitelist", "reported-by-deviceidle-whitelist-absent",
+    "mWakefulness=Awake", "mWakefulness=Dreaming", "mWakefulness=Asleep", "mWakefulness=Dozing",
+    "adb:wm", "adb:pm-path", "adb:appops", "adb:deviceidle", "adb:connectivity", "adb:power",
+    "adb:oem-policy:vendor-settings", "operator-authorization",
+}) | frozenset(_PRECONDITION_SOURCES.values())
+_SAFE_STABLE_NUMERIC_ID = re.compile(r"^(?:job|profile|notification|session)-[0-9]{1,6}$")
+_CANONICAL_RECEIPT_ID = re.compile(
+    r"^(?:A13-Google|A14-Samsung|A15-Xiaomi|A16-Google|Large-screen)-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$"
 )
-_SAFE_RECEIPT_ID_PREFIXES = ("A13-Google-", "A14-Samsung-", "A15-Xiaomi-", "A16-Google-", "Large-screen-")
 _INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
 _EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
@@ -704,7 +713,7 @@ def _looks_like_lowercase_serial_token(
     token = value.strip("[](){}<>,\"'")
     if not _LOWERCASE_SERIAL_SHAPED_FIELD.fullmatch(token):
         return False
-    if token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS:
+    if token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     if allow_diagnostic_path and "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
         return False
@@ -721,7 +730,7 @@ def _contains_public_serial_like_token(
     allow_stable_identifier: bool = False,
 ) -> bool:
     candidates = (
-        *re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._-]{9,}(?![A-Za-z0-9])", value),
+        *re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~/:-]{9,}(?![A-Za-z0-9])", value),
         *re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9]*(?:[._][a-z0-9._]*)+(?![A-Za-z0-9])", value),
     )
     return any(
@@ -735,9 +744,40 @@ def _contains_public_serial_like_token(
     )
 
 
-def _field_allows_package_identifier(key: str) -> bool:
+def _diagnostic_path_segments(path: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", path))
+
+
+def _field_allows_package_identifier(path: str, key: str) -> bool:
     normalized = key.casefold().replace("-", "_").replace(".", "_")
-    return normalized in {"package", "package_name", "application_id", "ime", "provider"}
+    segments = _diagnostic_path_segments(path)
+    if normalized == "application_id":
+        return segments[-2:] == ("artifact", "apk") or segments[-1:] == ("installed_apk",)
+    if normalized in {"package", "provider"}:
+        return segments[-2:] == ("device", "webview")
+    if normalized == "ime":
+        return segments[-2:] == ("device", "input")
+    return False
+
+
+def _known_safe_stable_identifier(token: str, *, allow_receipt_id: bool) -> bool:
+    if token in _SAFE_STABLE_DIAGNOSTIC_TOKENS or _SAFE_STABLE_NUMERIC_ID.fullmatch(token):
+        return True
+    if any(token == f"issue14:{known}" or token.startswith(f"{known}:") or token.startswith(f"issue14:{known}:") for known in TEST_IDS):
+        return True
+    if re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)*(?:~[A-Za-z0-9._-]+)?", token):
+        return True
+    if re.fullmatch(
+        rf"(?:evidence/)?(?:{'|'.join(re.escape(test_id) for test_id in TEST_IDS)})\.(?:log|json|txt|bin|png|jpg|jpeg)",
+        token,
+    ):
+        return True
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", token):
+        return True
+    if _FINGERPRINT.fullmatch(token):
+        components = re.split(r"[/ :]+", token)
+        return not any(_public_serial_like_token(component, allow_package_identifier=False) for component in components if component)
+    return allow_receipt_id and _CANONICAL_RECEIPT_ID.fullmatch(token) is not None
 
 
 def _public_serial_like_token(
@@ -747,15 +787,11 @@ def _public_serial_like_token(
     allow_stable_identifier: bool = False,
 ) -> bool:
     token = value.strip("[](){}<>,\"'")
-    if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS:
-        return False
-    if any(token.startswith(f"{known}.") for known in TEST_IDS):
+    if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     if _SHA256.fullmatch(token) or _SHA1.fullmatch(token):
         return False
-    if any(token.startswith(prefix) for prefix in _SAFE_STABLE_DIAGNOSTIC_PREFIXES):
-        return False
-    if allow_stable_identifier and any(token.startswith(prefix) for prefix in _SAFE_RECEIPT_ID_PREFIXES):
+    if _known_safe_stable_identifier(token, allow_receipt_id=allow_stable_identifier):
         return False
     if "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
         field = token.split(".", 1)[1].casefold()
@@ -774,7 +810,7 @@ def _public_serial_like_token(
         return True
     if token.isalpha() and len(token) >= 10 and not allow_package_identifier:
         return token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
-    if any(char.isalpha() for char in token) and sum(char.isdigit() for char in token) >= 2:
+    if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 10:
         if re.match(r"^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}", token) or re.match(r"^\d{4}T", token):
             return False
         if token.casefold() in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
@@ -783,6 +819,21 @@ def _public_serial_like_token(
     if any(part.isalpha() and part.isupper() and len(part) >= 9 for part in re.split(r"[^A-Za-z0-9]+", token)):
         return True
     return False
+
+
+def _is_safe_diagnostic_path_token(value: str) -> bool:
+    token = value.strip("[](){}<>,\"'").rstrip(":,;")
+    if not token:
+        return False
+    if token.startswith("$."):
+        token = token[2:]
+    segments = _diagnostic_path_segments(token)
+    if len(segments) < 2:
+        return False
+    root = segments[0]
+    if root not in _SAFE_DIAGNOSTIC_PATH_ROOTS and root not in TEST_IDS:
+        return False
+    return all(segment in _SAFE_DIAGNOSTIC_PATH_FIELDS or segment in TEST_IDS for segment in segments[1:])
 
 
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
@@ -796,9 +847,7 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if any(marker in token for marker in ("<redacted-serial>", "<unknown-serial>", "<redacted-secret>")):
         return False
-    if any(token.startswith(f"{known}.") for known in TEST_IDS):
-        return False
-    if "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
+    if _is_safe_diagnostic_path_token(token):
         return False
     lowered = token.lower()
     if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}", token):
@@ -807,9 +856,9 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if "serial" in lowered:
         return True
-    if _looks_like_lowercase_serial_token(token, allow_package_identifier=True, allow_diagnostic_path=True):
+    if _looks_like_lowercase_serial_token(token, allow_package_identifier=True, allow_diagnostic_path=False):
         return True
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", token):
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", token) and _is_safe_diagnostic_path_token(token):
         return False
     if token.isdigit() and len(token) >= 9:
         return True
@@ -840,7 +889,7 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
         end_candidates = [index for index in (sanitized.find(" ", match.end()), sanitized.find("\n", match.end())) if index >= 0]
         end = min(end_candidates) if end_candidates else len(sanitized)
         token = sanitized[start:end].strip("[](){}<>,\"'")
-        if token in _SAFE_DIAGNOSTIC_TOKENS or any(token.startswith(f"{known}.") for known in TEST_IDS):
+        if token in _SAFE_DIAGNOSTIC_TOKENS or _is_safe_diagnostic_path_token(token):
             return match.group(0)
         return "<unknown-serial>"
 
@@ -856,6 +905,8 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
 def _diagnostic_field_name(value: Any) -> str:
     text = str(value)
     normalized = text.lower().replace("-", "_").replace(".", "_")
+    if normalized in _SAFE_REDACTION_KEYS or normalized in _SAFE_DIAGNOSTIC_PATH_FIELDS:
+        return text
     if normalized in {
         "serial",
         "raw_serial",
@@ -961,8 +1012,11 @@ def _redaction_findings(
         for key, child in value.items():
             key_text = str(key)
             key_lower = key_text.lower()
-            child_allows_package = _field_allows_package_identifier(key_text)
-            child_allows_stable_identifier = key_lower.replace("-", "_").replace(".", "_") == "receipt_id"
+            child_allows_package = _field_allows_package_identifier(path, key_text)
+            child_allows_stable_identifier = (
+                key_lower.replace("-", "_").replace(".", "_") == "receipt_id"
+                and (path == "$" or path.endswith(".bytes"))
+            )
             child_path = _serial_path(
                 path,
                 key_text,
