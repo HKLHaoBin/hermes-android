@@ -104,10 +104,13 @@ if source.count(anchor) != 1:
     raise SystemExit('Embedded terminal environment contract changed')
 source = source.replace(anchor, '        # Build an isolated environment for this child; never mutate the WebUI process.\n'
     '        _base_env = dict(os.environ)\n'
+    '        _launch_marker = _base_env.get("HERMES_ANDROID_LAUNCH_ID")\n'
     '        _toolchain_script = _base_env.get("HERMES_ANDROID_TOOLCHAIN_SCRIPT")\n'
     '        _base_toolchain_path = _base_env.get("HERMES_ANDROID_TOOLCHAIN_BASE_PATH", "")\n'
     '        _base_toolchain_ld = _base_env.get("HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH", "")\n'
     '        _child_env = dict(_base_env)\n'
+    '        if _launch_marker:\n'
+    '            _child_env["HERMES_ANDROID_LAUNCH_ID"] = _launch_marker\n'
     '        if _base_toolchain_path:\n'
     '            _child_env["PATH"] = _base_toolchain_path\n'
     '        if "LD_LIBRARY_PATH" in _base_env:\n'
@@ -155,7 +158,7 @@ source = source.replace(anchor, '        # Build an isolated environment for thi
     '            except (OSError, ValueError, KeyError, TypeError):\n'
     '                pass\n'
     '        # Bundle paths only; do not inherit server passwords or provider keys.\n'
-    '        _safe_env_keys = _SAFE_ENV_KEYS | {"HERMES_HOME", "PREFIX", "PATH", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD", "HERMES_ANDROID_TOOLCHAIN_BASE_PATH", "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH"}\n'
+    '        _safe_env_keys = _SAFE_ENV_KEYS | {"HERMES_HOME", "PREFIX", "PATH", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HERMES_ANDROID_LAUNCH_ID", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD", "HERMES_ANDROID_TOOLCHAIN_BASE_PATH", "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH"}\n'
     '        env = {k: v for k, v in _child_env.items() if k in _safe_env_keys}\n')
 pass_fds_anchor = '                "close_fds": True,\n'
 if source.count(pass_fds_anchor) != 1:

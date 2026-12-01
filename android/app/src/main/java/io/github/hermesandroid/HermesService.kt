@@ -45,17 +45,16 @@ class HermesService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 thread(name = "hermes-stop") {
-                    stopRuntime()
+                    while (!stopRuntime()) Thread.sleep(500)
                     stopForegroundCompat()
                     stopSelf()
                 }
                 return START_NOT_STICKY
             }
             ACTION_RESTART -> thread(name = "hermes-restart") {
-                stopRuntime()
-                worker?.join()
+                while (!stopRuntime()) Thread.sleep(500)
                 crashTimes.clear()
-                launch()
+                admitRestart()
             }
             else -> launch()
         }
@@ -93,6 +92,13 @@ class HermesService : Service() {
         pid = 0
         stopping = false
         worker = thread(name = "hermes-runtime") { runRuntime() }
+    }
+
+    @Synchronized
+    private fun admitRestart() {
+        if (teardownIncomplete || process != null || launchMarker != null || worker?.isAlive == true) return
+        stopping = false
+        launch()
     }
 
     private fun runRuntime() {
@@ -256,7 +262,7 @@ class HermesService : Service() {
     }
 
     @Synchronized
-    private fun stopRuntime() {
+    private fun stopRuntime(): Boolean {
         stopping = true
         val proc = process
         if (proc != null || pid > 0 || launchMarker != null) {
@@ -292,13 +298,13 @@ class HermesService : Service() {
         if (workerRef?.isAlive == true) {
             teardownIncomplete = true
             HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "运行时仍在清理，拒绝报告已停止") }
-            return
+            return false
         }
         val marker = launchMarker
         if (marker != null && ProcUtil.hasLaunchProcesses(marker)) {
             teardownIncomplete = true
             HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "仍有运行时子进程，拒绝报告已停止") }
-            return
+            return false
         }
         teardownIncomplete = false
         process = null
@@ -307,6 +313,7 @@ class HermesService : Service() {
         launchMarker = null
         worker = null
         HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPED, message = "已停止", pid = 0) }
+        return true
     }
 
     private fun processPid(proc: java.lang.Process): Int? = try {

@@ -286,12 +286,47 @@ def _atomic_json(path: Path, data: Any) -> None:
 
 
 def _read_json(path: Path, default: Any) -> Any:
+    descriptor = -1
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return default
+        try:
+            before = path.lstat()
+        except FileNotFoundError:
+            return default
+        if (
+            _is_reparse_or_symlink(path, before)
+            or not stat.S_ISREG(before.st_mode)
+            or getattr(before, "st_nlink", 1) != 1
+        ):
+            raise TransactionError(f"state path is not a regular single-link file: {path}")
+        descriptor = _open_no_follow(path, os.O_RDONLY)
+        with os.fdopen(descriptor, "rb") as source:
+            descriptor = -1
+            opened = os.fstat(source.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or getattr(opened, "st_nlink", 1) != 1
+                or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise TransactionError(f"state path changed while opening: {path}")
+            data = source.read()
+            after = path.lstat()
+            opened_after = os.fstat(source.fileno())
+            if (
+                not stat.S_ISREG(after.st_mode)
+                or getattr(after, "st_nlink", 1) != 1
+                or (after.st_dev, after.st_ino) != (opened_after.st_dev, opened_after.st_ino)
+                or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+            ):
+                raise TransactionError(f"state path changed while reading: {path}")
+        return json.loads(data.decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise TransactionError(f"cannot read state {path}: {exc}") from exc
+    finally:
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 def _sha256(path: Path) -> str:

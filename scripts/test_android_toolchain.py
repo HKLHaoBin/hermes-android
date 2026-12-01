@@ -445,6 +445,42 @@ class AndroidToolchainTests(unittest.TestCase):
             self.assertFalse((self.root / ".t" / alias).exists())
         state_path.write_text(json.dumps(original), encoding="utf-8")
 
+    def test_linked_state_cannot_reconcile_or_delete_internal_entries(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        store.install("gawk", archive, self.host())
+        entry = self.root / "tools" / "entries" / "gawk" / "1.0.0"
+        state_path = self.root / "tools" / "state.json"
+        outside_state = self.root / "outside-state.json"
+        outside_state.write_text(json.dumps({
+            "schema_version": 1,
+            "catalog_id": catalog.catalog_id,
+            "active": {},
+            "previous": {},
+        }), encoding="utf-8")
+        linked = False
+        try:
+            state_path.unlink()
+            state_path.symlink_to(outside_state)
+            linked = True
+        except OSError:
+            pass
+        if linked:
+            with self.assertRaises(TransactionError):
+                store.inventory(self.host())
+            self.assertTrue(entry.is_dir())
+            state_path.unlink()
+        try:
+            os.link(outside_state, state_path)
+        except OSError as exc:
+            if not linked:
+                self.skipTest(f"linked state test unavailable: {exc}")
+            return
+        with self.assertRaises(TransactionError):
+            store.inventory(self.host())
+        self.assertTrue(entry.is_dir())
+
     def test_required_bytes_includes_normalized_termux_prefix_copy(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
         _tool, tool_hash, tool_size = self.archive("tool", "1.0.0")

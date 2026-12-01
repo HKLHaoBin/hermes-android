@@ -138,6 +138,11 @@ class AndroidToolchainSourceTests(unittest.TestCase):
 
         self.assertIn("teardownIncomplete", self.hermes_service)
         self.assertIn("@Synchronized\n    private fun stopRuntime", self.hermes_service)
+        self.assertIn("private fun stopRuntime(): Boolean", self.hermes_service)
+        self.assertIn("while (!stopRuntime())", self.hermes_service)
+        self.assertIn("admitRestart()", self.hermes_service)
+        self.assertLess(self.hermes_service.index("while (!stopRuntime())"), self.hermes_service.index("stopSelf()"))
+        self.assertIn("stopping = false", self.hermes_service[self.hermes_service.index("private fun admitRestart"):])
         self.assertIn("workerRef?.isAlive == true", self.hermes_service)
         self.assertIn("ProcUtil.hasLaunchProcesses(marker)", self.hermes_service)
         self.assertIn("ProcUtil.stopMatchingLaunch(marker)", self.hermes_service)
@@ -150,12 +155,16 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("fun signalVerified", self.proc_util)
         self.assertIn("repeat(3)", self.proc_util)
         self.assertIn("it.startTime == proc.startTime", self.proc_util)
+        self.assertIn("fun stopTree(pid: Int, launchMarker: String, graceMs: Long = 8000): Boolean", self.proc_util)
+        self.assertIn("return currentOwned().isEmpty()", self.proc_util)
         self.assertIn("stopTree(target, marker", self.hermes_service)
 
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
-        for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD"):
+        for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_LAUNCH_ID", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD"):
             self.assertIn(f'"{key}"', self.terminal_stage)
         self.assertIn("_toolchain_script", self.terminal_stage)
+        self.assertIn("_launch_marker = _base_env.get(\"HERMES_ANDROID_LAUNCH_ID\")", self.terminal_stage)
+        self.assertIn('_child_env["HERMES_ANDROID_LAUNCH_ID"] = _launch_marker', self.terminal_stage)
         self.assertIn("_toolchain_anchor_fd = 3", self.terminal_stage)
         self.assertIn("_toolchain_anchor_reserved", self.terminal_stage)
         self.assertIn("_toolchain_anchor_owned", self.terminal_stage)
@@ -366,6 +375,9 @@ class LocalEnvironment:
         self.assertIn("val entriesMetadata = lstatOrNull(entriesPath)", manager)
         self.assertIn("entriesPath.absoluteFile != entriesRoot", manager)
         self.assertIn("isWithin(toolchainRoot, entriesRoot)", manager)
+        self.assertIn("if (entriesMetadata == null)", manager)
+        self.assertIn("retainedResourceEntries(state).isEmpty()", manager)
+        self.assertIn("return", manager[manager.index("if (entriesMetadata == null)"):manager.index("if (entriesMetadata == null)") + 180])
         self.assertNotIn("toPath()", manager)
         self.assertNotIn('readObject(File(root(context), "active.json"))', manager)
         self.assertNotIn('readObject(File(root(context), "previous.json"))', manager)
@@ -463,6 +475,12 @@ class LocalEnvironment:
 
     def test_python_recovery_and_alias_writes_use_reparse_containment(self):
         manager = (ROOT / "scripts/android_toolchain.py").read_text(encoding="utf-8")
+        read_json_start = manager.index("def _read_json")
+        read_json_end = manager.index("def _sha256", read_json_start)
+        read_json = manager[read_json_start:read_json_end]
+        self.assertIn("_open_no_follow", read_json)
+        self.assertIn("st_nlink", read_json)
+        self.assertIn("before.st_dev, before.st_ino", read_json)
         staging_start = manager.index("    def _cleanup_staging_transactions")
         staging_end = manager.index("    def _cleanup_orphaned_entries", staging_start)
         self.assertIn("_is_reparse_or_symlink", manager[staging_start:staging_end])

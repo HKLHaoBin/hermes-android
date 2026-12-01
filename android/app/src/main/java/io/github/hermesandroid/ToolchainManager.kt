@@ -543,7 +543,11 @@ object ToolchainManager {
     private fun reconcileResourceAliases(context: Context, catalog: JSONObject, state: JSONObject) {
         val toolchainRoot = root(context).canonicalFile
         val entriesPath = File(toolchainRoot, "entries")
-        val entriesMetadata = lstatOrNull(entriesPath) ?: throw IOException("toolchain entries directory is missing")
+        val entriesMetadata = lstatOrNull(entriesPath)
+        if (entriesMetadata == null) {
+            if (retainedResourceEntries(state).isEmpty()) return
+            throw IOException("toolchain entries directory is missing for retained resources")
+        }
         if (
             OsConstants.S_ISLNK(entriesMetadata.st_mode) ||
             !OsConstants.S_ISDIR(entriesMetadata.st_mode)

@@ -124,9 +124,9 @@ object ProcUtil {
         signal(current.pid, sig)
     }
 
-    fun stopTree(pid: Int, launchMarker: String, graceMs: Long = 8000) {
-        if (pid <= 0) return
-        val root = list().firstOrNull { it.pid == pid && hasLaunchMarker(it.pid, launchMarker) } ?: return
+    fun stopTree(pid: Int, launchMarker: String, graceMs: Long = 8000): Boolean {
+        if (pid <= 0) return false
+        val root = list().firstOrNull { it.pid == pid && hasLaunchMarker(it.pid, launchMarker) } ?: return false
         val expectedStarts = linkedMapOf(pid to root.startTime)
         fun currentOwned(): List<Proc> = launchProcesses(launchMarker).filter {
             val expected = expectedStarts[it.pid]
@@ -145,10 +145,11 @@ object ProcUtil {
         }
         repeat(3) {
             val remaining = currentOwned()
-            if (remaining.isEmpty()) return
+            if (remaining.isEmpty()) return true
             remaining.forEach { signalVerified(it, launchMarker, OsConstants.SIGKILL) }
             Thread.sleep(100)
         }
+        return currentOwned().isEmpty()
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
