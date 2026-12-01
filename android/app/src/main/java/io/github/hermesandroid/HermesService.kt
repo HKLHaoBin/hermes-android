@@ -167,9 +167,8 @@ class HermesService : Service() {
                 false
             } else {
                 val oldMarker = launchMarker
-                val oldIdentity = processIdentity
-                if (oldMarker != null && ProcUtil.hasLaunchProcesses(oldMarker, oldIdentity) &&
-                    (!ProcUtil.stopMatchingLaunch(oldMarker, oldIdentity) || ProcUtil.hasLaunchProcesses(oldMarker, oldIdentity))
+                if (oldMarker != null && ProcUtil.hasLaunchProcesses(oldMarker) &&
+                    (!ProcUtil.stopMatchingLaunch(oldMarker) || ProcUtil.hasLaunchProcesses(oldMarker))
                 ) {
                     teardownIncomplete = true
                     HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "等待旧运行时清理…") }
@@ -475,7 +474,8 @@ class HermesService : Service() {
     }
 
     private fun sameRuntime(ownership: RuntimeOwnership): Boolean =
-        process === ownership.process &&
+        (process === ownership.process ||
+            (process == null && ownership.process != null && !ownership.process.isAliveCompat())) &&
             pid == ownership.pid &&
             processIdentity == ownership.identity &&
             launchMarker == ownership.marker &&
@@ -501,7 +501,7 @@ class HermesService : Service() {
                 }
             } else {
                 val treeStopped = if (ownership.marker != null) {
-                    ProcUtil.stopMatchingLaunch(ownership.marker, ownership.identity)
+                    ProcUtil.stopMatchingLaunch(ownership.marker)
                 } else {
                     proc == null || !proc.isAliveCompat()
                 }
@@ -525,7 +525,7 @@ class HermesService : Service() {
             return TeardownResult.RETRY
         }
         val marker = ownership.marker
-        if (marker != null && ProcUtil.hasLaunchProcesses(marker, ownership.identity)) {
+        if (marker != null && ProcUtil.hasLaunchProcesses(marker)) {
             HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "仍有运行时子进程，拒绝报告已停止") }
             return TeardownResult.RETRY
         }

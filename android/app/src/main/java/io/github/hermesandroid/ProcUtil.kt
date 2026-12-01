@@ -137,7 +137,7 @@ object ProcUtil {
         }
     }
 
-    private fun launchProcesses(launchMarker: String, processIdentity: String? = null): ProcessSnapshot {
+    private fun launchProcesses(launchMarker: String): ProcessSnapshot {
         val observed = snapshot()
         if (!observed.complete) return ProcessSnapshot(emptyList(), false)
         val matches = ArrayList<Proc>()
@@ -148,7 +148,6 @@ object ProcUtil {
                 continue
             }
             if (proc.uid != Process.myUid()) continue
-            if (processIdentity != null && !proc.cmdline.contains(processIdentity)) continue
             val markerState = launchMarkerState(proc.pid, launchMarker)
                 ?: return ProcessSnapshot(emptyList(), false)
             if (markerState) matches.add(proc)
@@ -156,17 +155,17 @@ object ProcUtil {
         return ProcessSnapshot(matches, true)
     }
 
-    fun hasLaunchProcesses(launchMarker: String, processIdentity: String? = null): Boolean {
-        val observed = launchProcesses(launchMarker, processIdentity)
+    fun hasLaunchProcesses(launchMarker: String): Boolean {
+        val observed = launchProcesses(launchMarker)
         return !observed.complete || observed.processes.isNotEmpty()
     }
 
-    fun stopMatchingLaunch(launchMarker: String, processIdentity: String? = null): Boolean {
-        val matches = launchProcesses(launchMarker, processIdentity)
+    fun stopMatchingLaunch(launchMarker: String): Boolean {
+        val matches = launchProcesses(launchMarker)
         if (!matches.complete) return false
         if (matches.processes.isEmpty()) return true
         val stopped = matches.processes.firstOrNull()?.let { stopTree(it.pid, launchMarker) } == true
-        val remaining = launchProcesses(launchMarker, processIdentity)
+        val remaining = launchProcesses(launchMarker)
         return stopped && remaining.complete && remaining.processes.isEmpty()
     }
 
