@@ -234,9 +234,6 @@ object ProcUtil {
                 throw IOException("process owner lineage does not match owner record")
             }
         }
-        if (lineage?.unresolved == true) {
-            throw IOException("process owner lineage is unresolved")
-        }
         if (ownerToken.isNullOrBlank()) {
             if (lineage?.identities?.isNotEmpty() == true) {
                 throw IOException("process owner token is missing")
@@ -249,20 +246,8 @@ object ProcUtil {
             }
             return emptyList()
         }
-        val exactOwners = snapshot
-            .filter { it.ownerTokenKnown && it.ownerToken == ownerToken }
-        if (exactOwners.isEmpty() && lineage?.identities?.isNotEmpty() == true &&
-            snapshot.any { !it.ownerTokenKnown && referencesRoot(it, rootPath) }) {
-            // The token owner has exited, but a process still references this
-            // root with unreadable/tokenless ownership metadata. Retain the
-            // unresolved lineage so cleanup cannot declare the root quiescent.
-            lineage.unresolved = true
-            throw IOException("process owner lineage is unresolved")
-        }
-        val currentLineage = exactOwners
-            .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
-            .toSet()
         val tracked = ArrayList<Proc>()
+        var unresolvedProcessPresent = false
         lineage?.identities?.toMap()?.forEach { (pid, expectedStartTime) ->
             val current = snapshot.firstOrNull { it.pid == pid }
             if (current == null) {
@@ -274,11 +259,24 @@ object ProcUtil {
             if (current.startTime != expectedStartTime) {
                 throw IOException("tracked process identity changed")
             }
+            if (lineage?.unresolved == true) unresolvedProcessPresent = true
             if (expectedStartTime <= 0L || !current.ownerTokenKnown || current.ownerToken != ownerToken) {
+                if (lineage != null) lineage.unresolved = true
                 throw IOException("tracked process owner identity is unresolved")
             }
             tracked += current
         }
+        if (lineage?.unresolved == true) {
+            if (lineage.identities.isEmpty() || unresolvedProcessPresent) {
+                throw IOException("process owner lineage is unresolved")
+            }
+            lineage.unresolved = false
+        }
+        val exactOwners = snapshot
+            .filter { it.ownerTokenKnown && it.ownerToken == ownerToken }
+        val currentLineage = exactOwners
+            .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
+            .toSet()
         val currentCandidates = snapshot.filter { proc ->
             // With a durable owner token, only an exact-token process or a
             // descendant of one is in scope. Ambient tokenless processes that
@@ -289,6 +287,12 @@ object ProcUtil {
             val candidate = tokenMatch || proc.pid in currentLineage
             if (!candidate) return@filter false
             if (proc.pid <= 0 || proc.startTime <= 0L || !proc.ownerTokenKnown || proc.ownerToken != ownerToken) {
+                if (lineage != null) {
+                    if (proc.pid > 0 && proc.startTime > 0L) {
+                        lineage.identities[proc.pid] = proc.startTime
+                    }
+                    lineage.unresolved = true
+                }
                 throw IOException("process owner identity is unresolved")
             }
             lineage?.identities?.put(proc.pid, proc.startTime)

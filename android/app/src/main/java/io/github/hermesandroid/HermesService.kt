@@ -486,6 +486,7 @@ class HermesService : Service() {
         synchronized(lifecycleLock) {
             if (commandGeneration == generation) {
                 terminalFailureGeneration = generation
+                if (worker === Thread.currentThread()) workerRetiring = true
                 pendingStart = false
             }
         }

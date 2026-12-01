@@ -755,6 +755,31 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("record.lineageUnresolved", read_lineage)
         self.assertIn("lineage.unresolved", persist)
 
+    def test_unresolved_lineage_reconciles_persisted_identities_before_fail_closed(self):
+        candidates = body(self.procutil, "ownedCandidates")
+        require_order(
+            candidates,
+            "lineage?.identities?.toMap()?.forEach",
+            "if (current == null)",
+            "if (!procEntryGone(pid))",
+            "if (current.startTime != expectedStartTime)",
+            "if (lineage?.unresolved == true)",
+            "lineage.unresolved = false",
+        )
+        self.assertIn("lineage.unresolved = true", self.procutil)
+        self.assertIn("tracked process identity is unresolved", self.procutil)
+
+    def test_unreadable_descendant_is_persisted_before_cleanup_is_blocked(self):
+        candidates = body(self.procutil, "ownedCandidates")
+        current = candidates[position(candidates, "val currentCandidates = snapshot.filter") :]
+        require_order(
+            current,
+            "if (lineage != null)",
+            "lineage.identities[proc.pid] = proc.startTime",
+            "lineage.unresolved = true",
+            'throw IOException("process owner identity is unresolved")',
+        )
+
     def test_stale_synthetic_handoff_acknowledges_its_start_id(self):
         start = self.service[self.service.index("override fun onStartCommand"):self.service.index("override fun onDestroy")]
         rejected = start[start.index("if (syntheticHandoff && !acceptTeardownHandoff(intent))"):]
@@ -782,6 +807,7 @@ class ReviewedSourceTests(unittest.TestCase):
         fence = method(self.service, "fenceTerminalFailure")
         self.assertIn("if (commandGeneration == generation)", fence)
         self.assertIn("terminalFailureGeneration = generation", fence)
+        self.assertIn("if (worker === Thread.currentThread()) workerRetiring = true", fence)
         self.assertIn("pendingStart = false", fence)
         finish = method(self.service, "finishRuntimeWorker")
         self.assertIn("val terminalFailure = terminalFailureGeneration == commandGeneration", finish)

@@ -1,5 +1,6 @@
 """Contract/fixture checks for the versioned payload smoke installer."""
 from pathlib import Path
+import hashlib
 import json
 import os
 import subprocess
@@ -41,6 +42,20 @@ class PayloadSmokeContractTests(unittest.TestCase):
             self.assertEqual(data["active"], "payload-a")
             self.assertFalse(data["pending"])
             self.assertTrue((dest / ".payload_manifest.json").is_file())
+            integrity = json.loads((dest / ".payload_integrity.json").read_text(encoding="utf-8"))
+            self.assertEqual(integrity["format"], 1)
+            self.assertEqual(integrity["payload_id"], "payload-a")
+            expected_manifest_sha256 = hashlib.sha256(
+                json.dumps(
+                    json.loads(manifest.read_text(encoding="utf-8")),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(integrity["manifest_sha256"], expected_manifest_sha256)
+            self.assertRegex(integrity["manifest_sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(integrity["content_sha256"], r"^[0-9a-f]{64}$")
 
     def test_smoke_uses_versioned_slot_not_legacy_root(self):
         installer = (ROOT / "scripts/install_payload.py").read_text(encoding="utf-8")
@@ -52,6 +67,16 @@ class PayloadSmokeContractTests(unittest.TestCase):
         self.assertIn('s["rejected"]', workflow)
         self.assertIn('sed -n', smoke)
         self.assertIn("hermes-agent-slots/$SLOT", smoke)
+        for needle in (
+            ".payload_integrity.json",
+            "manifest_sha256",
+            "content_sha256",
+            "canonical_json",
+            "current.lstat()",
+            "stat.S_IMODE",
+            "slot_content_digest",
+        ):
+            self.assertIn(needle, installer)
 
     def test_versioned_smoke_state_rejects_failed_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:

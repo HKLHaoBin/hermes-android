@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import zipfile
 from pathlib import Path
 
@@ -52,6 +53,51 @@ def rewrite_file(path: Path, replacements: list[tuple[str, str]]) -> None:
     rewritten = rewrite_bytes(original, replacements)
     if rewritten != original:
         path.write_bytes(rewritten)
+
+
+def canonical_json(value: object) -> str:
+    """Match PayloadInstaller.canonicalJson without a trailing newline."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def slot_content_digest(root: Path) -> str:
+    """Match PayloadInstaller.slotContentDigest, excluding its own record."""
+    entries: list[tuple[str, str, Path | str, int | None]] = []
+
+    def collect(current: Path, relative: str) -> None:
+        info = current.lstat()
+        if current.is_symlink():
+            entries.append(("L", relative, os.readlink(current), None))
+            return
+        mode = stat.S_IMODE(info.st_mode) & 0o7777
+        if current.is_dir():
+            entries.append(("D", relative, current, mode))
+            children = sorted(current.iterdir(), key=lambda child: child.name)
+            for child in children:
+                if relative == "" and child.name == ".payload_integrity.json":
+                    continue
+                child_relative = child.name if not relative else f"{relative}/{child.name}"
+                collect(child, child_relative)
+            return
+        if current.is_file():
+            entries.append(("F", relative, current, mode))
+            return
+        raise ValueError(f"unsupported payload entry: {current}")
+
+    collect(root, "")
+    digest = hashlib.sha256()
+    for kind, relative, value, mode in sorted(entries, key=lambda entry: entry[1]):
+        if kind == "D":
+            digest.update(f"D\0{mode:o}\0{relative}\n".encode("utf-8"))
+        elif kind == "L":
+            digest.update(f"L\0{relative}\0{value}\n".encode("utf-8"))
+        else:
+            path = value
+            assert isinstance(path, Path)
+            digest.update(f"F\0{mode:o}\0{relative}\0{path.stat().st_size}\0".encode("utf-8"))
+            digest.update(path.read_bytes())
+            digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def main() -> int:
@@ -131,6 +177,15 @@ def main() -> int:
         (dest / ".payload_id").write_text(payload_id, encoding="utf-8")
         (dest / ".payload_manifest.json").write_text(
             json.dumps(m, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        integrity = {
+            "format": 1,
+            "payload_id": payload_id,
+            "manifest_sha256": hashlib.sha256(canonical_json(m).encode("utf-8")).hexdigest(),
+            "content_sha256": slot_content_digest(dest),
+        }
+        (dest / ".payload_integrity.json").write_text(
+            json.dumps(integrity, separators=(",", ":")) + "\n", encoding="utf-8"
         )
 
         if state_path is not None and slot_root is not None:
