@@ -874,12 +874,16 @@ class PayloadInstaller(private val context: Context) {
         validateSlotId(payloadId)
         if (payloadId == rejectedPayloadId()) throw IOException("refusing rejected payload: $payloadId")
         checkCancelled(cancelled)
-        migrateLegacy(cancelled, beforeDiscard)
+        withActivationFence(activationLock) {
+            migrateLegacy(cancelled, beforeDiscard)
+        }
         verifyAssetDigest(manifest, cancelled)
         if (FileTools.isSymlink(slotsDir)) throw IOException("payload slots root is symlink")
         slotsDir.mkdirs()
         if (!slotsDir.isDirectory) throw IOException("无法创建 payload slots root")
-        pruneSlots(beforeDiscard)
+        withActivationFence(activationLock) {
+            pruneSlots(beforeDiscard)
+        }
         val candidate = slotDir(payloadId)
         var current = activeSlotId()
         var previous = previousGoodSlotId()
@@ -887,13 +891,17 @@ class PayloadInstaller(private val context: Context) {
         if (activeId != null) {
             val expectedActiveManifest = activeId.takeIf { it == payloadId }?.let { manifest }
             if (!validateSlot(slotDir(activeId), expectedActiveManifest)) {
-                quarantineInvalidActive(activeId, beforeDiscard, rejected = activeId.takeIf { it == payloadId })
+                withActivationFence(activationLock) {
+                    quarantineInvalidActive(activeId, beforeDiscard, rejected = activeId.takeIf { it == payloadId })
+                }
             }
             current = activeSlotId()
             previous = previousGoodSlotId()
         }
         if (previous == payloadId && !validateSlot(candidate, manifest)) {
-            quarantineInvalidPreviousGood(payloadId, beforeDiscard)
+            withActivationFence(activationLock) {
+                quarantineInvalidPreviousGood(payloadId, beforeDiscard)
+            }
             current = activeSlotId()
             previous = previousGoodSlotId()
         }
@@ -915,10 +923,21 @@ class PayloadInstaller(private val context: Context) {
             return pendingGeneration
         }
         if (FileTools.exists(candidate) && current != payloadId) {
-            val quiesce = beforeDiscard ?: throw IOException("quiescence callback required before candidate discard")
-            quiesce(candidate.absolutePath)
-            FileTools.deleteTree(candidate)
-            if (FileTools.exists(candidate)) throw IOException("无法清理旧运行环境 candidate")
+            withActivationFence(activationLock) {
+                checkCancelled(cancelled)
+                val state = readState()
+                if (state.optStringOrNull("active") == payloadId) {
+                    throw IOException("candidate became active during install admission")
+                }
+                val quiesce = beforeDiscard ?: throw IOException("quiescence callback required before candidate discard")
+                quiesce(candidate.absolutePath)
+                val afterQuiesce = readState()
+                if (afterQuiesce.optStringOrNull("active") == payloadId) {
+                    throw IOException("candidate became active during candidate cleanup")
+                }
+                FileTools.deleteTree(candidate)
+                if (FileTools.exists(candidate)) throw IOException("无法清理旧运行环境 candidate")
+            }
         }
         val staging = File(slotsDir, ".staging-$payloadId-${UUID.randomUUID()}")
         FileTools.deleteTree(staging)
@@ -1030,23 +1049,29 @@ class PayloadInstaller(private val context: Context) {
                     .put("content_sha256", slotContentDigest(staging))
                     .toString(),
             )
-            checkCancelled(cancelled)
-            if (!staging.renameTo(candidate)) throw IOException("无法保存新的运行环境 slot")
-            if (cancelled()) {
-                FileTools.deleteTree(candidate)
-                throw InstallCancelledException()
+            val pendingGeneration = withActivationFence(activationLock) {
+                checkCancelled(cancelled)
+                if (!staging.renameTo(candidate)) throw IOException("无法保存新的运行环境 slot")
+                if (cancelled()) {
+                    val state = readState()
+                    if (state.optStringOrNull("active") == payloadId) {
+                        throw IOException("cancelled candidate is already active")
+                    }
+                    FileTools.deleteTree(candidate)
+                    throw InstallCancelledException()
+                }
+                if (!validateSlot(candidate, manifest)) {
+                    FileTools.deleteTree(candidate)
+                    throw IOException("candidate slot integrity validation failed")
+                }
+                activateExisting(
+                    payloadId,
+                    current,
+                    manifest,
+                    cancelled,
+                    activationLock = activationLock,
+                )
             }
-            if (!validateSlot(candidate, manifest)) {
-                FileTools.deleteTree(candidate)
-                throw IOException("candidate slot integrity validation failed")
-            }
-            val pendingGeneration = activateExisting(
-                payloadId,
-                current,
-                manifest,
-                cancelled,
-                activationLock = activationLock,
-            )
             progress(1f, "运行环境已就绪")
             return pendingGeneration
         } catch (t: Throwable) {

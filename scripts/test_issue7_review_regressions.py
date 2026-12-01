@@ -579,8 +579,10 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("isProcessCommandCurrent(processCommandGeneration)", install)
         self.assertIn("processWideTeardownRequested.get()", install)
         installer_install = method(self.installer, "install")
-        self.assertIn("checkCancelled(cancelled)\n            if (!staging.renameTo(candidate))", installer_install)
+        self.assertIn("withActivationFence(activationLock)", installer_install)
+        self.assertIn("if (!staging.renameTo(candidate))", installer_install)
         self.assertIn("if (cancelled())", installer_install)
+        self.assertIn("cancelled candidate is already active", installer_install)
         activate = method(self.installer, "activateExisting")
         self.assertIn("checkCancelled(cancelled)", activate)
         self.assertIn("activationLock = activationLock", installer_install)
@@ -605,6 +607,22 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("expectedPendingGeneration == null", unresolved)
         self.assertIn("payload-recovery-pending", unresolved)
         self.assertNotIn("installedManifest()", unresolved)
+
+    def test_failed_teardown_retry_is_rearmed_after_deferred_finalization(self):
+        finalize = method(self.service, "finalizeProcessWideTeardown")
+        retry = method(self.service, "scheduleFailedTeardownRetry")
+        self.assertIn("retryNeeded", finalize)
+        self.assertIn("scheduleFailedTeardownRetry(stopSelfWhenDone = false)", finalize)
+        self.assertIn("failedTeardownRetryScheduled", retry)
+        self.assertIn("failedTeardownRetryScheduled = false", retry)
+        self.assertIn("finally", retry)
+
+    def test_install_mutations_share_activation_fence_before_candidate_delete(self):
+        install = method(self.installer, "install")
+        self.assertGreaterEqual(install.count("withActivationFence(activationLock)"), 4)
+        self.assertIn("candidate became active during install admission", install)
+        self.assertIn("candidate became active during candidate cleanup", install)
+        self.assertIn("activationLock: Any?", install)
 
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")

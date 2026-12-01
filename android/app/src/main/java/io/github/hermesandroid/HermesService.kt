@@ -104,6 +104,7 @@ class HermesService : Service() {
     private var pendingRestart = false
     private var pendingRestartGeneration: Long? = null
     private var terminalFailureGeneration: Long? = null
+    private var failedTeardownRetryScheduled = false
     private var latestCommand = Command.START
     private var autoRestartLease: AutoRestartLease? = null
     private var autoRestartOwnerGeneration: Long? = null
@@ -261,7 +262,9 @@ class HermesService : Service() {
                     val commandCurrent = serviceProcessCommandGeneration == processWideCommandGeneration.get()
                     val foreignTeardown = (processWideTeardownOwner != null && !ownsTeardown) ||
                         (processWideHandoffClaimedOwner.get() != null && !ownsHandoff)
-                    if (ignoreDestroyForRejectedHandoff || !commandCurrent || foreignTeardown ||
+                    val suppressRejectedDestroy = ignoreDestroyForRejectedHandoff &&
+                        !localState && !ownsTeardown && !ownsHandoff
+                    if (suppressRejectedDestroy || !commandCurrent || foreignTeardown ||
                         (!localState && !ownsTeardown && !ownsHandoff)) {
                         false
                     } else {
@@ -671,6 +674,7 @@ class HermesService : Service() {
         var shouldStart = false
         var handoffGeneration = -1L
         var handoffToken = ""
+        var retryNeeded = false
         synchronized(processWideCommandLock) {
             if (processWideTeardownEpoch.get() == epoch && processWideTeardownOwner === serviceOwnerToken) {
                 processWideTeardownResult?.set(success)
@@ -679,6 +683,7 @@ class HermesService : Service() {
                     // that the old worker and every descendant are gone.
                     processWideTeardownFailed = true
                     processWideTeardownRequested.set(true)
+                    retryNeeded = true
                 } else {
                     processWideTeardownFailed = false
                     processWideTeardownOwner = null
@@ -695,6 +700,17 @@ class HermesService : Service() {
                     processWideTeardownCompletion?.countDown()
                 }
             }
+        }
+        if (retryNeeded) {
+            synchronized(lifecycleLock) {
+                if (!teardownInProgress) {
+                    teardownInProgress = true
+                    stopping = true
+                    activeTeardownGeneration = commandGeneration
+                    activeTeardownProcessGeneration = currentProcessCommandGeneration()
+                }
+            }
+            scheduleFailedTeardownRetry(stopSelfWhenDone = false)
         }
         if (shouldStart) {
             dispatchTeardownStartIfCurrent(epoch, handoffGeneration, handoffToken)
@@ -835,16 +851,30 @@ class HermesService : Service() {
     }
 
     private fun scheduleFailedTeardownRetry(stopSelfWhenDone: Boolean) {
+        val schedule = synchronized(lifecycleLock) {
+            if (!teardownInProgress || !processWideTeardownFailedForThisService() || failedTeardownRetryScheduled) {
+                false
+            } else {
+                failedTeardownRetryScheduled = true
+                true
+            }
+        }
+        if (!schedule) return
         thread(name = "hermes-teardown-retry") {
             try {
                 Thread.sleep(500L)
             } catch (_: InterruptedException) {
+                synchronized(lifecycleLock) { failedTeardownRetryScheduled = false }
                 return@thread
             }
-            val retry = synchronized(lifecycleLock) {
-                teardownInProgress && processWideTeardownFailedForThisService()
+            try {
+                val retry = synchronized(lifecycleLock) {
+                    teardownInProgress && processWideTeardownFailedForThisService()
+                }
+                if (retry) teardownLoop(stopSelfWhenDone)
+            } finally {
+                synchronized(lifecycleLock) { failedTeardownRetryScheduled = false }
             }
-            if (retry) teardownLoop(stopSelfWhenDone)
         }
     }
 
