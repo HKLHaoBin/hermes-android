@@ -699,10 +699,34 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertTrue(evidence_errors)
                 self.assertNotIn(raw_value, evidence_rendered)
                 canonical = receipt_fixture()
-                canonical["device"]["webview"]["package"] = raw_value
-                canonical["device"]["webview"]["provider"] = raw_value
-                canonical["device"]["input"]["ime"] = raw_value
+                canonical["device"]["webview"]["package"] = "io.github.hkhaobin.hermeswebui"
+                canonical["device"]["webview"]["provider"] = "io.github.hkhaobin.hermeswebui"
+                canonical["device"]["input"]["ime"] = "io.github.hkhaobin.hermeswebui"
                 self.assertFalse(any("redaction" in error.lower() for error in matrix.validate_receipt(canonical)), raw_value)
+                malformed = receipt_fixture()
+                malformed["device"]["webview"]["package"] = f"com.R58M1234567:secret"
+                malformed_errors = matrix.validate_receipt(malformed)
+                malformed_rendered = "\n".join(malformed_errors)
+                self.assertTrue(malformed_errors)
+                self.assertNotIn("com.R58M1234567:secret", malformed_rendered)
+                record_root = Path(tmp) / "record"
+                record_root.mkdir()
+                record_path = record_root / "receipt.json"
+                record_path.write_text(json.dumps(malformed), encoding="utf-8")
+                safe_evidence = record_root / "safe.log"
+                safe_evidence.write_text("safe evidence", encoding="utf-8")
+                with self.assertRaises(matrix.HarnessError) as raised:
+                    matrix.record_test(
+                        record_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed="The malformed package value was rejected.",
+                        reason="Canonical package fields must validate their full format.",
+                        failure_class="device",
+                        evidence_paths=[safe_evidence],
+                        evidence_kinds=["log"],
+                    )
+                self.assertNotIn("com.R58M1234567:secret", str(raised.exception))
 
     def test_public_diagnostics_redact_lowercase_dotted_and_underscore_serial_like_keys_but_keep_packages(self):
         for raw_token in ("abc.defghijkl", "abc_defghijkl"):
@@ -2385,6 +2409,23 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertNotIn(secret, rendered)
         self.assertIn("<unknown-serial>", rendered)
 
+    def test_run_adb_failure_redacts_mixed_case_serial_with_one_digit(self):
+        raw_serial = "Abcdefghi1"
+        completed = type("Completed", (), {"returncode": 1, "stdout": "", "stderr": f"failed for {raw_serial}"})()
+        with patch.object(matrix.subprocess, "run", return_value=completed):
+            with self.assertRaises(matrix.BlockedError) as raised:
+                matrix._run_adb("adb", "serial", "shell", "getprop")
+        self.assertNotIn(raw_serial, str(raised.exception))
+        self.assertIn("<unknown-serial>", str(raised.exception))
+
+    def test_parse_webview_requires_fallback_for_package_only_output(self):
+        with self.assertRaises(matrix.BlockedError):
+            matrix._parse_webview("com.android.webview")
+        self.assertEqual(
+            matrix._parse_webview("com.android.webview version 123.0.6312.80"),
+            {"package": "com.android.webview", "version": "123.0.6312.80", "provider": "com.android.webview"},
+        )
+
     def test_record_rejects_unbound_proof_without_overwriting_the_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2643,6 +2684,23 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(missing["status"], "BLOCKED")
             self.assertFalse(missing["eligible"])
             self.assertTrue(any("expected artifact" in reason for reason in missing["reasons"]), missing)
+
+    def test_gate_omits_invalid_expected_artifact_from_public_output(self):
+        invalid = artifact_fixture()
+        invalid["build"]["repository"] = "Bearer api-key-secret"
+        invalid["runtime"]["version"] = "raw-R58M1234567"
+        result = matrix.evaluate_gate(
+            [],
+            matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+            receipt_roots=[],
+            expected_artifact=invalid,
+            expected_run_id="12345",
+        )
+        rendered = json.dumps(result)
+        self.assertIsNone(result["artifact"])
+        self.assertNotIn("Bearer api-key-secret", rendered)
+        self.assertNotIn("raw-R58M1234567", rendered)
+        self.assertTrue(any("expected artifact" in reason for reason in result["reasons"]), result)
 
     def test_gate_rejects_manufacturer_oem_and_slot_identity_tuple_mismatches(self):
         cases = {

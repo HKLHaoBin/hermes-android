@@ -263,6 +263,7 @@ _RAW_SERIAL_VALUE = re.compile(
 _SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
 _LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
 _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
+_CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 _SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256", "preconditions_sha256", "data_before_sha256", "data_after_sha256"})
 _SAFE_DIAGNOSTIC_PATH_ROOTS = frozenset({"receipt", "operator", "device", "artifact", "preconditions", "tests", "evidence", "payload", "runtime", "build", "apk"})
 _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
@@ -768,7 +769,7 @@ def _looks_like_lowercase_serial_token(
         return False
     if allow_diagnostic_path and "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
         return False
-    if allow_package_identifier and any(token.startswith(prefix) for prefix in _SAFE_PACKAGE_PREFIXES):
+    if allow_package_identifier and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(token):
         return False
     components = [part for part in re.split(r"[._]+", token) if part]
     return len(components[0]) <= 6 and any(len(part) >= 9 for part in components) and any(separator in token for separator in "._")
@@ -851,7 +852,7 @@ def _public_serial_like_token(
         if field in _SAFE_DIAGNOSTIC_PATH_FIELDS or field in _SAFE_EVIDENCE_SUFFIXES:
             return False
         return True
-    if allow_package_identifier and any(token.startswith(prefix) for prefix in _SAFE_PACKAGE_PREFIXES):
+    if allow_package_identifier and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(token):
         return False
     if _looks_like_lowercase_serial_token(token, allow_package_identifier=allow_package_identifier):
         return True
@@ -936,6 +937,9 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if token.isdigit() and len(token) >= 9:
         return True
+    if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 10:
+        if token.casefold() not in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
+            return True
     if ("." in token or "_" in token) and not _known_safe_stable_identifier(token, allow_receipt_id=False):
         return True
     if not _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(token):
@@ -3909,12 +3913,12 @@ def capture_receipt(
 
     width, height = _parse_display(_run_adb(adb, serial, "shell", "wm", "size"))
     density = _parse_density(_run_adb(adb, serial, "shell", "wm", "density"))
-    webview_raw = ""
     try:
         webview_raw = _run_adb(adb, serial, "shell", "cmd", "webviewupdate", "get-current-webview-package")
+        webview = _parse_webview(webview_raw)
     except BlockedError:
         webview_raw = _run_adb(adb, serial, "shell", "dumpsys", "webviewupdate")
-    webview = _parse_webview(webview_raw)
+        webview = _parse_webview(webview_raw)
     package = artifact["apk"]["application_id"]
     installed_apk = _installed_apk_metadata(adb, serial, package)
     serial_digest = hashlib.sha256(serial.encode("utf-8")).hexdigest()
@@ -4312,7 +4316,7 @@ def evaluate_gate(
         "slots": slot_reports,
         "optional_slots": optional_slots,
         "optional_failures": optional_failures,
-        "artifact": expected_artifact,
+        "artifact": expected_artifact if expected_identity is not None and not expected_artifact_errors else None,
         "artifact_identity_sha256": _artifact_identity_digest(expected_artifact) if expected_identity is not None and isinstance(expected_artifact, dict) else None,
         "expected_run_id": expected_run_id,
     }

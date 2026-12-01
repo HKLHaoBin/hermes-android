@@ -107,6 +107,45 @@ jobs:
             --run-id "$RUN_ID" \
             --head-sha "$sha"
           mv "$apk" Hermes-Android.apk
+          manifest_application_id=$(python3 -c 'import json; print(json.load(open("artifact-manifest.json", encoding="utf-8"))["apk"]["application_id"])')
+          manifest_version_name=$(python3 -c 'import json; print(json.load(open("artifact-manifest.json", encoding="utf-8"))["apk"]["version_name"])')
+          manifest_version_code=$(python3 -c 'import json; print(json.load(open("artifact-manifest.json", encoding="utf-8"))["apk"]["version_code"])')
+          python3 ../scripts/create_android_artifact_manifest.py \
+            --apk Hermes-Android.apk \
+            --output artifact-manifest.json \
+            --runtime-meta runtime-meta.json \
+            --install-stamp install-stamp.json \
+            --payload-manifest payload.json \
+            --payload-zip ../payload-artifact/payload.zip \
+            --aapt "$aapt" \
+            --webui-revision-file webui-revision.txt \
+            --signer-file release-cert.sha256 \
+            --application-id "$manifest_application_id" \
+            --version-name "$manifest_version_name" \
+            --version-code "$manifest_version_code" \
+            --repository "$GH_REPO" \
+            --workflow "Build APK" \
+            --artifact-name apk \
+            --run-id "$RUN_ID" \
+            --head-sha "$sha"
+          python3 ../scripts/verify_android_artifact_manifest.py \
+            --manifest artifact-manifest.json \
+            --apk Hermes-Android.apk \
+            --payload-manifest payload.json \
+            --payload-artifact-manifest ../payload-artifact/payload.json \
+            --payload-zip ../payload-artifact/payload.zip \
+            --runtime-meta runtime-meta.json \
+            --install-stamp install-stamp.json \
+            --webui-revision-file webui-revision.txt \
+            --release-cert-file release-cert.sha256 \
+            --aapt "$aapt" \
+            --signer-sha256 "$signer" \
+            --repository "$GH_REPO" \
+            --workflow "Build APK" \
+            --artifact-name apk \
+            --run-id "$RUN_ID" \
+            --head-sha "$sha"
+          manifest_digest=$(sha256sum artifact-manifest.json | awk '{print $1}')
           sha256sum Hermes-Android.apk > Hermes-Android.apk.sha256
           sha256sum --check --strict Hermes-Android.apk.sha256
           apk_checksum_sidecar_digest=$(sha256sum Hermes-Android.apk.sha256 | awk '{print $1}')
