@@ -430,6 +430,28 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertNotIn(underscore_serial, rendered)
             self.assertTrue(any("redaction" in error or "serial" in error for error in errors), errors)
 
+            for index, package_like_serial in enumerate(("io.abcdefghijk", "device.abcdefghijk")):
+                package_root = Path(tmp) / f"package-like-{index}"
+                package_receipt = self._materialize_pass_receipt(package_root)
+                package_receipt["device"].update(
+                    serial_sha256="0" * 64,
+                    serial_suffix="STALE",
+                    serial_length=9,
+                    device_id=package_like_serial,
+                )
+                package_target = next(test for test in package_receipt["tests"] if test["id"] == "RD-JOB-01")
+                for package_test in package_receipt["tests"]:
+                    package_evidence = package_root / package_test["evidence"][0]["path"]
+                    package_proof = proof_fixture(package_receipt, package_test)
+                    if package_test is package_target:
+                        package_proof["measurements"]["job_id"] = package_like_serial
+                    package_evidence.write_text(json.dumps(package_proof), encoding="utf-8")
+                    package_test["evidence"][0]["sha256"] = hashlib.sha256(package_evidence.read_bytes()).hexdigest()
+                package_errors = matrix.validate_receipt(package_receipt, receipt_root=package_root, check_evidence=True)
+                package_rendered = "\n".join(package_errors)
+                self.assertTrue(package_errors)
+                self.assertNotIn(package_like_serial, package_rendered)
+
     def test_public_diagnostics_redact_lowercase_dotted_and_underscore_serial_like_keys_but_keep_packages(self):
         for raw_token in ("abc.defghijkl", "abc_defghijkl"):
             with self.subTest(raw_token=raw_token):
@@ -444,9 +466,10 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt = receipt_fixture()
         receipt["device"].update(serial_sha256=None, serial_suffix=None, serial_length=None)
         package_key = "io.github.hkhaobin.hermeswebui"
-        receipt[package_key] = "catalog identifier"
+        receipt["device"]["webview"]["package"] = package_key
         rendered = "\n".join(matrix.validate_receipt(receipt))
-        self.assertIn(package_key, rendered)
+        self.assertNotIn("redaction", rendered)
+        self.assertNotIn("<redacted-serial>", rendered)
 
     def test_public_diagnostics_redact_unknown_sensitive_values_without_serial_metadata(self):
         raw_serial = "R58M1234567"
@@ -1581,6 +1604,36 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                         evidence_kinds=["screenshot"],
                     )
                 self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+
+    def test_public_jpeg_screenshot_paths_reject_lowercase_serial_like_metadata_with_stale_digest(self):
+        raw_serial = "abc.defghijkl"
+        data = _jpeg_1x1_with_app(b"COM\x00prefix-" + raw_serial.encode("ascii") + b"-suffix\x00")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root / "jpeg.bin"
+            evidence.write_bytes(data)
+            receipt = receipt_fixture()
+            receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=9)
+            test = next(item for item in receipt["tests"] if item["id"] == "RD-WEB-01")
+            test.update(
+                status="FAIL",
+                observed="The screenshot evidence exposed a serial-like token.",
+                reason="JPEG metadata must be covered by public redaction checks.",
+                failure_class="webview",
+                evidence=[{
+                    "path": evidence.name,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "kind": "screenshot",
+                }],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            receipt["aggregate_status"] = "FAIL"
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(raw_serial, rendered)
+            self.assertTrue(any("redaction" in error.lower() or "serial" in error.lower() for error in errors), errors)
 
     def test_public_screenshot_paths_reject_utf16_serial_in_unknown_binary_metadata(self):
         raw_serial = "R58M1234567"

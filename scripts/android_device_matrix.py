@@ -675,26 +675,40 @@ def _secret_like_diagnostic_token(value: str) -> bool:
     )
 
 
-def _looks_like_lowercase_serial_token(value: str) -> bool:
+def _looks_like_lowercase_serial_token(
+    value: str,
+    *,
+    allow_package_identifier: bool = False,
+    allow_diagnostic_path: bool = False,
+) -> bool:
     token = value.strip("[](){}<>,\"'")
     if not _LOWERCASE_SERIAL_SHAPED_FIELD.fullmatch(token):
         return False
     if token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS:
         return False
-    if "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
+    if allow_diagnostic_path and "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
         return False
-    if any(token.startswith(prefix) for prefix in _SAFE_PACKAGE_PREFIXES):
+    if allow_package_identifier and any(token.startswith(prefix) for prefix in _SAFE_PACKAGE_PREFIXES):
         return False
     components = [part for part in re.split(r"[._]+", token) if part]
     return len(components[0]) <= 6 and any(len(part) >= 9 for part in components) and any(separator in token for separator in "._")
 
 
-def _contains_public_serial_like_token(value: str) -> bool:
+def _contains_public_serial_like_token(value: str, *, allow_package_identifier: bool = False) -> bool:
+    candidates = (
+        *re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._-]{9,}(?![A-Za-z0-9])", value),
+        *re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9._]{8,}(?![A-Za-z0-9])", value),
+    )
     return any(
         candidate.casefold() not in _SAFE_SERIAL_METADATA_FIELDS
-        and _looks_like_lowercase_serial_token(candidate)
-        for candidate in re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._-]{9,}(?![A-Za-z0-9])", value)
+        and _looks_like_lowercase_serial_token(candidate, allow_package_identifier=allow_package_identifier)
+        for candidate in candidates
     )
+
+
+def _field_allows_package_identifier(key: str) -> bool:
+    normalized = key.casefold().replace("-", "_").replace(".", "_")
+    return normalized in {"package", "package_name", "application_id", "ime"}
 
 
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
@@ -719,7 +733,7 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if "serial" in lowered:
         return True
-    if _looks_like_lowercase_serial_token(token):
+    if _looks_like_lowercase_serial_token(token, allow_package_identifier=True, allow_diagnostic_path=True):
         return True
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", token):
         return False
@@ -864,6 +878,7 @@ def _redaction_findings(
     serial_suffix: str | None = None,
     serial_length: int | None = None,
     serial_scan_budget: _SerialScanBudget | None = None,
+    allow_package_identifier: bool = True,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget()
     findings: list[str] = []
@@ -871,6 +886,7 @@ def _redaction_findings(
         for key, child in value.items():
             key_text = str(key)
             key_lower = key_text.lower()
+            child_allows_package = _field_allows_package_identifier(key_text)
             child_path = _serial_path(
                 path,
                 key_text,
@@ -891,6 +907,7 @@ def _redaction_findings(
                     serial_suffix=serial_suffix,
                     serial_length=serial_length,
                     serial_scan_budget=budget,
+                    allow_package_identifier=child_allows_package,
                 )
             )
     elif isinstance(value, list):
@@ -903,6 +920,7 @@ def _redaction_findings(
                     serial_suffix=serial_suffix,
                     serial_length=serial_length,
                     serial_scan_budget=budget,
+                    allow_package_identifier=allow_package_identifier,
                 )
             )
     elif isinstance(value, str):
@@ -910,7 +928,7 @@ def _redaction_findings(
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(value):
             findings.append(f"redaction: {path}: raw serial assignment/ADB output is forbidden")
-        if _contains_public_serial_like_token(value):
+        if _contains_public_serial_like_token(value, allow_package_identifier=allow_package_identifier):
             findings.append(f"redaction: {path}: serial-like identifier is forbidden in public evidence")
     return findings
 
@@ -1232,6 +1250,8 @@ def _binary_archive_serial_match(
             run = raw_run.decode("ascii")
         except UnicodeDecodeError:
             continue
+        if _contains_public_serial_like_token(run):
+            return True
         if _serial_digest_matches_uncached(
             run,
             serial_sha256,
@@ -1247,6 +1267,8 @@ def _binary_archive_serial_match(
     # interleaved NUL bytes, so printable-byte runs do not cover them.
     for byteorder in ("little", "big"):
         for run in _binary_utf16_text_runs(data, byteorder):
+            if _contains_public_serial_like_token(run):
+                return True
             if _serial_digest_matches_uncached(
                 run,
                 serial_sha256,
