@@ -486,12 +486,35 @@ object AgentJobCoordinator {
         }, "hermes-agent-terminal-cancel").apply { isDaemon = true; start() }
     }
 
-    /** Bound jobs already own a server run, unlike discarded unbound UI tracking. */
+    /** Bound jobs own a server run; admission-pending jobs retain custody until identity recovery. */
     private fun requestQueuedBoundActionLocked(record: JobRecord, action: JobAction): Boolean? {
         if (record.state != JobState.QUEUED) return null
         val schedule = ledger?.scheduleForJob(record.profileId, record.jobId) ?: return null
         val payload = loadPayloadLocked(record, schedule) ?: return null
-        val expectedIdentity = payload.runIdentity() ?: return null
+        val expectedIdentity = payload.runIdentity()
+        if (expectedIdentity == null && payload.admissionPending && action == JobAction.CANCEL) {
+            // A lost chat/start response can leave an admitted run without its
+            // owner tuple. Persist cancellation custody instead of deleting the
+            // native payload or settling the UI handoff locally.
+            val persistedCancellation = runCatching {
+                payloadStore!!.save(
+                    schedule.payloadRef,
+                    payload.copy(pendingAction = "cancel"),
+                )
+            }.isSuccess
+            if (!persistedCancellation) return false
+            ledger?.markRecoveryNeeded(
+                record.profileId,
+                record.jobId,
+                record.state,
+                record.updatedAt,
+                "cancel requested before exact stream identity was recovered",
+            )?.also { publishJobLocked(it) }
+            enableScheduleLocked(record.profileId, record.jobId, System.currentTimeMillis())
+            wakeService()
+            return true
+        }
+        if (expectedIdentity == null) return null
         if (actions[record.jobId] != JobAction.CANCEL) actions[record.jobId] = action
         val durableAction = actions[record.jobId] ?: action
         val persistedAction = runCatching {

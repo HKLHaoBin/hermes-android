@@ -77,6 +77,7 @@ function terminal(journal = {}) {
 }
 
 const resume = between(coordinator, '    fun resumeJob(', '\n    fun pauseJob(');
+const queuedAction = between(coordinator, '    private fun requestQueuedBoundActionLocked(', '\n    fun onAlarm(');
 const AgentJobMode = {NATIVE: 'native', UI_HANDOFF: 'ui'};
 const JobState = {QUEUED: 'queued', RUNNING: 'running', PAUSED: 'paused', FAILED: 'failed',
   SUCCEEDED: 'succeeded', CANCELLED: 'cancelled'};
@@ -158,6 +159,24 @@ test('resume preserves custody for missing or unsafe admission owners in both mo
   for (const state of ['queued', 'running', 'succeeded', 'cancelled']) {
     assert.equal(resumeCandidateAllowed(nativePayload(), state), false);
   }
+});
+
+test('queued cancellation preserves admission custody before local terminal cleanup', () => {
+  const unresolved = queuedAction.match(
+    /val expectedIdentity = payload\.runIdentity\(\)\s*([\s\S]*?)\n\s*if \(actions\[record\.jobId\] != JobAction\.CANCEL\)/,
+  );
+  assert.ok(unresolved, 'queued action must inspect unresolved admission before normal bound cancellation');
+  const branch = unresolved[1];
+  assert.match(branch, /payload\.admissionPending/);
+  assert.match(branch, /action == JobAction\.CANCEL/);
+  assert.match(branch, /payloadStore!!\.save\([\s\S]*?pendingAction = "cancel"/);
+  assert.match(branch, /markRecoveryNeeded\([\s\S]*?cancel requested before exact stream identity was recovered/);
+  assert.ok(branch.indexOf('enableScheduleLocked') >= 0);
+  assert.ok(branch.indexOf('wakeService()') >= 0);
+  const successReturn = branch.search(/return(?:@synchronized)? true/);
+  assert.ok(successReturn >= 0);
+  assert.ok(branch.indexOf('payloadStore!!.save') < branch.indexOf('markRecoveryNeeded'));
+  assert.ok(branch.indexOf('markRecoveryNeeded') < successReturn);
 });
 
 test('inactive or uncertain cancellation without an exact terminal proof cannot authorize native retry', () => {

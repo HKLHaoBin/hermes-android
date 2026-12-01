@@ -135,6 +135,22 @@ def _session_projection(raw: Any) -> dict[str, Any]:
     }
 
 
+def _session_has_nonterminal_journal(session: dict[str, Any] | None) -> bool:
+    if not isinstance(session, dict):
+        return False
+    for key in ("runtime_journal", "runtime_journal_snapshot"):
+        journal = session.get(key)
+        if not isinstance(journal, dict):
+            continue
+        lifecycle = journal.get("lifecycle")
+        terminal = journal.get("terminal")
+        if terminal is not True and not (
+            terminal is None and isinstance(lifecycle, dict) and lifecycle.get("terminal") is True
+        ):
+            return True
+    return False
+
+
 def _session_was_idle(session: dict[str, Any] | None) -> bool:
     if not isinstance(session, dict):
         return False
@@ -144,15 +160,8 @@ def _session_was_idle(session: dict[str, Any] | None) -> bool:
         return False
     if session.get("busy") is True:
         return False
-    for key in ("runtime_journal", "runtime_journal_snapshot"):
-        journal = session.get(key)
-        if isinstance(journal, dict):
-            lifecycle = journal.get("lifecycle")
-            terminal = journal.get("terminal")
-            if terminal is not True and not (
-                terminal is None and isinstance(lifecycle, dict) and lifecycle.get("terminal") is True
-            ):
-                return False
+    if _session_has_nonterminal_journal(session):
+        return False
     return True
 
 
@@ -875,6 +884,14 @@ class _GatewayBridge:
             session = data.get("session", data) if isinstance(data, dict) else {}
             active = session.get("active_stream_id") if isinstance(session, dict) else None
             if not active or (stream_id and str(active) != stream_id):
+                # A cleared or replaced pointer is not proof of terminality. The
+                # durable journal can still own a live/uncertain remote turn.
+                if isinstance(session, dict) and (
+                    _session_has_nonterminal_journal(session) or (
+                        not active and not _session_was_idle(session)
+                    )
+                ):
+                    return uncertain
                 return {"status": "no_active_stream", "cancelled": False, "stream_id": stream_id or None}
             # Missing client identity must be recovered, never borrowed from a
             # later session lookup which may already belong to the next turn.
@@ -886,6 +903,15 @@ class _GatewayBridge:
                         "GET", "/api/session?session_id=" + urllib.parse.quote(session_id) + "&messages=0")
                     latest_session = latest.get("session", latest) if isinstance(latest, dict) else {}
                     if not isinstance(latest_session, dict) or str(latest_session.get("active_stream_id") or "") != stream_id:
+                        # The second read can observe a cleared/replaced pointer
+                        # after the first read. A nonterminal journal still keeps
+                        # the captured stream in uncertain custody.
+                        if isinstance(latest_session, dict) and (
+                            _session_has_nonterminal_journal(latest_session) or (
+                                not latest_session.get("active_stream_id") and not _session_was_idle(latest_session)
+                            )
+                        ):
+                            return uncertain
                         return {"status": "no_active_stream", "cancelled": False, "stream_id": stream_id}
                     result = self._request(
                         "GET", "/api/chat/cancel?stream_id=" + urllib.parse.quote(stream_id))
@@ -1581,8 +1607,10 @@ class _GatewayBridge:
             )
         except Exception:
             return "unknown"
-        if not isinstance(result, dict) or result.get("ok") is not True:
+        if not isinstance(result, dict):
             return "unknown"
+        # The pinned endpoint's cancellation fields are authoritative even when
+        # the optional generic `ok` wrapper is absent or false.
         if result.get("cancelled") is True:
             return "cancelled"
         if result.get("no_active_stream") is True or result.get("status") == "no_active_stream":

@@ -950,6 +950,28 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(frames[-1]["result"]["stream_id"], "stream-a")
         self.assertEqual(frames[-1]["result"]["status"], "no_active_stream")
 
+    def test_interrupt_keeps_custody_when_the_active_pointer_is_lost_but_journal_is_nonterminal(self):
+        for latest_session in (
+            {"active_stream_id": None,
+             "runtime_journal": {"stream_id": "stream-a", "run_id": "run-a", "terminal": False}},
+            {"active_stream_id": "stream-b",
+             "runtime_journal_snapshot": {"stream_id": "stream-a", "run_id": "run-a", "terminal": False}},
+        ):
+            with self.subTest(latest_session=latest_session):
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123), headers={}))
+                bridge._request = Mock(side_effect=[
+                    {"session": {"active_stream_id": "stream-a"}},
+                    {"session": latest_session},
+                ])
+
+                result = bridge._interrupt("sid", "stream-a")
+
+                self.assertEqual(result["status"], "uncertain")
+                self.assertTrue(result["delivery_uncertain"])
+                self.assertEqual(result["stream_id"], "stream-a")
+                self.assertEqual(bridge._request.call_count, 2)
+
     def test_interrupt_preserves_explicit_no_active_after_the_last_session_read(self):
         for reply in ({"no_active_stream": True, "cancelled": False},
                       {"status": "no_active_stream", "cancelled": False}):
@@ -1302,6 +1324,19 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         ))
         bridge._request = Mock(return_value={"ok": True, "cancelled": False})
         self.assertEqual(bridge._cancel_stream("stream-1"), "unknown")
+
+    def test_cancel_stream_classifies_authoritative_fields_without_ok_wrapper(self):
+        for reply, expected in (
+            ({"cancelled": True}, "cancelled"),
+            ({"status": "no_active_stream"}, "no_active"),
+            ({"ok": False, "cancelled": True}, "cancelled"),
+            ({"ok": False, "no_active_stream": True}, "no_active"),
+        ):
+            with self.subTest(reply=reply):
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123), headers={}))
+                bridge._request = Mock(return_value=reply)
+                self.assertEqual(bridge._cancel_stream("stream-1"), expected)
 
     def test_session_projection_prefers_server_visible_message_count(self):
         result = _session_projection({"session": {
