@@ -497,6 +497,121 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertFalse(alias.exists() or alias.is_symlink())
         self.assertEqual(recovered._state()["active"], {})
 
+    def test_crash_left_temporary_resource_alias_is_reconciled_on_startup(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        entry.mkdir(parents=True)
+        active = {"gawk": {"entry": "entries/gawk/5.4.2", "version": "5.4.2"}}
+        state_path = self.root / "tools" / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "catalog_id": catalog.catalog_id,
+                "active": active,
+                "previous": {},
+            }),
+            encoding="utf-8",
+        )
+        try:
+            with patch("android_toolchain.os.replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    store._sync_resource_aliases(active)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        alias_root = self.root / ".t"
+        self.assertTrue(list(alias_root.glob(".*.tmp")))
+
+        recovered = ToolchainStore(self.root / "tools", catalog)
+        recovered.inventory(self.host())
+
+        self.assertFalse(list(alias_root.glob(".*.tmp")))
+        alias = alias_root / "gawk"
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(alias.resolve(), entry.resolve())
+
+    def test_startup_reclaims_orphaned_entries_and_staging_transactions(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        entries = self.root / "tools" / "entries" / "gawk"
+        active_entry = entries / "active"
+        previous_entry = entries / "previous"
+        pending_entry = entries / "pending"
+        historical_entry = entries / "historical"
+        orphan_entry = entries / "orphaned"
+        for entry in (active_entry, previous_entry, pending_entry, historical_entry, orphan_entry):
+            entry.mkdir(parents=True)
+            (entry / "partial.bin").write_text(entry.name, encoding="utf-8")
+
+        state_path = self.root / "tools" / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "catalog_id": catalog.catalog_id,
+                "active": {"gawk": {"entry": "entries/gawk/active", "version": "5.4.2"}},
+                "previous": {"gawk": {"entry": "entries/gawk/previous", "version": "5.4.2"}},
+                "pending": {"gawk": {"entry": "entries/gawk/pending", "version": "5.4.2"}},
+            }),
+            encoding="utf-8",
+        )
+        alias_root = self.root / ".t"
+        alias_root.mkdir()
+        historical_alias = alias_root / store._resource_alias_name("gawk", historical_entry)
+        try:
+            historical_alias.symlink_to(historical_entry, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+        transaction = self.root / "tools" / ".staging" / "crashed-transaction" / "gawk" / "package"
+        transaction.mkdir(parents=True)
+        (transaction / "partial.bin").write_text("staged", encoding="utf-8")
+
+        recovered = ToolchainStore(self.root / "tools", catalog)
+        recovered.inventory(self.host())
+
+        self.assertTrue(active_entry.is_dir())
+        self.assertTrue(previous_entry.is_dir())
+        self.assertTrue(pending_entry.is_dir())
+        self.assertTrue(historical_entry.is_dir())
+        self.assertFalse(orphan_entry.exists())
+        self.assertFalse((self.root / "tools" / ".staging" / "crashed-transaction").exists())
+        self.assertTrue(historical_alias.is_symlink())
+        self.assertEqual(historical_alias.resolve(), historical_entry.resolve())
+
+    def test_resource_alias_generation_collision_allocates_distinct_generation_aliases(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        seen = {}
+        collision = None
+        for index in range(100_000):
+            name = f"generation-{index}"
+            key = hashlib.sha256(name.encode("utf-8")).hexdigest()[:4]
+            if key in seen:
+                collision = (seen[key], name)
+                break
+            seen[key] = name
+        self.assertIsNotNone(collision)
+        first_name, second_name = collision
+        first_entry = self.root / "tools" / "entries" / "gawk" / first_name
+        second_entry = self.root / "tools" / "entries" / "gawk" / second_name
+        first_entry.mkdir(parents=True)
+        second_entry.mkdir(parents=True)
+        first_active = {"gawk": {"entry": f"entries/gawk/{first_name}", "version": "5.4.2"}}
+        second_active = {"gawk": {"entry": f"entries/gawk/{second_name}", "version": "5.4.2"}}
+        try:
+            store._sync_resource_aliases(first_active)
+            store._sync_resource_aliases(second_active)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        first_alias = self.root / ".t" / store._resource_alias_name("gawk", first_entry)
+        second_alias = self.root / ".t" / store._resource_alias_name("gawk", second_entry)
+        self.assertNotEqual(first_alias, second_alias)
+        self.assertEqual(first_alias.resolve(), first_entry.resolve())
+        self.assertEqual(second_alias.resolve(), second_entry.resolve())
+
     def test_resource_aliases_remain_bound_to_each_generation(self):
         catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
         store = ToolchainStore(self.root / "tools", catalog)

@@ -68,6 +68,10 @@ _TERMUX_LITERAL_END = r"(?![A-Za-z0-9_.+-])"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX40 = re.compile(r"^[0-9A-Fa-f]{40}$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9+._-]*$")
+_RESOURCE_ALIAS_GENERATION = re.compile(r"^(?P<package>[a-z0-9][a-z0-9+._-]*)@(?P<generation>[0-9a-f]{4})$")
+_RESOURCE_ALIAS_TEMPORARY = re.compile(
+    r"^\.(?P<alias>[a-z0-9][a-z0-9+._-]*(?:@[0-9a-f]{4})?)\.[0-9a-f]{32}\.tmp$"
+)
 
 
 class CatalogError(ValueError):
@@ -510,6 +514,93 @@ class ToolchainStore:
         self.state_path = self.root / "state.json"
         self.facts_path = self.root / "facts.json"
 
+    def _state_entry_references(self, state: dict[str, Any]) -> set[str] | None:
+        """Return durable generation references, or None when GC must stop."""
+        retained: set[str] = set()
+        entries_root = self.entries.resolve()
+        invalid = False
+
+        def visit(value: Any) -> None:
+            nonlocal invalid
+            if isinstance(value, dict):
+                if "entry" in value:
+                    entry_name = value.get("entry")
+                    if not isinstance(entry_name, str):
+                        invalid = True
+                        return
+                    try:
+                        entry = self._safe_path(self.root, entry_name)
+                        relative = entry.resolve(strict=False).relative_to(entries_root)
+                    except (OSError, TransactionError, ValueError):
+                        invalid = True
+                        return
+                    if len(relative.parts) != 2:
+                        invalid = True
+                        return
+                    retained.add((self.entries / relative).relative_to(self.root).as_posix())
+                    return
+                for child in value.values():
+                    visit(child)
+            elif isinstance(value, list):
+                for child in value:
+                    visit(child)
+
+        # These fields are selection records, not arbitrary facts. Keep the
+        # optional pending/history envelopes so recovery cannot reclaim a
+        # generation that is still part of a durable transition.
+        for field in ("active", "previous", "pending", "historical", "history"):
+            if field in state:
+                visit(state[field])
+        return None if invalid else retained
+
+    def _cleanup_staging_transactions(self) -> None:
+        if not self.staging.exists():
+            if self.staging.is_symlink():
+                raise TransactionError("toolchain staging directory is a symlink")
+            return
+        if not self.staging.is_dir() or self.staging.is_symlink():
+            raise TransactionError("toolchain staging directory is unsafe")
+        for child in sorted(self.staging.iterdir(), key=lambda item: item.name):
+            if child.is_symlink() or child.is_file():
+                child.unlink()
+            elif child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+
+    def _cleanup_orphaned_entries(self, state: dict[str, Any]) -> None:
+        retained = self._state_entry_references(state)
+        if retained is None:
+            # A malformed selection must not turn recovery into destructive GC.
+            return
+        retained.update(self._resource_alias_reserved_entries())
+        if not self.entries.exists():
+            if self.entries.is_symlink():
+                raise TransactionError("toolchain entries directory is a symlink")
+            return
+        if not self.entries.is_dir() or self.entries.is_symlink():
+            raise TransactionError("toolchain entries directory is unsafe")
+        for package_root in sorted(self.entries.iterdir(), key=lambda item: item.name):
+            if package_root.is_symlink():
+                continue
+            if not package_root.is_dir():
+                continue
+            for generation in sorted(package_root.iterdir(), key=lambda item: item.name):
+                if generation.is_symlink() or not generation.is_dir():
+                    continue
+                relative = generation.relative_to(self.root).as_posix()
+                if relative not in retained:
+                    # An entry is transactionally complete only once state.json
+                    # or a retained historical alias names it. An unreferenced
+                    # directory is therefore an incomplete/orphaned generation,
+                    # even if staging finished writing its manifest before death.
+                    shutil.rmtree(generation)
+
+    def _reconcile_storage(self, state: dict[str, Any]) -> None:
+        self._cleanup_temporary_resource_aliases()
+        self._cleanup_staging_transactions()
+        self._cleanup_orphaned_entries(state)
+
     def _state_locked(self) -> dict[str, Any]:
         state = _read_json(self.state_path, {
             "schema_version": INVENTORY_SCHEMA_VERSION,
@@ -524,9 +615,13 @@ class ToolchainStore:
         for key in ("active", "previous"):
             if not isinstance(state.get(key), dict):
                 raise TransactionError(f"invalid toolchain state field: {key}")
-        # state.json is authoritative. Materialized aliases may be ahead or
-        # behind after a process death, so repair them from the committed active
-        # selection before any caller consumes the state.
+        # state.json is authoritative. Reconcile crashed temporary aliases,
+        # staging transactions, and unreferenced generations while the caller
+        # still holds the cross-process transaction lock.
+        self._reconcile_storage(state)
+        # Materialized aliases may be ahead or behind after a process death, so
+        # repair them from the committed active selection before any caller
+        # consumes the state.
         self._reconcile_resource_aliases(state["active"])
         return state
 
@@ -1226,17 +1321,88 @@ class ToolchainStore:
                 return resource, delimiter
         return None
 
-    @staticmethod
-    def _resource_alias_generation(runtime_root: Path) -> str:
-        """Return a short, entry-bound alias component that fits fixed slots."""
-        return hashlib.sha256(runtime_root.name.encode("utf-8")).hexdigest()[:4]
+    def _resource_alias_identity(self, runtime_root: Path) -> bytes:
+        try:
+            relative = Path(runtime_root).resolve(strict=False).relative_to(self.entries.resolve())
+        except (OSError, ValueError):
+            relative = Path(runtime_root)
+        return relative.as_posix().encode("utf-8")
 
     @staticmethod
-    def _resource_alias_name(name: str, entry: Path) -> str:
-        return f"{name}@{ToolchainStore._resource_alias_generation(entry)}"
+    def _resource_alias_candidate(identity: bytes, counter: int) -> str:
+        seed = identity if counter == 0 else identity + b"\0" + str(counter).encode("ascii")
+        return hashlib.sha256(seed).hexdigest()[:4]
 
-    @staticmethod
+    def _resource_alias_target_parts(self, alias: Path) -> tuple[Path, str]:
+        """Return a safe entry target and package for an alias or temp alias."""
+        if not alias.is_symlink():
+            raise TransactionError(f"resource alias is not a symlink: {alias.name}")
+        try:
+            target = alias.resolve(strict=False)
+            root = self.root.resolve()
+            entries_root = self.entries.resolve()
+            relative = target.relative_to(entries_root)
+        except (OSError, ValueError) as exc:
+            raise TransactionError(f"resource alias target is unsafe: {alias.name}") from exc
+        if (
+            not target.is_relative_to(root)
+            or len(relative.parts) != 2
+            or relative.parts[0] not in _BINARY_PACKAGE_RUNTIME_SUFFIXES
+        ):
+            raise TransactionError(f"resource alias target is unsafe: {alias.name}")
+        return target, relative.parts[0]
+
+    def _resource_alias_generation(
+        self,
+        runtime_root: Path,
+        *,
+        package: str | None = None,
+        ignore_alias: str | None = None,
+    ) -> str:
+        """Return a compact, collision-safe identity for one package generation."""
+        identity = self._resource_alias_identity(runtime_root)
+        if package is None:
+            return self._resource_alias_candidate(identity, 0)
+        target = Path(runtime_root).resolve(strict=False)
+        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        used: set[str] = set()
+        existing: list[str] = []
+        if alias_root.exists():
+            if not alias_root.is_dir() or alias_root.is_symlink():
+                raise TransactionError("resource alias directory is unsafe")
+            for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
+                if alias.name == ignore_alias or _RESOURCE_ALIAS_TEMPORARY.fullmatch(alias.name):
+                    continue
+                alias_target, alias_package = self._resource_alias_target_parts(alias)
+                if alias_package != package:
+                    continue
+                match = _RESOURCE_ALIAS_GENERATION.fullmatch(alias.name)
+                if match is None:
+                    continue
+                generation = match.group("generation")
+                if alias_target == target:
+                    existing.append(generation)
+                else:
+                    used.add(generation)
+        if existing:
+            return sorted(existing)[0]
+        for counter in range(0x10000):
+            candidate = self._resource_alias_candidate(identity, counter)
+            if candidate not in used:
+                return candidate
+        raise TransactionError(f"resource alias generation namespace exhausted: {package}")
+
+    def _resource_alias_name(
+        self,
+        name: str,
+        entry: Path,
+        *,
+        ignore_alias: str | None = None,
+    ) -> str:
+        return f"{name}@{self._resource_alias_generation(entry, package=name, ignore_alias=ignore_alias)}"
+
     def _binary_resource_alias(
+        self,
         spec: PackageSpec | None,
         runtime_root: Path,
         suffix: bytes,
@@ -1245,12 +1411,10 @@ class ToolchainStore:
         if spec is None or parts is None:
             return None
         resource, trailing = parts
-        generation = ToolchainStore._resource_alias_generation(runtime_root).encode("ascii")
+        alias_name = self._resource_alias_name(spec.name, runtime_root)
         return (
             _BINARY_RESOURCE_ALIAS_PREFIX
-            + spec.name.encode("ascii")
-            + b"@"
-            + generation
+            + alias_name.encode("ascii")
             + resource
             + trailing
         )
@@ -1499,30 +1663,39 @@ class ToolchainStore:
     def _alias_exists(path: Path) -> bool:
         return path.is_symlink() or path.exists()
 
+    def _cleanup_temporary_resource_aliases(self) -> None:
+        alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
+        if not alias_root.exists():
+            if alias_root.is_symlink():
+                raise TransactionError("resource alias directory is a symlink")
+            return
+        if not alias_root.is_dir() or alias_root.is_symlink():
+            raise TransactionError("resource alias directory is unsafe")
+        for alias in sorted(alias_root.iterdir(), key=lambda item: item.name):
+            if _RESOURCE_ALIAS_TEMPORARY.fullmatch(alias.name) is None:
+                continue
+            if not alias.is_symlink():
+                raise TransactionError(f"temporary resource alias is not a symlink: {alias.name}")
+            # Validate only the target shape. The temporary name is never an
+            # authoritative alias and must not participate in generation
+            # collision checks or historical retention.
+            self._resource_alias_target_parts(alias)
+            alias.unlink()
+
     def _validated_resource_alias_target(self, alias: Path) -> Path:
         """Return a canonical package-generation target for one alias."""
-        if not alias.is_symlink():
-            raise TransactionError(f"resource alias is not a symlink: {alias.name}")
-        try:
-            target = alias.resolve(strict=False)
-            root = self.root.resolve()
-            entries_root = self.entries.resolve()
-            relative = target.relative_to(entries_root)
-        except (OSError, ValueError) as exc:
-            raise TransactionError(f"resource alias target is unsafe: {alias.name}") from exc
-        if (
-            not target.is_relative_to(root)
-            or len(relative.parts) != 2
-            or relative.parts[0] not in _BINARY_PACKAGE_RUNTIME_SUFFIXES
-        ):
-            raise TransactionError(f"resource alias target is unsafe: {alias.name}")
-        package, _generation = relative.parts
-        expected_generation_alias = self._resource_alias_name(package, target)
+        target, package = self._resource_alias_target_parts(alias)
+        expected_generation_alias = self._resource_alias_name(
+            package,
+            target,
+            ignore_alias=alias.name,
+        )
         if alias.name not in {package, expected_generation_alias}:
             raise TransactionError(f"resource alias generation does not match target: {alias.name}")
         return target
 
     def _resource_alias_snapshot(self) -> tuple[bool, dict[str, str | None]]:
+        self._cleanup_temporary_resource_aliases()
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
         if not alias_root.exists():
             if alias_root.is_symlink():
@@ -1538,6 +1711,7 @@ class ToolchainStore:
 
     def _resource_alias_reserved_entries(self) -> set[str]:
         """Return package-generation roots retained by any historical alias."""
+        self._cleanup_temporary_resource_aliases()
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
         if not alias_root.exists():
             if alias_root.is_symlink():
@@ -1595,6 +1769,7 @@ class ToolchainStore:
         }
 
     def _resource_aliases_match(self, active: dict[str, Any]) -> bool:
+        self._cleanup_temporary_resource_aliases()
         desired = self._resource_alias_targets(active)
         generation_desired = self._resource_generation_alias_targets(active)
         alias_root = self.root.parent / _RESOURCE_ALIAS_DIRECTORY
@@ -1634,6 +1809,7 @@ class ToolchainStore:
         return True
 
     def _reconcile_resource_aliases(self, active: dict[str, Any]) -> None:
+        self._cleanup_temporary_resource_aliases()
         if not self._resource_aliases_match(active):
             self._sync_resource_aliases(active)
 
