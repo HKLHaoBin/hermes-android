@@ -12,6 +12,8 @@ import json
 import os
 import shutil
 import stat
+import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -37,6 +39,31 @@ def remove_tree(path: Path) -> None:
         path.unlink()
     elif path.exists():
         shutil.rmtree(path)
+
+
+def replace_staged(staging: Path, dest: Path) -> Path | None:
+    """Promote a verified staging tree while retaining an old destination."""
+    backup: Path | None = None
+    if os.path.lexists(dest):
+        backup = dest.with_name(f".backup-{dest.name}-{uuid.uuid4().hex}")
+        os.replace(dest, backup)
+    try:
+        os.replace(staging, dest)
+    except BaseException:
+        if backup is not None and os.path.lexists(backup):
+            if os.path.lexists(dest):
+                remove_tree(dest)
+            os.replace(backup, dest)
+        raise
+    return backup
+
+
+def restore_replaced(dest: Path, backup: Path | None) -> None:
+    """Undo a promotion before state publication when installation fails."""
+    if os.path.lexists(dest):
+        remove_tree(dest)
+    if backup is not None and os.path.lexists(backup):
+        os.replace(backup, dest)
 
 
 def rewrite_bytes(data: bytes, replacements: list[tuple[str, str]]) -> bytes:
@@ -126,6 +153,7 @@ def main() -> int:
             raise SystemExit(f"payload zip SHA-256 mismatch: {digest}")
     state_path = args.state
     slot_root = args.slot_root
+    prior_state = None
     previous = None
     generation = 0
     if slot_root is not None and state_path is not None:
@@ -134,23 +162,42 @@ def main() -> int:
             raise SystemExit("versioned smoke destination must be slot-root/payload_id")
         slot_root.mkdir(parents=True, exist_ok=True)
         if state_path.is_file():
-            old = json.loads(state_path.read_text(encoding="utf-8"))
-            generation = int(old.get("generation", 0))
-            previous = old.get("active")
+            prior_state = json.loads(state_path.read_text(encoding="utf-8"))
+            generation = int(prior_state.get("generation", 0))
+            previous = prior_state.get("active")
             if previous == payload_id:
-                previous = old.get("previous_good")
+                previous = prior_state.get("previous_good")
 
     dest = args.dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging: Path | None = None
+    backup: Path | None = None
+    promoted = False
     activated = False
     committed = False
+
+    def restore_prior_state() -> None:
+        if state_path is None or slot_root is None:
+            return
+        if prior_state is None:
+            remove_tree(state_path)
+            return
+        write_state(
+            state_path,
+            active=prior_state.get("active"),
+            previous_good=prior_state.get("previous_good"),
+            pending=bool(prior_state.get("pending", False)),
+            generation=int(prior_state.get("generation", 0)),
+            rejected=prior_state.get("rejected"),
+        )
+
     try:
-        remove_tree(dest)
-        dest.mkdir(parents=True)
+        staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=dest.parent))
         with zipfile.ZipFile(args.zip) as zf:
             for name in zf.namelist():
                 if name.startswith("/") or ".." in name.split("/"):
                     raise SystemExit(f"unsafe entry {name}")
-            zf.extractall(dest)
+            zf.extractall(staging)
 
         ph = m["placeholders"]
         final = args.final_root
@@ -161,32 +208,38 @@ def main() -> int:
 
         replacements = [(ph["root"], final), (ph["prefix"], prefix)]
         for rel in m["rewrite"]:
-            f = dest / rel
+            f = staging / rel
             if f.is_file():
                 rewrite_file(f, replacements)
         for rel, target in m["symlinks"]:
-            link = dest / rel
+            link = staging / rel
             link.parent.mkdir(parents=True, exist_ok=True)
             if link.is_symlink() or link.exists():
                 link.unlink()
             os.symlink(resolve(target), link)
         for rel in m["executables"]:
-            f = dest / rel
+            f = staging / rel
             if f.is_file():
                 f.chmod(0o755)
-        (dest / ".payload_id").write_text(payload_id, encoding="utf-8")
-        (dest / ".payload_manifest.json").write_text(
+        (staging / ".payload_id").write_text(payload_id, encoding="utf-8")
+        (staging / ".payload_manifest.json").write_text(
             json.dumps(m, sort_keys=True) + "\n", encoding="utf-8"
         )
         integrity = {
             "format": 1,
             "payload_id": payload_id,
             "manifest_sha256": hashlib.sha256(canonical_json(m).encode("utf-8")).hexdigest(),
-            "content_sha256": slot_content_digest(dest),
+            "content_sha256": slot_content_digest(staging),
         }
-        (dest / ".payload_integrity.json").write_text(
+        (staging / ".payload_integrity.json").write_text(
             json.dumps(integrity, separators=(",", ":")) + "\n", encoding="utf-8"
         )
+        if slot_content_digest(staging) != integrity["content_sha256"]:
+            raise SystemExit("staged payload integrity changed before promotion")
+
+        backup = replace_staged(staging, dest)
+        staging = None
+        promoted = True
 
         if state_path is not None and slot_root is not None:
             write_state(state_path, active=payload_id, previous_good=previous,
@@ -201,6 +254,9 @@ def main() -> int:
                         pending=False, generation=generation + 2, rejected=payload_id)
             activated = False
             committed = True
+            if backup is not None:
+                remove_tree(backup)
+                backup = None
             print(f"simulated health rollback {payload_id} -> {previous or 'none'}")
             return 0
 
@@ -209,6 +265,9 @@ def main() -> int:
                         pending=False, generation=generation + 1)
             activated = False
             committed = True
+            if backup is not None:
+                remove_tree(backup)
+                backup = None
             keep = {payload_id}
             if previous:
                 keep.add(previous)
@@ -217,6 +276,9 @@ def main() -> int:
                     remove_tree(child)
         else:
             committed = True
+            if backup is not None:
+                remove_tree(backup)
+                backup = None
 
         print(f"installed {payload_id}: {len(m['rewrite'])} rewritten, "
               f"{len(m['symlinks'])} links, {len(m['executables'])} executables")
@@ -224,12 +286,12 @@ def main() -> int:
     except BaseException:
         if committed:
             raise
-        if state_path is not None and slot_root is not None and activated:
-            remove_tree(dest)
-            write_state(state_path, active=previous, previous_good=None,
-                        pending=False, generation=generation + 2, rejected=payload_id)
-        elif not activated:
-            remove_tree(dest)
+        if staging is not None:
+            remove_tree(staging)
+        if promoted:
+            restore_replaced(dest, backup)
+        if activated:
+            restore_prior_state()
         raise
 
 

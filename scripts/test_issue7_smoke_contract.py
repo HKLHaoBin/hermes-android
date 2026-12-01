@@ -77,6 +77,10 @@ class PayloadSmokeContractTests(unittest.TestCase):
             "slot_content_digest",
         ):
             self.assertIn(needle, installer)
+        self.assertIn("tempfile.mkdtemp", installer)
+        self.assertIn("replace_staged(staging, dest)", installer)
+        self.assertIn("restore_replaced(dest, backup)", installer)
+        self.assertNotIn("remove_tree(dest)\n        dest.mkdir(parents=True)", installer)
 
     def test_versioned_smoke_state_rejects_failed_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,6 +158,61 @@ class PayloadSmokeContractTests(unittest.TestCase):
             self.assertEqual(data["rejected"], "payload-probe")
             self.assertFalse(data["pending"])
             self.assertFalse((slot_root / "payload-probe").exists())
+
+    def test_failed_retry_preserves_existing_active_and_previous_good_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slot_root = root / "files" / "hermes-agent-slots"
+            state = root / "files" / "hermes-agent.active.json"
+
+            def make_payload(payload_id: str, invalid: bool = False):
+                archive = root / f"{payload_id}-{int(invalid)}.zip"
+                manifest = root / f"{payload_id}-{int(invalid)}.json"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr("../escape" if invalid else "bin/hermes", f"{payload_id}-bytes")
+                manifest.write_text(json.dumps({
+                    "format": 2,
+                    "payload_id": payload_id,
+                    "placeholders": {"root": "@@ROOT@@", "prefix": "@@PREFIX@@"},
+                    "rewrite": [], "symlinks": [], "executables": [],
+                }), encoding="utf-8")
+                return archive, manifest
+
+            def install(payload_id: str, invalid: bool = False):
+                archive, manifest = make_payload(payload_id, invalid)
+                return subprocess.run([
+                    "python3", str(ROOT / "scripts/install_payload.py"),
+                    "--zip", str(archive), "--manifest", str(manifest),
+                    "--dest", str(slot_root / payload_id),
+                    "--final-root", f"/files/hermes-agent-slots/{payload_id}",
+                    "--slot-root", str(slot_root), "--state", str(state),
+                ], capture_output=True, text=True)
+
+            self.assertEqual(install("payload-a").returncode, 0)
+            self.assertEqual(install("payload-b").returncode, 0)
+            before = json.loads(state.read_text(encoding="utf-8"))
+            active_bytes = (slot_root / "payload-b" / "bin" / "hermes").read_bytes()
+            previous_bytes = (slot_root / "payload-a" / "bin" / "hermes").read_bytes()
+
+            failed_active = install("payload-b", invalid=True)
+            self.assertNotEqual(failed_active.returncode, 0)
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8")), before)
+            self.assertEqual((slot_root / "payload-b" / "bin" / "hermes").read_bytes(), active_bytes)
+            self.assertEqual((slot_root / "payload-a" / "bin" / "hermes").read_bytes(), previous_bytes)
+
+            failed_previous = install("payload-a", invalid=True)
+            self.assertNotEqual(failed_previous.returncode, 0)
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8")), before)
+            self.assertEqual((slot_root / "payload-b" / "bin" / "hermes").read_bytes(), active_bytes)
+            self.assertEqual((slot_root / "payload-a" / "bin" / "hermes").read_bytes(), previous_bytes)
+
+            self.assertEqual(install("payload-b").returncode, 0)
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["active"], "payload-b")
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["previous_good"], "payload-a")
+            self.assertEqual(install("payload-a").returncode, 0)
+            final = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(final["active"], "payload-a")
+            self.assertEqual(final["previous_good"], "payload-b")
 
 
 if __name__ == "__main__":

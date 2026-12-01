@@ -1643,8 +1643,15 @@ class HermesService : Service() {
         val ownerToken = readProcessOwnerRecord(root)
         val persistedLineage = readProcessOwnerLineage(root, ownerToken)
         val initialSnapshot = ProcUtil.list()
-        val lineage = ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, persistedLineage)
-        persistProcessOwnerLineage(root, ownerToken, lineage)
+        val lineage = persistedLineage ?: ProcUtil.OwnedLineage(root, ownerToken)
+        try {
+            ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)
+        } finally {
+            // Persist newly observed identities before an unresolved descendant
+            // can make capture fail closed. The next retry must retain the
+            // durable marker instead of treating the root as quiescent.
+            persistProcessOwnerLineage(root, ownerToken, lineage)
+        }
         val owners = ProcUtil.ownedCandidates(root, ownerToken, initialSnapshot, lineage)
         owners.forEach {
             if (!permit()) return

@@ -8,9 +8,9 @@ import re
 import unittest
 
 try:
-    from scripts.kotlin_source_contract import block_after, body, launch_gate, position, require_body, require_order, require_tokens
+    from scripts.kotlin_source_contract import block_after, body, launch_gate, position, require_body, require_order, require_tokens, tokens
 except ModuleNotFoundError:
-    from kotlin_source_contract import block_after, body, launch_gate, position, require_body, require_order, require_tokens
+    from kotlin_source_contract import block_after, body, launch_gate, position, require_body, require_order, require_tokens, tokens
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = ROOT / "android/app/src/main/java/io/github/hermesandroid"
@@ -457,7 +457,8 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("lineage?.identities", candidates)
         self.assertIn("if (!procEntryGone(pid))", candidates)
         self.assertIn("tracked process identity is unresolved", candidates)
-        self.assertIn("captureOwnedLineage(root, ownerToken, initialSnapshot, persistedLineage)", quiesce)
+        self.assertIn("val lineage = persistedLineage ?: ProcUtil.OwnedLineage(root, ownerToken)", quiesce)
+        self.assertIn("captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)", quiesce)
         self.assertIn("persistProcessOwnerLineage(root, ownerToken, lineage)", quiesce)
         self.assertIn("ProcUtil.sweep(root, ownerToken = ownerToken, lineage = lineage", quiesce)
         self.assertIn("ProcUtil.ownedCandidates(root, ownerToken, lineage = lineage)", quiesce)
@@ -778,6 +779,25 @@ class ReviewedSourceTests(unittest.TestCase):
             "lineage.identities[proc.pid] = proc.startTime",
             "lineage.unresolved = true",
             'throw IOException("process owner identity is unresolved")',
+        )
+
+    def test_quiesce_persists_lineage_even_when_capture_throws(self):
+        start = self.service.index("private fun quiescePayload(root: String, permit")
+        end = self.service.index("    /** Capture lineage", start)
+        quiesce_source = self.service[start:end]
+        quiesce = tokens(quiesce_source)
+        require_order(
+            quiesce,
+            "val lineage = persistedLineage ?: ProcUtil.OwnedLineage(root, ownerToken)",
+            "try",
+            "ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, lineage)",
+            "} finally {",
+            "persistProcessOwnerLineage(root, ownerToken, lineage)",
+            "val owners = ProcUtil.ownedCandidates(root, ownerToken, initialSnapshot, lineage)",
+        )
+        self.assertNotIn(
+            "val lineage = ProcUtil.captureOwnedLineage(root, ownerToken, initialSnapshot, persistedLineage)",
+            quiesce_source,
         )
 
     def test_stale_synthetic_handoff_acknowledges_its_start_id(self):
