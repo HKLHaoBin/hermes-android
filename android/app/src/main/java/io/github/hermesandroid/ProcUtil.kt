@@ -10,32 +10,46 @@ import java.io.File
 object ProcUtil {
 
     data class Proc(val pid: Int, val ppid: Int, val cmdline: String, val startTime: String)
+    data class ProcessSnapshot(val processes: List<Proc>, val complete: Boolean)
 
-    fun list(): List<Proc> {
+    private fun snapshot(): ProcessSnapshot {
         val me = Process.myPid()
         val result = ArrayList<Proc>()
-        val entries = File("/proc").list() ?: return result
+        val entries = File("/proc").list() ?: return ProcessSnapshot(result, false)
+        var complete = true
         for (name in entries) {
             val pid = name.toIntOrNull() ?: continue
             if (pid == me) continue
             val stat = try {
                 File("/proc/$pid/stat").readText()
             } catch (_: Exception) {
+                if (File("/proc/$pid").exists()) complete = false
                 continue
             }
             // The comm field may contain spaces/parens; ppid is the 2nd field after the last ')'.
             val tail = stat.substringAfterLast(')').trim().split(Regex("\\s+"))
-            val ppid = tail.getOrNull(1)?.toIntOrNull() ?: continue
-            val startTime = tail.getOrNull(19) ?: continue
+            val ppid = tail.getOrNull(1)?.toIntOrNull()
+            if (ppid == null) {
+                if (File("/proc/$pid").exists()) complete = false
+                continue
+            }
+            val startTime = tail.getOrNull(19)
+            if (startTime == null) {
+                if (File("/proc/$pid").exists()) complete = false
+                continue
+            }
             val cmd = try {
                 File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8).replace('\u0000', ' ').trim()
             } catch (_: Exception) {
+                if (File("/proc/$pid").exists()) complete = false
                 ""
             }
             result.add(Proc(pid, ppid, cmd, startTime))
         }
-        return result
+        return ProcessSnapshot(result, complete)
     }
+
+    fun list(): List<Proc> = snapshot().processes
 
     fun descendants(root: Int, procs: List<Proc> = list()): List<Int> {
         val children = procs.groupBy { it.ppid }
@@ -56,13 +70,15 @@ object ProcUtil {
      * fork the child's cmdline is still empty, and under ARM translation it is prefixed
      * by the translator, so match with contains().
      */
-    private fun hasLaunchMarker(pid: Int, marker: String): Boolean = try {
+    private fun launchMarkerState(pid: Int, marker: String): Boolean? = try {
         File("/proc/$pid/environ").readBytes()
             .toString(Charsets.UTF_8)
             .contains("HERMES_ANDROID_LAUNCH_ID=$marker\u0000")
     } catch (_: Exception) {
-        false
+        if (!File("/proc/$pid").exists()) false else null
     }
+
+    private fun hasLaunchMarker(pid: Int, marker: String): Boolean = launchMarkerState(pid, marker) == true
 
     fun findChild(exe: String, launchMarker: String? = null): Int? {
         repeat(30) {
@@ -89,10 +105,11 @@ object ProcUtil {
 
     fun hasLaunchProcesses(launchMarker: String): Boolean = launchProcesses(launchMarker).isNotEmpty()
 
-    fun stopMatchingLaunch(launchMarker: String): Int {
+    fun stopMatchingLaunch(launchMarker: String): Boolean {
         val matches = launchProcesses(launchMarker)
-        matches.firstOrNull()?.let { stopTree(it.pid, launchMarker) }
-        return matches.size
+        if (matches.isEmpty()) return true
+        val stopped = matches.firstOrNull()?.let { stopTree(it.pid, launchMarker) } == true
+        return stopped && !hasLaunchProcesses(launchMarker)
     }
 
     fun stopMatchingChildren(exe: String, launchMarker: String): Int {
@@ -126,30 +143,53 @@ object ProcUtil {
 
     fun stopTree(pid: Int, launchMarker: String, graceMs: Long = 8000): Boolean {
         if (pid <= 0) return false
-        val root = list().firstOrNull { it.pid == pid && hasLaunchMarker(it.pid, launchMarker) } ?: return false
+        val firstSnapshot = snapshot()
+        if (!firstSnapshot.complete) return false
+        val root = firstSnapshot.processes.firstOrNull {
+            it.pid == pid && launchMarkerState(it.pid, launchMarker) == true
+        } ?: return false
         val expectedStarts = linkedMapOf(pid to root.startTime)
-        fun currentOwned(): List<Proc> = launchProcesses(launchMarker).filter {
-            val expected = expectedStarts[it.pid]
-            if (expected == null) {
-                expectedStarts[it.pid] = it.startTime
-                true
-            } else {
-                expected == it.startTime
+        fun currentOwned(): ProcessSnapshot {
+            val current = snapshot()
+            if (!current.complete) return ProcessSnapshot(emptyList(), false)
+            val candidatePids = linkedSetOf(pid)
+            candidatePids.addAll(descendants(pid, current.processes))
+            candidatePids.addAll(expectedStarts.keys)
+            val owned = ArrayList<Proc>()
+            for (proc in current.processes) {
+                if (!candidatePids.contains(proc.pid)) continue
+                val markerState = launchMarkerState(proc.pid, launchMarker)
+                    ?: return ProcessSnapshot(emptyList(), false)
+                if (!markerState) continue
+                val expected = expectedStarts[proc.pid]
+                if (expected == null) {
+                    expectedStarts[proc.pid] = proc.startTime
+                    owned.add(proc)
+                } else if (expected == proc.startTime) {
+                    owned.add(proc)
+                }
             }
+            return ProcessSnapshot(owned, true)
         }
-        currentOwned().forEach { signalVerified(it, launchMarker, OsConstants.SIGTERM) }
+        var owned = currentOwned()
+        if (!owned.complete) return false
+        owned.processes.forEach { signalVerified(it, launchMarker, OsConstants.SIGTERM) }
         val deadline = System.currentTimeMillis() + graceMs
-        while (currentOwned().isNotEmpty() && System.currentTimeMillis() < deadline) {
-            currentOwned().forEach { signalVerified(it, launchMarker, OsConstants.SIGTERM) }
+        while (owned.processes.isNotEmpty() && System.currentTimeMillis() < deadline) {
+            owned = currentOwned()
+            if (!owned.complete) return false
+            owned.processes.forEach { signalVerified(it, launchMarker, OsConstants.SIGTERM) }
             Thread.sleep(100)
         }
         repeat(3) {
-            val remaining = currentOwned()
-            if (remaining.isEmpty()) return true
-            remaining.forEach { signalVerified(it, launchMarker, OsConstants.SIGKILL) }
+            owned = currentOwned()
+            if (!owned.complete) return false
+            if (owned.processes.isEmpty()) return true
+            owned.processes.forEach { signalVerified(it, launchMarker, OsConstants.SIGKILL) }
             Thread.sleep(100)
         }
-        return currentOwned().isEmpty()
+        owned = currentOwned()
+        return owned.complete && owned.processes.isEmpty()
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */

@@ -55,6 +55,14 @@ index.write_text(html, encoding='utf-8')
 
 terminal = root / 'api/terminal.py'
 source = terminal.read_text(encoding='utf-8')
+import_anchor = 'import os\n'
+if source.count(import_anchor) != 1:
+    raise SystemExit('Embedded terminal import contract changed')
+source = source.replace(
+    import_anchor,
+    'import os\nimport threading\n\n_HERMES_ANDROID_TOOLCHAIN_ANCHOR_LOCK = threading.Lock()\n',
+    1,
+)
 openpty_anchor = '        master_fd, slave_fd = os.openpty()\n'
 if source.count(openpty_anchor) != 1:
     raise SystemExit('Embedded terminal PTY setup contract changed')
@@ -164,5 +172,19 @@ pass_fds_anchor = '                "close_fds": True,\n'
 if source.count(pass_fds_anchor) != 1:
     raise SystemExit('Embedded terminal spawn contract changed')
 source = source.replace(pass_fds_anchor, pass_fds_anchor + '                "pass_fds": (3,) if _toolchain_anchor_ready else (),\n')
+reservation_start = '        # Reserve fd 3 only when it is free or already the expected filesDir anchor.\n'
+if source.count(reservation_start) != 1:
+    raise SystemExit('Embedded terminal reservation contract changed')
+spawn_end = source.find('\n        )\n', source.index(pass_fds_anchor))
+if spawn_end < 0:
+    raise SystemExit('Embedded terminal spawn boundary changed')
+spawn_end += len('\n        )\n')
+reservation_body = source[source.index(reservation_start):spawn_end]
+source = (
+    source[:source.index(reservation_start)]
+    + '        with _HERMES_ANDROID_TOOLCHAIN_ANCHOR_LOCK:\n'
+    + ''.join('    ' + line if line.strip() else line for line in reservation_body.splitlines(True))
+    + source[spawn_end:]
+)
 terminal.write_text(source, encoding='utf-8')
 stage_import(root)

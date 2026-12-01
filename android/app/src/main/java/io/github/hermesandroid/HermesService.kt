@@ -18,6 +18,7 @@ import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import android.util.Base64
 import kotlin.concurrent.thread
 
@@ -35,6 +36,7 @@ class HermesService : Service() {
     @Volatile private var launchMarker: String? = null
     @Volatile private var teardownIncomplete = false
     @Volatile private var stopping = false
+    private val lifecycleGeneration = AtomicLong(0)
     private var wakeLock: PowerManager.WakeLock? = null
     private val crashTimes = java.util.concurrent.CopyOnWriteArrayList<Long>()
 
@@ -42,12 +44,14 @@ class HermesService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, notification())
+        val commandGeneration = lifecycleGeneration.incrementAndGet()
         when (intent?.action) {
             ACTION_STOP -> {
                 thread(name = "hermes-stop") {
                     while (!stopRuntime()) Thread.sleep(500)
-                    stopForegroundCompat()
-                    stopSelf()
+                    if (lifecycleGeneration.get() == commandGeneration && stopSelfResult(startId)) {
+                        stopForegroundCompat()
+                    }
                 }
                 return START_NOT_STICKY
             }
@@ -63,8 +67,10 @@ class HermesService : Service() {
 
     override fun onDestroy() {
         HermesRuntime.removeListener(notifier)
-        thread(name = "hermes-destroy") { stopRuntime() }
-        releaseWakeLock()
+        HermesCleanupOwner.submit {
+            while (!stopRuntime()) Thread.sleep(500)
+            releaseWakeLock()
+        }
         super.onDestroy()
     }
 
@@ -77,11 +83,16 @@ class HermesService : Service() {
 
     @Synchronized
     private fun launch() {
+        if (HermesCleanupOwner.isActive()) {
+            teardownIncomplete = true
+            stopping = true
+            HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "等待旧运行时清理…") }
+            return
+        }
         if (worker?.isAlive == true || stopping || teardownIncomplete) return
         val oldMarker = launchMarker
         if (oldMarker != null && ProcUtil.hasLaunchProcesses(oldMarker)) {
-            ProcUtil.stopMatchingLaunch(oldMarker)
-            if (ProcUtil.hasLaunchProcesses(oldMarker)) {
+            if (!ProcUtil.stopMatchingLaunch(oldMarker) || ProcUtil.hasLaunchProcesses(oldMarker)) {
                 teardownIncomplete = true
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "等待旧运行时清理…") }
                 return
@@ -279,18 +290,30 @@ class HermesService : Service() {
                 0
             }
             if (target > 0) {
-                ProcUtil.stopTree(target, marker ?: "")
+                if (!ProcUtil.stopTree(target, marker ?: "")) {
+                    teardownIncomplete = true
+                    HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "运行时进程树未完成清理") }
+                    return false
+                }
             } else {
-                val matched = if (marker != null) {
+                val treeStopped = if (marker != null) {
                     ProcUtil.stopMatchingLaunch(marker)
                 } else {
-                    0
+                    proc == null || !proc.isAliveCompat()
                 }
-                if (matched == 0 && proc != null) proc.destroy()
-            }
-            try {
-                proc?.waitFor()
-            } catch (_: InterruptedException) {
+                if (!treeStopped) {
+                    teardownIncomplete = true
+                    HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "运行时进程树未完成清理") }
+                    return false
+                }
+                if (proc != null && proc.isAliveCompat()) {
+                    proc.destroy()
+                    if (!waitForExit(proc, 3000)) {
+                        teardownIncomplete = true
+                        HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.STOPPING, message = "运行时仍未退出") }
+                        return false
+                    }
+                }
             }
         }
         val workerRef = worker
@@ -321,6 +344,12 @@ class HermesService : Service() {
         (method.invoke(proc) as? Number)?.toInt()?.takeIf { it > 0 }
     } catch (_: Exception) {
         null
+    }
+
+    private fun waitForExit(proc: java.lang.Process, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (proc.isAliveCompat() && System.currentTimeMillis() < deadline) Thread.sleep(100)
+        return !proc.isAliveCompat()
     }
 
     private fun choosePort(preferred: Int): Int {
@@ -452,4 +481,23 @@ private fun java.lang.Process.isAliveCompat(): Boolean = try {
     false
 } catch (_: IllegalThreadStateException) {
     true
+}
+
+private object HermesCleanupOwner {
+    @Volatile private var active = false
+
+    fun isActive(): Boolean = active
+
+    @Synchronized
+    fun submit(cleanup: () -> Unit) {
+        if (active) return
+        active = true
+        thread(name = "hermes-cleanup-owner") {
+            try {
+                cleanup()
+            } finally {
+                active = false
+            }
+        }
+    }
 }

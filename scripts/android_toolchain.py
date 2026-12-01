@@ -1086,6 +1086,27 @@ class ToolchainStore:
                     # even if staging finished writing its manifest before death.
                     _remove_tree_no_follow(generation, "toolchain orphaned generation")
 
+    def _has_durable_store_data(self) -> bool:
+        """Tell missing-state recovery apart from a never-used empty store."""
+        for candidate in (self.entries, self.staging, self.facts_path, self._resource_alias_root()):
+            try:
+                metadata = candidate.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise TransactionError(f"cannot inspect toolchain recovery marker: {candidate}") from exc
+            if _is_reparse_or_symlink(candidate, metadata):
+                raise TransactionError(f"toolchain recovery marker is unsafe: {candidate}")
+            if stat.S_ISDIR(metadata.st_mode):
+                try:
+                    if any(candidate.iterdir()):
+                        return True
+                except OSError as exc:
+                    raise TransactionError(f"cannot inspect toolchain recovery marker: {candidate}") from exc
+            else:
+                return True
+        return False
+
     def _reconcile_storage(self, state: dict[str, Any]) -> None:
         self._cleanup_temporary_resource_aliases()
         self._cleanup_staging_transactions()
@@ -1093,12 +1114,17 @@ class ToolchainStore:
         self._cleanup_orphaned_entries(state)
 
     def _state_locked(self) -> dict[str, Any]:
-        state = _read_json(self.state_path, {
-            "schema_version": INVENTORY_SCHEMA_VERSION,
-            "catalog_id": self.catalog.catalog_id,
-            "active": {},
-            "previous": {},
-        })
+        missing = object()
+        state = _read_json(self.state_path, missing)
+        if state is missing:
+            if self._has_durable_store_data():
+                raise TransactionError("authoritative toolchain state is missing")
+            state = {
+                "schema_version": INVENTORY_SCHEMA_VERSION,
+                "catalog_id": self.catalog.catalog_id,
+                "active": {},
+                "previous": {},
+            }
         if not isinstance(state, dict) or state.get("schema_version") != INVENTORY_SCHEMA_VERSION:
             raise TransactionError("invalid toolchain state schema")
         if state.get("catalog_id") != self.catalog.catalog_id:

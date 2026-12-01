@@ -10,12 +10,18 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-from android_toolchain import Catalog
+from android_toolchain import (
+    Catalog,
+    TransactionError,
+    _is_reparse_or_symlink,
+    _open_no_follow,
+)
 
 
 class ArtifactFetchError(RuntimeError):
@@ -68,8 +74,37 @@ def _verify(path: Path, artifact: dict[str, Any], name: str) -> None:
         expected_hash = str(artifact["sha256"])
     except (KeyError, TypeError, ValueError) as exc:
         raise ArtifactFetchError(f"invalid artifact lock for {name}") from exc
-    if path.stat().st_size != expected_size or _sha256(path) != expected_hash:
-        raise ArtifactFetchError(f"existing artifact does not match lock for {name}: {path}")
+    descriptor = -1
+    try:
+        descriptor = _open_no_follow(path, os.O_RDONLY)
+        with os.fdopen(descriptor, "rb") as source:
+            descriptor = -1
+            opened = os.fstat(source.fileno())
+            if not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_nlink", 1) != 1:
+                raise ArtifactFetchError(f"existing artifact destination is unsafe for {name}: {path}")
+            digest = hashlib.sha256()
+            total = 0
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                total += len(block)
+                digest.update(block)
+            after = path.lstat()
+            if (
+                _is_reparse_or_symlink(path, after)
+                or not stat.S_ISREG(after.st_mode)
+                or getattr(after, "st_nlink", 1) != 1
+                or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise ArtifactFetchError(f"existing artifact destination changed for {name}: {path}")
+            if total != expected_size or digest.hexdigest() != expected_hash:
+                raise ArtifactFetchError(f"existing artifact does not match lock for {name}: {path}")
+    except (OSError, TransactionError) as exc:
+        raise ArtifactFetchError(f"existing artifact destination is unsafe for {name}: {path}") from exc
+    finally:
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 def _fetch(path: Path, artifact: dict[str, Any], name: str) -> None:
@@ -141,7 +176,17 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(filename, str) or not filename or "/" in filename or "\\" in filename:
                 raise ArtifactFetchError(f"unsafe artifact filename for {name}")
             destination = args.out / storage_filename(filename)
-            if destination.exists():
+            try:
+                destination_metadata = destination.lstat()
+            except FileNotFoundError:
+                destination_metadata = None
+            if destination_metadata is not None and (
+                _is_reparse_or_symlink(destination, destination_metadata)
+                or not stat.S_ISREG(destination_metadata.st_mode)
+                or getattr(destination_metadata, "st_nlink", 1) != 1
+            ):
+                raise ArtifactFetchError(f"existing artifact destination is unsafe for {name}: {destination}")
+            if destination_metadata is not None:
                 _verify(destination, artifact, name)
             else:
                 _fetch(destination, artifact, name)

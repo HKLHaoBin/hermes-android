@@ -286,7 +286,37 @@ class AndroidToolchainTests(unittest.TestCase):
                 "libfoo",
             ])
         self.assertEqual(result, 2)
-        fetch.assert_not_called()
+
+    def test_artifact_fetch_rejects_linked_existing_destinations(self):
+        _archive, digest, size = self.archive("libfoo", "1.0.0")
+        doc = self.single_package_catalog("libfoo", digest, size, "bin/libfoo").to_dict()
+        catalog_path = self.root / "catalog.json"
+        catalog_path.write_text(json.dumps(doc), encoding="utf-8")
+        output = self.root / "artifacts"
+        output.mkdir()
+        destination = output / doc["packages"][0]["artifact"]["filename"]
+        outside = self.root / "outside-artifact"
+        outside.write_bytes(b"not-locked")
+        linked = []
+        try:
+            destination.symlink_to(outside)
+            linked.append("symlink")
+        except OSError:
+            pass
+        if linked:
+            with patch("fetch_toolchain_artifacts._fetch") as fetch:
+                self.assertEqual(fetch_main(["--catalog", str(catalog_path), "--out", str(output), "libfoo"]), 2)
+                fetch.assert_not_called()
+            destination.unlink()
+        try:
+            os.link(outside, destination)
+        except OSError as exc:
+            if not linked:
+                self.skipTest(f"artifact link test unavailable: {exc}")
+            return
+        with patch("fetch_toolchain_artifacts._fetch") as fetch:
+            self.assertEqual(fetch_main(["--catalog", str(catalog_path), "--out", str(output), "libfoo"]), 2)
+            fetch.assert_not_called()
 
     def test_preflight_rejects_abi_dependency_and_space_before_write(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -480,6 +510,26 @@ class AndroidToolchainTests(unittest.TestCase):
         with self.assertRaises(TransactionError):
             store.inventory(self.host())
         self.assertTrue(entry.is_dir())
+
+    def test_missing_authoritative_state_preserves_installed_generations_and_aliases(self):
+        archive, digest, size = self.archive("gawk", "1.0.0")
+        catalog = self.single_package_catalog("gawk", digest, size, "bin/gawk")
+        store = ToolchainStore(self.root / "tools", catalog)
+        try:
+            installed = store.install("gawk", archive, self.host())
+        except OSError as exc:
+            self.skipTest(f"alias test unavailable: {exc}")
+        entry = self.root / "tools" / installed["active"]["gawk"]["entry"]
+        aliases = list((self.root / ".t").iterdir()) if (self.root / ".t").is_dir() else []
+        state_path = self.root / "tools" / "state.json"
+        state_path.unlink()
+        with self.assertRaisesRegex(TransactionError, "authoritative toolchain state is missing"):
+            store._state()
+        self.assertTrue(entry.is_dir())
+        self.assertEqual(
+            sorted(path.name for path in aliases),
+            sorted(path.name for path in (self.root / ".t").iterdir()) if (self.root / ".t").is_dir() else [],
+        )
 
     def test_required_bytes_includes_normalized_termux_prefix_copy(self):
         _lib, lib_hash, lib_size = self.archive("libfoo", "1.0.0")
@@ -859,6 +909,15 @@ class AndroidToolchainTests(unittest.TestCase):
         malformed = store.root / "entries" / "gawk" / "orphaned"
         malformed.parent.mkdir(parents=True)
         malformed.write_text("not a generation directory", encoding="utf-8")
+        store.state_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "catalog_id": catalog.catalog_id,
+                "active": {},
+                "previous": {},
+            }),
+            encoding="utf-8",
+        )
 
         store.inventory(self.host())
 
@@ -907,6 +966,15 @@ class AndroidToolchainTests(unittest.TestCase):
         transaction.mkdir(parents=True)
         marker = transaction / "outside-sensitive-data"
         marker.write_text("must remain", encoding="utf-8")
+        store.state_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "catalog_id": catalog.catalog_id,
+                "active": {},
+                "previous": {},
+            }),
+            encoding="utf-8",
+        )
         module = __import__("android_toolchain")
         real_check = module._is_reparse_or_symlink
 
@@ -927,6 +995,15 @@ class AndroidToolchainTests(unittest.TestCase):
         generation.mkdir(parents=True)
         marker = generation / "outside-sensitive-data"
         marker.write_text("must remain", encoding="utf-8")
+        store.state_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "catalog_id": catalog.catalog_id,
+                "active": {},
+                "previous": {},
+            }),
+            encoding="utf-8",
+        )
         module = __import__("android_toolchain")
         real_check = module._is_reparse_or_symlink
 
@@ -2555,6 +2632,15 @@ class AndroidToolchainTests(unittest.TestCase):
             (entries / "gawk").symlink_to(outside, target_is_directory=True)
         except OSError as exc:
             self.skipTest(f"symlink test unavailable: {exc}")
+        store.state_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "catalog_id": catalog.catalog_id,
+                "active": {},
+                "previous": {},
+            }),
+            encoding="utf-8",
+        )
 
         with self.assertRaisesRegex(TransactionError, "package root.*symlink"):
             store.inventory(self.host())

@@ -108,7 +108,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("data class EnvironmentSnapshot", manager)
         self.assertIn("fun environmentSnapshot(context: Context)", manager)
         self.assertIn("private fun pathEntriesFromState", manager)
-        self.assertIn("val state = readState(stateFile)", manager)
+        self.assertIn("authoritativeState(toolchainRoot, catalog)", manager)
 
         start = self.runtime_env.index("    fun environment(")
         end = self.runtime_env.index("    /**\n     * Start the WebUI", start)
@@ -120,7 +120,7 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         snapshot_start = manager.index("    fun environmentSnapshot(context: Context)")
         snapshot_end = manager.index("    fun pathEntries(", snapshot_start)
         snapshot = manager[snapshot_start:snapshot_end]
-        self.assertEqual(snapshot.count("readState(stateFile)"), 1)
+        self.assertEqual(snapshot.count("authoritativeState(toolchainRoot, catalog)"), 1)
         self.assertIn('pathEntriesFromState(context, catalog, state, "path")', snapshot)
         self.assertIn('pathEntriesFromState(context, catalog, state, "ld_library_path")', snapshot)
 
@@ -141,7 +141,16 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("private fun stopRuntime(): Boolean", self.hermes_service)
         self.assertIn("while (!stopRuntime())", self.hermes_service)
         self.assertIn("admitRestart()", self.hermes_service)
-        self.assertLess(self.hermes_service.index("while (!stopRuntime())"), self.hermes_service.index("stopSelf()"))
+        self.assertIn("AtomicLong", self.hermes_service)
+        self.assertIn("lifecycleGeneration.incrementAndGet()", self.hermes_service)
+        self.assertIn("stopSelfResult(startId)", self.hermes_service)
+        self.assertNotIn("stopSelf()", self.hermes_service)
+        self.assertIn("HermesCleanupOwner.submit", self.hermes_service)
+        self.assertIn("while (!stopRuntime()) Thread.sleep(500)", self.hermes_service)
+        self.assertIn("private fun waitForExit", self.hermes_service)
+        self.assertNotIn("proc?.waitFor()", self.hermes_service)
+        self.assertIn("if (!ProcUtil.stopTree(target, marker ?: \"\"))", self.hermes_service)
+        self.assertLess(self.hermes_service.index("while (!stopRuntime())"), self.hermes_service.index("stopSelfResult(startId)"))
         self.assertIn("stopping = false", self.hermes_service[self.hermes_service.index("private fun admitRestart"):])
         self.assertIn("workerRef?.isAlive == true", self.hermes_service)
         self.assertIn("ProcUtil.hasLaunchProcesses(marker)", self.hermes_service)
@@ -156,7 +165,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("repeat(3)", self.proc_util)
         self.assertIn("it.startTime == proc.startTime", self.proc_util)
         self.assertIn("fun stopTree(pid: Int, launchMarker: String, graceMs: Long = 8000): Boolean", self.proc_util)
-        self.assertIn("return currentOwned().isEmpty()", self.proc_util)
+        self.assertIn("owned.complete && owned.processes.isEmpty()", self.proc_util)
+        self.assertIn("data class ProcessSnapshot", self.proc_util)
+        self.assertIn("if (!current.complete) return ProcessSnapshot(emptyList(), false)", self.proc_util)
         self.assertIn("stopTree(target, marker", self.hermes_service)
 
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
@@ -171,6 +182,9 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         self.assertIn("Reserve fd 3 only when it is free", self.terminal_stage)
         self.assertIn("_expected_identity", self.terminal_stage)
         self.assertIn("_toolchain_anchor_guard", self.terminal_stage)
+        self.assertIn("_HERMES_ANDROID_TOOLCHAIN_ANCHOR_LOCK = threading.Lock()", self.terminal_stage)
+        self.assertIn("with _HERMES_ANDROID_TOOLCHAIN_ANCHOR_LOCK", self.terminal_stage)
+        self.assertIn("Embedded terminal spawn boundary changed", self.terminal_stage)
         self.assertIn("fd is occupied by another resource", self.terminal_stage)
         self.assertIn("fd was reused before repair", self.terminal_stage)
         self.assertLess(
@@ -315,7 +329,11 @@ class LocalEnvironment:
         self.assertIn("TERMUX_PREFIX", manager)
 
     def test_artifact_fetcher_uses_canonical_catalog_url_validation_before_network(self):
-        self.assertIn("from android_toolchain import Catalog", self.fetch_artifacts)
+        self.assertIn("from android_toolchain import (", self.fetch_artifacts)
+        self.assertIn("_open_no_follow", self.fetch_artifacts)
+        self.assertIn("_is_reparse_or_symlink", self.fetch_artifacts)
+        self.assertIn("st_nlink", self.fetch_artifacts)
+        self.assertIn("destination.lstat()", self.fetch_artifacts)
         self.assertIn("Catalog.from_dict(catalog)", self.fetch_artifacts)
         self.assertLess(
             self.fetch_artifacts.index("Catalog.from_dict(catalog)"),
@@ -354,7 +372,9 @@ class LocalEnvironment:
         self.assertIn("readState", manager)
         self.assertIn("validState", manager)
         self.assertIn("emptyState", manager)
-        self.assertIn("stateFile.exists()", manager)
+        self.assertIn("stateFilePresent", manager)
+        self.assertIn("authoritativeState", manager)
+        self.assertIn("hasDurableStoreData", manager)
         self.assertIn('state.optString("catalog_id")', manager)
         self.assertIn('state.optJSONObject("active") != null', manager)
         self.assertIn('state.optJSONObject("previous") != null', manager)
@@ -376,8 +396,10 @@ class LocalEnvironment:
         self.assertIn("entriesPath.absoluteFile != entriesRoot", manager)
         self.assertIn("isWithin(toolchainRoot, entriesRoot)", manager)
         self.assertIn("if (entriesMetadata == null)", manager)
-        self.assertIn("retainedResourceEntries(state).isEmpty()", manager)
-        self.assertIn("return", manager[manager.index("if (entriesMetadata == null)"):manager.index("if (entriesMetadata == null)") + 180])
+        self.assertIn("retainedResourceEntries(state).isNotEmpty()", manager)
+        self.assertIn("val aliasChildren = if (aliasMetadata == null) emptyArray() else", manager)
+        self.assertIn("val aliasMetadata = lstatOrNull(aliasRoot)", manager)
+        self.assertIn("return", manager[manager.index("if (entriesMetadata == null)"):manager.index("if (entriesMetadata == null)") + 500])
         self.assertNotIn("toPath()", manager)
         self.assertNotIn('readObject(File(root(context), "active.json"))', manager)
         self.assertNotIn('readObject(File(root(context), "previous.json"))', manager)

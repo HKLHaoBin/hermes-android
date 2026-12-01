@@ -543,10 +543,22 @@ object ToolchainManager {
     private fun reconcileResourceAliases(context: Context, catalog: JSONObject, state: JSONObject) {
         val toolchainRoot = root(context).canonicalFile
         val entriesPath = File(toolchainRoot, "entries")
+        val filesDir = toolchainRoot.parentFile ?: throw IOException("toolchain root has no filesDir parent")
+        val aliasRoot = File(filesDir, ".t")
+        val aliasMetadata = lstatOrNull(aliasRoot)
+        if (aliasMetadata != null &&
+            (OsConstants.S_ISLNK(aliasMetadata.st_mode) || !OsConstants.S_ISDIR(aliasMetadata.st_mode))
+        ) {
+            throw IOException("resource alias directory is unsafe")
+        }
         val entriesMetadata = lstatOrNull(entriesPath)
         if (entriesMetadata == null) {
-            if (retainedResourceEntries(state).isEmpty()) return
-            throw IOException("toolchain entries directory is missing for retained resources")
+            val aliasChildren = if (aliasMetadata == null) emptyArray() else
+                aliasRoot.list() ?: throw IOException("cannot inspect resource alias directory")
+            if (retainedResourceEntries(state).isNotEmpty() || aliasChildren.isNotEmpty()) {
+                throw IOException("toolchain entries directory is missing for retained resources or aliases")
+            }
+            return
         }
         if (
             OsConstants.S_ISLNK(entriesMetadata.st_mode) ||
@@ -560,14 +572,6 @@ object ToolchainManager {
             !isWithin(toolchainRoot, entriesRoot)
         ) {
             throw IOException("toolchain entries directory escapes toolchain root")
-        }
-        val filesDir = toolchainRoot.parentFile ?: throw IOException("toolchain root has no filesDir parent")
-        val aliasRoot = File(filesDir, ".t")
-        val aliasMetadata = lstatOrNull(aliasRoot)
-        if (aliasMetadata != null &&
-            (OsConstants.S_ISLNK(aliasMetadata.st_mode) || !OsConstants.S_ISDIR(aliasMetadata.st_mode))
-        ) {
-            throw IOException("resource alias directory is unsafe")
         }
         val aliases = if (aliasMetadata == null) mutableListOf() else readResourceAliases(aliasRoot, entriesRoot)
         val desiredCurrent = linkedMapOf<String, File>()
@@ -635,12 +639,7 @@ object ToolchainManager {
         return try {
             val catalogBytes = stableFileBytes(catalogFile) ?: throw IOException("catalog is missing")
             val catalog = JSONObject(String(catalogBytes, Charsets.UTF_8))
-            val stateFile = File(toolchainRoot, "state.json")
-            val state = if (!stateFile.exists()) {
-                emptyState(catalog)
-            } else {
-                readState(stateFile) ?: throw IOException("state.json is malformed")
-            }
+            val state = authoritativeState(toolchainRoot, catalog)
             if (!validState(state, catalog)) throw IOException("state.json schema, identity, or shape is invalid")
             reconcileResourceAliases(context, catalog, state)
             val active = state.getJSONObject("active")
@@ -740,9 +739,7 @@ object ToolchainManager {
         } catch (_: Exception) {
             return EnvironmentSnapshot(emptyList(), emptyList())
         }
-        val stateFile = File(toolchainRoot, "state.json")
-        if (!stateFile.exists()) return EnvironmentSnapshot(emptyList(), emptyList())
-        val state = readState(stateFile) ?: return EnvironmentSnapshot(emptyList(), emptyList())
+        val state = authoritativeState(toolchainRoot, catalog)
         if (!validState(state, catalog)) return EnvironmentSnapshot(emptyList(), emptyList())
         reconcileResourceAliases(context, catalog, state)
         return EnvironmentSnapshot(
@@ -1036,6 +1033,38 @@ object ToolchainManager {
             (architecture == "aarch64" || architecture == "all")
     }
 
+    private fun stateFilePresent(file: File): Boolean {
+        val metadata = lstatOrNull(file) ?: return false
+        if (!regularSingleLink(metadata)) {
+            throw IOException("state path is not a regular single-link file")
+        }
+        return true
+    }
+
+    private fun hasDurableStoreData(toolchainRoot: File): Boolean {
+        val filesDir = toolchainRoot.parentFile ?: throw IOException("toolchain root has no filesDir parent")
+        for (candidate in listOf(File(toolchainRoot, "entries"), File(filesDir, ".t"))) {
+            val metadata = lstatOrNull(candidate) ?: continue
+            if (OsConstants.S_ISLNK(metadata.st_mode) || !OsConstants.S_ISDIR(metadata.st_mode)) {
+                throw IOException("toolchain recovery marker is unsafe: ${candidate.name}")
+            }
+            val children = candidate.list() ?: throw IOException("cannot inspect toolchain recovery marker: ${candidate.name}")
+            if (children.isNotEmpty()) return true
+        }
+        return false
+    }
+
+    private fun authoritativeState(toolchainRoot: File, catalog: JSONObject): JSONObject {
+        val stateFile = File(toolchainRoot, "state.json")
+        if (!stateFilePresent(stateFile)) {
+            if (hasDurableStoreData(toolchainRoot)) {
+                throw IOException("authoritative toolchain state is missing")
+            }
+            return emptyState(catalog)
+        }
+        return readState(stateFile) ?: throw IOException("state.json changed while reading")
+    }
+
     private fun hostJson(context: Context): JSONObject = JSONObject().apply {
         put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
         put("api", Build.VERSION.SDK_INT)
@@ -1048,7 +1077,7 @@ object ToolchainManager {
 
 
     private fun readState(file: File): JSONObject? = try {
-        if (file.isFile) JSONObject(file.readText(Charsets.UTF_8)) else null
+        stableFileBytes(file)?.let { JSONObject(String(it, Charsets.UTF_8)) }
     } catch (_: Exception) {
         null
     }
