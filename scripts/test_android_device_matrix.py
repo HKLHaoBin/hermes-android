@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 import zlib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -717,7 +718,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertNotIn(unsafe_payload_id, json.dumps(gate))
 
     def test_binary_screenshot_metadata_rejects_utf16_secrets_for_jpeg_and_png(self):
-        for secret in ("password=pass", "Bearer x", "password = secret"):
+        for secret in ("password=pass", "Bearer x", "password = secret", "token\u2003=\u2003x"):
             screenshots = {
                 "utf16-le.jpg": _jpeg_1x1_with_app(b"COM\x00" + secret.encode("utf-16-le") + b"\x00"),
                 "utf16-be.png": _png_1x1_with_text(secret.encode("utf-16-be")),
@@ -4362,6 +4363,77 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 with patch.object(matrix, "_run_adb", return_value=raw):
                     self.assertEqual(matrix._network_mode("adb", "serial"), expected)
 
+    def test_capture_receipt_uses_one_timestamp_for_id_and_generated_at(self):
+        serial = "R58M1234567"
+        props = "\n".join(
+            (
+                "[ro.product.cpu.abilist]: [arm64-v8a]",
+                "[ro.build.version.sdk]: [33]",
+                "[ro.product.manufacturer]: [Google]",
+                "[ro.product.model]: [Pixel 8]",
+                "[ro.build.version.release]: [13]",
+                "[ro.build.fingerprint]: [google/pixel/pixel8:13/2026/1234567:user/release-keys]",
+                "[ro.build.version.security_patch]: [2026-01-01]",
+                "[ro.build.display.id]: [AOSP-2026]",
+            )
+        )
+
+        def run_capture(_adb, selected_serial, *args):
+            self.assertEqual(selected_serial, serial)
+            if args == ("shell", "getprop"):
+                return props
+            if args == ("shell", "wm", "size"):
+                return "Physical size: 1080x2400\n"
+            if args == ("shell", "wm", "density"):
+                return "Physical density: 420\n"
+            if args == ("shell", "cmd", "webviewupdate", "get-current-webview-package"):
+                return "com.test.webview 1.2.3\n"
+            if args == ("shell", "settings", "get", "secure", "enabled_accessibility_services"):
+                return "\n"
+            if args == ("shell", "settings", "get", "secure", "default_input_method"):
+                return "com.google.android.inputmethod.latin\n"
+            if args == ("shell", "settings", "get", "global", "airplane_mode_on"):
+                return "0\n"
+            raise AssertionError(args)
+
+        base = datetime(2026, 11, 26, 0, 0, 59, 999999, tzinfo=timezone.utc)
+
+        class AdvancingDateTime(datetime):
+            calls = 0
+
+            @classmethod
+            def now(cls, tz=None):
+                value = base + timedelta(seconds=cls.calls)
+                cls.calls += 1
+                return value if tz is None else value.astimezone(tz)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "receipt.json"
+            with patch.object(matrix, "datetime", AdvancingDateTime), \
+                 patch.object(matrix, "list_adb_devices", return_value=[{"serial": serial, "state": "device"}]), \
+                 patch.object(matrix, "_run_adb", side_effect=run_capture), \
+                 patch.object(matrix, "_parse_webview", return_value={"package": "com.test.webview", "version": "1.2.3", "provider": "com.test.webview"}), \
+                 patch.object(matrix, "_installed_apk_metadata", return_value=installed_apk_fixture()), \
+                 patch.object(matrix, "_notification_permission", return_value="default"), \
+                 patch.object(matrix, "_battery_optimization", return_value=("optimized", "reported-by-deviceidle-whitelist-absent")), \
+                 patch.object(matrix, "_oem_policy", return_value=("allowed", {"source": "adb:oem-policy:vendor-settings", "observed_at": "2026-11-26T00:00:00Z", "evidence": "sha256:" + "0" * 64})), \
+                 patch.object(matrix, "_network_mode", return_value="connected"), \
+                 patch.object(matrix, "_screen_state", return_value=("interactive", "mWakefulness=Awake")):
+                receipt = matrix.capture_receipt(
+                    artifact=artifact_fixture(),
+                    output=output,
+                    slot_id="A13-Google",
+                    serial=None,
+                    adb="adb",
+                    operator_id="operator",
+                    authorization_ref="auth-record",
+                    backend_id="controlled",
+                )
+            timestamp = receipt["generated_at"].replace("-", "").replace(":", "")
+            self.assertEqual(receipt["receipt_id"].rsplit("-", 1)[1], timestamp)
+            self.assertEqual(matrix.validate_receipt(receipt), [])
+            self.assertTrue(output.exists())
+
     def test_oem_policy_is_separate_from_battery_provenance_and_unknown_blocks_capture(self):
         self.assertEqual(matrix._oem_policy("adb", "serial", "io.github.hkhaobin.hermeswebui")[0], "unknown")
         serial = "R58M1234567"
@@ -4536,8 +4608,47 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                             evidence_kinds=["json"],
                         )
 
+    def test_webview_version_exact_path_accepts_dotted_versions_and_scans_composites(self):
+        receipt = receipt_fixture()
+        receipt["device"]["webview"]["version"] = "131.0.6778.104"
+        self.assertEqual(matrix.validate_receipt(receipt), [])
+
+        receipt["device"]["webview"]["version"] = "131.0.6778.104-R58M1234567"
+        errors = matrix.validate_receipt(receipt)
+        rendered = "\n".join(errors)
+        self.assertTrue(errors)
+        self.assertNotIn("R58M1234567", rendered)
+
+        unknown_path_errors = matrix._redaction_findings({
+            "untrusted": {"device": {"webview": {"version": "131.0.6778.104"}}},
+        })
+        self.assertTrue(unknown_path_errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipts = []
+            roots = []
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                slot_root = root / slot["slot_id"]
+                slot_receipt = self._materialize_pass_receipt(slot_root, slot["slot_id"])
+                slot_receipt["device"]["webview"]["version"] = "131.0.6778.104"
+                for test in slot_receipt["tests"]:
+                    evidence_path = slot_root / test["evidence"][0]["path"]
+                    evidence_path.write_text(json.dumps(proof_fixture(slot_receipt, test)), encoding="utf-8")
+                    test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+                receipts.append(slot_receipt)
+                roots.append(slot_root)
+            gate = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "PASS")
+
     def test_repository_canonical_value_is_whole_value_serial_scanned(self):
-            for unsafe_repository in ("owner/R58M1234567", "owner/password=secret"):
+            for unsafe_repository in ("owner/R58M1234567", "owner/password=secret", "abcdefghijkl/hermes-android"):
                 with self.subTest(repository=unsafe_repository):
                     artifact = artifact_fixture()
                     artifact["build"]["repository"] = unsafe_repository

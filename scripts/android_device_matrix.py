@@ -271,6 +271,7 @@ _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx."
 _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 _CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$")
 _CANONICAL_PAYLOAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}$")
+_CANONICAL_WEBVIEW_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
 _SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256", "preconditions_sha256", "data_before_sha256", "data_after_sha256"})
 _SAFE_DIAGNOSTIC_PATH_ROOTS = frozenset({"receipt", "operator", "device", "artifact", "preconditions", "tests", "evidence", "payload", "runtime", "build", "apk"})
 _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
@@ -913,6 +914,8 @@ def _canonical_stable_value_allowed(path: str, value: Any) -> bool:
         )
     if segments == ("device", "android_release"):
         return re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value) is not None
+    if segments == ("device", "webview", "version"):
+        return _CANONICAL_WEBVIEW_VERSION.fullmatch(value) is not None
     if segments == ("device", "build_fingerprint"):
         return _FINGERPRINT.fullmatch(value) is not None
     if segments == ("receipt_kind",):
@@ -938,6 +941,17 @@ def _contains_alphanumeric_hyphenated_serial_fragment(value: str) -> bool:
         if sum(len(part) for part in numeric_parts) < 6:
             continue
         if any(char.isupper() or char.isdigit() for char in first) or len(first) <= 4:
+            return True
+    return False
+
+
+def _contains_alpha_only_repository_serial_fragment(value: str) -> bool:
+    for component in value.split("/"):
+        if not re.fullmatch(r"[A-Za-z]{12,}", component):
+            continue
+        if component.casefold() in _SAFE_DIAGNOSTIC_WORDS:
+            continue
+        if len(set(component.casefold())) * 10 >= len(component) * 9:
             return True
     return False
 
@@ -1039,6 +1053,8 @@ def _canonical_value_has_unsafe_serial(
             return True
         if _contains_numeric_hyphenated_serial_fragment(value) or _contains_alphanumeric_hyphenated_serial_fragment(value):
             return True
+        if _contains_alpha_only_repository_serial_fragment(value):
+            return True
         return any(
             any(char.isdigit() for char in component)
             and _public_serial_like_token(component, allow_package_identifier=False)
@@ -1082,6 +1098,16 @@ def _canonical_value_has_unsafe_serial(
         return _canonical_composite_value_has_unsafe_serial(
             value,
             split_pattern=r"[/ :.]+",
+            serial_sha256=serial_sha256,
+            serial_suffix=serial_suffix,
+            serial_length=serial_length,
+            serial_scan_budget=serial_scan_budget,
+        )
+    if segments == ("device", "webview", "version"):
+        return _canonical_composite_value_has_unsafe_serial(
+            value,
+            split_pattern=r"[.~-]+",
+            allow_numeric_components=True,
             serial_sha256=serial_sha256,
             serial_suffix=serial_suffix,
             serial_length=serial_length,
@@ -1743,6 +1769,44 @@ def _binary_utf16_text_runs(data: bytes, byteorder: str) -> Iterable[str]:
             yield "".join(chars)
 
 
+def _normalize_binary_utf16_text(text: str) -> tuple[str, bool]:
+    """Remove bounded UTF-16 alignment artifacts while retaining whitespace."""
+    had_alignment_artifact = False
+    normalized_chars: list[str] = []
+    for character in text:
+        if character == "\ufeff":
+            had_alignment_artifact = True
+            normalized_chars.append(" ")
+        elif character.isascii() or character.isspace():
+            normalized_chars.append(character)
+        else:
+            had_alignment_artifact = True
+            normalized_chars.append(" ")
+    normalized = re.sub(r"\s+", " ", "".join(normalized_chars)).strip()
+    return normalized, had_alignment_artifact
+
+
+def _binary_utf16_contains_secret(text: str) -> bool:
+    normalized, had_alignment_artifact = _normalize_binary_utf16_text(text)
+    if _SECRET_VALUE.search(normalized):
+        return True
+    if not had_alignment_artifact:
+        return False
+    for match in re.finditer(
+        r"(?:bearer|api|password|secret|token|cookie|authorization|private|access|refresh|"
+        r"-----begin [a-z ]*private key-----)",
+        normalized,
+        re.IGNORECASE,
+    ):
+        start = match.start()
+        preceding = normalized[start - 1] if start else ""
+        if preceding.isalnum() and not preceding.isupper():
+            continue
+        if _SECRET_VALUE.match(normalized[start:]):
+            return True
+    return False
+
+
 def _binary_archive_serial_match(
     data: bytes,
     serial_sha256: str | None,
@@ -2193,9 +2257,10 @@ def _evidence_content_findings(
             findings.append(f"redaction: {path}: binary archive contains the unredacted device serial")
         for byteorder in ("little", "big"):
             for run in _binary_utf16_text_runs(data, byteorder):
-                if _SECRET_VALUE.search(run):
+                normalized_run, _ = _normalize_binary_utf16_text(run)
+                if _binary_utf16_contains_secret(run):
                     findings.append(f"redaction: {path}: binary archive contains a secret-like value")
-                if _RAW_SERIAL_VALUE.search(run):
+                if _RAW_SERIAL_VALUE.search(normalized_run):
                     findings.append(f"redaction: {path}: binary archive contains a raw serial assignment or ADB output")
         archive_text = data.decode("latin-1")
         if _SECRET_VALUE.search(archive_text):
@@ -4480,11 +4545,13 @@ def capture_receipt(
     screen_capability = _screen_capability(width, height, density)
     if slot_id == "Large-screen" and not _is_large_screen_capability(screen_capability):
         raise BlockedError("Large-screen capture requires a measured minimum display dimension of at least 600dp")
+    captured_at = datetime.now(timezone.utc).replace(microsecond=0)
+    captured_at_text = captured_at.isoformat().replace("+00:00", "Z")
     receipt = {
         "receipt_kind": RECEIPT_KIND,
         "schema_version": SCHEMA_VERSION,
-        "receipt_id": f"{slot_id}-{serial_digest[:12]}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
-        "generated_at": utc_now(),
+        "receipt_id": f"{slot_id}-{serial_digest[:12]}-{captured_at.strftime('%Y%m%dT%H%M%SZ')}",
+        "generated_at": captured_at_text,
         "aggregate_status": "NOT RUN",
         "operator": {"id": operator_id, "authorization_ref": authorization_ref},
         "device": {
