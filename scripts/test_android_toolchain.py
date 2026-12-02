@@ -571,6 +571,11 @@ class AndroidToolchainTests(unittest.TestCase):
             "bad",
             {"entry": "entries/gawk/1.0.0"},
             {"version": "1.0.0", "entry": "entries/gawk/1.0.0"},
+            {"version": 30, "entry": "entries/gawk/1.0.0", "entrypoint_sha256": {}},
+            {"version": True, "entry": "entries/gawk/1.0.0", "entrypoint_sha256": {}},
+            {"version": "1.0.0", "entry": 7, "entrypoint_sha256": {}},
+            {"version": " 1.0.0", "entry": "entries/gawk/1.0.0", "entrypoint_sha256": {}},
+            {"version": "1.0.0", "entry": "entries/gawk/1.0.0", "entrypoint_sha256": {"bin/gawk": 7}},
         ):
             store.state_path.write_text(
                 json.dumps({
@@ -856,9 +861,9 @@ class AndroidToolchainTests(unittest.TestCase):
         try:
             store._sync_resource_aliases(old_active)
             old_target = (self.root / ".t" / "gawk").resolve()
-            with patch("android_toolchain.os.replace", side_effect=OSError("publish failed")):
-                with self.assertRaisesRegex(TransactionError, "resource alias"):
-                    store._sync_resource_aliases(new_active)
+            with patch("android_toolchain.os.replace", side_effect=OSError("publish failed")), \
+                self.assertRaisesRegex(TransactionError, "resource alias"):
+                store._sync_resource_aliases(new_active)
         except OSError as exc:
             self.skipTest(f"symlink test unavailable: {exc}")
 

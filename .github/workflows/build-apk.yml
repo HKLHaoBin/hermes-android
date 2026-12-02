@@ -52,6 +52,16 @@ jobs:
           javac --release 17 -Xlint:all -d build/native-policy android/app/src/main/java/io/github/hermesandroid/FileChooserMimeTypes.java android/native-tests/FileChooserMimeTypesTest.java
           java -cp build/native-policy io.github.hermesandroid.FileChooserMimeTypesTest
 
+      - name: Android process and selection policy regressions
+        run: |
+          javac --release 17 -Xlint:all -d build/native-policy \
+            android/app/src/main/java/io/github/hermesandroid/ProcSweepPolicy.java \
+            android/app/src/main/java/io/github/hermesandroid/ToolchainSelectionPolicy.java \
+            android/native-tests/ProcSweepPolicyTest.java \
+            android/native-tests/ToolchainSelectionPolicyTest.java
+          java -cp build/native-policy io.github.hermesandroid.ProcSweepPolicyTest
+          java -cp build/native-policy io.github.hermesandroid.ToolchainSelectionPolicyTest
+
       - name: Job ledger contract regressions
         run: python3 scripts/test_job_ledger_contract.py
 

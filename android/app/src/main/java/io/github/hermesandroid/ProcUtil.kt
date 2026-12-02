@@ -324,7 +324,13 @@ object ProcUtil {
                 val environment = launchEnvironment(proc.pid) ?: return emptyList<Proc>() to false
                 val markerEvidence = environment.rootPath == rootPath &&
                     environment.marker != null && ownedMarkers.contains(environment.marker)
-                val legacyEvidence = hasLegacyIdentity(proc.cmdline)
+                val legacyEvidence = ProcSweepPolicy.legacySeedEvidence(
+                    proc.pid,
+                    proc.startTime,
+                    seedByPid[proc.pid]?.legacy == true,
+                    expectedStarts[proc.pid],
+                    hasLegacyIdentity(proc.cmdline),
+                )
                 if (markerEvidence || legacyEvidence) evidencePids.add(proc.pid)
             }
             var changed: Boolean

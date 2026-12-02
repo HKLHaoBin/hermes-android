@@ -1155,13 +1155,13 @@ object ToolchainManager {
             val hashKeys = hashes.keys()
             while (hashKeys.hasNext()) {
                 val hashKey = hashKeys.next()
-                val hash = hashes.optString(hashKey, "")
-                if (hashKey.isBlank() || !hash.matches(Regex("[0-9a-f]{64}"))) return false
+                if (!ToolchainSelectionPolicy.isCanonicalText(hashKey) ||
+                    !ToolchainSelectionPolicy.isSha256(hashes.opt(hashKey))) {
+                    return false
+                }
             }
-            if (
-                selected.optString("version").isBlank() ||
-                selected.optString("entry").isBlank()
-            ) {
+            if (!ToolchainSelectionPolicy.isCanonicalText(selected.opt("version")) ||
+                !ToolchainSelectionPolicy.isCanonicalText(selected.opt("entry"))) {
                 return false
             }
         }
@@ -1169,8 +1169,9 @@ object ToolchainManager {
     }
 
     private fun validState(state: JSONObject, catalog: JSONObject): Boolean =
-        state.optInt("schema_version", 0) == SCHEMA_VERSION &&
-            state.optString("catalog_id") == catalog.optString("catalog_id") &&
+        ToolchainSelectionPolicy.isSchemaVersion(state.opt("schema_version"), SCHEMA_VERSION) &&
+            ToolchainSelectionPolicy.isCanonicalText(state.opt("catalog_id")) &&
+            state.opt("catalog_id") == catalog.opt("catalog_id") &&
             validSelectionMap(state.optJSONObject("active")) &&
             validSelectionMap(state.optJSONObject("previous")) &&
             (!state.has("rejected") || validSelectionMap(state.optJSONObject("rejected")))

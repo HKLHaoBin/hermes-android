@@ -270,6 +270,16 @@ def _valid_storage_generation(version: str, generation: str) -> bool:
     return generation.startswith(prefix) and _HEX12.fullmatch(generation[len(prefix):]) is not None
 
 
+def _canonical_selection_text(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value == value.strip()
+        and not any(character.isspace() for character in value)
+        and not any(ord(character) < 0x20 for character in value)
+    )
+
+
 def _atomic_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
@@ -946,14 +956,11 @@ class ToolchainStore:
                 if (
                     not isinstance(package, str)
                     or not isinstance(selected, dict)
-                    or not isinstance(selected.get("version"), str)
-                    or not selected.get("version")
-                    or not isinstance(selected.get("entry"), str)
-                    or not selected.get("entry")
+                    or not _canonical_selection_text(selected.get("version"))
+                    or not _canonical_selection_text(selected.get("entry"))
                     or not isinstance(selected.get("entrypoint_sha256"), dict)
                     or not all(
-                        isinstance(relative, str)
-                        and bool(relative)
+                        _canonical_selection_text(relative)
                         and isinstance(digest, str)
                         and _HEX64.fullmatch(digest)
                         for relative, digest in selected.get("entrypoint_sha256", {}).items()
@@ -983,14 +990,11 @@ class ToolchainStore:
                 if (
                     not isinstance(package, str)
                     or not isinstance(selected, dict)
-                    or not isinstance(selected.get("version"), str)
-                    or not selected.get("version")
-                    or not isinstance(selected.get("entry"), str)
-                    or not selected.get("entry")
+                    or not _canonical_selection_text(selected.get("version"))
+                    or not _canonical_selection_text(selected.get("entry"))
                     or not isinstance(selected.get("entrypoint_sha256"), dict)
                     or not all(
-                        isinstance(relative, str)
-                        and bool(relative)
+                        _canonical_selection_text(relative)
                         and isinstance(digest, str)
                         and _HEX64.fullmatch(digest)
                         for relative, digest in selected.get("entrypoint_sha256", {}).items()

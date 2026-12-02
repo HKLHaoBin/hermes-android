@@ -21,6 +21,11 @@ class AndroidToolchainSourceTests(unittest.TestCase):
         cls.runtime_env = (KOTLIN / "RuntimeEnv.kt").read_text(encoding="utf-8")
         cls.hermes_service = (KOTLIN / "HermesService.kt").read_text(encoding="utf-8")
         cls.proc_util = (KOTLIN / "ProcUtil.kt").read_text(encoding="utf-8")
+        cls.toolchain_manager = (KOTLIN / "ToolchainManager.kt").read_text(encoding="utf-8")
+        cls.proc_policy = (KOTLIN / "ProcSweepPolicy.java").read_text(encoding="utf-8")
+        cls.selection_policy = (KOTLIN / "ToolchainSelectionPolicy.java").read_text(encoding="utf-8")
+        cls.proc_policy_test = (ROOT / "android/native-tests/ProcSweepPolicyTest.java").read_text(encoding="utf-8")
+        cls.selection_policy_test = (ROOT / "android/native-tests/ToolchainSelectionPolicyTest.java").read_text(encoding="utf-8")
         cls.relocator = (ROOT / "scripts/relocate_payload.py").read_text(encoding="utf-8")
         cls.terminal_stage = (ROOT / "scripts/stage_android_terminal.py").read_text(encoding="utf-8")
         cls.runtime_fixes = (ROOT / "scripts/android_runtime_fixes.py").read_text(encoding="utf-8")
@@ -284,6 +289,26 @@ class AndroidToolchainSourceTests(unittest.TestCase):
             self.hermes_service.index("launchNow(generation)", relaunch_start),
         )
 
+    def test_legacy_sweep_policy_is_seed_and_start_bound(self):
+        self.assertIn("legacySeedEvidence", self.proc_util)
+        self.assertIn("seedByPid[proc.pid]?.legacy == true", self.proc_util)
+        self.assertIn("expectedStarts[proc.pid]", self.proc_util)
+        self.assertIn("seededLegacy", self.proc_policy)
+        self.assertIn("expectedStart.equals(observedStart)", self.proc_policy)
+        self.assertIn("!ProcSweepPolicy.legacySeedEvidence", self.proc_policy_test)
+
+    def test_native_selection_policy_rejects_coerced_json_values(self):
+        self.assertIn("selected.opt(\"version\")", self.toolchain_manager)
+        self.assertIn("selected.opt(\"entry\")", self.toolchain_manager)
+        self.assertIn("hashes.opt(hashKey)", self.toolchain_manager)
+        self.assertIn("isSchemaVersion", self.toolchain_manager)
+        self.assertIn("isCanonicalText", self.selection_policy)
+        self.assertIn("Character.isWhitespace", self.selection_policy)
+        self.assertIn("isSha256", self.selection_policy)
+        self.assertIn("Integer.valueOf(30)", self.selection_policy_test)
+        self.assertIn("Boolean.TRUE", self.selection_policy_test)
+        self.assertIn("isSha256(Integer.valueOf(1))", self.selection_policy_test)
+
     def test_terminal_staging_preserves_approved_toolchain_environment(self):
         for key in ("PATH", "LD_LIBRARY_PATH", "HERMES_ANDROID_LAUNCH_ID", "HERMES_ANDROID_TOOLCHAIN_ROOT", "HERMES_ANDROID_TOOLCHAIN_CATALOG", "HERMES_ANDROID_TOOLCHAIN_SCRIPT", "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD"):
             self.assertIn(f'"{key}"', self.terminal_stage)
@@ -500,7 +525,8 @@ class LocalEnvironment:
         for marker in ("facts.json", ".staging", "active.json", "previous.json"):
             self.assertIn(marker, manager)
         self.assertIn("val directoryAllowed", manager)
-        self.assertIn('state.optString("catalog_id")', manager)
+        self.assertIn('state.opt("catalog_id")', manager)
+        self.assertIn('catalog.opt("catalog_id")', manager)
         self.assertIn("validSelectionMap(state.optJSONObject(\"active\"))", manager)
         self.assertIn("validSelectionMap(state.optJSONObject(\"previous\"))", manager)
         self.assertIn("activeTreeValid(context, catalog, records, name, active", manager)
@@ -934,6 +960,9 @@ class LocalEnvironment:
         self.assertIn("scripts/test_job_ledger_source.py", self.workflow)
         self.assertIn("scripts/test_android_toolchain.py", self.workflow)
         self.assertIn("scripts/test_termux_catalog.py", self.workflow)
+        self.assertIn("Android process and selection policy regressions", self.workflow)
+        self.assertIn("ProcSweepPolicyTest.java", self.workflow)
+        self.assertIn("ToolchainSelectionPolicyTest.java", self.workflow)
 
     def test_workflow_requires_real_locked_toolchain_artifacts(self):
         self.assertIn("scripts/fetch_toolchain_artifacts.py", self.workflow)
