@@ -118,7 +118,7 @@
     },
     "installed_path": {
       "type": "string",
-      "pattern": "^(?!.*(?:^|/)\\.\\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\\r\\n]+\\.apk(?![\\s\\S])"
+      "pattern": "^(?!.*(?:^|/)\\.\\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\\\\\\x00-\\x1f\\x7f-\\x9f]+\\.apk(?![\\s\\S])"
     },
     "status": {
       "type": "string",
@@ -364,7 +364,7 @@
         "path": {
           "type": "string",
           "minLength": 1,
-          "pattern": "^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\\.\\.(?:/|$))[^\\\\\\r\\n]+(?![\\s\\S])",
+          "pattern": "^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\\.\\.(?:/|$))[^\\\\\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])",
           "allOf": [{ "pattern": "\\S" }]
         },
         "sha256": { "$ref": "#/$defs/sha256" },

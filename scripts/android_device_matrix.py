@@ -276,9 +276,10 @@ _SAFE_REPOSITORY_IDENTITIES = frozenset({
     EXPECTED_REPOSITORY,
     "ExampleOwner/example-repo",
     "OtherOwner/other-repo",
+    "Cloudflare/workers",
     "owner/repo",
 })
-_SAFE_REPOSITORY_OWNERS = frozenset({"hklhaobin", "exampleowner", "otherowner", "owner"})
+_SAFE_REPOSITORY_OWNERS = frozenset({"hklhaobin", "exampleowner", "otherowner", "cloudflare", "owner"})
 _SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256", "preconditions_sha256", "data_before_sha256", "data_after_sha256"})
 _SAFE_DIAGNOSTIC_PATH_ROOTS = frozenset({"receipt", "operator", "device", "artifact", "preconditions", "tests", "evidence", "payload", "runtime", "build", "apk"})
 _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
@@ -388,8 +389,8 @@ _SAFE_PROOF_DIAGNOSTIC_PATHS = frozenset({
     ("measurements", "service_state"), ("measurements", "minimum_dimension_dp"), ("measurements", "surfaces"),
     ("measurements", "observed_state"),
 })
-_INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\r\n]+\.apk(?![\s\S])")
-_EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\r\n]+(?![\s\S])")
+_INSTALLED_PATH = re.compile(r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|product/app|system/app|system/priv-app)/[^\\\x00-\x1f\x7f-\x9f]+\.apk(?![\s\S])")
+_EVIDENCE_PATH = re.compile(r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\x00-\x1f\x7f-\x9f]+(?![\s\S])")
 _KNOWN_PRECONDITION_PATTERN = (
     r"^(?!.*[\x00-\x1f\x7f-\x9f])"
     r"(?!.*[uU][nN][kK][nN][oO][wW][nN])"
@@ -403,6 +404,7 @@ _KNOWN_PRECONDITION_PATTERN = (
 _KNOWN_IDENTITY_PATTERN = _KNOWN_PRECONDITION_PATTERN
 _RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+|Hermes-Android)\.apk(?![\s\S])"
 _RELEASE_APK_FILENAME = re.compile(_RELEASE_APK_FILENAME_PATTERN)
+_DIAGNOSTIC_ALIGNMENT_SEPARATOR = r"[\u00a0\u1680\u1800-\u180a\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]"
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -1297,6 +1299,23 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
 
 def _redact_unknown_diagnostic_text(text: str) -> str:
     sanitized = _SECRET_VALUE.sub("<redacted-secret>", text)
+    alignment_marker = "\ue000"
+    sanitized = re.sub(_DIAGNOSTIC_ALIGNMENT_SEPARATOR, alignment_marker, sanitized)
+
+    def replace_aligned_token(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        parts = raw.split(alignment_marker)
+        compact = "".join(parts)
+        if any(part.isupper() and len(part) >= 2 for part in parts) and _unknown_sensitive_diagnostic_token(compact):
+            return "<unknown-serial>"
+        return raw
+
+    sanitized = re.sub(
+        rf"(?<![A-Za-z0-9])(?:[A-Za-z0-9]{{1,16}}(?:{re.escape(alignment_marker)}+[A-Za-z0-9]{{1,16}})+)(?![A-Za-z0-9])",
+        replace_aligned_token,
+        sanitized,
+    )
+    sanitized = sanitized.replace(alignment_marker, " ")
 
     def replace_token(match: re.Match[str]) -> str:
         token = match.group(0)

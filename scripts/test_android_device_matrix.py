@@ -1050,6 +1050,61 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         for exact_path in ("device.device_id", "RD-ID-01.evidence[0].bytes"):
             self.assertIn(exact_path, matrix._redact_unknown_diagnostic_text(f"exact path: {exact_path}"))
 
+    def test_unicode_alignment_serial_diagnostics_are_redacted(self):
+        raw_token = "ABC\u2003DEFGHIJK"
+        rendered = matrix._redact_unknown_diagnostic_text(f"unknown test id: {raw_token}")
+        self.assertNotIn(raw_token, rendered)
+        self.assertIn("<unknown-serial>", rendered)
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr):
+            exit_code = matrix.main([
+                "record", "--receipt", "missing-receipt.json", "--test-id", raw_token,
+                "--status", "PASS", "--observed", "observed", "--reason", "reason",
+            ])
+        self.assertEqual(exit_code, matrix.EXIT_FAIL)
+        self.assertNotIn(raw_token, stderr.getvalue())
+
+    def test_path_fields_reject_c0_c1_controls_through_validate_record_and_gate(self):
+        control_values = (
+            "/data/app/~~captured/base\x00.apk",
+            "evidence/status\x7f.log",
+        )
+        for bad_path in control_values:
+            with self.subTest(path=bad_path):
+                receipt = receipt_fixture()
+                if bad_path.startswith("/data/app"):
+                    receipt["tests"][0]["installed_apk"]["package_path"] = bad_path
+                else:
+                    receipt["tests"][0]["evidence"] = [{"path": bad_path, "sha256": "a" * 64, "kind": "json"}]
+                errors = matrix.validate_receipt(receipt)
+                self.assertTrue(errors)
+
+                gate = matrix.evaluate_gate(
+                    [receipt],
+                    matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                    expected_artifact=artifact_fixture(),
+                    expected_run_id="12345",
+                )
+                self.assertEqual(gate["status"], "BLOCKED")
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    receipt_path = root / "receipt.json"
+                    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                    evidence = root / "safe.txt"
+                    evidence.write_text("safe evidence\n", encoding="utf-8")
+                    with self.assertRaises(matrix.HarnessError):
+                        matrix.record_test(
+                            receipt_path,
+                            "RD-ID-01",
+                            status="FAIL",
+                            observed="Path rejected",
+                            reason="Control character rejected",
+                            failure_class="device",
+                            evidence_paths=[evidence],
+                            evidence_kinds=["device-metadata"],
+                        )
+
     def test_public_package_prefixes_are_denied_outside_canonical_paths_and_evidence(self):
         for raw_value in ("io.abcdefghijk", "com.R58M1234567"):
             with self.subTest(raw_value=raw_value), tempfile.TemporaryDirectory() as tmp:
@@ -3826,6 +3881,9 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 repo="example-repo",
             )
             self.assertEqual(manifest["build"]["repository"], "ExampleOwner/example-repo")
+            cloudflare_artifact = artifact_fixture()
+            cloudflare_artifact["build"]["repository"] = "Cloudflare/workers"
+            self.assertEqual(matrix.validate_artifact(cloudflare_artifact), [])
             for unsafe_repository in ("Abcdefghi/hermes-android", "abc-defghi/hermes-android", "abc_defghi/hermes-android"):
                 with self.subTest(repository=unsafe_repository), self.assertRaises(matrix.HarnessError):
                     matrix.build_artifact_manifest(
