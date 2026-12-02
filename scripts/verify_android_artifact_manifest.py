@@ -247,6 +247,12 @@ def main(argv: list[str] | None = None) -> int:
     except _ArgumentUsageError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    except HarnessError as exc:
+        print(f"ERROR: {_safe_diagnostic_value(exc)}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        print("ERROR: artifact manifest input validation failed; diagnostics suppressed", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

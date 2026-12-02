@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from android_device_matrix import EXIT_USAGE, HarnessError, _ArgumentUsageError, _SafeArgumentParser, _safe_path_diagnostic, _write_json_atomic, build_artifact_manifest, load_json
+from android_device_matrix import EXIT_USAGE, HarnessError, _ArgumentUsageError, _SafeArgumentParser, _safe_diagnostic_value, _safe_path_diagnostic, _write_json_atomic, build_artifact_manifest, load_json
 from verify_android_artifact_manifest import derive_payload_id, read_apk_metadata, validate_payload_sources
 
 
@@ -107,6 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     except _ArgumentUsageError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    except HarnessError as exc:
+        print(f"ERROR: {_safe_diagnostic_value(exc)}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        print("ERROR: artifact manifest input validation failed; diagnostics suppressed", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

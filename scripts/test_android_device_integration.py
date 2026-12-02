@@ -10,6 +10,7 @@ import argparse
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -126,6 +127,68 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
         for required in ("artifact_name", "run_id", "head_sha", "payload_id", "webui_revision"):
             with self.subTest(required=required):
                 self.assertIn(required, self.harness)
+
+    def test_manifest_cli_boundaries_redact_missing_serial_like_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing-R58M1234567.json"
+            builder_args = [
+                sys.executable,
+                str(MANIFEST_BUILDER),
+                "--apk", str(missing),
+                "--output", str(root / "artifact.json"),
+                "--runtime-meta", str(missing),
+                "--install-stamp", str(missing),
+                "--payload-manifest", str(missing),
+                "--payload-zip", str(missing),
+                "--aapt", str(missing),
+                "--webui-revision-file", str(missing),
+                "--signer-file", str(missing),
+                "--application-id", "io.github.hkhaobin.hermeswebui",
+                "--version-name", "0.1.2",
+                "--version-code", "99",
+                "--repository", "ExampleOwner/example-repo",
+                "--workflow", "Build APK",
+                "--artifact-name", "apk",
+                "--run-id", "12345",
+                "--head-sha", "c" * 40,
+            ]
+            verifier_args = [
+                sys.executable,
+                str(MANIFEST_VERIFIER),
+                "--manifest", str(missing),
+                "--apk", str(missing),
+                "--payload-manifest", str(missing),
+                "--payload-artifact-manifest", str(missing),
+                "--payload-zip", str(missing),
+                "--runtime-meta", str(missing),
+                "--install-stamp", str(missing),
+                "--webui-revision-file", str(missing),
+                "--release-cert-file", str(missing),
+                "--aapt", str(missing),
+                "--signer-sha256", "b" * 64,
+                "--repository", "ExampleOwner/example-repo",
+                "--workflow", "Build APK",
+                "--artifact-name", "apk",
+                "--run-id", "12345",
+                "--head-sha", "c" * 40,
+            ]
+            for command in (builder_args, verifier_args):
+                with self.subTest(script=Path(command[1]).name):
+                    completed = subprocess.run(
+                        command,
+                        cwd=ROOT,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
+                    rendered = completed.stdout + completed.stderr
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertNotIn("Traceback", rendered)
+                    self.assertNotIn("R58M1234567", rendered)
+                    self.assertNotIn(str(missing), rendered)
+                    self.assertIn("ERROR:", completed.stderr)
 
     def test_manifest_verifier_rejects_non_object_upstream_sections(self):
         for required in (

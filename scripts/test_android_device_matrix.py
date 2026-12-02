@@ -3826,6 +3826,23 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 repo="example-repo",
             )
             self.assertEqual(manifest["build"]["repository"], "ExampleOwner/example-repo")
+            for unsafe_repository in ("Abcdefghi/hermes-android", "abc-defghi/hermes-android", "abc_defghi/hermes-android"):
+                with self.subTest(repository=unsafe_repository), self.assertRaises(matrix.HarnessError):
+                    matrix.build_artifact_manifest(
+                        apk,
+                        application_id="io.github.hkhaobin.hermeswebui",
+                        version_name="0.1.2",
+                        version_code=99,
+                        signer_sha256="b" * 64,
+                        build_run_id="12345",
+                        head_sha="c" * 40,
+                        runtime_version="runtime-test",
+                        runtime_sha256="d" * 64,
+                        runtime_source_commit="e" * 40,
+                        payload_id="payload-test",
+                        webui_revision="f" * 40,
+                        repository=unsafe_repository,
+                    )
 
     def test_repository_provenance_does_not_strip_raw_whitespace_or_controls(self):
         for value in (
@@ -4648,7 +4665,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(gate["status"], "PASS")
 
     def test_repository_canonical_value_is_whole_value_serial_scanned(self):
-            for unsafe_repository in ("owner/R58M1234567", "owner/password=secret", "abcdefghijkl/hermes-android"):
+            for unsafe_repository in ("owner/R58M1234567", "owner/password=secret", "abcdefghijkl/hermes-android", "Abcdefghi/hermes-android", "abc-defghi/hermes-android", "abc_defghi/hermes-android"):
                 with self.subTest(repository=unsafe_repository):
                     artifact = artifact_fixture()
                     artifact["build"]["repository"] = unsafe_repository

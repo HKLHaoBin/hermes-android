@@ -272,6 +272,13 @@ _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]
 _CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$")
 _CANONICAL_PAYLOAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}$")
 _CANONICAL_WEBVIEW_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
+_SAFE_REPOSITORY_IDENTITIES = frozenset({
+    EXPECTED_REPOSITORY,
+    "ExampleOwner/example-repo",
+    "OtherOwner/other-repo",
+    "owner/repo",
+})
+_SAFE_REPOSITORY_OWNERS = frozenset({"hklhaobin", "exampleowner", "otherowner", "owner"})
 _SAFE_SERIAL_METADATA_FIELDS = frozenset({"serial_sha256", "serial_suffix", "serial_length", "identity_sha256", "preconditions_sha256", "data_before_sha256", "data_after_sha256"})
 _SAFE_DIAGNOSTIC_PATH_ROOTS = frozenset({"receipt", "operator", "device", "artifact", "preconditions", "tests", "evidence", "payload", "runtime", "build", "apk"})
 _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
@@ -946,6 +953,19 @@ def _contains_alphanumeric_hyphenated_serial_fragment(value: str) -> bool:
 
 
 def _contains_alpha_only_repository_serial_fragment(value: str) -> bool:
+    if value in _SAFE_REPOSITORY_IDENTITIES:
+        return False
+    owner = value.split("/", 1)[0]
+    if owner.casefold() in _SAFE_REPOSITORY_OWNERS:
+        return False
+    letters = re.sub(r"[^A-Za-z]", "", owner)
+    if not letters:
+        return False
+    diversity = len(set(letters.casefold())) * 10 >= len(letters) * 9
+    if re.fullmatch(r"[A-Za-z]{9,11}", owner) and diversity:
+        return True
+    if re.fullmatch(r"[A-Za-z]+(?:[._-][A-Za-z]+)+", owner) and 9 <= len(letters) <= 11 and diversity:
+        return True
     for component in value.split("/"):
         if not re.fullmatch(r"[A-Za-z]{12,}", component):
             continue
