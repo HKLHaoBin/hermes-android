@@ -623,6 +623,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
     def test_canonical_stable_values_scan_embedded_serials_through_receipt_artifact_and_gate(self):
         unsafe_fingerprint = "google/pixel/pixel8:13/2026/R58M1234567:user/release-keys"
         unsafe_version = "0.1.2~R58M1234567"
+        unsafe_serial = "ABC-123-456"
+        unsafe_payload_id = "0.1.2~ABC-123-456-0123456789ab-webui-0123456789abcdef"
         safe_receipt = receipt_fixture()
         self.assertEqual(matrix.validate_receipt(safe_receipt), [])
         safe_artifact = artifact_fixture()
@@ -644,14 +646,35 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn(unsafe_version, artifact_rendered)
         self.assertTrue(any("redaction" in error.lower() for error in artifact_errors), artifact_errors)
 
+        serial_receipt = receipt_fixture()
+        serial_receipt["device"].update(
+            serial_sha256=hashlib.sha256(unsafe_serial.encode("utf-8")).hexdigest(),
+            serial_suffix=unsafe_serial[-4:],
+            serial_length=len(unsafe_serial),
+        )
+        serial_receipt["artifact"]["apk"]["filename"] = f"hermes-android-{unsafe_serial}.apk"
+        serial_receipt["artifact"]["runtime"]["payload_id"] = unsafe_payload_id
+        serial_errors = matrix.validate_receipt(serial_receipt)
+        serial_rendered = "\n".join(serial_errors)
+        self.assertTrue(serial_errors)
+        self.assertNotIn(unsafe_serial, serial_rendered)
+        self.assertTrue(any("redaction" in error.lower() for error in serial_errors), serial_errors)
+
         with tempfile.TemporaryDirectory() as tmp:
             unsafe_artifact = artifact_fixture()
             unsafe_artifact["runtime"]["version"] = unsafe_version
+            unsafe_artifact["apk"]["filename"] = f"hermes-android-{unsafe_serial}.apk"
+            unsafe_artifact["runtime"]["payload_id"] = unsafe_payload_id
             bad_root = Path(tmp) / "bad"
             bad_receipt = self._materialize_pass_receipt(
                 bad_root,
                 artifact=unsafe_artifact,
-                device_updates={"build_fingerprint": unsafe_fingerprint},
+                device_updates={
+                    "build_fingerprint": unsafe_fingerprint,
+                    "serial_sha256": hashlib.sha256(unsafe_serial.encode("utf-8")).hexdigest(),
+                    "serial_suffix": unsafe_serial[-4:],
+                    "serial_length": len(unsafe_serial),
+                },
             )
             receipts = [bad_receipt]
             roots = [bad_root]
@@ -669,35 +692,37 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(gate["status"], "BLOCKED")
             self.assertNotIn(unsafe_fingerprint, json.dumps(gate))
             self.assertNotIn(unsafe_version, json.dumps(gate))
+            self.assertNotIn(unsafe_serial, json.dumps(gate))
+            self.assertNotIn(unsafe_payload_id, json.dumps(gate))
 
     def test_binary_screenshot_metadata_rejects_utf16_secrets_for_jpeg_and_png(self):
-        secret = "password=pass"
-        screenshots = {
-            "utf16-le.jpg": _jpeg_1x1_with_app(b"COM\x00" + secret.encode("utf-16-le") + b"\x00"),
-            "utf16-be.png": _png_1x1_with_text(secret.encode("utf-16-be")),
-        }
-        for filename, data in screenshots.items():
-            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                screenshot_path = root / filename
-                screenshot_path.write_bytes(data)
-                receipt = receipt_fixture()
-                test = next(item for item in receipt["tests"] if item["id"] == "RD-WEB-01")
-                test.update(
-                    status="FAIL",
-                    observed="The screenshot metadata was rejected.",
-                    reason="Screenshot metadata must not contain secrets.",
-                    failure_class="webview",
-                    evidence=[{"path": filename, "sha256": hashlib.sha256(data).hexdigest(), "kind": "screenshot"}],
-                    started_at="2026-11-26T00:00:00Z",
-                    finished_at="2026-11-26T00:01:00Z",
-                )
-                receipt["aggregate_status"] = "FAIL"
-                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
-                rendered = "\n".join(errors)
-                self.assertTrue(errors)
-                self.assertIn("secret", rendered.lower())
-                self.assertNotIn(secret, rendered)
+        for secret in ("password=pass", "Bearer x", "password = secret"):
+            screenshots = {
+                "utf16-le.jpg": _jpeg_1x1_with_app(b"COM\x00" + secret.encode("utf-16-le") + b"\x00"),
+                "utf16-be.png": _png_1x1_with_text(secret.encode("utf-16-be")),
+            }
+            for filename, data in screenshots.items():
+                with self.subTest(secret=secret, filename=filename), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    screenshot_path = root / filename
+                    screenshot_path.write_bytes(data)
+                    receipt = receipt_fixture()
+                    test = next(item for item in receipt["tests"] if item["id"] == "RD-WEB-01")
+                    test.update(
+                        status="FAIL",
+                        observed="The screenshot metadata was rejected.",
+                        reason="Screenshot metadata must not contain secrets.",
+                        failure_class="webview",
+                        evidence=[{"path": filename, "sha256": hashlib.sha256(data).hexdigest(), "kind": "screenshot"}],
+                        started_at="2026-11-26T00:00:00Z",
+                        finished_at="2026-11-26T00:01:00Z",
+                    )
+                    receipt["aggregate_status"] = "FAIL"
+                    errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                    rendered = "\n".join(errors)
+                    self.assertTrue(errors)
+                    self.assertIn("secret", rendered.lower())
+                    self.assertNotIn(secret, rendered)
 
     def test_fail_json_rejects_numeric_serial_scalar_details_before_record_persistence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -720,7 +745,13 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 "message": "Failure details were rejected.",
                 "observed": observed,
                 "reason": reason,
-                "details": {"context": 123456789, "error_code": 7, "expected": False},
+                "details": {
+                    "context": 123456789,
+                    "actual": 12345678.9,
+                    "expected": 99999999.0,
+                    "error_code": 7,
+                    "source": False,
+                },
             }), encoding="utf-8")
             test["evidence"] = [{
                 "path": evidence_path.name,
@@ -749,6 +780,17 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     evidence_kinds=["json"],
                 )
             self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            gate_text = json.dumps(gate)
+            self.assertNotIn("12345678.9", gate_text)
+            self.assertNotIn("99999999.0", gate_text)
 
     def test_receipt_id_exemption_requires_canonical_path_and_format(self):
         valid_id = "A13-Google-aaaaaaaaaaaa-20261126T000000Z"
@@ -2987,13 +3029,14 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
 
     def test_receipt_serial_scan_exempts_only_canonical_artifact_filename_and_run_id(self):
         raw_serial = "123456789"
+        actual_serial = "ABCDEF123"
         receipt = receipt_fixture()
         receipt["artifact"]["apk"]["filename"] = f"hermes-android-{raw_serial}.apk"
         receipt["artifact"]["build"]["run_id"] = raw_serial
         receipt["device"].update(
-            serial_sha256=hashlib.sha256(raw_serial.encode("utf-8")).hexdigest(),
-            serial_suffix=raw_serial[-4:],
-            serial_length=len(raw_serial),
+            serial_sha256=hashlib.sha256(actual_serial.encode("utf-8")).hexdigest(),
+            serial_suffix=actual_serial[-4:],
+            serial_length=len(actual_serial),
         )
         self.assertEqual(matrix.validate_receipt(receipt), [])
         receipt["tests"][0]["reason"] = raw_serial

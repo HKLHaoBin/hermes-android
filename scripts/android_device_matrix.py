@@ -24,6 +24,7 @@ import tempfile
 import zlib
 from collections import OrderedDict
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, NoReturn
@@ -927,7 +928,20 @@ def _canonical_composite_value_has_unsafe_serial(
     *,
     split_pattern: str,
     allow_numeric_components: bool = False,
+    serial_sha256: str | None = None,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+    serial_scan_budget: _SerialScanBudget | None = None,
 ) -> bool:
+    if serial_sha256 and _serial_digest_matches_uncached(
+        value,
+        serial_sha256,
+        serial_suffix,
+        serial_length,
+        serial_scan_budget=serial_scan_budget,
+        force_fallback=True,
+    ):
+        return True
     if _contains_numeric_hyphenated_serial_fragment(value):
         return True
     return any(
@@ -937,7 +951,15 @@ def _canonical_composite_value_has_unsafe_serial(
     )
 
 
-def _canonical_value_has_unsafe_serial(path: str, value: str) -> bool:
+def _canonical_value_has_unsafe_serial(
+    path: str,
+    value: str,
+    *,
+    serial_sha256: str | None = None,
+    serial_suffix: str | None = None,
+    serial_length: int | None = None,
+    serial_scan_budget: _SerialScanBudget | None = None,
+) -> bool:
     segments = _diagnostic_path_segments(path)
     is_artifact_filename = segments == ("artifact", "apk", "filename") or (
         len(segments) >= 4
@@ -949,16 +971,45 @@ def _canonical_value_has_unsafe_serial(path: str, value: str) -> bool:
         )
     )
     if is_artifact_filename:
-        return _canonical_composite_value_has_unsafe_serial(value, split_pattern=r"[._~-]+", allow_numeric_components=True)
+        return _canonical_composite_value_has_unsafe_serial(
+            value,
+            split_pattern=r"[._~-]+",
+            allow_numeric_components=True,
+            serial_sha256=serial_sha256,
+            serial_suffix=serial_suffix,
+            serial_length=serial_length,
+            serial_scan_budget=serial_scan_budget,
+        )
     if segments == ("artifact", "runtime", "payload_id"):
         if _CANONICAL_PAYLOAD_ID.fullmatch(value):
             version = value.rsplit("-webui-", 1)[0].rsplit("-", 1)[0]
-            return _canonical_composite_value_has_unsafe_serial(version, split_pattern=r"[._~-]+")
-        return _canonical_composite_value_has_unsafe_serial(value, split_pattern=r"[._~-]+")
+            value = version
+        return _canonical_composite_value_has_unsafe_serial(
+            value,
+            split_pattern=r"[._~-]+",
+            serial_sha256=serial_sha256,
+            serial_suffix=serial_suffix,
+            serial_length=serial_length,
+            serial_scan_budget=serial_scan_budget,
+        )
     if segments == ("artifact", "apk", "version_name") or segments == ("artifact", "runtime", "version"):
-        return _canonical_composite_value_has_unsafe_serial(value, split_pattern=r"[._~-]+")
+        return _canonical_composite_value_has_unsafe_serial(
+            value,
+            split_pattern=r"[._~-]+",
+            serial_sha256=serial_sha256,
+            serial_suffix=serial_suffix,
+            serial_length=serial_length,
+            serial_scan_budget=serial_scan_budget,
+        )
     if segments == ("device", "build_fingerprint"):
-        return _canonical_composite_value_has_unsafe_serial(value, split_pattern=r"[/ :.]+")
+        return _canonical_composite_value_has_unsafe_serial(
+            value,
+            split_pattern=r"[/ :.]+",
+            serial_sha256=serial_sha256,
+            serial_suffix=serial_suffix,
+            serial_length=serial_length,
+            serial_scan_budget=serial_scan_budget,
+        )
     return False
 
 
@@ -1316,7 +1367,14 @@ def _redaction_findings(
             or _canonical_digest_value_allowed(schema_path, value)
             or _canonical_stable_value_allowed(schema_path, value)
         )
-        unsafe_canonical_value = canonical_exemption and _canonical_value_has_unsafe_serial(schema_path, value)
+        unsafe_canonical_value = canonical_exemption and _canonical_value_has_unsafe_serial(
+            schema_path,
+            value,
+            serial_sha256=serial_sha256,
+            serial_suffix=serial_suffix,
+            serial_length=serial_length,
+            serial_scan_budget=budget,
+        )
         if unsafe_canonical_value or (
             not canonical_exemption
             and _contains_public_serial_like_token(
@@ -1584,15 +1642,18 @@ def _binary_printable_runs(data: bytes) -> Iterable[bytes]:
 
 
 def _binary_utf16_text_runs(data: bytes, byteorder: str) -> Iterable[str]:
-    """Yield bounded printable UTF-16 runs from opaque image bytes."""
+    """Yield bounded printable UTF-16 text while preserving whitespace."""
     order = "little" if byteorder == "little" else "big"
     for alignment in (0, 1):
         chars: list[str] = []
         for offset in range(alignment, len(data) - 1, 2):
             codepoint = int.from_bytes(data[offset:offset + 2], order)
             character = chr(codepoint)
-            if character.isprintable() and not character.isspace():
+            if character.isprintable() or character.isspace():
                 chars.append(character)
+                if len(chars) >= _MAX_PNG_METADATA_BYTES:
+                    yield "".join(chars)
+                    chars = []
                 continue
             if len(chars) >= 9:
                 yield "".join(chars)
@@ -2661,6 +2722,17 @@ def _failure_evidence_errors(
     return errors
 
 
+def _numeric_scalar_has_serial_shape(value: int | float) -> bool:
+    try:
+        decimal_value = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return True
+    if not decimal_value.is_finite():
+        return True
+    normalized = format(abs(decimal_value), "f").replace(".", "").lstrip("0")
+    return len(normalized) >= 9
+
+
 def _failure_detail_errors(value: Any, path: str) -> list[str]:
     errors: list[str] = []
     if not isinstance(value, dict):
@@ -2678,7 +2750,7 @@ def _failure_detail_errors(value: Any, path: str) -> list[str]:
                 errors.append(f"{child_path} must be non-empty text")
             if _SECRET_VALUE.search(child) or _contains_public_serial_like_token(child):
                 errors.append(f"{child_path} contains secret-like or serial-like content")
-        elif not isinstance(child, bool) and isinstance(child, (int, float)) and abs(child) >= 100_000_000:
+        elif not isinstance(child, bool) and isinstance(child, (int, float)) and _numeric_scalar_has_serial_shape(child):
             errors.append(f"{child_path} contains serial-like numeric content")
     return errors
 
@@ -3008,7 +3080,7 @@ def _structured_evidence_errors(
     evidence_artifact = envelope.get("artifact")
     if not isinstance(artifact, dict) or not isinstance(evidence_artifact, dict):
         errors.append(f"{test.get('id')}.structured_evidence.artifact must be an object")
-    elif not validate_artifact(artifact, check_redaction=False):
+    elif not _validate_artifact_structure(artifact):
         expected_artifact = {
             "filename": artifact.get("apk", {}).get("filename"),
             "sha256": artifact.get("apk", {}).get("sha256"),
@@ -3061,12 +3133,7 @@ def _artifact_redaction_errors(
     )
 
 
-def validate_artifact(
-    artifact: Any,
-    *,
-    serial_scan_budget: _SerialScanBudget | None = None,
-    check_redaction: bool = True,
-) -> list[str]:
+def _validate_artifact_structure(artifact: Any) -> list[str]:
     errors: list[str] = []
     if not _object_shape(
         artifact,
@@ -3110,22 +3177,22 @@ def validate_artifact(
         _sha(runtime.get("sha256"), "artifact.runtime.sha256", errors)
         _sha(runtime.get("source_commit"), "artifact.runtime.source_commit", errors, length=40)
     _sha(artifact.get("webui_revision"), "artifact.webui_revision", errors, length=40)
-    if check_redaction:
+    return errors
+
+
+def validate_artifact(
+    artifact: Any,
+    *,
+    serial_scan_budget: _SerialScanBudget | None = None,
+) -> list[str]:
+    errors = _validate_artifact_structure(artifact)
+    if isinstance(artifact, dict):
         errors.extend(_artifact_redaction_errors(artifact, serial_scan_budget=serial_scan_budget))
     return errors
 
 
-def validate_release_artifact(
-    artifact: Any,
-    *,
-    serial_scan_budget: _SerialScanBudget | None = None,
-    check_redaction: bool = True,
-) -> list[str]:
-    errors = validate_artifact(
-        artifact,
-        serial_scan_budget=serial_scan_budget,
-        check_redaction=check_redaction,
-    )
+def _validate_release_artifact_structure(artifact: Any) -> list[str]:
+    errors = _validate_artifact_structure(artifact)
     if errors or not isinstance(artifact, dict):
         return errors
     build = artifact.get("build")
@@ -3143,6 +3210,17 @@ def validate_release_artifact(
             errors.append("artifact.apk.filename must be the expected hermes-android APK file")
         if apk.get("application_id") != EXPECTED_APPLICATION_ID:
             errors.append(f"artifact.apk.application_id must be {EXPECTED_APPLICATION_ID}")
+    return errors
+
+
+def validate_release_artifact(
+    artifact: Any,
+    *,
+    serial_scan_budget: _SerialScanBudget | None = None,
+) -> list[str]:
+    errors = _validate_release_artifact_structure(artifact)
+    if isinstance(artifact, dict):
+        errors.extend(_artifact_redaction_errors(artifact, serial_scan_budget=serial_scan_budget))
     return errors
 
 
@@ -3476,10 +3554,8 @@ def validate_receipt(
     # including artifact identity, with this same bounded budget.  Keep this
     # second call structural-only so it does not create a fresh scan budget.
     errors.extend(
-        validate_release_artifact(
+        _validate_release_artifact_structure(
             receipt.get("artifact"),
-            serial_scan_budget=budget,
-            check_redaction=False,
         )
     )
     preconditions = receipt.get("preconditions")
@@ -4529,7 +4605,7 @@ def evaluate_gate(
             )
             # validate_receipt is the gate's public redaction boundary and
             # already scanned this artifact with gate_serial_budget.
-            errors.extend(validate_release_artifact(receipt.get("artifact"), check_redaction=False))
+            errors.extend(_validate_release_artifact_structure(receipt.get("artifact")))
         if errors:
             if candidate_slot is not None and not candidate_slot["required"]:
                 report = {"slot_id": candidate_slot_id, "status": "BLOCKED", "reasons": errors}

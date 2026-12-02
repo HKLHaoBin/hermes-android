@@ -175,7 +175,9 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
         public_errors = matrix.validate_artifact(manifest)
         self.assertTrue(public_errors)
         self.assertNotIn("R58M1234567", "\n".join(public_errors))
-        self.assertIn("if check_redaction:", self.harness)
+        self.assertNotIn("check_redaction", self.harness)
+        self.assertIn("def _validate_artifact_structure", self.harness)
+        self.assertIn("def _validate_release_artifact_structure", self.harness)
         self.assertIn("_artifact_redaction_errors(artifact, serial_scan_budget=serial_scan_budget)", self.harness)
         self.assertLess(self.build.index("validate-artifact"), self.build.index("actions/upload-artifact@v5"))
 
