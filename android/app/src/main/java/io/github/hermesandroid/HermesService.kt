@@ -265,7 +265,11 @@ class HermesService : Service() {
             val payloadId = manifest.getString("payload_id")
             HermesRuntime.update { it.copy(payloadId = payloadId, exitCode = null) }
 
-            val swept = ProcUtil.sweep(ToolchainManager.root(this).absolutePath, installer.root.absolutePath)
+            val swept = ProcUtil.sweep(
+                ToolchainManager.root(this).absolutePath,
+                installer.root.absolutePath,
+                RuntimeEnv.processIdentity(installer.root),
+            )
             if (!swept.complete) {
                 fail("无法完整观测残留运行时进程，拒绝启动")
                 return

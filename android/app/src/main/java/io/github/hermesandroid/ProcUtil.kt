@@ -281,17 +281,24 @@ object ProcUtil {
     }
 
     /** Kill leftovers from an earlier run (e.g. after the app process was killed). */
-    fun sweep(rootPath: String, legacyRootPath: String? = null): SweepResult {
+    fun sweep(rootPath: String, legacyRootPath: String? = null, legacyIdentity: String? = null): SweepResult {
         // The durable root and launch marker identify owner seeds; descendants
         // are admitted by stable PID start-time and parent lineage, not cmdline.
         val initial = snapshot()
         if (!initial.complete) return SweepResult(0, false)
         val discovered = ArrayList<SweepSeed>()
+        fun hasLegacyIdentity(cmdline: String): Boolean {
+            if (legacyRootPath == null || legacyIdentity == null) return false
+            return cmdline.split(Regex("\\s+")).any { token ->
+                token == legacyIdentity ||
+                    (token.startsWith("$legacyRootPath/") && token.endsWith("/webui/android_webui.py"))
+            }
+        }
         for (proc in initial.processes.filter { it.uid == Process.myUid() }) {
             val environment = launchEnvironment(proc.pid) ?: return SweepResult(0, false)
             if (environment.rootPath == rootPath && environment.marker != null) {
                 discovered.add(SweepSeed(proc, environment.marker, legacy = false))
-            } else if (legacyRootPath != null && proc.cmdline.contains(legacyRootPath)) {
+            } else if (hasLegacyIdentity(proc.cmdline)) {
                 discovered.add(SweepSeed(proc, marker = null, legacy = true))
             }
         }
@@ -317,7 +324,7 @@ object ProcUtil {
                 val environment = launchEnvironment(proc.pid) ?: return emptyList<Proc>() to false
                 val markerEvidence = environment.rootPath == rootPath &&
                     environment.marker != null && ownedMarkers.contains(environment.marker)
-                val legacyEvidence = legacyRootPath != null && proc.cmdline.contains(legacyRootPath)
+                val legacyEvidence = hasLegacyIdentity(proc.cmdline)
                 if (markerEvidence || legacyEvidence) evidencePids.add(proc.pid)
             }
             var changed: Boolean
@@ -357,7 +364,7 @@ object ProcUtil {
                 }
                 seedByPid[proc.pid]?.let { seed ->
                     if (seed.legacy) {
-                        if (legacyRootPath == null || !proc.cmdline.contains(legacyRootPath)) {
+                        if (!hasLegacyIdentity(proc.cmdline)) {
                             return emptyList<Proc>() to false
                         }
                     } else {
@@ -382,7 +389,7 @@ object ProcUtil {
             } ?: return true
             seedByPid[current.pid]?.let { seed ->
                 if (seed.legacy) {
-                    if (legacyRootPath == null || !current.cmdline.contains(legacyRootPath)) return false
+                    if (!hasLegacyIdentity(current.cmdline)) return false
                 } else {
                     val environment = launchEnvironment(current.pid) ?: return false
                     if (environment.rootPath != rootPath || environment.marker != seed.marker) return false
@@ -405,9 +412,24 @@ object ProcUtil {
             }
             Thread.sleep(100)
         }
-        val remaining = snapshot()
-        if (!remaining.complete) return SweepResult(killed, false)
-        val (ownedProcesses, complete) = owned(remaining)
-        return SweepResult(killed, complete && ownedProcesses.isEmpty())
+        var emptyPasses = 0
+        repeat(6) {
+            val remaining = snapshot()
+            if (!remaining.complete) return SweepResult(killed, false)
+            val (ownedProcesses, complete) = owned(remaining)
+            if (!complete) return SweepResult(killed, false)
+            if (ownedProcesses.isEmpty()) {
+                emptyPasses++
+                if (emptyPasses >= 3) return SweepResult(killed, true)
+            } else {
+                emptyPasses = 0
+                for (proc in ownedProcesses) {
+                    if (!signalVerified(proc)) return SweepResult(killed, false)
+                    killed++
+                }
+            }
+            Thread.sleep(100)
+        }
+        return SweepResult(killed, false)
     }
 }

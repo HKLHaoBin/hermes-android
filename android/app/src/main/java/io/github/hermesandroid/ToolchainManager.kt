@@ -1146,11 +1146,34 @@ object ToolchainManager {
         put("previous", JSONObject())
     }
 
+    private fun validSelectionMap(selection: JSONObject?): Boolean {
+        if (selection == null) return false
+        val keys = selection.keys()
+        while (keys.hasNext()) {
+            val selected = selection.optJSONObject(keys.next()) ?: return false
+            val hashes = selected.optJSONObject("entrypoint_sha256") ?: return false
+            val hashKeys = hashes.keys()
+            while (hashKeys.hasNext()) {
+                val hashKey = hashKeys.next()
+                val hash = hashes.optString(hashKey, "")
+                if (hashKey.isBlank() || !hash.matches(Regex("[0-9a-f]{64}"))) return false
+            }
+            if (
+                selected.optString("version").isBlank() ||
+                selected.optString("entry").isBlank()
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun validState(state: JSONObject, catalog: JSONObject): Boolean =
         state.optInt("schema_version", 0) == SCHEMA_VERSION &&
             state.optString("catalog_id") == catalog.optString("catalog_id") &&
-            state.optJSONObject("active") != null &&
-            state.optJSONObject("previous") != null
+            validSelectionMap(state.optJSONObject("active")) &&
+            validSelectionMap(state.optJSONObject("previous")) &&
+            (!state.has("rejected") || validSelectionMap(state.optJSONObject("rejected")))
 
     private fun joinJson(values: JSONArray): String = buildList {
         for (i in 0 until values.length()) add(values.optString(i))

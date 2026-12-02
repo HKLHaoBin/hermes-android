@@ -946,8 +946,18 @@ class ToolchainStore:
                 if (
                     not isinstance(package, str)
                     or not isinstance(selected, dict)
+                    or not isinstance(selected.get("version"), str)
+                    or not selected.get("version")
                     or not isinstance(selected.get("entry"), str)
                     or not selected.get("entry")
+                    or not isinstance(selected.get("entrypoint_sha256"), dict)
+                    or not all(
+                        isinstance(relative, str)
+                        and bool(relative)
+                        and isinstance(digest, str)
+                        and _HEX64.fullmatch(digest)
+                        for relative, digest in selected.get("entrypoint_sha256", {}).items()
+                    )
                 ):
                     invalid = True
                     continue
@@ -973,8 +983,18 @@ class ToolchainStore:
                 if (
                     not isinstance(package, str)
                     or not isinstance(selected, dict)
+                    or not isinstance(selected.get("version"), str)
+                    or not selected.get("version")
                     or not isinstance(selected.get("entry"), str)
                     or not selected.get("entry")
+                    or not isinstance(selected.get("entrypoint_sha256"), dict)
+                    or not all(
+                        isinstance(relative, str)
+                        and bool(relative)
+                        and isinstance(digest, str)
+                        and _HEX64.fullmatch(digest)
+                        for relative, digest in selected.get("entrypoint_sha256", {}).items()
+                    )
                 ):
                     return False
         return True
@@ -2817,6 +2837,29 @@ class ToolchainStore:
         if not self._resource_aliases_match(active, assignments=assignments):
             self._sync_resource_aliases(active, require_integrity=True, assignments=assignments)
 
+    def _publish_resource_alias(self, temporary: Path, alias: Path) -> None:
+        try:
+            os.replace(temporary, alias)
+            return
+        except PermissionError:
+            # Windows cannot replace a directory symlink in place. Move the
+            # old link as one filesystem operation, publish the new link, and
+            # restore the old link if publication fails. The transaction lock
+            # fences readers across this platform-specific fallback.
+            if os.name != "nt" or not self._alias_exists(alias):
+                raise
+        backup = alias.parent / f".{alias.name}.{uuid.uuid4().hex}.old"
+        os.replace(alias, backup)
+        try:
+            os.replace(temporary, alias)
+        except Exception:
+            try:
+                os.replace(backup, alias)
+            except OSError as restore_error:
+                raise TransactionError(f"resource alias publish rollback failed: {restore_error}")
+            raise
+        backup.unlink()
+
     def _sync_resource_aliases(
         self,
         active: dict[str, Any],
@@ -2851,10 +2894,8 @@ class ToolchainStore:
 
             for name, target in desired.items():
                 alias = alias_root / name
-                if self._alias_exists(alias):
-                    if not alias.is_symlink():
-                        raise TransactionError(f"resource alias is not a symlink: {name}")
-                    alias.unlink()
+                if self._alias_exists(alias) and not alias.is_symlink():
+                    raise TransactionError(f"resource alias is not a symlink: {name}")
                 temporary_path = alias_root / f".{name}.{uuid.uuid4().hex}.tmp"
                 temporary_path.symlink_to(
                     os.path.relpath(target, alias_root),
@@ -2870,7 +2911,7 @@ class ToolchainStore:
                     alias.unlink()
 
             for temporary_path, alias in temporary:
-                os.replace(temporary_path, alias)
+                self._publish_resource_alias(temporary_path, alias)
         except Exception as exc:
             for temporary_path, _ in temporary:
                 temporary_path.unlink(missing_ok=True)

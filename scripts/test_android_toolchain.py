@@ -566,7 +566,12 @@ class AndroidToolchainTests(unittest.TestCase):
         store.root.mkdir(parents=True, exist_ok=True)
         generation = store.entries / "gawk" / "1.0.0"
         generation.mkdir(parents=True)
-        for malformed in ({}, "bad"):
+        for malformed in (
+            {},
+            "bad",
+            {"entry": "entries/gawk/1.0.0"},
+            {"version": "1.0.0", "entry": "entries/gawk/1.0.0"},
+        ):
             store.state_path.write_text(
                 json.dumps({
                     "schema_version": 1,
@@ -828,6 +833,39 @@ class AndroidToolchainTests(unittest.TestCase):
         self.assertFalse((self.root / "tools" / "entries" / "tool" / "1.0.0").exists())
         self.assertTrue(alias.is_dir())
 
+    def test_resource_alias_publish_failure_restores_previous_live_alias(self):
+        catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
+        store = ToolchainStore(self.root / "tools", catalog)
+        old_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2"
+        new_entry = self.root / "tools" / "entries" / "gawk" / "5.4.2-000000000001"
+        for entry in (old_entry, new_entry):
+            self.materialize_selection_entry(store, "gawk", entry)
+
+        def selection(entry: Path) -> dict[str, dict[str, object]]:
+            return {"gawk": {
+                "entry": entry.relative_to(self.root / "tools").as_posix(),
+                "version": "5.4.2",
+                "entrypoint_sha256": {
+                    relative: hashlib.sha256((entry / relative).read_bytes()).hexdigest()
+                    for relative in catalog.package("gawk").entrypoints
+                },
+            }}
+
+        old_active = selection(old_entry)
+        new_active = selection(new_entry)
+        try:
+            store._sync_resource_aliases(old_active)
+            old_target = (self.root / ".t" / "gawk").resolve()
+            with patch("android_toolchain.os.replace", side_effect=OSError("publish failed")):
+                with self.assertRaisesRegex(TransactionError, "resource alias"):
+                    store._sync_resource_aliases(new_active)
+        except OSError as exc:
+            self.skipTest(f"symlink test unavailable: {exc}")
+
+        alias = self.root / ".t" / "gawk"
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(alias.resolve(), old_target)
+
     def test_resource_alias_reconciles_after_crash_before_state_commit(self):
         catalog = Catalog.load(Path(__file__).resolve().parents[1] / "android/app/src/main/assets/toolchain/catalog.json")
         store = ToolchainStore(self.root / "tools", catalog)
@@ -924,8 +962,8 @@ class AndroidToolchainTests(unittest.TestCase):
             json.dumps({
                 "schema_version": 1,
                 "catalog_id": catalog.catalog_id,
-                "active": {"gawk": {"entry": "entries/gawk/active", "version": "5.4.2"}},
-                "previous": {"gawk": {"entry": "entries/gawk/previous", "version": "5.4.2"}},
+                "active": {"gawk": {"entry": "entries/gawk/active", "version": "5.4.2", "entrypoint_sha256": {}}},
+                "previous": {"gawk": {"entry": "entries/gawk/previous", "version": "5.4.2", "entrypoint_sha256": {}}},
                 "pending": {"gawk": {"entry": "entries/gawk/pending", "version": "5.4.2"}},
             }),
             encoding="utf-8",
@@ -1972,7 +2010,7 @@ class AndroidToolchainTests(unittest.TestCase):
         cases = {
             "stale": lambda state: state["facts"]["packages"]["tool"].update(entry="entries/tool/stale"),
             "malformed": lambda state: state["facts"]["packages"].update(tool="not-a-facts-row"),
-            "unknown": lambda state: state["active"].update(ghost={"version": "1.0.0", "entry": "entries/ghost/1.0.0"}),
+            "unknown": lambda state: state["active"].update(ghost={"version": "1.0.0", "entry": "entries/ghost/1.0.0", "entrypoint_sha256": {}}),
         }
         for label, mutate in cases.items():
             with self.subTest(label=label):
@@ -1999,6 +2037,7 @@ class AndroidToolchainTests(unittest.TestCase):
         state["active"]["ghost"] = {
             "version": "9.9.9",
             "entry": "entries/ghost/9.9.9",
+            "entrypoint_sha256": {},
         }
         state_path.write_text(json.dumps(state), encoding="utf-8")
 
@@ -2196,6 +2235,7 @@ class AndroidToolchainTests(unittest.TestCase):
         state["active"]["gawk"] = {
             "entry": "entries/gawk/0.9.0",
             "version": "0.9.0",
+            "entrypoint_sha256": state["active"]["gawk"]["entrypoint_sha256"],
         }
         state_path.write_text(json.dumps(state), encoding="utf-8")
 
