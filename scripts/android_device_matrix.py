@@ -303,7 +303,7 @@ _SAFE_DIAGNOSTIC_WORDS = frozenset({
     "interaction", "interactive", "isolation", "operation", "optimized", "ownership", "preserves", "reconnect", "recovered",
     "revisions", "surfaces", "deviceidle", "mwakefulness", "asleep", "awake", "dozing", "dreaming",
     "connectivity", "foreground", "backgrounding", "recreation", "restores", "selected",
-    "streaming", "duplicate", "permitted", "succeeded", "completion", "observation", "diagnostic",
+    "streaming", "duplicate", "permitted", "succeeded", "completion", "observation", "diagnostic", "candidate",
     "whitelist",
 })
 _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
@@ -851,7 +851,7 @@ def _canonical_artifact_identifier_allowed(path: str, value: Any) -> bool:
     if segments == ("artifact", "build", "artifact_name"):
         return value == EXPECTED_ARTIFACT_NAME
     if segments == ("artifact", "build", "repository"):
-        return value == EXPECTED_REPOSITORY
+        return isinstance(value, str) and _REPOSITORY.fullmatch(value) is not None
     if segments == ("artifact", "runtime", "payload_id"):
         return isinstance(value, str) and (
             _CANONICAL_PAYLOAD_ID.fullmatch(value) is not None
@@ -912,6 +912,53 @@ def _canonical_stable_value_allowed(path: str, value: Any) -> bool:
         return value == RECEIPT_KIND
     if segments and segments[0] in TEST_IDS and segments[-2:] == ("scenario", "name"):
         return value == SCENARIO_CONTRACT[segments[0]]["name"]
+    return False
+
+
+def _contains_numeric_hyphenated_serial_fragment(value: str) -> bool:
+    for match in re.finditer(r"(?<![A-Za-z0-9])[0-9]+(?:-[0-9]+){2,}(?![A-Za-z0-9])", value):
+        if _looks_like_numeric_hyphenated_serial_token(match.group(0)):
+            return True
+    return False
+
+
+def _canonical_composite_value_has_unsafe_serial(
+    value: str,
+    *,
+    split_pattern: str,
+    allow_numeric_components: bool = False,
+) -> bool:
+    if _contains_numeric_hyphenated_serial_fragment(value):
+        return True
+    return any(
+        _public_serial_like_token(component, allow_package_identifier=False)
+        for component in re.split(split_pattern, value)
+        if component and not (allow_numeric_components and component.isdigit())
+    )
+
+
+def _canonical_value_has_unsafe_serial(path: str, value: str) -> bool:
+    segments = _diagnostic_path_segments(path)
+    is_artifact_filename = segments == ("artifact", "apk", "filename") or (
+        len(segments) >= 4
+        and segments[0] in TEST_IDS
+        and segments[-2:] == ("artifact", "filename")
+        and (
+            (len(segments) == 5 and segments[1:3] == ("evidence", "bytes"))
+            or (len(segments) == 4 and segments[1:2] == ("structured_evidence",))
+        )
+    )
+    if is_artifact_filename:
+        return _canonical_composite_value_has_unsafe_serial(value, split_pattern=r"[._~-]+", allow_numeric_components=True)
+    if segments == ("artifact", "runtime", "payload_id"):
+        if _CANONICAL_PAYLOAD_ID.fullmatch(value):
+            version = value.rsplit("-webui-", 1)[0].rsplit("-", 1)[0]
+            return _canonical_composite_value_has_unsafe_serial(version, split_pattern=r"[._~-]+")
+        return _canonical_composite_value_has_unsafe_serial(value, split_pattern=r"[._~-]+")
+    if segments == ("artifact", "apk", "version_name") or segments == ("artifact", "runtime", "version"):
+        return _canonical_composite_value_has_unsafe_serial(value, split_pattern=r"[._~-]+")
+    if segments == ("device", "build_fingerprint"):
+        return _canonical_composite_value_has_unsafe_serial(value, split_pattern=r"[/ :.]+")
     return False
 
 
@@ -1264,14 +1311,19 @@ def _redaction_findings(
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(value):
             findings.append(f"redaction: {path}: raw serial assignment/ADB output is forbidden")
-        if not (
+        canonical_exemption = (
             _canonical_artifact_identifier_allowed(schema_path, value)
             or _canonical_digest_value_allowed(schema_path, value)
             or _canonical_stable_value_allowed(schema_path, value)
-        ) and _contains_public_serial_like_token(
-            value,
-            allow_package_identifier=allow_package_identifier,
-            allow_stable_identifier=allow_stable_identifier,
+        )
+        unsafe_canonical_value = canonical_exemption and _canonical_value_has_unsafe_serial(schema_path, value)
+        if unsafe_canonical_value or (
+            not canonical_exemption
+            and _contains_public_serial_like_token(
+                value,
+                allow_package_identifier=allow_package_identifier,
+                allow_stable_identifier=allow_stable_identifier,
+            )
         ):
             findings.append(f"redaction: {path}: serial-like identifier is forbidden in public evidence")
     return findings
@@ -1997,6 +2049,12 @@ def _evidence_content_findings(
                 findings.append(f"redaction: {metadata_path}: unredacted device serial matches receipt identity")
         if _binary_archive_serial_match(data, serial_sha256, serial_suffix, serial_length, budget):
             findings.append(f"redaction: {path}: binary archive contains the unredacted device serial")
+        for byteorder in ("little", "big"):
+            for run in _binary_utf16_text_runs(data, byteorder):
+                if _SECRET_VALUE.search(run):
+                    findings.append(f"redaction: {path}: binary archive contains a secret-like value")
+                if _RAW_SERIAL_VALUE.search(run):
+                    findings.append(f"redaction: {path}: binary archive contains a raw serial assignment or ADB output")
         archive_text = data.decode("latin-1")
         if _SECRET_VALUE.search(archive_text):
             findings.append(f"redaction: {path}: binary archive contains a secret-like value")
@@ -2620,6 +2678,8 @@ def _failure_detail_errors(value: Any, path: str) -> list[str]:
                 errors.append(f"{child_path} must be non-empty text")
             if _SECRET_VALUE.search(child) or _contains_public_serial_like_token(child):
                 errors.append(f"{child_path} contains secret-like or serial-like content")
+        elif not isinstance(child, bool) and isinstance(child, (int, float)) and abs(child) >= 100_000_000:
+            errors.append(f"{child_path} contains serial-like numeric content")
     return errors
 
 
@@ -2948,7 +3008,7 @@ def _structured_evidence_errors(
     evidence_artifact = envelope.get("artifact")
     if not isinstance(artifact, dict) or not isinstance(evidence_artifact, dict):
         errors.append(f"{test.get('id')}.structured_evidence.artifact must be an object")
-    elif not validate_artifact(artifact):
+    elif not validate_artifact(artifact, check_redaction=False):
         expected_artifact = {
             "filename": artifact.get("apk", {}).get("filename"),
             "sha256": artifact.get("apk", {}).get("sha256"),
@@ -2988,7 +3048,25 @@ def _structured_evidence_errors(
     return errors
 
 
-def validate_artifact(artifact: Any) -> list[str]:
+def _artifact_redaction_errors(
+    artifact: dict[str, Any],
+    *,
+    serial_scan_budget: _SerialScanBudget | None = None,
+) -> list[str]:
+    return _redaction_findings(
+        artifact,
+        path="artifact",
+        serial_scan_budget=serial_scan_budget or _SerialScanBudget(shared=True, aggregate=True),
+        allow_stable_identifier=True,
+    )
+
+
+def validate_artifact(
+    artifact: Any,
+    *,
+    serial_scan_budget: _SerialScanBudget | None = None,
+    check_redaction: bool = True,
+) -> list[str]:
     errors: list[str] = []
     if not _object_shape(
         artifact,
@@ -3032,11 +3110,22 @@ def validate_artifact(artifact: Any) -> list[str]:
         _sha(runtime.get("sha256"), "artifact.runtime.sha256", errors)
         _sha(runtime.get("source_commit"), "artifact.runtime.source_commit", errors, length=40)
     _sha(artifact.get("webui_revision"), "artifact.webui_revision", errors, length=40)
+    if check_redaction:
+        errors.extend(_artifact_redaction_errors(artifact, serial_scan_budget=serial_scan_budget))
     return errors
 
 
-def validate_release_artifact(artifact: Any) -> list[str]:
-    errors = validate_artifact(artifact)
+def validate_release_artifact(
+    artifact: Any,
+    *,
+    serial_scan_budget: _SerialScanBudget | None = None,
+    check_redaction: bool = True,
+) -> list[str]:
+    errors = validate_artifact(
+        artifact,
+        serial_scan_budget=serial_scan_budget,
+        check_redaction=check_redaction,
+    )
     if errors or not isinstance(artifact, dict):
         return errors
     build = artifact.get("build")
@@ -3383,7 +3472,16 @@ def validate_receipt(
         _known_identity(operator.get("id"), "operator.id", errors)
         _known_identity(operator.get("authorization_ref"), "operator.authorization_ref", errors)
     errors.extend(validate_device(receipt.get("device"), serial_scan_budget=budget))
-    errors.extend(validate_release_artifact(receipt.get("artifact")))
+    # The public receipt redaction pass above scanned the complete receipt,
+    # including artifact identity, with this same bounded budget.  Keep this
+    # second call structural-only so it does not create a fresh scan budget.
+    errors.extend(
+        validate_release_artifact(
+            receipt.get("artifact"),
+            serial_scan_budget=budget,
+            check_redaction=False,
+        )
+    )
     preconditions = receipt.get("preconditions")
     if _object_shape(
         preconditions,
@@ -4398,14 +4496,6 @@ def evaluate_gate(
         reasons.append("expected artifact manifest is required for release-gate validation")
     else:
         expected_artifact_errors = validate_release_artifact(expected_artifact)
-        expected_artifact_errors.extend(
-            _redaction_findings(
-                expected_artifact,
-                path="artifact",
-                serial_scan_budget=_SerialScanBudget(shared=True, aggregate=True),
-                allow_stable_identifier=True,
-            )
-        )
         if expected_artifact_errors:
             reasons.extend(f"expected artifact: {error}" for error in expected_artifact_errors)
         else:
@@ -4437,7 +4527,9 @@ def evaluate_gate(
                 serial_scan_budget=gate_serial_budget,
                 evidence_scan_budget=gate_evidence_budget,
             )
-            errors.extend(validate_release_artifact(receipt.get("artifact")))
+            # validate_receipt is the gate's public redaction boundary and
+            # already scanned this artifact with gate_serial_budget.
+            errors.extend(validate_release_artifact(receipt.get("artifact"), check_redaction=False))
         if errors:
             if candidate_slot is not None and not candidate_slot["required"]:
                 report = {"slot_id": candidate_slot_id, "status": "BLOCKED", "reasons": errors}

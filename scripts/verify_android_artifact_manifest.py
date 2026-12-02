@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from android_device_matrix import EXIT_USAGE, HarnessError, _ArgumentUsageError, _SafeArgumentParser, _SerialScanBudget, _redaction_findings, _safe_diagnostic_value, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
+from android_device_matrix import EXIT_USAGE, HarnessError, _ArgumentUsageError, _SafeArgumentParser, _artifact_redaction_errors, _safe_diagnostic_value, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
 
 
 _PACKAGE_BADGING = re.compile(
@@ -104,12 +104,7 @@ def _compare(errors: list[str], label: str, expected: Any, actual: Any) -> None:
 
 
 def _manifest_redaction_errors(manifest: dict[str, Any]) -> list[str]:
-    return _redaction_findings(
-        manifest,
-        path="artifact",
-        serial_scan_budget=_SerialScanBudget(shared=True, aggregate=True),
-        allow_stable_identifier=True,
-    )
+    return _artifact_redaction_errors(manifest)
 
 
 def verify_manifest(
@@ -133,8 +128,6 @@ def verify_manifest(
 ) -> dict[str, Any]:
     manifest = load_json(manifest_path)
     errors = validate_release_artifact(manifest)
-    if isinstance(manifest, dict):
-        errors.extend(_manifest_redaction_errors(manifest))
     if errors:
         raise HarnessError("invalid canonical release artifact manifest:\n- " + "\n- ".join(errors))
 
