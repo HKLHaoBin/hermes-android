@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import zlib
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -817,6 +818,7 @@ def _contains_public_serial_like_token(
     allow_package_identifier: bool = False,
     allow_stable_identifier: bool = False,
 ) -> bool:
+    value = _normalize_serial_scan_text(value)
     candidates = (
         *re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~/:-]{9,}(?![A-Za-z0-9])", value),
         *re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9]*(?:[._][a-z0-9._]*)+(?![A-Za-z0-9])", value),
@@ -1157,13 +1159,30 @@ def _known_safe_stable_identifier(token: str, *, allow_receipt_id: bool) -> bool
     return allow_receipt_id and _CANONICAL_RECEIPT_ID.fullmatch(token) is not None
 
 
+def _normalize_serial_scan_text(value: str) -> str:
+    """Remove non-ASCII Unicode format/spacing separators for bounded scans."""
+    if len(value) > _SERIAL_SCAN_INPUT_MAX:
+        return value
+    return "".join(
+        character
+        for character in value
+        if not (
+            ord(character) > 0x7F
+            and (
+                unicodedata.category(character) == "Cf"
+                or unicodedata.category(character) in {"Zs", "Zl", "Zp"}
+            )
+        )
+    )
+
+
 def _public_serial_like_token(
     value: str,
     *,
     allow_package_identifier: bool,
     allow_stable_identifier: bool = False,
 ) -> bool:
-    token = value.strip("[](){}<>,\"'")
+    token = _normalize_serial_scan_text(value).strip("[](){}<>,\"'")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     if _known_safe_stable_identifier(token, allow_receipt_id=allow_stable_identifier):
@@ -1190,7 +1209,7 @@ def _public_serial_like_token(
     if token.isdigit() and len(token) >= 9:
         return True
     if token.isalpha() and len(token) >= 9 and not allow_package_identifier:
-        return token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
+        return token.isupper()
     if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
         if re.match(r"^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}", token) or re.match(r"^\d{4}T", token):
             return False
@@ -1198,11 +1217,6 @@ def _public_serial_like_token(
             return False
         return True
     if any(part.isalpha() and part.isupper() and len(part) >= 9 for part in re.split(r"[^A-Za-z0-9]+", token)):
-        return True
-    if any(
-        part.isalpha() and len(part) >= 9 and part.casefold() not in _SAFE_DIAGNOSTIC_WORDS
-        for part in re.split(r"[^A-Za-z0-9]+", token)
-    ):
         return True
     return False
 
@@ -1244,7 +1258,7 @@ def _is_safe_diagnostic_path_token(value: str) -> bool:
 
 
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
-    token = value.strip("[](){}<>,\"'")
+    token = value.strip("[](){}<>,\"'").rstrip(".,;!?")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     normalized = token.casefold()
@@ -1278,11 +1292,8 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
         if token.casefold() not in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
             return True
-    if any(
-        part.isalpha() and len(part) >= 9 and part.casefold() not in _SAFE_DIAGNOSTIC_WORDS
-        for part in re.split(r"[^A-Za-z0-9]+", token)
-    ):
-        return True
+    if token.isalpha() and len(token) >= 9:
+        return token.isupper()
     if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
         return True
     if ("." in token or "_" in token) and not _known_safe_stable_identifier(token, allow_receipt_id=False):
@@ -1306,7 +1317,7 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
         raw = match.group(0)
         parts = raw.split(alignment_marker)
         compact = "".join(parts)
-        if any(part.isupper() and len(part) >= 2 for part in parts) and _unknown_sensitive_diagnostic_token(compact):
+        if _unknown_sensitive_diagnostic_token(compact) or _public_serial_like_token(compact, allow_package_identifier=False):
             return "<unknown-serial>"
         return raw
 
@@ -1316,11 +1327,21 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
         sanitized,
     )
     sanitized = sanitized.replace(alignment_marker, " ")
+    unknown_id_context = re.search(r"\b(?:unknown|invalid)\s+(?:test\s+)?id\b", sanitized, re.IGNORECASE)
+    identity_context = re.search(r"\b(?:abi|oem)\s*=", sanitized, re.IGNORECASE)
 
     def replace_token(match: re.Match[str]) -> str:
         token = match.group(0)
         if _secret_like_diagnostic_token(token):
             return "<redacted-secret>"
+        if unknown_id_context and token.strip("[](){}<>,\"'").isalpha() and len(token.strip("[](){}<>,\"'")) >= 9:
+            return "<unknown-serial>"
+        if identity_context and any(
+            part[:1].isupper() and len(part) >= 9
+            for part in re.split(r"[^A-Za-z0-9]+", token)
+            if part
+        ):
+            return "<unknown-serial>"
         return "<unknown-serial>" if _unknown_sensitive_diagnostic_token(token) else token
 
     sanitized = re.sub(r"\S+", replace_token, sanitized)
@@ -1407,6 +1428,7 @@ def _serial_candidate_has_declared_suffix(
     serial_length: int | None,
 ) -> bool:
     """Find a bounded, delimiter-bounded serial candidate for fail-closed checks."""
+    value = _normalize_serial_scan_text(value)
     if (
         not isinstance(serial_suffix, str)
         or not _SERIAL_SUFFIX.fullmatch(serial_suffix)
@@ -1508,6 +1530,12 @@ def _redaction_findings(
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(value):
             findings.append(f"redaction: {path}: raw serial assignment/ADB output is forbidden")
+        canonical_segments = _diagnostic_path_segments(schema_path)
+        if canonical_segments in {
+            ("artifact", "apk", "version_name"),
+            ("artifact", "runtime", "version"),
+        } and not _canonical_stable_value_allowed(schema_path, value):
+            findings.append(f"redaction: {path}: canonical artifact identity is not a permitted version value")
         canonical_exemption = (
             _canonical_artifact_identifier_allowed(schema_path, value)
             or _canonical_digest_value_allowed(schema_path, value)
@@ -2497,6 +2525,7 @@ def _serial_digest_matches_uncached(
     # attacker cannot turn validation into an unbounded hash scan.
     if len(value) > _SERIAL_SCAN_INPUT_MAX:
         return True
+    value = _normalize_serial_scan_text(value)
     declared_length = serial_length if type(serial_length) is int and 9 <= serial_length <= _MAX_SERIAL_LENGTH else None
     budget = serial_scan_budget or _SerialScanBudget()
     budget_exhausted = False
@@ -2669,6 +2698,27 @@ def _redact_serial_diagnostic(
     *,
     serial_scan_budget: _SerialScanBudget | None = None,
 ) -> str:
+    def replace_grouped_token(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        compact = _normalize_serial_scan_text(raw)
+        if isinstance(serial_sha256, str) and _SHA256.fullmatch(serial_sha256) and _serial_digest_matches(
+            compact,
+            serial_sha256,
+            serial_suffix,
+            serial_length,
+            serial_scan_budget=serial_scan_budget,
+        ):
+            return "<redacted-serial>"
+        if _public_serial_like_token(compact, allow_package_identifier=False):
+            return "<unknown-serial>"
+        return raw
+
+    text = re.sub(
+        rf"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:{_DIAGNOSTIC_ALIGNMENT_SEPARATOR}+[A-Za-z0-9]+)+(?![A-Za-z0-9])",
+        replace_grouped_token,
+        text,
+    )
+
     def replace_token(match: re.Match[str]) -> str:
         token = match.group(0)
         if isinstance(serial_sha256, str) and _SHA256.fullmatch(serial_sha256):
@@ -2717,7 +2767,7 @@ def _redact_diagnostics(
 
 def _safe_diagnostic_value(value: Any) -> str:
     text = str(value)
-    if _unknown_sensitive_diagnostic_token(text):
+    if _unknown_sensitive_diagnostic_token(text) or (text.isalpha() and len(text) >= 9 and text.islower()):
         return "<unknown-serial>"
     return _redact_unknown_diagnostic_text(text)
 
@@ -4534,7 +4584,7 @@ def capture_receipt(
         raise BlockedError("cannot capture exact ro.build.version.sdk")
     api_level = int(api_level_text)
     if abi != "arm64-v8a" or api_level not in {33, 34, 35, 36}:
-        safe_abi = _redact_unknown_diagnostic_text(abi)
+        safe_abi = _redact_unknown_diagnostic_text(f"abi={abi}").removeprefix("abi=")
         raise BlockedError(f"device is outside Issue #14 M0 API/ABI scope: abi={safe_abi!r}, api={api_level}")
     manufacturer = props.get("ro.product.manufacturer", "")
     oem = _normalize_oem(manufacturer)
@@ -4543,7 +4593,7 @@ def capture_receipt(
     if slot is None:
         raise HarnessError(f"unknown matrix slot: {_safe_diagnostic_value(slot_id)}")
     if slot["api_level"] not in {0, api_level} or slot["oem"] not in {"any", oem}:
-        safe_oem = _redact_unknown_diagnostic_text(oem)
+        safe_oem = _redact_unknown_diagnostic_text(f"oem={oem}").removeprefix("oem=")
         raise BlockedError(f"device identity does not match slot {slot_id}: oem={safe_oem}, api={api_level}")
     captured_fields = {
         "manufacturer": manufacturer,

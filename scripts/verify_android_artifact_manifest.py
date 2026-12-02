@@ -97,9 +97,16 @@ def derive_payload_id(runtime_version: str, runtime_sha256: str, payload_zip_pat
 
 def _compare(errors: list[str], label: str, expected: Any, actual: Any) -> None:
     if expected != actual:
+        safe_expected = _safe_diagnostic_value(expected)
+        safe_actual = _safe_diagnostic_value(actual)
+        if label in {"runtime.version", "runtime.payload_id", "apk.filename"}:
+            if isinstance(expected, str) and expected.isalpha() and len(expected) >= 9:
+                safe_expected = "<unknown-serial>"
+            if isinstance(actual, str) and actual.isalpha() and len(actual) >= 9:
+                safe_actual = "<unknown-serial>"
         errors.append(
-            f"{label} mismatch: manifest={_safe_diagnostic_value(expected)!r}, "
-            f"downloaded={_safe_diagnostic_value(actual)!r}"
+            f"{label} mismatch: manifest={safe_expected!r}, "
+            f"downloaded={safe_actual!r}"
         )
 
 

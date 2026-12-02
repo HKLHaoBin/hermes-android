@@ -460,7 +460,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertNotIn(package_like_serial, package_rendered)
 
     def test_public_serial_policy_rejects_prefixed_and_single_digit_mixed_tokens(self):
-        raw_serials = ("test-R58M1234567", "android-R58M1234567", "Abcdefghi", "Abcdefghi1", "Abcdefgh1")
+        raw_serials = ("test-R58M1234567", "android-R58M1234567", "ABCDEFGHI", "Abcdefghi1", "Abcdefgh1")
         for raw_serial in raw_serials:
             with self.subTest(raw_serial=raw_serial), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "A13-Google"
@@ -716,6 +716,92 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertNotIn(unsafe_version, json.dumps(gate))
             self.assertNotIn(unsafe_serial, json.dumps(gate))
             self.assertNotIn(unsafe_payload_id, json.dumps(gate))
+
+    def test_unicode_separators_are_normalized_for_receipt_log_and_image_serial_scans(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        grouped = "R58\u200bM1234567"
+        aligned = "R58M\u20031234567"
+        receipt = receipt_fixture()
+        receipt["device"].update(
+            serial_sha256=serial_digest,
+            serial_suffix=raw_serial[-4:],
+            serial_length=len(raw_serial),
+        )
+        receipt["receipt_id"] = f"A13-Google-{serial_digest[:12]}-20261126T000000Z"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = receipt["tests"][0]
+            target.update(
+                status="FAIL",
+                observed="The grouped serial evidence was rejected.",
+                reason="Serial separators must not bypass redaction.",
+                failure_class="device",
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            evidence_path = root / "serial.log"
+            evidence_path.write_text(f"metadata={grouped}\nlog={aligned}\n", encoding="utf-8")
+            target["evidence"] = [{"path": evidence_path.name, "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(), "kind": "log"}]
+            receipt["aggregate_status"] = "FAIL"
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(grouped, rendered)
+            self.assertNotIn(aligned, rendered)
+
+            jpeg = _jpeg_1x1_with_app(b"COM\x00" + aligned.encode("utf-16-le") + b"\x00")
+            jpeg_path = root / "serial.jpg"
+            jpeg_path.write_bytes(jpeg)
+            image_receipt = receipt_fixture()
+            image_receipt["device"].update(
+                serial_sha256=serial_digest,
+                serial_suffix=raw_serial[-4:],
+                serial_length=len(raw_serial),
+            )
+            image_receipt["receipt_id"] = f"A13-Google-{serial_digest[:12]}-20261126T000000Z"
+            image_test = next(item for item in image_receipt["tests"] if item["id"] == "RD-WEB-01")
+            image_test.update(
+                status="FAIL",
+                observed="The screenshot serial evidence was rejected.",
+                reason="Image metadata must remain redacted.",
+                failure_class="webview",
+                evidence=[{"path": jpeg_path.name, "sha256": hashlib.sha256(jpeg).hexdigest(), "kind": "screenshot"}],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            image_receipt["aggregate_status"] = "FAIL"
+            image_errors = matrix.validate_receipt(image_receipt, receipt_root=root, check_evidence=True)
+            self.assertTrue(image_errors)
+            self.assertNotIn(aligned, "\n".join(image_errors))
+
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+
+    def test_free_form_prose_is_not_classified_as_serial_like(self):
+        prose = "The background operation completed successfully."
+        self.assertFalse(matrix._public_serial_like_token("background", allow_package_identifier=False))
+        self.assertEqual(matrix._redact_unknown_diagnostic_text(prose), prose)
+        receipt = receipt_fixture()
+        test = receipt["tests"][0]
+        test.update(
+            status="FAIL",
+            observed=prose,
+            reason=prose,
+            failure_class="device",
+            evidence=[{"path": "evidence/prose.log", "sha256": "a" * 64, "kind": "json"}],
+            started_at="2026-11-26T00:00:00Z",
+            finished_at="2026-11-26T00:01:00Z",
+        )
+        receipt["aggregate_status"] = "FAIL"
+        self.assertEqual(matrix.validate_receipt(receipt), [])
 
     def test_binary_screenshot_metadata_rejects_utf16_secrets_for_jpeg_and_png(self):
         for secret in ("password=pass", "Bearer x", "password = secret", "token\u2003=\u2003x"):
@@ -1055,6 +1141,15 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         rendered = matrix._redact_unknown_diagnostic_text(f"unknown test id: {raw_token}")
         self.assertNotIn(raw_token, rendered)
         self.assertIn("<unknown-serial>", rendered)
+        for grouped in ("r\u200b5\u200b8\u200bm1234567", "R\u20035\u20028\u2003M\u20031\u20032\u20033\u20034\u20035\u20036\u20037"):
+            diagnostic = matrix._redact_serial_diagnostic(
+                f"adb failed for {grouped}",
+                hashlib.sha256("R58M1234567".encode("utf-8")).hexdigest(),
+                "4567",
+                11,
+            )
+            self.assertNotIn(grouped, diagnostic)
+            self.assertTrue(any(placeholder in diagnostic for placeholder in ("<unknown-serial>", "<redacted-serial>")))
         stderr = io.StringIO()
         with patch("sys.stderr", stderr):
             exit_code = matrix.main([
@@ -1091,7 +1186,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     root = Path(tmp)
                     receipt_path = root / "receipt.json"
                     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
-                    evidence = root / "safe.txt"
+                    evidence = root / ("safe\x7f.txt" if not bad_path.startswith("/data/app") else "safe.txt")
                     evidence.write_text("safe evidence\n", encoding="utf-8")
                     with self.assertRaises(matrix.HarnessError):
                         matrix.record_test(
