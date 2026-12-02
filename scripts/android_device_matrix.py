@@ -1526,9 +1526,10 @@ def _redaction_findings(
                 )
             )
     elif isinstance(value, str):
-        if _SECRET_VALUE.search(value):
+        normalized_value = _normalize_serial_scan_text(value)
+        if _SECRET_VALUE.search(normalized_value):
             findings.append(f"redaction: {path}: secret-like value is forbidden")
-        if _RAW_SERIAL_VALUE.search(value):
+        if _RAW_SERIAL_VALUE.search(normalized_value):
             findings.append(f"redaction: {path}: raw serial assignment/ADB output is forbidden")
         canonical_segments = _diagnostic_path_segments(schema_path)
         if canonical_segments in {
@@ -1815,6 +1816,19 @@ def _binary_printable_runs(data: bytes) -> Iterable[bytes]:
         yield data[start:]
 
 
+def _binary_utf8_text_runs(data: bytes) -> Iterable[str]:
+    """Yield bounded UTF-8 windows with Unicode scan separators normalized."""
+    window = _SERIAL_SCAN_INPUT_MAX
+    step = max(1, window - _SERIAL_SCAN_CANDIDATE_MAX)
+    for start in range(0, len(data), step):
+        chunk = data[start:start + window]
+        if not chunk:
+            break
+        text = chunk.decode("utf-8", errors="ignore")
+        if text:
+            yield _normalize_serial_scan_text(text)
+
+
 def _binary_utf16_text_runs(data: bytes, byteorder: str) -> Iterable[str]:
     """Yield bounded printable UTF-16 text while preserving whitespace."""
     order = "little" if byteorder == "little" else "big"
@@ -1823,7 +1837,7 @@ def _binary_utf16_text_runs(data: bytes, byteorder: str) -> Iterable[str]:
         for offset in range(alignment, len(data) - 1, 2):
             codepoint = int.from_bytes(data[offset:offset + 2], order)
             character = chr(codepoint)
-            if character.isprintable() or character.isspace():
+            if character.isprintable() or character.isspace() or unicodedata.category(character) in {"Cf", "Zs", "Zl", "Zp"}:
                 chars.append(character)
                 if len(chars) >= _MAX_PNG_METADATA_BYTES:
                     yield "".join(chars)
@@ -1923,6 +1937,20 @@ def _binary_archive_serial_match(
             return True
         if _serial_digest_matches_uncached(
             run,
+            serial_sha256,
+            serial_suffix,
+            serial_length,
+            serial_scan_budget=budget,
+            force_fallback=True,
+        ):
+            return True
+        if budget.exhausted:
+            return True
+    for normalized_utf8_text in _binary_utf8_text_runs(data):
+        if _contains_public_serial_like_token(normalized_utf8_text):
+            return True
+        if _serial_digest_matches_uncached(
+            normalized_utf8_text,
             serial_sha256,
             serial_suffix,
             serial_length,
@@ -2334,6 +2362,8 @@ def _evidence_content_findings(
             findings.append(f"redaction: {path}: binary archive contains a secret-like value")
         if _RAW_SERIAL_VALUE.search(archive_text):
             findings.append(f"redaction: {path}: binary archive contains a raw serial assignment or ADB output")
+        if any(_SECRET_VALUE.search(text) for text in _binary_utf8_text_runs(data)):
+            findings.append(f"redaction: {path}: binary archive contains a secret-like value")
         return findings
     try:
         text = data.decode("utf-8")
@@ -4914,7 +4944,7 @@ def evaluate_gate(
     for index, receipt in enumerate(receipts):
         root = receipt_roots[index]
         candidate_slot_id = receipt.get("device", {}).get("slot_id") if isinstance(receipt, dict) and isinstance(receipt.get("device"), dict) else None
-        candidate_slot = slots_by_id.get(candidate_slot_id)
+        candidate_slot = slots_by_id.get(candidate_slot_id) if isinstance(candidate_slot_id, str) else None
         if not root or not root.is_dir():
             errors = ["receipt evidence root is missing or is not a directory"]
         else:

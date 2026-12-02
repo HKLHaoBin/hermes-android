@@ -776,6 +776,34 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertTrue(image_errors)
             self.assertNotIn(aligned, "\n".join(image_errors))
 
+            opaque_png = _png_1x1_with_chunks([(
+                b"zzZZ",
+                b"opaque-prefix-" + grouped.encode("utf-8") + b"-opaque-suffix",
+            )])
+            opaque_path = root / "opaque.png"
+            opaque_path.write_bytes(opaque_png)
+            opaque_receipt = receipt_fixture()
+            opaque_receipt["device"].update(
+                serial_sha256=serial_digest,
+                serial_suffix=raw_serial[-4:],
+                serial_length=len(raw_serial),
+            )
+            opaque_receipt["receipt_id"] = f"A13-Google-{serial_digest[:12]}-20261126T000000Z"
+            opaque_test = next(item for item in opaque_receipt["tests"] if item["id"] == "RD-WEB-01")
+            opaque_test.update(
+                status="FAIL",
+                observed="Opaque image metadata was rejected.",
+                reason="Opaque image chunks must remain redacted.",
+                failure_class="webview",
+                evidence=[{"path": opaque_path.name, "sha256": hashlib.sha256(opaque_png).hexdigest(), "kind": "screenshot"}],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            opaque_receipt["aggregate_status"] = "FAIL"
+            opaque_errors = matrix.validate_receipt(opaque_receipt, receipt_root=root, check_evidence=True)
+            self.assertTrue(opaque_errors)
+            self.assertNotIn(grouped, "\n".join(opaque_errors))
+
             gate = matrix.evaluate_gate(
                 [receipt],
                 matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
@@ -784,6 +812,61 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 expected_run_id="12345",
             )
             self.assertEqual(gate["status"], "BLOCKED")
+
+    def test_gate_rejects_utf8_grouped_serial_in_opaque_image(self):
+        raw_serial = "R58M1234567"
+        grouped = "R58\u200bM1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipts = []
+            roots = []
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"]):
+                slot_root = root / slot["slot_id"]
+                if slot["slot_id"] == "A13-Google":
+                    receipt = self._pass_receipt(slot["slot_id"])
+                    receipt["device"].update(
+                        serial_sha256=serial_digest,
+                        serial_suffix=raw_serial[-4:],
+                        serial_length=len(raw_serial),
+                    )
+                    receipt["receipt_id"] = f"A13-Google-{serial_digest[:12]}-20261126T000000Z"
+                    slot_root.mkdir(parents=True, exist_ok=True)
+                    for test in receipt["tests"]:
+                        evidence_path = slot_root / f"{test['id']}.log"
+                        evidence_path.write_text(json.dumps(proof_fixture(receipt, test)), encoding="utf-8")
+                        test["evidence"] = [{
+                            "path": evidence_path.name,
+                            "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+                            "kind": "json",
+                        }]
+                    opaque_png = _png_1x1_with_chunks([(
+                        b"zzZZ",
+                        b"opaque-prefix-" + grouped.encode("utf-8") + b"-opaque-suffix",
+                    )])
+                    opaque_path = slot_root / "opaque.png"
+                    opaque_path.write_bytes(opaque_png)
+                    target = next(item for item in receipt["tests"] if item["id"] == "RD-WEB-01")
+                    target["evidence"] = [{
+                        "path": opaque_path.name,
+                        "sha256": hashlib.sha256(opaque_png).hexdigest(),
+                        "kind": "screenshot",
+                    }]
+                else:
+                    receipt = self._materialize_pass_receipt(slot_root, slot["slot_id"])
+                receipts.append(receipt)
+                roots.append(slot_root)
+            gate = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+        self.assertEqual(gate["status"], "BLOCKED")
+        rendered = json.dumps(gate)
+        self.assertNotIn(grouped, rendered)
+        self.assertNotIn(raw_serial, rendered)
 
     def test_free_form_prose_is_not_classified_as_serial_like(self):
         prose = "The background operation completed successfully."
@@ -803,8 +886,23 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt["aggregate_status"] = "FAIL"
         self.assertEqual(matrix.validate_receipt(receipt), [])
 
+    def test_gate_malformed_slot_type_fails_closed_without_traceback(self):
+        receipt = receipt_fixture()
+        receipt["device"]["slot_id"] = {"untrusted": "slot"}
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[Path(tmp)],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+        self.assertEqual(gate["status"], "BLOCKED")
+        rendered = json.dumps(gate)
+        self.assertNotIn("untrusted", rendered)
+
     def test_binary_screenshot_metadata_rejects_utf16_secrets_for_jpeg_and_png(self):
-        for secret in ("password=pass", "Bearer x", "password = secret", "token\u2003=\u2003x"):
+        for secret in ("password=pass", "Bearer x", "password = secret", "token\u2003=\u2003x", "password\u200b=\u200bvalue", "api_key\ufeff=\ufeffvalue"):
             screenshots = {
                 "utf16-le.jpg": _jpeg_1x1_with_app(b"COM\x00" + secret.encode("utf-16-le") + b"\x00"),
                 "utf16-be.png": _png_1x1_with_text(secret.encode("utf-16-be")),
@@ -4738,7 +4836,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertTrue(any("details" in error or "undeclared" in error for error in errors), errors)
 
     def test_unicode_separator_secret_assignments_reject_public_evidence_and_recording(self):
-            for secret_assignment in ("api\u2003key=x", "password\tvalue=x"):
+            for secret_assignment in ("api\u2003key=x", "password\tvalue=x", "password\u200b=\u200bvalue", "api_key\ufeff=\ufeffvalue"):
                 with self.subTest(secret_assignment=secret_assignment), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     receipt = receipt_fixture()
