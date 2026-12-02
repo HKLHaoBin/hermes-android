@@ -541,7 +541,13 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertTrue(any("redaction" in error.lower() or "serial" in error.lower() for error in jpeg_errors), jpeg_errors)
 
     def test_fail_json_redacts_free_form_sha_and_separator_tokens_through_public_paths(self):
-        raw_values = ("0123456789abcdef" * 4, "1234.5678.9012", "abcd-efgh-ijklm")
+        raw_values = (
+            "0123456789abcdef" * 4,
+            "sha256:" + ("0123456789abcdef" * 4),
+            "1234.5678.9012",
+            "1234-5678-9012",
+            "abcd-efgh-ijklm",
+        )
         for raw_value in raw_values:
             with self.subTest(raw_value=raw_value), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -2556,6 +2562,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         other_transformed = "-".join(other)
         other_lower = other.lower()
         dotted = "1234.5678.9012"
+        numeric_hyphenated = "1234-5678-9012"
         hyphenated = "abcd-efgh-ijklm"
         completed = type(
             "Completed",
@@ -2563,7 +2570,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             {
                 "returncode": 1,
                 "stdout": "",
-                "stderr": f"failed for {casefolded} via {transformed}; other={other}; transformed={other_transformed}; lower={other_lower}; dotted={dotted}; hyphenated={hyphenated}",
+                "stderr": f"failed for {casefolded} via {transformed}; other={other}; transformed={other_transformed}; lower={other_lower}; dotted={dotted}; numeric_hyphenated={numeric_hyphenated}; hyphenated={hyphenated}",
             },
         )()
         with patch.object(matrix.subprocess, "run", return_value=completed), \
@@ -2581,7 +2588,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     backend_id="controlled",
                 )
         rendered = str(raised.exception)
-        for secret in (selected, casefolded, transformed, other, other_transformed, other_lower, dotted, hyphenated):
+        for secret in (selected, casefolded, transformed, other, other_transformed, other_lower, dotted, numeric_hyphenated, hyphenated):
             self.assertNotIn(secret, rendered)
         self.assertIn("<unknown-serial>", rendered)
 

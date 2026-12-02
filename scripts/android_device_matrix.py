@@ -788,6 +788,13 @@ def _looks_like_lowercase_serial_token(
     return len(components[0]) <= 6 and any(len(part) >= 9 for part in components) and any(separator in token for separator in "._")
 
 
+def _looks_like_numeric_hyphenated_serial_token(value: str) -> bool:
+    token = value.strip("[](){}<>,\"'")
+    if not re.fullmatch(r"[0-9]+(?:-[0-9]+){2,}", token):
+        return False
+    return sum(len(part) for part in token.split("-")) >= 9
+
+
 def _contains_public_serial_like_token(
     value: str,
     *,
@@ -857,6 +864,8 @@ def _canonical_digest_value_allowed(path: str, value: Any) -> bool:
     if not isinstance(value, str):
         return False
     segments = _diagnostic_path_segments(path)
+    if segments == ("device", "battery", "oem_policy_evidence", "evidence"):
+        return re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None
     digest_fields = {
         ("artifact", "apk", "sha256"), ("artifact", "apk", "signer_sha256"),
         ("artifact", "build", "head_sha"), ("artifact", "runtime", "sha256"),
@@ -916,8 +925,6 @@ def _known_safe_stable_identifier(token: str, *, allow_receipt_id: bool) -> bool
         token,
     ):
         return True
-    if re.fullmatch(r"sha256:[0-9a-f]{64}", token):
-        return True
     if _FINGERPRINT.fullmatch(token):
         components = re.split(r"[/ :]+", token)
         return not any(_public_serial_like_token(component, allow_package_identifier=False) for component in components if component)
@@ -936,6 +943,8 @@ def _public_serial_like_token(
     if _known_safe_stable_identifier(token, allow_receipt_id=allow_stable_identifier):
         return False
     if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,}", token):
+        return True
+    if _looks_like_numeric_hyphenated_serial_token(token):
         return True
     if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
         return True
@@ -1027,6 +1036,8 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}", token):
         return True
     if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,}", token):
+        return True
+    if _looks_like_numeric_hyphenated_serial_token(token):
         return True
     if "." in token and not any(char.isalpha() for char in token) and ":" not in token:
         return True
