@@ -857,7 +857,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             receipt_path = root / "safe.json"
             receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
             safe_evidence = root / "safe.jsonl"
-            safe_evidence.write_text(json.dumps({"value": 7, "decimal": 0.5, "flag": False}), encoding="utf-8")
+            safe_evidence.write_text(json.dumps({"value": 7, "actual": 0.5, "expected": False}), encoding="utf-8")
             updated = matrix.record_test(
                 receipt_path,
                 "RD-ID-01",
@@ -869,6 +869,46 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 evidence_kinds=["json"],
             )
             self.assertEqual(next(item for item in updated["tests"] if item["id"] == "RD-ID-01")["status"], "BLOCKED")
+
+    def test_pass_structured_evidence_rejects_numeric_serials_before_record_and_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = self._materialize_pass_receipt(root)
+            target = next(item for item in receipt["tests"] if item["id"] == "RD-JOB-01")
+            evidence_path = root / target["evidence"][0]["path"]
+            proof = proof_fixture(receipt, target)
+            proof["measurements"]["ledger_rows"] = 123456789
+            evidence_path.write_text(json.dumps(proof), encoding="utf-8")
+            target["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            original = receipt_path.read_text(encoding="utf-8")
+
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertIn("numeric", rendered.lower())
+            self.assertNotIn("123456789", rendered)
+            with self.assertRaises(matrix.HarnessError):
+                matrix.record_test(
+                    receipt_path,
+                    "RD-JOB-01",
+                    status="PASS",
+                    observed=target["observed"],
+                    reason=target["reason"],
+                    failure_class=None,
+                    evidence_paths=[evidence_path],
+                    evidence_kinds=["json"],
+                )
+            self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
 
     def test_receipt_id_exemption_requires_canonical_path_and_format(self):
         valid_id = "A13-Google-aaaaaaaaaaaa-20261126T000000Z"
@@ -3969,6 +4009,40 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 artifact = artifact_fixture()
                 artifact["runtime"]["version"] = assignment
                 artifact_errors = matrix.validate_artifact(artifact)
+                self.assertTrue(any("redaction" in error.lower() for error in artifact_errors), artifact_errors)
+
+    def test_canonical_exemptions_are_exact_and_whole_composites_are_scanned(self):
+        raw_serial = "0123456789ab"
+        receipt = receipt_fixture()
+        receipt["device"].update(
+            serial_sha256=hashlib.sha256(raw_serial.encode("utf-8")).hexdigest(),
+            serial_suffix=raw_serial[-4:],
+            serial_length=len(raw_serial),
+        )
+        receipt["untrusted"] = {
+            "device": {"webview": {"package": raw_serial}},
+            "evidence": {"sha256": raw_serial},
+        }
+        receipt["receipt_id"] = "RD-ID-01:" + raw_serial
+        errors = matrix.validate_receipt(receipt)
+        rendered = "\n".join(errors)
+        self.assertTrue(errors)
+        self.assertNotIn(raw_serial, rendered)
+        self.assertTrue(any("redaction" in error.lower() or "receipt_id" in error for error in errors), errors)
+
+        for field, value in (
+            ("runtime.version", "0.1.2~foo-1234567"),
+            ("apk.filename", "hermes-android-foo-1234567.apk"),
+        ):
+            with self.subTest(field=field):
+                artifact = artifact_fixture()
+                if field == "runtime.version":
+                    artifact["runtime"]["version"] = value
+                else:
+                    artifact["apk"]["filename"] = value
+                artifact_errors = matrix.validate_artifact(artifact)
+                self.assertTrue(artifact_errors)
+                self.assertNotIn(value, "\n".join(artifact_errors))
                 self.assertTrue(any("redaction" in error.lower() for error in artifact_errors), artifact_errors)
 
     def test_precondition_placeholders_are_blocked(self):

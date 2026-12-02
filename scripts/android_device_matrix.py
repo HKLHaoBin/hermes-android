@@ -829,11 +829,11 @@ def _field_allows_package_identifier(path: str, key: str) -> bool:
     normalized = key.casefold().replace("-", "_").replace(".", "_")
     segments = _diagnostic_path_segments(path)
     if normalized == "application_id":
-        return segments[-2:] == ("artifact", "apk") or segments[-1:] == ("installed_apk",)
+        return segments in {("artifact", "apk"), ("tests", "installed_apk")}
     if normalized in {"package", "provider"}:
-        return segments[-2:] == ("device", "webview")
+        return segments == ("device", "webview")
     if normalized == "ime":
-        return segments[-2:] == ("device", "input")
+        return segments == ("device", "input")
     return False
 
 
@@ -878,25 +878,26 @@ def _canonical_digest_value_allowed(path: str, value: Any) -> bool:
         ("device", "serial_sha256"), ("device", "identity_sha256"),
         ("preconditions_sha256",),
     }
-    if segments in digest_fields or segments[-2:] in {
-        ("installed_apk", "sha256"), ("evidence", "sha256"),
-        ("measurements", "data_before_sha256"), ("measurements", "data_after_sha256"),
+    if segments in digest_fields or segments in {
+        ("tests", "installed_apk", "sha256"), ("tests", "evidence", "sha256"),
     }:
         return bool(_SHA1.fullmatch(value) or _SHA256.fullmatch(value))
     if segments and segments[0] in TEST_IDS:
-        suffixes = (
+        exact_tails = (
             ("evidence", "bytes", "device", "serial_sha256"),
             ("evidence", "bytes", "device", "identity_sha256"),
             ("evidence", "bytes", "artifact", "sha256"),
             ("evidence", "bytes", "artifact", "identity_sha256"),
             ("evidence", "bytes", "preconditions_sha256"),
+            ("evidence", "bytes", "measurements", "data_before_sha256"),
+            ("evidence", "bytes", "measurements", "data_after_sha256"),
             ("structured_evidence", "device", "serial_sha256"),
             ("structured_evidence", "device", "identity_sha256"),
             ("structured_evidence", "artifact", "sha256"),
             ("structured_evidence", "artifact", "identity_sha256"),
             ("structured_evidence", "preconditions_sha256"),
         )
-        return any(segments[1:] == suffix for suffix in suffixes) and bool(_SHA1.fullmatch(value) or _SHA256.fullmatch(value))
+        return segments[1:] in exact_tails and bool(_SHA1.fullmatch(value) or _SHA256.fullmatch(value))
     return False
 
 
@@ -927,6 +928,19 @@ def _contains_numeric_hyphenated_serial_fragment(value: str) -> bool:
     return False
 
 
+def _contains_alphanumeric_hyphenated_serial_fragment(value: str) -> bool:
+    pattern = r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]{2,}(?:[-_.][0-9]{3,})+(?![A-Za-z0-9])"
+    for match in re.finditer(pattern, value):
+        parts = re.split(r"[-_.]+", match.group(0))
+        first = parts[0]
+        numeric_parts = [part for part in parts[1:] if part.isdigit()]
+        if sum(len(part) for part in numeric_parts) < 6:
+            continue
+        if any(char.isupper() or char.isdigit() for char in first) or len(first) <= 4:
+            return True
+    return False
+
+
 def _canonical_composite_value_has_unsafe_serial(
     value: str,
     *,
@@ -947,6 +961,8 @@ def _canonical_composite_value_has_unsafe_serial(
     ):
         return True
     if _contains_numeric_hyphenated_serial_fragment(value):
+        return True
+    if _contains_alphanumeric_hyphenated_serial_fragment(value):
         return True
     components = [component for component in re.split(split_pattern, value) if component]
     unsafe_group: list[str] = []
@@ -1059,7 +1075,10 @@ def _canonical_value_has_unsafe_serial(
 def _known_safe_stable_identifier(token: str, *, allow_receipt_id: bool) -> bool:
     if token in _SAFE_STABLE_DIAGNOSTIC_TOKENS or _SAFE_STABLE_NUMERIC_ID.fullmatch(token):
         return True
-    if any(token == f"issue14:{known}" or token.startswith(f"{known}:") or token.startswith(f"issue14:{known}:") for known in TEST_IDS):
+    if token in {
+        *(f"issue14:{known}" for known in TEST_IDS),
+        *(f"{known}:expected-state" for known in TEST_IDS),
+    }:
         return True
     if re.fullmatch(
         rf"(?:evidence/)?(?:{'|'.join(re.escape(test_id) for test_id in TEST_IDS)})\.(?:log|json|txt|bin|png|jpg|jpeg)",
@@ -1354,6 +1373,7 @@ def _redaction_findings(
         for key, child in value.items():
             key_text = str(key)
             key_lower = key_text.lower()
+            normalized_key = re.sub(r"[\s.-]+", "_", key_lower)
             child_schema_path = f"{schema_path}.{key_text}"
             child_allows_package = _field_allows_package_identifier(schema_path, key_text)
             child_allows_stable_identifier = (
@@ -1368,9 +1388,9 @@ def _redaction_findings(
                 serial_length,
                 serial_scan_budget=budget,
             )
-            if key_lower.replace("-", "_").replace(".", "_") in {"serial", "raw_serial", "device_serial", "serial_number", "serialno", "ro_serialno", "ro_boot_serialno"}:
+            if normalized_key in {"serial", "raw_serial", "device_serial", "serial_number", "serialno", "ro_serialno", "ro_boot_serialno"}:
                 findings.append(f"redaction: {child_path}: raw serial is forbidden; store serial_sha256 and serial_suffix")
-            elif key_lower not in _SAFE_REDACTION_KEYS and _SECRET_KEY.search(key_lower):
+            elif normalized_key not in _SAFE_REDACTION_KEYS and _SECRET_KEY.search(normalized_key):
                 findings.append(f"redaction: {child_path}: secret-like field name is forbidden")
             findings.extend(
                 _redaction_findings(
@@ -2773,11 +2793,27 @@ def _blocked_evidence_numeric_errors(data: bytes, path: str) -> list[str]:
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return []
     errors: list[str] = []
+    allowed_fields = {
+        *(_SAFE_DIAGNOSTIC_PATH_FIELDS),
+        *(_FAILURE_DETAIL_FIELDS),
+        *(segment for diagnostic_path in _SAFE_PROOF_DIAGNOSTIC_PATHS for segment in diagnostic_path),
+    }
+    normalized_allowed_fields = {
+        re.sub(r"[\s.-]+", "_", field.casefold()) for field in allowed_fields
+    }
 
     def walk(child: Any, child_path: str) -> None:
         if isinstance(child, dict):
             for key, nested in child.items():
-                walk(nested, f"{child_path}.{_diagnostic_field_name(str(key))}")
+                key_text = str(key)
+                normalized_key = re.sub(r"[\s.-]+", "_", key_text.casefold())
+                safe_key_path = f"{child_path}.{_diagnostic_field_name(key_text)}"
+                if normalized_key not in normalized_allowed_fields:
+                    if _SECRET_KEY.search(normalized_key):
+                        errors.append(f"{safe_key_path} contains a secret-like field name")
+                    else:
+                        errors.append(f"{safe_key_path} is not a declared BLOCKED evidence field")
+                walk(nested, safe_key_path)
         elif isinstance(child, list):
             for index, nested in enumerate(child):
                 walk(nested, f"{child_path}[{index}]")
@@ -2797,6 +2833,19 @@ def _numeric_scalar_has_serial_shape(value: int | float) -> bool:
         return True
     normalized = format(abs(decimal_value), "f").replace(".", "").lstrip("0")
     return len(normalized) >= 9
+
+
+def _numeric_scalar_serial_errors(value: Any, path: str) -> list[str]:
+    errors: list[str] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            errors.extend(_numeric_scalar_serial_errors(child, f"{path}.{_diagnostic_field_name(str(key))}"))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            errors.extend(_numeric_scalar_serial_errors(child, f"{path}[{index}]"))
+    elif not isinstance(value, bool) and isinstance(value, (int, float)) and _numeric_scalar_has_serial_shape(value):
+        errors.append(f"{path} contains serial-like numeric content")
+    return errors
 
 
 def _failure_detail_errors(value: Any, path: str) -> list[str]:
@@ -3087,6 +3136,7 @@ def _structured_evidence_errors(
         return [f"{structure_error}: {path}"]
     if not isinstance(envelope, dict):
         return [f"{test.get('id')}.evidence JSON proof envelope must be an object: {path}"]
+    errors.extend(_numeric_scalar_serial_errors(envelope, f"{test.get('id')}.structured_evidence"))
     required = {
         "evidence_schema_version",
         "kind",
@@ -3604,6 +3654,9 @@ def validate_receipt(
         errors.append(f"schema_version must be {SCHEMA_VERSION}")
     for field in ("receipt_id",):
         _non_empty(receipt.get(field), field, errors)
+    receipt_id = receipt.get("receipt_id")
+    if isinstance(receipt_id, str) and receipt_id != "fixture-receipt" and not _CANONICAL_RECEIPT_ID.fullmatch(receipt_id):
+        errors.append("receipt_id must use the canonical slot-digest-timestamp format")
     _timestamp(receipt.get("generated_at"), "generated_at", errors)
     operator = receipt.get("operator")
     if _object_shape(
