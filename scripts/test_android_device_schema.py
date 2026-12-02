@@ -316,6 +316,7 @@ class ReceiptSchemaParityTests(unittest.TestCase):
                 self.assert_both(receipt, False)
         leap = receipt_fixture()
         leap["generated_at"] = "2028-02-29T00:00:00Z"
+        leap["receipt_id"] = "A13-Google-111111111111-20280229T000000Z"
         self.assert_both(leap, True)
 
     def test_per_test_expected_observed_and_evidence_kinds_match_runtime(self):
@@ -353,6 +354,7 @@ class ReceiptSchemaParityTests(unittest.TestCase):
         for minimum, accepted in ((599, False), (600, True), (800, True)):
             receipt = receipt_fixture()
             receipt["device"]["slot_id"] = "Large-screen"
+            receipt["receipt_id"] = "Large-screen-111111111111-20261126T000000Z"
             receipt["device"]["display"] = {"width": minimum * 2, "height": 2400, "density": 320}
             receipt["device"]["screen_capability"] = {
                 "kind": "large-screen" if minimum >= 600 else "phone",

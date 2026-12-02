@@ -21,7 +21,11 @@
   "properties": {
     "receipt_kind": { "const": "android-device-acceptance" },
     "schema_version": { "type": "integer", "const": 1 },
-    "receipt_id": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^(?:A13-Google|A14-Samsung|A15-Xiaomi|A16-Google|Large-screen|OEM-stress)-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$",
+      "description": "Canonical identity bound by executable validation to device.slot_id, the first 12 lowercase hexadecimal characters of device.serial_sha256, and generated_at truncated to whole seconds. Fixture IDs are not valid public receipt IDs."
+    },
     "generated_at": { "$ref": "#/$defs/timestamp" },
     "aggregate_status": { "$ref": "#/$defs/status" },
     "operator": { "$ref": "#/$defs/operator" },

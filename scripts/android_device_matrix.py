@@ -214,7 +214,7 @@ _SECRET_KEY = re.compile(
 )
 _SECRET_ASSIGNMENT_NAME = (
     r"(?:api|password|secret|token|cookie|authorization|private|access|refresh)"
-    r"(?:[_ .-]*(?:key|token|header|value|secret|password))*"
+    r"(?:[\s._-]*(?:key|token|header|value|secret|password))*"
 )
 _SECRET_VALUE = re.compile(
     rf"(?:bearer\s+[A-Za-z0-9._~+/=-]+|"
@@ -319,7 +319,7 @@ _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
     "retry_limit", "profile_id", "ledger_state", "ledger_rows", "recovery_state", "observed_state",
 })
 _SAFE_STABLE_DIAGNOSTIC_TOKENS = frozenset({
-    "operator-01", "unit-test-authorization", "fixture-receipt", "pixel-serial-redacted",
+    "operator-01", "unit-test-authorization", "pixel-serial-redacted",
     "payload-test", "runtime-test", "controlled-lab", "arm64-v8a", "aosp-2026", "release-keys",
     "reported-by-deviceidle", "reported-by-deviceidle-whitelist", "reported-by-deviceidle-whitelist-absent",
     "mWakefulness=Awake", "mWakefulness=Dreaming", "mWakefulness=Asleep", "mWakefulness=Dozing",
@@ -328,7 +328,8 @@ _SAFE_STABLE_DIAGNOSTIC_TOKENS = frozenset({
 }) | frozenset(_PRECONDITION_SOURCES.values())
 _SAFE_STABLE_NUMERIC_ID = re.compile(r"^(?:job|profile|notification|session)-[0-9]{1,6}$")
 _CANONICAL_RECEIPT_ID = re.compile(
-    r"^(?:A13-Google|A14-Samsung|A15-Xiaomi|A16-Google|Large-screen|OEM-stress)-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$"
+    r"^(?P<slot>A13-Google|A14-Samsung|A15-Xiaomi|A16-Google|Large-screen|OEM-stress)-"
+    r"(?P<digest>[0-9a-f]{12})-(?P<timestamp>[0-9]{8}T[0-9]{6}Z)$"
 )
 _SAFE_RECEIPT_DIAGNOSTIC_PATHS = frozenset({
     ("device", "slot_id"), ("device", "device_id"), ("device", "manufacturer"), ("device", "model"),
@@ -1025,6 +1026,23 @@ def _canonical_value_has_unsafe_serial(
             serial_suffix=serial_suffix,
             serial_length=serial_length,
             serial_scan_budget=serial_scan_budget,
+        )
+    if segments == ("artifact", "build", "repository"):
+        if serial_sha256 and _serial_digest_matches_uncached(
+            value,
+            serial_sha256,
+            serial_suffix,
+            serial_length,
+            serial_scan_budget=serial_scan_budget,
+            force_fallback=True,
+        ):
+            return True
+        if _contains_numeric_hyphenated_serial_fragment(value) or _contains_alphanumeric_hyphenated_serial_fragment(value):
+            return True
+        return any(
+            any(char.isdigit() for char in component)
+            and _public_serial_like_token(component, allow_package_identifier=False)
+            for component in value.split("/")
         )
     if segments == ("artifact", "runtime", "payload_id"):
         if _CANONICAL_PAYLOAD_ID.fullmatch(value):
@@ -2651,6 +2669,39 @@ def _receipt_serial_findings(
     )
 
 
+def _receipt_id_binding_errors(receipt: dict[str, Any]) -> list[str]:
+    receipt_id = receipt.get("receipt_id")
+    if not isinstance(receipt_id, str):
+        return []
+    match = _CANONICAL_RECEIPT_ID.fullmatch(receipt_id)
+    if match is None:
+        return ["receipt_id must use the canonical slot-digest-timestamp format"]
+    errors: list[str] = []
+    device = receipt.get("device")
+    if not isinstance(device, dict):
+        return errors
+    if match.group("slot") != device.get("slot_id"):
+        errors.append("receipt_id slot must match device.slot_id")
+    serial_sha256 = device.get("serial_sha256")
+    if isinstance(serial_sha256, str) and _SHA256.fullmatch(serial_sha256):
+        if match.group("digest") != serial_sha256[:12]:
+            errors.append("receipt_id digest must match the device serial digest prefix")
+    generated_at = receipt.get("generated_at")
+    if isinstance(generated_at, str):
+        timestamp_match = re.fullmatch(
+            r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})T(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]+)?Z",
+            generated_at,
+        )
+        if timestamp_match is not None:
+            expected_timestamp = (
+                f"{timestamp_match.group('date').replace('-', '')}T"
+                f"{timestamp_match.group('time').replace(':', '')}Z"
+            )
+            if match.group("timestamp") != expected_timestamp:
+                errors.append("receipt_id timestamp must match generated_at")
+    return errors
+
+
 def _relative_evidence_path(path: str) -> bool:
     return _EVIDENCE_PATH.fullmatch(path) is not None
 
@@ -2791,24 +2842,21 @@ def _blocked_evidence_numeric_errors(data: bytes, path: str) -> list[str]:
     try:
         value = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        return []
+        return [f"{path} must contain valid UTF-8 JSON"]
     errors: list[str] = []
     allowed_fields = {
         *(_SAFE_DIAGNOSTIC_PATH_FIELDS),
         *(_FAILURE_DETAIL_FIELDS),
         *(segment for diagnostic_path in _SAFE_PROOF_DIAGNOSTIC_PATHS for segment in diagnostic_path),
     }
-    normalized_allowed_fields = {
-        re.sub(r"[\s.-]+", "_", field.casefold()) for field in allowed_fields
-    }
 
     def walk(child: Any, child_path: str) -> None:
         if isinstance(child, dict):
             for key, nested in child.items():
                 key_text = str(key)
-                normalized_key = re.sub(r"[\s.-]+", "_", key_text.casefold())
                 safe_key_path = f"{child_path}.{_diagnostic_field_name(key_text)}"
-                if normalized_key not in normalized_allowed_fields:
+                if key_text not in allowed_fields:
+                    normalized_key = re.sub(r"[\s._-]+", "_", key_text.casefold())
                     if _SECRET_KEY.search(normalized_key):
                         errors.append(f"{safe_key_path} contains a secret-like field name")
                     else:
@@ -3655,8 +3703,8 @@ def validate_receipt(
     for field in ("receipt_id",):
         _non_empty(receipt.get(field), field, errors)
     receipt_id = receipt.get("receipt_id")
-    if isinstance(receipt_id, str) and receipt_id != "fixture-receipt" and not _CANONICAL_RECEIPT_ID.fullmatch(receipt_id):
-        errors.append("receipt_id must use the canonical slot-digest-timestamp format")
+    if isinstance(receipt_id, str):
+        errors.extend(_receipt_id_binding_errors(receipt))
     _timestamp(receipt.get("generated_at"), "generated_at", errors)
     operator = receipt.get("operator")
     if _object_shape(

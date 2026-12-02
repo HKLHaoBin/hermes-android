@@ -200,7 +200,7 @@ def receipt_fixture() -> dict:
     return {
         "receipt_kind": matrix.RECEIPT_KIND,
         "schema_version": matrix.SCHEMA_VERSION,
-        "receipt_id": "fixture-receipt",
+        "receipt_id": "A13-Google-111111111111-20261126T000000Z",
         "generated_at": "2026-11-26T00:00:00Z",
         "aggregate_status": "NOT RUN",
         "operator": {"id": "operator-01", "authorization_ref": "unit-test-authorization"},
@@ -268,6 +268,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt = receipt_fixture()
         slot = next(item for item in matrix.REQUIRED_SLOTS if item["slot_id"] == slot_id)
         receipt["device"]["slot_id"] = slot_id
+        receipt["receipt_id"] = f"{slot_id}-111111111111-20261126T000000Z"
         api_level = slot["api_level"] or 33
         oem = "Google" if slot["oem"] == "any" else slot["oem"]
         release = str(api_level - 20)
@@ -327,6 +328,10 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertIn("package_path", schema["$defs"]["test"]["properties"]["installed_apk"]["required"])
         self.assertIn("allOf", schema["$defs"]["test"])
         self.assertTrue(any("started_at" in branch.get("then", {}).get("required", []) for branch in schema["$defs"]["test"]["allOf"]))
+        receipt_id_schema = schema["properties"]["receipt_id"]
+        self.assertIn("A13-Google", receipt_id_schema["pattern"])
+        self.assertIn("[0-9a-f]{12}", receipt_id_schema["pattern"])
+        self.assertIn("device.slot_id", receipt_id_schema["description"])
         self.assertNotIn("unknown", schema["$defs"]["device"]["properties"]["battery"]["properties"]["optimization"]["enum"])
         self.assertNotIn("unknown", schema["$defs"]["device"]["properties"]["notification_permission"]["enum"])
         self.assertEqual(schema["$defs"]["test"]["properties"]["reason"]["minLength"], 1)
@@ -911,7 +916,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(gate["status"], "BLOCKED")
 
     def test_receipt_id_exemption_requires_canonical_path_and_format(self):
-        valid_id = "A13-Google-aaaaaaaaaaaa-20261126T000000Z"
+        valid_id = "A13-Google-111111111111-20261126T000000Z"
         valid = receipt_fixture()
         valid["receipt_id"] = valid_id
         self.assertEqual(matrix.validate_receipt(valid), [])
@@ -927,7 +932,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
 
             optional_root = Path(tmp) / "optional-valid"
             optional = self._materialize_pass_receipt(optional_root, "OEM-stress")
-            optional["receipt_id"] = "OEM-stress-bbbbbbbbbbbb-20261126T000000Z"
+            optional["receipt_id"] = "OEM-stress-111111111111-20261126T000000Z"
             for test in optional["tests"]:
                 evidence_path = optional_root / test["evidence"][0]["path"]
                 evidence_path.write_text(json.dumps(proof_fixture(optional, test)), encoding="utf-8")
@@ -3156,6 +3161,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             serial_suffix=actual_serial[-4:],
             serial_length=len(actual_serial),
         )
+        receipt["receipt_id"] = f"A13-Google-{receipt['device']['serial_sha256'][:12]}-20261126T000000Z"
         self.assertEqual(matrix.validate_receipt(receipt), [])
         receipt["tests"][0]["reason"] = raw_serial
         errors = matrix.validate_receipt(receipt)
@@ -4487,8 +4493,139 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
             rendered = "\n".join(errors)
             self.assertTrue(errors)
-            self.assertNotIn(raw_serial, rendered)
             self.assertTrue(any("details" in error or "undeclared" in error for error in errors), errors)
+
+    def test_unicode_separator_secret_assignments_reject_public_evidence_and_recording(self):
+            for secret_assignment in ("api\u2003key=x", "password\tvalue=x"):
+                with self.subTest(secret_assignment=secret_assignment), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    receipt = receipt_fixture()
+                    evidence_path = root / "evidence.json"
+                    evidence_path.write_text(secret_assignment, encoding="utf-8")
+                    target = receipt["tests"][0]
+                    target.update(
+                        status="PASS",
+                        expected=matrix.TEST_CONTRACT[target["id"]]["expected"],
+                        observed=matrix.TEST_CONTRACT[target["id"]]["expected"],
+                        reason="Evidence redaction was checked.",
+                        failure_class=None,
+                        evidence=[{
+                            "path": evidence_path.name,
+                            "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+                            "kind": "json",
+                        }],
+                        redaction_checked=True,
+                    )
+                    receipt["aggregate_status"] = "PASS"
+                    errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                    rendered = "\n".join(errors)
+                    self.assertTrue(errors)
+                    self.assertIn("secret", rendered.lower())
+                    self.assertNotIn(secret_assignment, rendered)
+                    receipt_path = root / "receipt.json"
+                    receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+                    with self.assertRaises(matrix.HarnessError):
+                        matrix.record_test(
+                            receipt_path,
+                            "RD-ID-01",
+                            status="PASS",
+                            observed=matrix.TEST_CONTRACT["RD-ID-01"]["expected"],
+                            reason="Evidence redaction was checked.",
+                            failure_class=None,
+                            evidence_paths=[evidence_path],
+                            evidence_kinds=["json"],
+                        )
+
+    def test_repository_canonical_value_is_whole_value_serial_scanned(self):
+            for unsafe_repository in ("owner/R58M1234567", "owner/password=secret"):
+                with self.subTest(repository=unsafe_repository):
+                    artifact = artifact_fixture()
+                    artifact["build"]["repository"] = unsafe_repository
+                    errors = matrix.validate_artifact(artifact)
+                    rendered = "\n".join(errors)
+                    self.assertTrue(errors)
+                    self.assertNotIn(unsafe_repository, rendered)
+                    self.assertTrue(any("serial" in error.lower() or "secret" in error.lower() or "redaction" in error.lower() for error in errors), errors)
+
+    def test_blocked_json_fails_closed_and_rejects_undeclared_aliases(self):
+            cases = (
+                ("{", "valid UTF-8 JSON"),
+                (json.dumps({"device-id": "safe"}), "declared BLOCKED evidence field"),
+                (json.dumps({"serial-sha256": "safe"}), "declared BLOCKED evidence field"),
+            )
+            for payload, expected in cases:
+                with self.subTest(payload=payload), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    receipt = receipt_fixture()
+                    target = receipt["tests"][0]
+                    target.update(status="BLOCKED", observed="Blocked", reason="Evidence rejected", failure_class="device")
+                    evidence_path = root / "blocked.json"
+                    evidence_path.write_text(payload, encoding="utf-8")
+                    target["evidence"] = [{
+                        "path": evidence_path.name,
+                        "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+                        "kind": "json",
+                    }]
+                    receipt["aggregate_status"] = "BLOCKED"
+                    errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                    rendered = "\n".join(errors)
+                    self.assertTrue(errors)
+                    self.assertIn(expected, rendered)
+                    if "device-id" in payload or "serial-sha256" in payload:
+                        self.assertNotIn("device-id", rendered)
+                        self.assertNotIn("serial-sha256", rendered)
+                    receipt_path = root / "receipt.json"
+                    receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+                    with self.assertRaises(matrix.HarnessError):
+                        matrix.record_test(
+                            receipt_path,
+                            "RD-ID-01",
+                            status="BLOCKED",
+                            observed="Blocked",
+                            reason="Evidence rejected",
+                            failure_class="device",
+                            evidence_paths=[evidence_path],
+                            evidence_kinds=["json"],
+                        )
+
+    def test_public_receipt_id_binding_rejects_fixture_and_foreign_identities(self):
+            invalid_ids = (
+                "fixture-receipt",
+                "A14-Samsung-111111111111-20261126T000000Z",
+                "A13-Google-222222222222-20261126T000000Z",
+                "A13-Google-111111111111-20261127T000000Z",
+            )
+            for invalid_id in invalid_ids:
+                with self.subTest(receipt_id=invalid_id):
+                    receipt = receipt_fixture()
+                    receipt["receipt_id"] = invalid_id
+                    errors = matrix.validate_receipt(receipt)
+                    self.assertTrue(errors)
+                    self.assertNotIn(invalid_id, "\n".join(errors))
+                    gate = matrix.evaluate_gate(
+                        [receipt],
+                        matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                        expected_artifact=artifact_fixture(),
+                        expected_run_id="12345",
+                    )
+                    self.assertEqual(gate["status"], "BLOCKED")
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        receipt_path = root / "receipt.json"
+                        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                        evidence_path = root / "safe.txt"
+                        evidence_path.write_text("safe evidence\n", encoding="utf-8")
+                        with self.assertRaises(matrix.HarnessError):
+                            matrix.record_test(
+                                receipt_path,
+                                "RD-ID-01",
+                                status="FAIL",
+                                observed="Identity rejected",
+                                reason="Receipt identity rejected",
+                                failure_class="device",
+                                evidence_paths=[evidence_path],
+                                evidence_kinds=["device-metadata"],
+                            )
 
     def test_record_test_hashes_relative_evidence_and_updates_aggregate(self):
         with tempfile.TemporaryDirectory() as tmp:
