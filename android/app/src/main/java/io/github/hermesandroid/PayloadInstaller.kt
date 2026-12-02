@@ -1255,6 +1255,16 @@ class PayloadInstaller(private val context: Context) {
         primary?.let { return it }
         backup?.let { return it }
         if (candidates.any { FileTools.exists(it) }) throw IOException("无法读取运行环境状态，拒绝删除或覆盖已有 slot")
+        if (FileTools.exists(slotsDir)) {
+            if (FileTools.isSymlink(slotsDir) || !slotsDir.isDirectory) {
+                throw IOException("运行环境状态丢失且 slots root 无法验证")
+            }
+            val retainedSlots = slotsDir.listFiles()
+                ?: throw IOException("运行环境状态丢失且无法读取 payload slots")
+            if (retainedSlots.isNotEmpty()) {
+                throw IOException("运行环境状态丢失但 payload slots 仍存在，拒绝合成空状态")
+            }
+        }
         return JSONObject().put("format", 1).put("generation", 0).put("pending", false)
             .put("reused_previous_good", false)
     }

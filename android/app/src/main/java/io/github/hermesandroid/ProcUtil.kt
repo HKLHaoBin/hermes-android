@@ -311,6 +311,24 @@ object ProcUtil {
         val currentLineage = exactOwners
             .flatMap { owner -> listOf(owner.pid) + descendants(owner.pid, snapshot) }
             .toSet()
+        val unknownRootReferences = snapshot.filter { proc ->
+            referencesRoot(proc, rootPath) &&
+                !(proc.ownerTokenKnown && proc.ownerToken == ownerToken) &&
+                proc.pid !in currentLineage
+        }
+        if (unknownRootReferences.isNotEmpty()) {
+            if (lineage != null) {
+                unknownRootReferences.forEach { proc ->
+                    if (proc.pid <= 0 || proc.startTime <= 0L) {
+                        throw IOException("unknown payload-root process identity is unresolved")
+                    }
+                    lineage.identities[proc.pid] = proc.startTime
+                    lineage.unresolvedIdentities += proc.pid
+                }
+                lineage.unresolved = true
+            }
+            throw IOException("unknown process still references payload root")
+        }
         val currentCandidates = snapshot.filter { proc ->
             // With a durable owner token, only an exact-token process or a
             // descendant of one is in scope. Ambient tokenless processes that

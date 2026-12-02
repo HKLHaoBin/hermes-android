@@ -765,6 +765,23 @@ class ReviewedSourceTests(unittest.TestCase):
         self.assertIn("} else if (teardownLease.owner)", stop)
         self.assertNotIn("processWideTeardownFence.unlock()\n                } else {", stop)
 
+    def test_reparented_unknown_root_reference_blocks_lineage_cleanup(self):
+        source = self.procutil[self.procutil.index("fun ownedCandidates"):]
+        self.assertIn("val unknownRootReferences = snapshot.filter", source)
+        self.assertIn("referencesRoot(proc, rootPath)", source)
+        self.assertIn("proc.pid !in currentLineage", source)
+        self.assertIn("lineage.unresolvedIdentities += proc.pid", source)
+        self.assertIn("unknown process still references payload root", source)
+        self.assertLess(source.index("unknownRootReferences"), source.index("val currentCandidates"))
+
+    def test_state_image_loss_with_retained_slots_fails_closed(self):
+        read = method(self.installer, "readState")
+        self.assertIn("if (FileTools.exists(slotsDir))", read)
+        self.assertIn("val retainedSlots = slotsDir.listFiles()", read)
+        self.assertIn("if (retainedSlots.isNotEmpty())", read)
+        self.assertIn("拒绝合成空状态", read)
+        self.assertLess(read.index("retainedSlots.isNotEmpty()"), read.index('put("format", 1)'))
+
     def test_running_publication_holds_a_command_publication_fence(self):
         publish = method(self.service, "publishRunningIfCurrent")
         record = method(self.service, "recordProcessCommand")
