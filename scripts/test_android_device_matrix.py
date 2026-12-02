@@ -1239,7 +1239,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         rendered = matrix._redact_unknown_diagnostic_text(f"unknown test id: {raw_token}")
         self.assertNotIn(raw_token, rendered)
         self.assertIn("<unknown-serial>", rendered)
-        for grouped in ("r\u200b5\u200b8\u200bm1234567", "R\u20035\u20028\u2003M\u20031\u20032\u20033\u20034\u20035\u20036\u20037"):
+        for grouped in ("r\u200b5\u200b8\u200bm1234567", "R\u20035\u20028\u2003M\u20031\u20032\u20033\u20034\u20035\u20036\u20037", "ABCD-EFGHIJKL", "ABCD:EFGHIJKL", "ABC\u2060DEFGHIJKL"):
             diagnostic = matrix._redact_serial_diagnostic(
                 f"adb failed for {grouped}",
                 hashlib.sha256("R58M1234567".encode("utf-8")).hexdigest(),
@@ -3012,6 +3012,48 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertFalse(gate["eligible"])
             self.assertNotIn(raw_serial, json.dumps(gate))
 
+    def test_public_validate_record_and_gate_reject_uppercase_separator_serial(self):
+        raw_serial = "ABCD-EFGHIJKL"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "A13-Google"
+            receipt = self._materialize_pass_receipt(root)
+            receipt["device"]["device_id"] = raw_serial
+            receipt["tests"][0]["reason"] = raw_serial
+            evidence = receipt["tests"][0]["evidence"][0]
+            old_evidence_path = root / evidence["path"]
+            new_evidence_path = root / f"{raw_serial}.log"
+            old_evidence_path.rename(new_evidence_path)
+            evidence["path"] = new_evidence_path.name
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(raw_serial, rendered)
+
+            record_path = Path(tmp) / "record.json"
+            record_path.write_text(json.dumps(receipt), encoding="utf-8")
+            with self.assertRaises(matrix.HarnessError) as raised:
+                matrix.record_test(
+                    record_path,
+                    "RD-ID-01",
+                    status="FAIL",
+                    observed="The separator-form identity was rejected.",
+                    reason="Public serial redaction must cover uppercase separator forms.",
+                    failure_class="device",
+                    evidence_paths=[],
+                    evidence_kinds=[],
+                )
+            self.assertNotIn(raw_serial, str(raised.exception))
+
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertNotIn(raw_serial, json.dumps(gate))
+
     def test_capture_redacts_untrusted_successful_getprop_abi_in_blocked_error(self):
         raw_abi = "Abcdefgh1"
         getprop = "\n".join(
@@ -4700,6 +4742,8 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             timestamp = receipt["generated_at"].replace("-", "").replace(":", "")
             self.assertEqual(receipt["receipt_id"].rsplit("-", 1)[1], timestamp)
             self.assertEqual(matrix.validate_receipt(receipt), [])
+            self.assertEqual([test["id"] for test in receipt["tests"]], list(matrix.TEST_IDS))
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), receipt)
             self.assertTrue(output.exists())
 
     def test_oem_policy_is_separate_from_battery_provenance_and_unknown_blocks_capture(self):

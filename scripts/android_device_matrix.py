@@ -317,7 +317,7 @@ _SAFE_DIAGNOSTIC_WORDS = frozenset({
     "acceptance", "authentication", "behavior", "boundary", "completes", "controlled", "diagnostics", "identity",
     "interaction", "interactive", "isolation", "operation", "optimized", "ownership", "preserves", "reconnect", "recovered",
     "revisions", "surfaces", "deviceidle", "mwakefulness", "asleep", "awake", "dozing", "dreaming",
-    "connectivity", "foreground", "backgrounding", "recreation", "restores", "selected",
+    "connectivity", "foreground", "background", "backgrounding", "recreation", "restores", "selected",
     "streaming", "duplicate", "permitted", "succeeded", "completion", "observation", "diagnostic", "candidate",
     "whitelist",
 })
@@ -405,7 +405,7 @@ _KNOWN_PRECONDITION_PATTERN = (
 _KNOWN_IDENTITY_PATTERN = _KNOWN_PRECONDITION_PATTERN
 _RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+|Hermes-Android)\.apk(?![\s\S])"
 _RELEASE_APK_FILENAME = re.compile(_RELEASE_APK_FILENAME_PATTERN)
-_DIAGNOSTIC_ALIGNMENT_SEPARATOR = r"[\u00a0\u1680\u1800-\u180a\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]"
+_DIAGNOSTIC_ALIGNMENT_SEPARATOR = r"[\u00a0\u061c\u1680\u1800-\u180a\u180e\u2000-\u200f\u2028\u2029\u202f\u205f\u2060-\u2064\u2066-\u206f\u3000\ufeff]"
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -1176,6 +1176,22 @@ def _normalize_serial_scan_text(value: str) -> str:
     )
 
 
+def _looks_like_uppercase_alpha_separator_serial(token: str) -> bool:
+    """Recognize bounded uppercase alpha serials split by visible punctuation."""
+    if len(token) > _MAX_SERIAL_LENGTH:
+        return False
+    parts = [part for part in re.split(r"[-_:]+", token) if part]
+    if len(parts) < 2 or not all(part.isalpha() and part.isupper() for part in parts):
+        return False
+    if (
+        sum(len(part) for part in parts) < 9
+        or not any(len(part) <= 6 for part in parts)
+        or not any(len(part) >= 8 for part in parts)
+    ):
+        return False
+    return not all(part.casefold() in _SAFE_DIAGNOSTIC_WORDS for part in parts)
+
+
 def _public_serial_like_token(
     value: str,
     *,
@@ -1190,6 +1206,8 @@ def _public_serial_like_token(
     if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,}", token):
         return True
     if _looks_like_numeric_hyphenated_serial_token(token):
+        return True
+    if _looks_like_uppercase_alpha_separator_serial(token):
         return True
     if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
         return True
@@ -1209,14 +1227,17 @@ def _public_serial_like_token(
     if token.isdigit() and len(token) >= 9:
         return True
     if token.isalpha() and len(token) >= 9 and not allow_package_identifier:
-        return token.isupper()
+        return token.isupper() and token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
     if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
         if re.match(r"^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}", token) or re.match(r"^\d{4}T", token):
             return False
         if token.casefold() in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
             return False
         return True
-    if any(part.isalpha() and part.isupper() and len(part) >= 9 for part in re.split(r"[^A-Za-z0-9]+", token)):
+    if any(
+        part.isalpha() and part.isupper() and len(part) >= 9 and part.casefold() not in _SAFE_DIAGNOSTIC_WORDS
+        for part in re.split(r"[^A-Za-z0-9]+", token)
+    ):
         return True
     return False
 
@@ -1258,7 +1279,7 @@ def _is_safe_diagnostic_path_token(value: str) -> bool:
 
 
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
-    token = value.strip("[](){}<>,\"'").rstrip(".,;!?")
+    token = _normalize_serial_scan_text(value).strip("[](){}<>,\"'").rstrip(".,;!?")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     normalized = token.casefold()
@@ -1279,6 +1300,8 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return True
     if _looks_like_numeric_hyphenated_serial_token(token):
         return True
+    if _looks_like_uppercase_alpha_separator_serial(token):
+        return True
     if "." in token and not any(char.isalpha() for char in token) and ":" not in token:
         return True
     if "serial" in lowered:
@@ -1293,7 +1316,7 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         if token.casefold() not in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
             return True
     if token.isalpha() and len(token) >= 9:
-        return token.isupper()
+        return token.isupper() and token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
     if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
         return True
     if ("." in token or "_" in token) and not _known_safe_stable_identifier(token, allow_receipt_id=False):
@@ -1303,7 +1326,10 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     if token.isalpha() and len(token) >= 9:
         return token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
     components = [part for part in re.split(r"[^A-Za-z0-9]+", token) if part]
-    if any(part.isalpha() and part.isupper() and len(part) >= 9 for part in components):
+    if any(
+        part.isalpha() and part.isupper() and len(part) >= 9 and part.casefold() not in _SAFE_DIAGNOSTIC_WORDS
+        for part in components
+    ):
         return True
     return any(char.isalpha() for char in token) and sum(char.isdigit() for char in token) >= 2
 
@@ -1352,7 +1378,14 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
         end_candidates = [index for index in (sanitized.find(" ", match.end()), sanitized.find("\n", match.end())) if index >= 0]
         end = min(end_candidates) if end_candidates else len(sanitized)
         token = sanitized[start:end].strip("[](){}<>,\"'")
-        if token in _SAFE_DIAGNOSTIC_TOKENS or _is_safe_diagnostic_path_token(token):
+        if (
+            token in _SAFE_DIAGNOSTIC_TOKENS
+            or _is_safe_diagnostic_path_token(token)
+            or (
+                not _unknown_sensitive_diagnostic_token(token)
+                and not _public_serial_like_token(token, allow_package_identifier=False)
+            )
+        ):
             return match.group(0)
         return "<unknown-serial>"
 
@@ -4719,9 +4752,9 @@ def capture_receipt(
         },
         "tests": [
             {
-                "id": test_id,
+                "id": current_test_id,
                 "status": "NOT RUN",
-                "expected": TEST_CONTRACT[test_id]["expected"],
+                "expected": TEST_CONTRACT[current_test_id]["expected"],
                 "observed": "",
                 "reason": "Not executed; record only after the authorized test step runs.",
                 "failure_class": None,
@@ -4729,7 +4762,7 @@ def capture_receipt(
                 "evidence": [],
                 "redaction_checked": True,
             }
-            for test_id in TEST_IDS
+            for current_test_id in TEST_IDS
         ],
         "redaction": {
             "policy_version": REDACTION_POLICY_VERSION,
