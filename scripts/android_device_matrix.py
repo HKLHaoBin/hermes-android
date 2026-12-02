@@ -290,7 +290,7 @@ _SAFE_DIAGNOSTIC_TOKENS = (
     | frozenset(item["slot_id"] for item in REQUIRED_SLOTS)
     | frozenset(kind for contract in TEST_CONTRACT.values() for kind in contract["evidence_kinds"])
     | frozenset(value for values in _PRECONDITION_ENUMS.values() for value in values)
-    | frozenset({"<redacted-serial>", "<unknown-serial>", "<redacted-secret>", "<redacted-serial-evidence>"})
+    | frozenset({"<redacted-serial>", "<unknown-serial>", "<redacted-secret>", "<redacted-serial-evidence>", "<redacted-evidence-path>", "redacted-evidence-path"})
 )
 _SAFE_DIAGNOSTIC_WORDS = frozenset({
     "aggregate", "alphabetic", "application", "assigned", "authorized", "authorization",
@@ -827,6 +827,8 @@ def _field_allows_package_identifier(path: str, key: str) -> bool:
 
 def _canonical_artifact_identifier_allowed(path: str, value: Any) -> bool:
     segments = _diagnostic_path_segments(path)
+    if segments == ("artifact", "artifact_kind"):
+        return value == ARTIFACT_KIND
     if segments == ("artifact", "apk", "filename") or (
         len(segments) >= 4
         and segments[0] in TEST_IDS
@@ -844,7 +846,63 @@ def _canonical_artifact_identifier_allowed(path: str, value: Any) -> bool:
     if segments == ("artifact", "build", "repository"):
         return value == EXPECTED_REPOSITORY
     if segments == ("artifact", "runtime", "payload_id"):
-        return isinstance(value, str) and _CANONICAL_PAYLOAD_ID.fullmatch(value) is not None
+        return isinstance(value, str) and (
+            _CANONICAL_PAYLOAD_ID.fullmatch(value) is not None
+            or _known_safe_stable_identifier(value, allow_receipt_id=False)
+        )
+    return False
+
+
+def _canonical_digest_value_allowed(path: str, value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    segments = _diagnostic_path_segments(path)
+    digest_fields = {
+        ("artifact", "apk", "sha256"), ("artifact", "apk", "signer_sha256"),
+        ("artifact", "build", "head_sha"), ("artifact", "runtime", "sha256"),
+        ("artifact", "runtime", "source_commit"), ("artifact", "webui_revision"),
+        ("device", "serial_sha256"), ("device", "identity_sha256"),
+        ("preconditions_sha256",),
+    }
+    if segments in digest_fields or segments[-2:] in {
+        ("installed_apk", "sha256"), ("evidence", "sha256"),
+        ("measurements", "data_before_sha256"), ("measurements", "data_after_sha256"),
+    }:
+        return bool(_SHA1.fullmatch(value) or _SHA256.fullmatch(value))
+    if segments and segments[0] in TEST_IDS:
+        suffixes = (
+            ("evidence", "bytes", "device", "serial_sha256"),
+            ("evidence", "bytes", "device", "identity_sha256"),
+            ("evidence", "bytes", "artifact", "sha256"),
+            ("evidence", "bytes", "artifact", "identity_sha256"),
+            ("evidence", "bytes", "preconditions_sha256"),
+            ("structured_evidence", "device", "serial_sha256"),
+            ("structured_evidence", "device", "identity_sha256"),
+            ("structured_evidence", "artifact", "sha256"),
+            ("structured_evidence", "artifact", "identity_sha256"),
+            ("structured_evidence", "preconditions_sha256"),
+        )
+        return any(segments[1:] == suffix for suffix in suffixes) and bool(_SHA1.fullmatch(value) or _SHA256.fullmatch(value))
+    return False
+
+
+def _canonical_stable_value_allowed(path: str, value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    segments = _diagnostic_path_segments(path)
+    if segments == ("artifact", "apk", "version_name") or segments == ("artifact", "runtime", "version"):
+        return (
+            _known_safe_stable_identifier(value, allow_receipt_id=False)
+            or re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)*(?:~[A-Za-z0-9._-]+)?", value) is not None
+        )
+    if segments == ("device", "android_release"):
+        return re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value) is not None
+    if segments == ("device", "build_fingerprint"):
+        return _FINGERPRINT.fullmatch(value) is not None
+    if segments == ("receipt_kind",):
+        return value == RECEIPT_KIND
+    if segments and segments[0] in TEST_IDS and segments[-2:] == ("scenario", "name"):
+        return value == SCENARIO_CONTRACT[segments[0]]["name"]
     return False
 
 
@@ -852,8 +910,6 @@ def _known_safe_stable_identifier(token: str, *, allow_receipt_id: bool) -> bool
     if token in _SAFE_STABLE_DIAGNOSTIC_TOKENS or _SAFE_STABLE_NUMERIC_ID.fullmatch(token):
         return True
     if any(token == f"issue14:{known}" or token.startswith(f"{known}:") or token.startswith(f"issue14:{known}:") for known in TEST_IDS):
-        return True
-    if re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)*(?:~[A-Za-z0-9._-]+)?", token):
         return True
     if re.fullmatch(
         rf"(?:evidence/)?(?:{'|'.join(re.escape(test_id) for test_id in TEST_IDS)})\.(?:log|json|txt|bin|png|jpg|jpeg)",
@@ -877,10 +933,12 @@ def _public_serial_like_token(
     token = value.strip("[](){}<>,\"'")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
-    if _SHA256.fullmatch(token) or _SHA1.fullmatch(token):
-        return False
     if _known_safe_stable_identifier(token, allow_receipt_id=allow_stable_identifier):
         return False
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,}", token):
+        return True
+    if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
+        return True
     if "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
         field = token.split(".", 1)[1].casefold()
         if not field:
@@ -968,8 +1026,10 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     lowered = token.lower()
     if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}", token):
         return True
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,}", token):
+        return True
     if "." in token and not any(char.isalpha() for char in token) and ":" not in token:
-        return False
+        return True
     if "serial" in lowered:
         return True
     if _looks_like_lowercase_serial_token(token, allow_package_identifier=False, allow_diagnostic_path=False):
@@ -985,6 +1045,8 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         part.isalpha() and len(part) >= 9 and part.casefold() not in _SAFE_DIAGNOSTIC_WORDS
         for part in re.split(r"[^A-Za-z0-9]+", token)
     ):
+        return True
+    if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
         return True
     if ("." in token or "_" in token) and not _known_safe_stable_identifier(token, allow_receipt_id=False):
         return True
@@ -1191,7 +1253,11 @@ def _redaction_findings(
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(value):
             findings.append(f"redaction: {path}: raw serial assignment/ADB output is forbidden")
-        if not _canonical_artifact_identifier_allowed(schema_path, value) and _contains_public_serial_like_token(
+        if not (
+            _canonical_artifact_identifier_allowed(schema_path, value)
+            or _canonical_digest_value_allowed(schema_path, value)
+            or _canonical_stable_value_allowed(schema_path, value)
+        ) and _contains_public_serial_like_token(
             value,
             allow_package_identifier=allow_package_identifier,
             allow_stable_identifier=allow_stable_identifier,
@@ -2303,7 +2369,8 @@ def _redact_serial_diagnostic(
             return "<unknown-serial>"
         return token
 
-    rendered = re.sub(r"\S+", replace_token, text)
+    rendered = re.sub(r"\$\.tests\[\d+\]\.evidence\[\d+\]\.path", "<redacted-evidence-path>", text)
+    rendered = re.sub(r"\S+", replace_token, rendered)
     return _redact_unknown_diagnostic_text(rendered)
 
 

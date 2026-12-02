@@ -540,6 +540,80 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertNotIn(raw_serial, jpeg_rendered)
                 self.assertTrue(any("redaction" in error.lower() or "serial" in error.lower() for error in jpeg_errors), jpeg_errors)
 
+    def test_fail_json_redacts_free_form_sha_and_separator_tokens_through_public_paths(self):
+        raw_values = ("0123456789abcdef" * 4, "1234.5678.9012", "abcd-efgh-ijklm")
+        for raw_value in raw_values:
+            with self.subTest(raw_value=raw_value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = receipt_fixture()
+                receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=9)
+                failed = receipt["tests"][0]
+                observed = "The device identity check failed."
+                reason = "The failure details were rejected."
+                failed.update(
+                    status="FAIL",
+                    observed=observed,
+                    reason=reason,
+                    failure_class="device",
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                )
+                evidence_path = root / "failure.json"
+                evidence_path.write_text(json.dumps({
+                    "failure_class": "device",
+                    "message": f"Failure context: {raw_value}",
+                    "observed": observed,
+                    "reason": reason,
+                    "details": {"context": raw_value},
+                }), encoding="utf-8")
+                failed["evidence"] = [{
+                    "path": evidence_path.name,
+                    "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+                    "kind": "json",
+                }]
+                receipt["aggregate_status"] = "FAIL"
+                receipt_path = root / "receipt.json"
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                rendered = "\n".join(errors)
+                self.assertTrue(errors)
+                self.assertNotIn(raw_value, rendered)
+                self.assertTrue(any("redaction" in error.lower() or "serial" in error.lower() for error in errors), errors)
+
+                printed = []
+                with patch("builtins.print", side_effect=lambda *args, **kwargs: printed.append(" ".join(map(str, args)))):
+                    self.assertEqual(
+                        matrix.main(["validate-receipt", "--receipt", str(receipt_path), "--check-evidence"]),
+                        matrix.EXIT_FAIL,
+                    )
+                cli_output = "\n".join(printed)
+                self.assertNotIn(raw_value, cli_output)
+                self.assertIn('"valid": false', cli_output)
+
+                with self.assertRaises(matrix.HarnessError) as raised:
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status="FAIL",
+                        observed=observed,
+                        reason=reason,
+                        failure_class="device",
+                        evidence_paths=[evidence_path],
+                        evidence_kinds=["json"],
+                    )
+                self.assertNotIn(raw_value, str(raised.exception))
+
+                gate = matrix.evaluate_gate(
+                    [receipt],
+                    matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                    receipt_roots=[root],
+                    expected_artifact=artifact_fixture(),
+                    expected_run_id="12345",
+                )
+                self.assertEqual(gate["status"], "BLOCKED")
+                self.assertNotIn(raw_value, json.dumps(gate))
+
     def test_receipt_id_exemption_requires_canonical_path_and_format(self):
         valid_id = "A13-Google-aaaaaaaaaaaa-20261126T000000Z"
         valid = receipt_fixture()
@@ -2481,13 +2555,15 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         other = "ZYXWVUTSRQPO"
         other_transformed = "-".join(other)
         other_lower = other.lower()
+        dotted = "1234.5678.9012"
+        hyphenated = "abcd-efgh-ijklm"
         completed = type(
             "Completed",
             (),
             {
                 "returncode": 1,
                 "stdout": "",
-                "stderr": f"failed for {casefolded} via {transformed}; other={other}; transformed={other_transformed}; lower={other_lower}",
+                "stderr": f"failed for {casefolded} via {transformed}; other={other}; transformed={other_transformed}; lower={other_lower}; dotted={dotted}; hyphenated={hyphenated}",
             },
         )()
         with patch.object(matrix.subprocess, "run", return_value=completed), \
@@ -2505,7 +2581,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     backend_id="controlled",
                 )
         rendered = str(raised.exception)
-        for secret in (selected, casefolded, transformed, other, other_transformed, other_lower):
+        for secret in (selected, casefolded, transformed, other, other_transformed, other_lower, dotted, hyphenated):
             self.assertNotIn(secret, rendered)
         self.assertIn("<unknown-serial>", rendered)
 
