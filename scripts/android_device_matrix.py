@@ -212,9 +212,13 @@ _SECRET_KEY = re.compile(
     r"private[_-]?key|access[_-]?token|refresh[_-]?token)(?:_|$)",
     re.IGNORECASE,
 )
+_SECRET_ASSIGNMENT_NAME = (
+    r"(?:api|password|secret|token|cookie|authorization|private|access|refresh)"
+    r"(?:[_ .-]*(?:key|token|header|value|secret|password))*"
+)
 _SECRET_VALUE = re.compile(
-    r"(?:bearer\s+[A-Za-z0-9._~+/=-]+|"
-    r"[\"']?(?:api[_-]?key|password|authorization|cookie|token|access[_-]?token|refresh[_-]?token)[\"']?\s*[:=]\s*[\"']?[^\"'\s,}]+)|"
+    rf"(?:bearer\s+[A-Za-z0-9._~+/=-]+|"
+    rf"(?<![A-Za-z0-9])[\"']?{_SECRET_ASSIGNMENT_NAME}[\"']?\s*[:=]\s*[\"']?[^\"'\s,}}]+)|"
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     re.IGNORECASE,
 )
@@ -944,11 +948,37 @@ def _canonical_composite_value_has_unsafe_serial(
         return True
     if _contains_numeric_hyphenated_serial_fragment(value):
         return True
-    return any(
-        _public_serial_like_token(component, allow_package_identifier=False)
-        for component in re.split(split_pattern, value)
-        if component and not (allow_numeric_components and component.isdigit())
-    )
+    components = [component for component in re.split(split_pattern, value) if component]
+    unsafe_group: list[str] = []
+    group_has_serial_seed = False
+
+    def flush_group() -> bool:
+        return group_has_serial_seed and len(unsafe_group) > 1 and _public_serial_like_token(
+            "-".join(unsafe_group),
+            allow_package_identifier=False,
+        )
+
+    for component in components:
+        safe_component = (
+            (allow_numeric_components and component.isdigit())
+            or component.casefold() in _SAFE_DIAGNOSTIC_WORDS
+            or component in _SAFE_DIAGNOSTIC_TOKENS
+        )
+        if safe_component:
+            if flush_group():
+                return True
+            unsafe_group = []
+            group_has_serial_seed = False
+            continue
+        if _public_serial_like_token(component, allow_package_identifier=False):
+            return True
+        if (
+            (len(component) >= 4 and any(char.isupper() for char in component) and any(char.isdigit() for char in component))
+            or (component.isalpha() and component.isupper() and len(component) >= 3)
+        ):
+            group_has_serial_seed = True
+        unsafe_group.append(component)
+    return flush_group()
 
 
 def _canonical_value_has_unsafe_serial(
@@ -982,7 +1012,20 @@ def _canonical_value_has_unsafe_serial(
         )
     if segments == ("artifact", "runtime", "payload_id"):
         if _CANONICAL_PAYLOAD_ID.fullmatch(value):
-            version = value.rsplit("-webui-", 1)[0].rsplit("-", 1)[0]
+            payload_prefix, webui_digest = value.rsplit("-webui-", 1)
+            version, runtime_digest = payload_prefix.rsplit("-", 1)
+            if serial_sha256 and any(
+                _serial_digest_matches_uncached(
+                    component,
+                    serial_sha256,
+                    serial_suffix,
+                    serial_length,
+                    serial_scan_budget=serial_scan_budget,
+                    force_fallback=True,
+                )
+                for component in (runtime_digest, webui_digest)
+            ):
+                return True
             value = version
         return _canonical_composite_value_has_unsafe_serial(
             value,
@@ -2283,7 +2326,7 @@ def _serial_value_findings(
                 )
             )
     elif isinstance(value, str):
-        if _canonical_artifact_identifier_allowed(schema_path, value):
+        if _canonical_artifact_identifier_allowed(schema_path, value) and not serial_sha256:
             return findings
         if _serial_digest_matches(
             value,
@@ -2676,6 +2719,8 @@ def _evidence_errors(
                 errors.extend(_structured_evidence_errors(data, f"{prefix}.bytes", item=item, test=test, receipt=receipt))
             elif item.get("kind") == "json" and receipt is not None and test.get("status") == "FAIL":
                 errors.extend(_failure_evidence_errors(data, f"{prefix}.bytes", test=test))
+            elif item.get("kind") == "json" and receipt is not None and test.get("status") == "BLOCKED":
+                errors.extend(_blocked_evidence_numeric_errors(data, f"{prefix}.bytes"))
     if test.get("status") == "PASS" and not any(isinstance(item, dict) and item.get("kind") == "json" for item in evidence):
         errors.append(f"{test.get('id', '<unknown>')}.PASS requires a structured JSON evidence proof")
     return errors
@@ -2719,6 +2764,27 @@ def _failure_evidence_errors(
             errors.append(f"{test.get('id')}.failure_evidence.details must be an object when present")
         else:
             errors.extend(_failure_detail_errors(details, f"{test.get('id')}.failure_evidence.details"))
+    return errors
+
+
+def _blocked_evidence_numeric_errors(data: bytes, path: str) -> list[str]:
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return []
+    errors: list[str] = []
+
+    def walk(child: Any, child_path: str) -> None:
+        if isinstance(child, dict):
+            for key, nested in child.items():
+                walk(nested, f"{child_path}.{_diagnostic_field_name(str(key))}")
+        elif isinstance(child, list):
+            for index, nested in enumerate(child):
+                walk(nested, f"{child_path}[{index}]")
+        elif not isinstance(child, bool) and isinstance(child, (int, float)) and _numeric_scalar_has_serial_shape(child):
+            errors.append(f"{child_path} contains serial-like numeric content")
+
+    walk(value, path)
     return errors
 
 
