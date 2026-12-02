@@ -1,6 +1,8 @@
 package io.github.hermesandroid
 
 import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
 import org.json.JSONObject
 import java.io.File
 
@@ -29,12 +31,17 @@ object RuntimeEnv {
         val python = "$r/" + launcher.getString("python")
         val repo = "$r/" + launcher.getString("repo")
         val site = "$r/" + launcher.getString("site")
+        val toolchain = ToolchainManager.environmentSnapshot(context)
+        val toolchainPath = toolchain.pathEntries
+        val toolchainLd = toolchain.ldLibraryPathEntries
+        val basePath = dirs("path") + listOf("/system/bin", "/system/xbin", "/vendor/bin")
+        val baseLd = dirs("ld_library_path")
         val env = linkedMapOf(
             "HOME" to home.absolutePath,
             "HERMES_HOME" to hermesHome(context).absolutePath,
             "PREFIX" to prefix,
             "TMPDIR" to tmp.absolutePath,
-            "PATH" to (dirs("path") + listOf("/system/bin", "/system/xbin", "/vendor/bin")).joinToString(":"),
+            "PATH" to (toolchainPath + basePath).joinToString(":"),
             "SHELL" to "/system/bin/sh",
             "TERM" to "xterm-256color",
             "COLORTERM" to "truecolor",
@@ -48,6 +55,10 @@ object RuntimeEnv {
             "HERMES_PYTHON" to python,
             "HERMES_PYTHON_SRC_ROOT" to repo,
             "HERMES_RUNTIME_DIR" to "$r/tools",
+            "HERMES_ANDROID_TOOLCHAIN_ROOT" to ToolchainManager.root(context).absolutePath,
+            "HERMES_ANDROID_TOOLCHAIN_ALIAS_FD" to "3",
+            "HERMES_ANDROID_TOOLCHAIN_BASE_PATH" to basePath.joinToString(":"),
+            "HERMES_ANDROID_TOOLCHAIN_BASE_LD_LIBRARY_PATH" to baseLd.joinToString(":"),
             "HERMES_DASHBOARD_SESSION_TOKEN" to token,
             "HERMES_ANDROID_APP" to BuildConfig.VERSION_NAME,
             // Android keeps its CA store in OpenSSL hashed-directory format.
@@ -57,7 +68,7 @@ object RuntimeEnv {
         // LD_LIBRARY_PATH (what upstream's launcher does); on x86 devices running the
         // payload through ARM translation it would leak into the x86 translator itself.
         if (android.os.Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a") {
-            env["LD_LIBRARY_PATH"] = dirs("ld_library_path").joinToString(":")
+            env["LD_LIBRARY_PATH"] = (toolchainLd + baseLd).joinToString(":")
         }
         manifest.optString("node").takeIf { it.isNotEmpty() && it != "null" }?.let { env["HERMES_NODE"] = "$r/$it" }
         manifest.optString("web_dist").takeIf { it.isNotEmpty() && it != "null" }?.let { env["HERMES_WEB_DIST"] = "$r/$it" }
@@ -65,13 +76,38 @@ object RuntimeEnv {
             env["SSL_CERT_FILE"] = "$r/$it"
             env["REQUESTS_CA_BUNDLE"] = "$r/$it"
         }
+        manifest.optString("toolchain_catalog").takeIf { it.isNotEmpty() && it != "null" }?.let {
+            env["HERMES_ANDROID_TOOLCHAIN_CATALOG"] = "$r/$it"
+        }
+        manifest.optString("toolchain_script").takeIf { it.isNotEmpty() && it != "null" }?.let {
+            env["HERMES_ANDROID_TOOLCHAIN_SCRIPT"] = "$r/$it"
+        }
         return env
     }
 
-    /** Same bootstrap the upstream `bin/hermes` launcher runs, minus the shell wrapper. */
-    fun command(root: File, manifest: JSONObject, port: Int): List<String> {
+    fun processIdentity(root: File): String = root.absolutePath + "/webui/android_webui.py"
+
+    /**
+     * Start the WebUI through Android's shell so fd 3 remains an inherited,
+     * cwd-independent anchor for app-private package-resource aliases.
+     */
+    fun command(context: Context, root: File, manifest: JSONObject, port: Int): List<String> {
         val python = root.absolutePath + "/" + manifest.getJSONObject("launcher").getString("python")
-        return listOf(python, "-P", File(root, "webui/android_webui.py").absolutePath)
+        val script = processIdentity(root)
+        val filesDir = try {
+            context.filesDir.canonicalFile
+        } catch (error: java.io.IOException) {
+            throw IllegalStateException("cannot resolve filesDir for toolchain alias anchor", error)
+        }
+        val expected = try {
+            Os.stat(filesDir.absolutePath)
+        } catch (error: ErrnoException) {
+            throw IllegalStateException("cannot inspect filesDir for toolchain alias anchor", error)
+        }
+        val anchor = filesDir.absolutePath
+        val guard = "import os,sys; actual=os.fstat(3); expected=os.stat(sys.argv[1]); raise SystemExit(0 if (actual.st_dev,actual.st_ino)==(expected.st_dev,expected.st_ino)==(int(sys.argv[2]),int(sys.argv[3])) else 126)"
+        val shell = "exec 3< \"$anchor\" || exit 126; \"$python\" -c '$guard' \"$anchor\" ${expected.st_dev} ${expected.st_ino} || exit 126; exec \"$python\" -P \"$script\""
+        return listOf("/system/bin/sh", "-c", shell)
     }
 
     /**

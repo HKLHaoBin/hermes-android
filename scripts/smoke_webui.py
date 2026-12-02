@@ -2,15 +2,20 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import time
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 port = int(sys.argv[1])
 root = f'http://127.0.0.1:{port}'
+payload_root = sys.argv[2].rstrip('/')
+tool_root = sys.argv[3].rstrip('/')
+inventory_path = Path(sys.argv[4])
+inventory = json.loads(inventory_path.read_text(encoding='utf-8'))
+active_entries = inventory.get('active', {})
 ready = Path(os.environ['TMPDIR']) / f'webui-{port}.ready'
 opener = build_opener(ProxyHandler({}))
 for _ in range(120):
@@ -38,7 +43,7 @@ for path, expected in [('/', b'Hermes'), ('/api/sessions', b'sessions')]:
             page = body.decode()
 print('SMOKE_OK')
 
-assert re.search(r'<div class="composer-left">(?:(?!</div>).)*<button[^>]*id="androidComposerTerminal"[^>]*onclick="cmdTerminal\(\)"', page, re.S), 'Terminal entry missing from composer toolbar'
+assert re.search(r'<div class="composer-left">(?:(?!</div>).)*<button[^>]*id="androidComposerTerminal"[^>]*onclick="cmdTerminal\(\)"', page, re.DOTALL), 'Terminal entry missing from composer toolbar'
 
 assets = re.findall(r'(static/vendor/android-terminal/[^"\s]+)', page)
 assert len(assets) == 4, 'Expected four local terminal assets'
@@ -76,7 +81,21 @@ try:
     req = Request(root + f'/api/terminal/output?session_id={session}', headers={'Cookie': cookie})
     with opener.open(req, timeout=40) as response:
         assert response.headers.get_content_type() == 'text/event-stream'
-        post('terminal/input', params | {'data': 'hermes --version; printf "ANDROID_TERM_%s\\n" "$?"\r'})
+        terminal_commands = {
+            'bash': 'bash', 'git': 'git', 'curl': 'curl', 'wget': 'wget',
+            'tar': 'tar', 'unzip': 'unzip', 'coreutils': 'ls', 'findutils': 'find',
+            'python': 'python', 'nodejs': 'node', 'npm': 'npm',
+            'ripgrep': 'rg', 'ffmpeg': 'ffmpeg', 'uv': 'uv', 'termux-tools': 'termux-info',
+            'hermes': 'hermes',
+        }
+        package_for_label = {
+            'bash': 'bash', 'git': 'git', 'curl': 'curl', 'wget': 'wget',
+            'tar': 'tar', 'unzip': 'unzip', 'coreutils': 'coreutils', 'findutils': 'findutils',
+            'python': 'python', 'nodejs': 'nodejs', 'npm': 'npm',
+            'ripgrep': 'ripgrep', 'ffmpeg': 'ffmpeg', 'uv': 'uv', 'termux-tools': 'termux-tools',
+        }
+        probe = '; '.join(f'printf "{name}="; command -v {command}' for name, command in terminal_commands.items())
+        post('terminal/input', params | {'data': f'hermes --version >/dev/null 2>&1 && printf "HERMES_VERSION_0\n"; {probe}; printf "ANDROID_TERM_%s\n" "$?"\r'})
         received = ''
         for _ in range(150):
             line = response.readline().decode()
@@ -84,9 +103,26 @@ try:
                 break
             if line.startswith('data: '):
                 received += json.loads(line[6:]).get('text', '')
-                if re.search(r'^ANDROID_TERM_0\r?$', received, re.M):
+                if re.search(r'^ANDROID_TERM_0\r?$', received, re.MULTILINE):
                     break
-        assert re.search(r'^ANDROID_TERM_0\r?$', received, re.M), repr(received[-1200:])
+        normalized = received.replace(chr(13), "")
+        assert re.search(r'^[ \t]*HERMES_VERSION_0[ \t]*$', normalized, re.MULTILINE), repr(received[-1200:])
+        assert re.search(r'^[ \t]*ANDROID_TERM_0[ \t]*$', normalized, re.MULTILINE), repr(received[-1200:])
+        observed = {}
+        for name in terminal_commands:
+            match = re.search(rf'(?:^|\n){re.escape(name)}=([^\n]*)', normalized)
+            assert match is not None, (name, received[-2400:])
+            observed[name] = match.group(1).strip()
+        for name, path in observed.items():
+            if name == 'hermes':
+                expected_root = payload_root + '/'
+                assert path.startswith(expected_root), (name, path, expected_root, received[-2400:])
+            else:
+                package = package_for_label[name]
+                selected = active_entries.get(package)
+                assert isinstance(selected, dict) and isinstance(selected.get('entry'), str), (name, active_entries)
+                expected_command_path = tool_root + '/' + selected['entry'] + '/bin/' + terminal_commands[name]
+                assert path == expected_command_path, (name, path, expected_command_path, received[-2400:])
 finally:
     post('terminal/close', params)
 print('TERMINAL_OK')
@@ -169,7 +205,9 @@ assert image['verified'] is True and image['is_image'] is True and image['mime']
 assert Path(image['path']).read_bytes() == png
 runtime = Path(sys.argv[2])
 sys.path.insert(0, str(runtime / 'webui'))
-from api.streaming import _build_native_multimodal_message
+_build_native_multimodal_message = __import__(
+    'api.streaming', fromlist=['_build_native_multimodal_message']
+)._build_native_multimodal_message
 parts = _build_native_multimodal_message('', 'Describe the imported image', [image], str(Path(image['path']).parent))
 assert isinstance(parts, list), 'Imported image was reduced to a text-only path'
 urls = [p['image_url']['url'] for p in parts if p.get('type') == 'image_url']

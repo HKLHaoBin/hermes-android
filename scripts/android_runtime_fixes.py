@@ -52,6 +52,44 @@ def patch_environment_guidance(stage):
     return "\\n\\n".join(h for h in (*hints, _embedder_environment_hint()) if h)''')
 
 
+def patch_agent_launcher(stage):
+    """Keep the app-private resource anchor across direct agent shell spawns."""
+    app = stage / 'app'
+    replace_once(app / 'tools/environments/local.py',
+        '''        proc = subprocess.Popen(
+            args, text=True, env=run_env, encoding="utf-8", errors="replace",
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            # detached-spawn: ok — owned via own_process_groups right below
+            start_new_session=True, cwd=self._spawn_cwd(),''',
+        '''        _toolchain_alias_pass_fds = ()
+        if not _IS_WINDOWS and run_env.get("HERMES_ANDROID_TOOLCHAIN_ALIAS_FD") == "3":
+            try:
+                toolchain_root = run_env.get("HERMES_ANDROID_TOOLCHAIN_ROOT")
+                if not toolchain_root:
+                    raise OSError("toolchain alias root is missing")
+                files_dir = os.path.dirname(os.path.abspath(toolchain_root))
+                expected = os.stat(files_dir)
+                actual = os.fstat(3)
+                if (
+                    not os.path.isdir(files_dir)
+                    or (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
+                ):
+                    raise OSError("toolchain alias fd is not the filesDir anchor")
+                os.set_inheritable(3, True)
+            except OSError:
+                pass
+            else:
+                _toolchain_alias_pass_fds = (3,)
+        proc = subprocess.Popen(
+            args, text=True, env=run_env, encoding="utf-8", errors="replace",
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            # detached-spawn: ok — owned via own_process_groups right below
+            start_new_session=True, cwd=self._spawn_cwd(),
+            pass_fds=_toolchain_alias_pass_fds,''')
+
+
 def patch_payload(stage):
     patch_environment_guidance(stage)
     app = stage / 'app'
@@ -73,6 +111,7 @@ def patch_payload(stage):
         if os.environ.get("HERMES_ANDROID_APP") and _find_bash() == "/system/bin/sh":
             # Android sh has no Bash PIPESTATUS array. Preserve the actual shell exit code.
             self._pipe_marker = ""''')
+    patch_agent_launcher(stage)
     streaming = stage / 'webui/api/streaming.py'
     replace_once(streaming, '    return getattr(session_db, "_conn", None) is not None',
         '''    from hermes_state import _SessionDB
