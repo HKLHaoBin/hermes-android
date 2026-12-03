@@ -1761,6 +1761,59 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     )
                 self.assertNotIn("com.R58M1234567:secret", str(raised.exception))
 
+    def test_package_exemptions_require_canonical_identifiers_and_gate_blocks_invalid_values(self):
+        invalid = "abc123456789"
+        for path in (
+            ("device", "webview", "package"),
+            ("device", "webview", "provider"),
+            ("device", "input", "ime"),
+        ):
+            with self.subTest(path=path):
+                receipt = receipt_fixture()
+                target = receipt
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = invalid
+                errors = matrix.validate_receipt(receipt)
+                self.assertTrue(errors)
+                self.assertNotIn(invalid, "\n".join(errors))
+
+        artifact = artifact_fixture()
+        artifact["apk"]["application_id"] = invalid
+        artifact_errors = matrix.validate_artifact(artifact)
+        release_errors = matrix.validate_release_artifact(artifact)
+        self.assertTrue(artifact_errors)
+        self.assertTrue(release_errors)
+        self.assertNotIn(invalid, "\n".join(artifact_errors + release_errors))
+        gate = matrix.evaluate_gate(
+            [],
+            matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+            expected_artifact=artifact,
+            expected_run_id="12345",
+        )
+        self.assertEqual(gate["status"], "BLOCKED")
+        self.assertNotIn(invalid, json.dumps(gate))
+
+    def test_release_filename_rejects_unicode_format_and_whitespace_spoofing(self):
+        for filename in (
+            "hermes-android-0.1.2\u200b .apk",
+            "hermes-android-0.1.2\u200b.apk",
+        ):
+            with self.subTest(filename=filename):
+                artifact = artifact_fixture()
+                artifact["apk"]["filename"] = filename
+                errors = matrix.validate_release_artifact(artifact)
+                self.assertTrue(errors)
+                self.assertNotIn(filename, "\n".join(errors))
+                gate = matrix.evaluate_gate(
+                    [],
+                    matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                    expected_artifact=artifact,
+                    expected_run_id="12345",
+                )
+                self.assertEqual(gate["status"], "BLOCKED")
+                self.assertNotIn(filename, json.dumps(gate))
+
     def test_public_diagnostics_redact_lowercase_dotted_and_underscore_serial_like_keys_but_keep_packages(self):
         for raw_token in ("abc.defghijkl", "abc_defghijkl"):
             with self.subTest(raw_token=raw_token):

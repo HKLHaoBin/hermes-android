@@ -271,7 +271,7 @@
           "additionalProperties": false,
           "required": ["filename", "sha256", "size_bytes", "application_id", "version_name", "version_code", "signer_sha256"],
           "properties": {
-            "filename": { "allOf": [{ "$ref": "#/$defs/known_precondition" }], "pattern": "^(?:hermes-android-[^/\\\\\\x00-\\x1f\\x7f-\\x9f]+|Hermes-Android)\\.apk(?![\\s\\S])" },
+            "filename": { "allOf": [{ "$ref": "#/$defs/known_precondition" }], "pattern": "^(?:hermes-android-[A-Za-z0-9._+~\\-]+|Hermes-Android)\\.apk(?![\\s\\S])" },
             "sha256": { "$ref": "#/$defs/sha256" },
             "size_bytes": { "type": "integer", "minimum": 1 },
             "application_id": { "$ref": "#/$defs/known_precondition" },

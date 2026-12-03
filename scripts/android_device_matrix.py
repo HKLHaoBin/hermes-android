@@ -407,7 +407,7 @@ _KNOWN_PRECONDITION_PATTERN = (
     r"(?=\S)(?=.*\S$).+(?![\s\S])"
 )
 _KNOWN_IDENTITY_PATTERN = _KNOWN_PRECONDITION_PATTERN
-_RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[^/\\\x00-\x1f\x7f-\x9f]+|Hermes-Android)\.apk(?![\s\S])"
+_RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[A-Za-z0-9._+~\-]+|Hermes-Android)\.apk(?![\s\S])"
 _RELEASE_APK_FILENAME = re.compile(_RELEASE_APK_FILENAME_PATTERN)
 _DIAGNOSTIC_ALIGNMENT_SEPARATOR = r"[\u00a0\u061c\u1680\u1800-\u180a\u180e\u2000-\u200f\u2028\u2029\u202f\u205f\u2060-\u2064\u2066-\u206f\u3000\ufeff]"
 
@@ -876,16 +876,31 @@ def _diagnostic_path_segments(path: str) -> tuple[str, ...]:
     return tuple(re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", path))
 
 
-def _field_allows_package_identifier(path: str, key: str) -> bool:
+def _is_package_identifier_field(path: str) -> bool:
+    return _diagnostic_path_segments(path) in {
+        ("device", "webview", "package"),
+        ("device", "webview", "provider"),
+        ("device", "input", "ime"),
+        ("artifact", "apk", "application_id"),
+        ("tests", "installed_apk", "application_id"),
+    }
+
+
+def _field_allows_package_identifier(path: str, key: str, value: Any = None) -> bool:
     normalized = key.casefold().replace("-", "_").replace(".", "_")
     segments = _diagnostic_path_segments(path)
     if normalized == "application_id":
-        return segments in {("artifact", "apk"), ("tests", "installed_apk")}
-    if normalized in {"package", "provider"}:
-        return segments == ("device", "webview")
-    if normalized == "ime":
-        return segments == ("device", "input")
-    return False
+        allowed_path = segments in {("artifact", "apk"), ("tests", "installed_apk")}
+    elif normalized in {"package", "provider"}:
+        allowed_path = segments == ("device", "webview")
+    elif normalized == "ime":
+        allowed_path = segments == ("device", "input")
+    else:
+        return False
+    return allowed_path and (
+        value is None
+        or (isinstance(value, str) and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(value) is not None)
+    )
 
 
 def _field_allows_generic_mixed_identifier(path: str) -> bool:
@@ -1722,7 +1737,7 @@ def _redaction_findings(
             key_lower = key_text.lower()
             normalized_key = re.sub(r"[\s.-]+", "_", key_lower)
             child_schema_path = f"{schema_path}.{key_text}"
-            child_allows_package = _field_allows_package_identifier(schema_path, key_text)
+            child_allows_package = _field_allows_package_identifier(schema_path, key_text, child)
             child_allows_mixed_alphanumeric = _field_allows_generic_mixed_identifier(child_schema_path)
             child_allows_grouped_mixed_serial = _field_allows_grouped_mixed_serial(child_schema_path)
             child_allows_stable_identifier = (
@@ -1783,6 +1798,8 @@ def _redaction_findings(
             )
     elif isinstance(value, str):
         normalized_value = _normalize_serial_scan_text(value)
+        if _is_package_identifier_field(schema_path) and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(value) is None:
+            findings.append(f"redaction: {path}: package/application/IME identifier must use canonical package format")
         if _SECRET_VALUE.search(normalized_value):
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(normalized_value):
