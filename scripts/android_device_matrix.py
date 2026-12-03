@@ -270,7 +270,7 @@ _SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
 _LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
 _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
 _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
-_CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$")
+_CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~\-]*\.apk$")
 _CANONICAL_PAYLOAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}$")
 _PINNED_RUNTIME_VERSION = "0.23.2~canary.20261118T064620Z-1"
 _CANONICAL_WEBVIEW_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
@@ -995,6 +995,10 @@ def _contains_numeric_dotted_serial_fragment(value: str) -> bool:
     return False
 
 
+def _contains_long_numeric_serial_fragment(value: str) -> bool:
+    return re.search(r"(?<![A-Za-z0-9])[0-9]{9,}(?![A-Za-z0-9])", value) is not None
+
+
 def _contains_alpha_only_repository_serial_fragment(value: str) -> bool:
     value = _normalize_serial_scan_text(value)
     if value in _SAFE_REPOSITORY_IDENTITIES:
@@ -1108,8 +1112,11 @@ def _canonical_value_has_unsafe_serial(
             return True
         if _contains_numeric_dotted_serial_fragment(normalized_value):
             return True
+        filename_scan_value = normalized_value.replace(_PINNED_RUNTIME_VERSION, "")
+        if _contains_numeric_dotted_serial_fragment(filename_scan_value):
+            return True
         return _canonical_composite_value_has_unsafe_serial(
-            normalized_value,
+            filename_scan_value,
             split_pattern=r"[._~-]+",
             allow_numeric_components=True,
             serial_sha256=serial_sha256,
@@ -1155,6 +1162,8 @@ def _canonical_value_has_unsafe_serial(
                 )
                 for component in (runtime_digest, webui_digest)
             ):
+                return True
+            if _contains_long_numeric_serial_fragment(runtime_digest) or _contains_long_numeric_serial_fragment(webui_digest):
                 return True
             if version == _PINNED_RUNTIME_VERSION:
                 return False
