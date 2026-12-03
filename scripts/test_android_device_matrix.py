@@ -652,6 +652,30 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(gate["status"], "BLOCKED")
             self.assertNotIn(raw_key, json.dumps(gate))
 
+    def test_json_key_format_characters_are_normalized_before_evidence_policy_checks(self):
+        secret_key = "token\u200b"
+        serial_key = "R58\u200bM1234567"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "A13-Google"
+            receipt = self._materialize_pass_receipt(root)
+            target = next(test for test in receipt["tests"] if test["id"] == "RD-JOB-01")
+            for test in receipt["tests"]:
+                evidence_path = root / test["evidence"][0]["path"]
+                proof = proof_fixture(receipt, test)
+                if test is target:
+                    proof["measurements"][secret_key] = "opaque-secret"
+                    proof["measurements"][serial_key] = "ok"
+                    test["evidence"][0]["kind"] = "log"
+                evidence_path.write_text(json.dumps(proof), encoding="utf-8")
+                test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertIn("field name is forbidden", rendered)
+            self.assertIn("object key is forbidden", rendered)
+            self.assertNotIn(secret_key, rendered)
+            self.assertNotIn(serial_key, rendered)
+
     def test_artifact_validation_sanitizes_undeclared_grouped_serial_keys(self):
         for raw_key in ("R58 M1234567", "R58\u2003M1234567"):
             with self.subTest(raw_key=raw_key):

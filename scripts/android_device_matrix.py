@@ -1745,25 +1745,25 @@ def _redaction_findings(
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = str(key)
-            key_lower = key_text.lower()
+            key_lower = _normalize_json_policy_key(key_text)
             normalized_key = re.sub(r"[\s.-]+", "_", key_lower)
-            child_schema_path = f"{schema_path}.{key_text}"
-            child_allows_package = _field_allows_package_identifier(schema_path, key_text, child)
+            child_schema_path = f"{schema_path}.{normalized_key}"
+            child_allows_package = _field_allows_package_identifier(schema_path, normalized_key, child)
             child_allows_mixed_alphanumeric = _field_allows_generic_mixed_identifier(child_schema_path)
             child_allows_grouped_mixed_serial = _field_allows_grouped_mixed_serial(child_schema_path)
             child_allows_stable_identifier = (
-                key_lower.replace("-", "_").replace(".", "_") == "receipt_id"
+                normalized_key == "receipt_id"
                 and (schema_path == "$" or schema_path.endswith(".bytes"))
             )
             child_path = _serial_path(
                 path,
-                key_text,
+                normalized_key,
                 serial_sha256,
                 serial_suffix,
                 serial_length,
                 serial_scan_budget=budget,
             )
-            declared_safe_key = key_lower in _SAFE_REDACTION_KEYS or key_lower in _SAFE_DIAGNOSTIC_PATH_FIELDS
+            declared_safe_key = normalized_key in _SAFE_REDACTION_KEYS or normalized_key in _SAFE_DIAGNOSTIC_PATH_FIELDS
             if normalized_key in {"serial", "raw_serial", "device_serial", "serial_number", "serialno", "ro_serialno", "ro_boot_serialno"}:
                 findings.append(f"redaction: {child_path}: raw serial is forbidden; store serial_sha256 and serial_suffix")
             elif normalized_key not in _SAFE_REDACTION_KEYS and _SECRET_KEY.search(normalized_key):
@@ -4674,6 +4674,11 @@ def _release_identity(value: str) -> tuple[int, ...] | None:
     while len(parts) > 1 and parts[-1] == 0:
         parts = parts[:-1]
     return parts
+
+
+def _normalize_json_policy_key(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value.casefold())
+    return "".join(character for character in normalized if unicodedata.category(character) != "Cf")
 
 
 def _device_identity_coherence_errors(device: Any) -> list[str]:
