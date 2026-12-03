@@ -143,6 +143,10 @@
         "provider": { "$ref": "#/$defs/known_precondition" }
       }
     },
+    "ime_component": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)*(?![\\s\\S])"
+    },
     "device": {
       "type": "object",
       "additionalProperties": false,
@@ -212,7 +216,7 @@
           "additionalProperties": false,
           "required": ["ime", "talkback"],
           "properties": {
-            "ime": { "$ref": "#/$defs/known_precondition" },
+            "ime": { "$ref": "#/$defs/ime_component" },
             "talkback": { "type": "boolean" }
           }
         },

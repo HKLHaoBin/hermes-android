@@ -92,6 +92,7 @@ CANONICAL_INSTALLED_PATH_PATTERN = r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|produ
 CANONICAL_EVIDENCE_PATH_PATTERN = r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\x00-\x1f\x7f-\x9f]+(?![\s\S])"
 CANONICAL_RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[A-Za-z0-9._+~\-]+|Hermes-Android)\.apk(?![\s\S])"
 CANONICAL_PAYLOAD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}(?![\s\S])"
+CANONICAL_IME_COMPONENT_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*(?![\s\S])"
 CANONICAL_OEM_SOURCE_PATTERN = (
     r"^adb:oem-policy:"
     r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"
@@ -203,6 +204,20 @@ class ReceiptSchemaParityTests(unittest.TestCase):
             with self.subTest(value=value):
                 receipt = receipt_fixture()
                 receipt["artifact"]["runtime"]["payload_id"] = value
+                self.assert_both(receipt, False)
+
+    def test_ime_component_uses_one_canonical_format_in_schema_runtime_and_fixture(self):
+        self.assertEqual(
+            self.schema["$defs"]["ime_component"]["pattern"],
+            CANONICAL_IME_COMPONENT_PATTERN,
+        )
+        self.assertEqual(matrix._CANONICAL_IME_COMPONENT_PATTERN, CANONICAL_IME_COMPONENT_PATTERN)
+        valid = receipt_fixture()
+        self.assert_both(valid, True)
+        for value in ("abc123456789", "com.example.input", "com.example.input/123456789"):
+            with self.subTest(value=value):
+                receipt = receipt_fixture()
+                receipt["device"]["input"]["ime"] = value
                 self.assert_both(receipt, False)
 
     def test_embedded_wildcard_identity_tokens_are_rejected_without_rejecting_real_names(self):

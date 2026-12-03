@@ -270,6 +270,8 @@ _SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
 _LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
 _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
 _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
+_CANONICAL_IME_COMPONENT_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*(?![\s\S])"
+_CANONICAL_IME_COMPONENT = re.compile(_CANONICAL_IME_COMPONENT_PATTERN)
 _CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~\-]*\.apk$")
 _CANONICAL_PAYLOAD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}(?![\s\S])"
 _CANONICAL_PAYLOAD_ID = re.compile(_CANONICAL_PAYLOAD_ID_PATTERN)
@@ -880,10 +882,13 @@ def _is_package_identifier_field(path: str) -> bool:
     return _diagnostic_path_segments(path) in {
         ("device", "webview", "package"),
         ("device", "webview", "provider"),
-        ("device", "input", "ime"),
         ("artifact", "apk", "application_id"),
         ("tests", "installed_apk", "application_id"),
     }
+
+
+def _is_ime_identifier_field(path: str) -> bool:
+    return _diagnostic_path_segments(path) == ("device", "input", "ime")
 
 
 def _field_allows_package_identifier(path: str, key: str, value: Any = None) -> bool:
@@ -899,7 +904,13 @@ def _field_allows_package_identifier(path: str, key: str, value: Any = None) -> 
         return False
     return allowed_path and (
         value is None
-        or (isinstance(value, str) and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(value) is not None)
+        or (
+            isinstance(value, str)
+            and (
+                (_is_ime_identifier_field(f"{path}.{key}") and _CANONICAL_IME_COMPONENT.fullmatch(value) is not None)
+                or (not _is_ime_identifier_field(f"{path}.{key}") and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(value) is not None)
+            )
+        )
     )
 
 
@@ -1798,8 +1809,11 @@ def _redaction_findings(
             )
     elif isinstance(value, str):
         normalized_value = _normalize_serial_scan_text(value)
-        if _is_package_identifier_field(schema_path) and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(value) is None:
-            findings.append(f"redaction: {path}: package/application/IME identifier must use canonical package format")
+        if _is_ime_identifier_field(schema_path):
+            if _CANONICAL_IME_COMPONENT.fullmatch(value) is None:
+                findings.append(f"redaction: {path}: IME identifier must use canonical package/class component format")
+        elif _is_package_identifier_field(schema_path) and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(value) is None:
+            findings.append(f"redaction: {path}: package/application identifier must use canonical package format")
         if _SECRET_VALUE.search(normalized_value):
             findings.append(f"redaction: {path}: secret-like value is forbidden")
         if _RAW_SERIAL_VALUE.search(normalized_value):
@@ -1814,6 +1828,7 @@ def _redaction_findings(
             _canonical_artifact_identifier_allowed(schema_path, value)
             or _canonical_digest_value_allowed(schema_path, value)
             or _canonical_stable_value_allowed(schema_path, value)
+            or (_is_ime_identifier_field(schema_path) and _CANONICAL_IME_COMPONENT.fullmatch(value) is not None)
         )
         unsafe_canonical_value = canonical_exemption and _canonical_value_has_unsafe_serial(
             schema_path,
@@ -4651,8 +4666,11 @@ def _normalize_oem(manufacturer: str) -> str:
     return manufacturer.strip() or "unknown"
 
 
-def _release_identity(value: str) -> tuple[int, ...]:
-    parts = tuple(int(part) for part in value.split("."))
+def _release_identity(value: str) -> tuple[int, ...] | None:
+    text_parts = value.split(".")
+    if any(not part.isdigit() or len(part) > 18 for part in text_parts):
+        return None
+    parts = tuple(int(part) for part in text_parts)
     while len(parts) > 1 and parts[-1] == 0:
         parts = parts[:-1]
     return parts
@@ -4687,8 +4705,13 @@ def _device_identity_coherence_errors(device: Any) -> list[str]:
             if fingerprint_parts.group(field).casefold() == "any":
                 errors.append(f"device build fingerprint {field} must contain a concrete captured identity, not 'any'")
     fingerprint_release = fingerprint_parts.group("release") if fingerprint_parts is not None else None
-    if isinstance(release, str) and release_match and fingerprint_release and _release_identity(fingerprint_release) != _release_identity(release):
-        errors.append("device build fingerprint release does not match Android release identity")
+    if isinstance(release, str) and release_match and fingerprint_release:
+        release_identity = _release_identity(release)
+        fingerprint_identity = _release_identity(fingerprint_release)
+        if release_identity is None or fingerprint_identity is None:
+            errors.append("device release identity contains an oversized numeric component")
+        elif fingerprint_identity != release_identity:
+            errors.append("device build fingerprint release does not match Android release identity")
     fingerprint_vendor = fingerprint.split("/", 1)[0] if isinstance(fingerprint, str) and "/" in fingerprint else ""
     if isinstance(oem, str) and fingerprint_vendor and _normalize_oem(fingerprint_vendor).casefold() != oem.casefold():
         errors.append("device build fingerprint vendor does not match manufacturer/OEM identity")

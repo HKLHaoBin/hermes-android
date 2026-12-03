@@ -231,7 +231,7 @@ def receipt_fixture() -> dict:
             },
             "display": {"width": 1080, "height": 2400, "density": 420},
             "screen_capability": {"kind": "phone", "minimum_dimension_dp": 411, "source": "adb:wm"},
-            "input": {"ime": "com.google.android.inputmethod.latin", "talkback": False},
+            "input": {"ime": "com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME", "talkback": False},
             "battery": {
                 "optimization": "optimized",
                 "optimization_evidence": "reported-by-deviceidle-whitelist-absent",
@@ -1574,7 +1574,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         canonical = receipt_fixture()
         canonical["device"]["webview"]["package"] = "io.github.hkhaobin.hermeswebui"
         canonical["device"]["webview"]["provider"] = "io.github.hkhaobin.hermeswebui"
-        canonical["device"]["input"]["ime"] = "io.github.hkhaobin.hermeswebui"
+        canonical["device"]["input"]["ime"] = "io.github.hkhaobin.hermeswebui/io.github.hkhaobin.hermeswebui.InputMethod"
         self.assertFalse(any("redaction" in error.lower() for error in matrix.validate_receipt(canonical)), matrix.validate_receipt(canonical))
         raw_package = "io.R58M1234567"
         with tempfile.TemporaryDirectory() as tmp:
@@ -1734,7 +1734,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 canonical = receipt_fixture()
                 canonical["device"]["webview"]["package"] = "io.github.hkhaobin.hermeswebui"
                 canonical["device"]["webview"]["provider"] = "io.github.hkhaobin.hermeswebui"
-                canonical["device"]["input"]["ime"] = "io.github.hkhaobin.hermeswebui"
+                canonical["device"]["input"]["ime"] = "io.github.hkhaobin.hermeswebui/io.github.hkhaobin.hermeswebui.InputMethod"
                 self.assertFalse(any("redaction" in error.lower() for error in matrix.validate_receipt(canonical)), raw_value)
                 malformed = receipt_fixture()
                 malformed["device"]["webview"]["package"] = f"com.R58M1234567:secret"
@@ -4219,6 +4219,19 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         mismatched_dotted["device"]["build_fingerprint"] = "google/pixel/pixel8:13.0.2/2026/1234567:user/release-keys"
         self.assertTrue(any("release" in error or "fingerprint" in error for error in matrix.validate_receipt(mismatched_dotted)))
 
+    def test_identity_validation_rejects_giant_numeric_release_without_traceback(self):
+        giant = "1" * 5000
+        for field, value in (
+            ("android_release", giant),
+            ("build_fingerprint", f"google/pixel/pixel8:13/{giant}/2026/1234567:user/release-keys"),
+        ):
+            with self.subTest(field=field):
+                malformed = receipt_fixture()
+                malformed["device"][field] = value
+                errors = matrix.validate_receipt(malformed)
+                self.assertTrue(errors)
+                self.assertNotIn(giant, "\n".join(errors))
+
     def test_identity_validation_compares_unknown_vendor_labels_case_insensitively(self):
         receipt = receipt_fixture()
         receipt["device"].update(
@@ -5057,7 +5070,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             if args == ("shell", "settings", "get", "secure", "enabled_accessibility_services"):
                 return "\n"
             if args == ("shell", "settings", "get", "secure", "default_input_method"):
-                return "com.google.android.inputmethod.latin\n"
+                return "com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME\n"
             if args == ("shell", "settings", "get", "global", "airplane_mode_on"):
                 return "0\n"
             raise AssertionError(args)
@@ -5162,7 +5175,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             if args == ("shell", "settings", "get", "secure", "enabled_accessibility_services"):
                 return "\n"
             if args == ("shell", "settings", "get", "secure", "default_input_method"):
-                return "com.google.android.inputmethod.latin\n"
+                return "com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME\n"
             if args == ("shell", "settings", "get", "global", "airplane_mode_on"):
                 return "0\n"
             raise AssertionError(args)
@@ -5235,7 +5248,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             if args == ("shell", "settings", "get", "secure", "enabled_accessibility_services"):
                 return "\n"
             if args == ("shell", "settings", "get", "secure", "default_input_method"):
-                return "com.google.android.inputmethod.latin\n"
+                return "com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME\n"
             if args == ("shell", "settings", "get", "global", "airplane_mode_on"):
                 return "0\n"
             raise AssertionError(args)
@@ -5369,7 +5382,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             if args == ("shell", "settings", "get", "secure", "enabled_accessibility_services"):
                 return "\n"
             if args == ("shell", "settings", "get", "secure", "default_input_method"):
-                return "com.google.android.inputmethod.latin\n"
+                return "com.google.android.inputmethod.latin/com.google.android.inputmethod.latin.LatinIME\n"
             if args == ("shell", "settings", "get", "global", "airplane_mode_on"):
                 return "0\n"
             raise AssertionError(args)
