@@ -274,6 +274,7 @@ _CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~\-]*\.apk$")
 _CANONICAL_PAYLOAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}$")
 _PINNED_RUNTIME_VERSION = "0.23.2~canary.20261118T064620Z-1"
 _CANONICAL_WEBVIEW_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
+_CANONICAL_WEBVIEW_SEMANTIC_VERSION = re.compile(r"^[0-9]{2,3}\.0\.[0-9]{3,5}\.[0-9]{2,4}$")
 _SAFE_REPOSITORY_IDENTITIES = frozenset({
     EXPECTED_REPOSITORY,
     "ExampleOwner/example-repo",
@@ -992,10 +993,16 @@ def _contains_alphanumeric_hyphenated_serial_fragment(value: str) -> bool:
     return False
 
 
-def _contains_numeric_dotted_serial_fragment(value: str) -> bool:
+def _contains_numeric_dotted_serial_fragment(
+    value: str,
+    *,
+    allow_canonical_webview_version: bool = False,
+) -> bool:
     for match in re.finditer(r"(?<![A-Za-z0-9])[0-9]+(?:\.[0-9]+){2,}(?![A-Za-z0-9])", value):
         parts = match.group(0).split(".")
-        if sum(len(part) for part in parts) >= 9 and all(len(part) >= 3 for part in parts):
+        if sum(len(part) for part in parts) >= 9:
+            if allow_canonical_webview_version and _CANONICAL_WEBVIEW_SEMANTIC_VERSION.fullmatch(match.group(0)):
+                continue
             return True
     return False
 
@@ -1034,6 +1041,7 @@ def _canonical_composite_value_has_unsafe_serial(
     *,
     split_pattern: str,
     allow_numeric_components: bool = False,
+    allow_canonical_webview_version: bool = False,
     serial_sha256: str | None = None,
     serial_suffix: str | None = None,
     serial_length: int | None = None,
@@ -1053,7 +1061,10 @@ def _canonical_composite_value_has_unsafe_serial(
     if _contains_alphanumeric_hyphenated_serial_fragment(value):
         return True
     normalized_value = _normalize_serial_scan_text(value)
-    if _contains_numeric_dotted_serial_fragment(normalized_value):
+    if _contains_numeric_dotted_serial_fragment(
+        normalized_value,
+        allow_canonical_webview_version=allow_canonical_webview_version,
+    ):
         return True
     whole_candidates = re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~+:-]{9,}(?![A-Za-z0-9])", normalized_value)
     for candidate in whole_candidates:
@@ -1221,6 +1232,7 @@ def _canonical_value_has_unsafe_serial(
             value,
             split_pattern=r"[.~-]+",
             allow_numeric_components=True,
+            allow_canonical_webview_version=True,
             serial_sha256=serial_sha256,
             serial_suffix=serial_suffix,
             serial_length=serial_length,

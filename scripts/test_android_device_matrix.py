@@ -784,6 +784,69 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertNotIn(unsafe_serial, json.dumps(gate))
             self.assertNotIn(unsafe_payload_id, json.dumps(gate))
 
+    def test_short_component_dotted_serials_block_artifact_receipt_and_gate(self):
+        dotted_values = ("12.345.6789", "1.2345.67890")
+        for dotted in dotted_values:
+            with self.subTest(dotted=dotted):
+                artifact_cases = (
+                    lambda artifact: artifact["runtime"].update(version=dotted),
+                    lambda artifact: artifact["apk"].update(version_name=dotted),
+                    lambda artifact: artifact["runtime"].update(
+                        payload_id=f"{dotted}-0123456789ab-webui-0123456789abcdef"
+                    ),
+                    lambda artifact: artifact["apk"].update(
+                        filename=f"hermes-android-0.1.2-{dotted}.apk"
+                    ),
+                )
+                for mutate in artifact_cases:
+                    artifact = artifact_fixture()
+                    mutate(artifact)
+                    self.assertTrue(matrix.validate_artifact(artifact))
+                    self.assertTrue(matrix.validate_release_artifact(artifact))
+
+                receipt = receipt_fixture()
+                receipt["device"]["webview"]["version"] = dotted
+                receipt["device"]["build_fingerprint"] = (
+                    f"google/pixel/pixel8:13/2026/{dotted}:user/release-keys"
+                )
+                receipt_errors = matrix.validate_receipt(receipt)
+                self.assertTrue(receipt_errors)
+                self.assertNotIn(dotted, "\n".join(receipt_errors))
+
+        dotted = dotted_values[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unsafe_artifact = artifact_fixture()
+            unsafe_artifact["runtime"]["version"] = dotted
+            bad_root = root / "A13-Google"
+            webview = copy.deepcopy(receipt_fixture()["device"]["webview"])
+            webview["version"] = dotted
+            bad_receipt = self._materialize_pass_receipt(
+                bad_root,
+                "A13-Google",
+                artifact=unsafe_artifact,
+                device_updates={
+                    "webview": webview,
+                    "build_fingerprint": f"google/pixel/pixel8:13/2026/{dotted}:user/release-keys",
+                },
+            )
+            receipts = [bad_receipt]
+            roots = [bad_root]
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"] and item["slot_id"] != "A13-Google"):
+                slot_root = root / slot["slot_id"]
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
+                roots.append(slot_root)
+            gate = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=unsafe_artifact,
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertFalse(gate["eligible"])
+            self.assertNotIn(dotted, json.dumps(gate))
+
     def test_unicode_separators_are_normalized_for_receipt_log_and_image_serial_scans(self):
         raw_serial = "R58M1234567"
         serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
