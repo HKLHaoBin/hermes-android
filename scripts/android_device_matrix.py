@@ -326,6 +326,7 @@ _SAFE_DIAGNOSTIC_WORDS = frozenset({
 })
 _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
     "data_migration", "job_state", "schema_before", "schema_after", "records_before", "records_after",
+    "serial-like",
     "pressure_event", "pressure_at", "ledger_preserved", "terminal_state", "pid_before", "pid_after",
     "recreated_at", "session_before", "session_after", "service_state", "minimum_dimension_dp",
     "capability_identity", "layout_surface", "notification_id", "notification_state", "retry_count",
@@ -1448,8 +1449,12 @@ def _is_safe_diagnostic_path_token(value: str) -> bool:
             }
         return tuple(suffix) in _SAFE_PROOF_DIAGNOSTIC_PATHS
     if root in {"receipt", "operator", "payload", "runtime", "build", "apk"}:
-        return tuple(segments) in _SAFE_RECEIPT_DIAGNOSTIC_PATHS
-    return tuple(segments) in _SAFE_RECEIPT_DIAGNOSTIC_PATHS
+        return tuple(segments) in _SAFE_RECEIPT_DIAGNOSTIC_PATHS or any(
+            safe_path[:len(segments)] == tuple(segments) for safe_path in _SAFE_RECEIPT_DIAGNOSTIC_PATHS
+        )
+    return tuple(segments) in _SAFE_RECEIPT_DIAGNOSTIC_PATHS or any(
+        safe_path[:len(segments)] == tuple(segments) for safe_path in _SAFE_RECEIPT_DIAGNOSTIC_PATHS
+    )
 
 
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
@@ -1608,7 +1613,12 @@ def _diagnostic_field_name(value: Any) -> str:
         "serialno",
         "ro_serialno",
         "ro_boot_serialno",
-    } or _unknown_sensitive_diagnostic_token(text):
+    } or _unknown_sensitive_diagnostic_token(text) or _contains_public_serial_like_token(
+        text,
+        allow_package_identifier=False,
+        allow_mixed_alphanumeric=True,
+        allow_grouped_mixed_serial=True,
+    ):
         return "<redacted-serial>"
     if _SECRET_KEY.search(text):
         return "<redacted-secret-field>"
@@ -1727,10 +1737,18 @@ def _redaction_findings(
                 serial_length,
                 serial_scan_budget=budget,
             )
+            declared_safe_key = key_lower in _SAFE_REDACTION_KEYS or key_lower in _SAFE_DIAGNOSTIC_PATH_FIELDS
             if normalized_key in {"serial", "raw_serial", "device_serial", "serial_number", "serialno", "ro_serialno", "ro_boot_serialno"}:
                 findings.append(f"redaction: {child_path}: raw serial is forbidden; store serial_sha256 and serial_suffix")
             elif normalized_key not in _SAFE_REDACTION_KEYS and _SECRET_KEY.search(normalized_key):
                 findings.append(f"redaction: {child_path}: secret-like field name is forbidden")
+            elif not declared_safe_key and _contains_public_serial_like_token(
+                key_text,
+                allow_package_identifier=False,
+                allow_mixed_alphanumeric=True,
+                allow_grouped_mixed_serial=True,
+            ):
+                findings.append(f"redaction: {child_path}: serial-like object key is forbidden in public evidence")
             findings.extend(
                 _redaction_findings(
                     child,
@@ -3040,6 +3058,10 @@ def _redact_diagnostics(
     ]
 
 
+def _sanitize_public_validation_errors(errors: Iterable[str]) -> list[str]:
+    return [_redact_unknown_diagnostic_text(error) for error in errors]
+
+
 def _safe_diagnostic_value(value: Any) -> str:
     text = str(value)
     if _unknown_sensitive_diagnostic_token(text) or (text.isalpha() and len(text) >= 9 and text.islower()):
@@ -3783,7 +3805,7 @@ def validate_artifact(
     errors = _validate_artifact_structure(artifact)
     if isinstance(artifact, dict):
         errors.extend(_artifact_redaction_errors(artifact, serial_scan_budget=serial_scan_budget))
-    return errors
+    return _sanitize_public_validation_errors(errors)
 
 
 def _validate_release_artifact_structure(artifact: Any) -> list[str]:
@@ -3816,7 +3838,7 @@ def validate_release_artifact(
     errors = _validate_release_artifact_structure(artifact)
     if isinstance(artifact, dict):
         errors.extend(_artifact_redaction_errors(artifact, serial_scan_budget=serial_scan_budget))
-    return errors
+    return _sanitize_public_validation_errors(errors)
 
 
 def validate_device(

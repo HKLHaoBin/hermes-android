@@ -603,6 +603,78 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertTrue(package_errors)
                 self.assertNotIn(package_like_serial, package_rendered)
 
+    def test_json_evidence_scans_arbitrary_object_keys_through_record_and_gate(self):
+        raw_key = "R58 M1234567"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "A13-Google"
+            receipt = self._materialize_pass_receipt(root)
+            receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=9)
+            target = next(test for test in receipt["tests"] if test["id"] == "RD-JOB-01")
+            target.update(status="FAIL", failure_class="device", reason="Supplemental log was rejected.")
+            for test in receipt["tests"]:
+                evidence_path = root / test["evidence"][0]["path"]
+                proof = proof_fixture(receipt, test)
+                if test is target:
+                    proof["measurements"][raw_key] = "ok"
+                    test["evidence"][0]["kind"] = "log"
+                evidence_path.write_text(json.dumps(proof), encoding="utf-8")
+                test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            receipt["aggregate_status"] = "FAIL"
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(raw_key, rendered)
+
+            receipt_path = root / "record-receipt.json"
+            receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+            evidence_path = root / "supplemental.log"
+            evidence_path.write_text(json.dumps({raw_key: "ok"}), encoding="utf-8")
+            with self.assertRaises(matrix.HarnessError) as raised:
+                matrix.record_test(
+                    receipt_path,
+                    "RD-JOB-01",
+                    status="FAIL",
+                    observed="Supplemental evidence was rejected.",
+                    reason="The log contained an undeclared serial-like key.",
+                    failure_class="device",
+                    evidence_paths=[evidence_path],
+                    evidence_kinds=["log"],
+                )
+            self.assertNotIn(raw_key, str(raised.exception))
+
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertNotIn(raw_key, json.dumps(gate))
+
+    def test_artifact_validation_sanitizes_undeclared_grouped_serial_keys(self):
+        for raw_key in ("R58 M1234567", "R58\u2003M1234567"):
+            with self.subTest(raw_key=raw_key):
+                artifact = artifact_fixture()
+                artifact[raw_key] = "ok"
+                artifact_errors = matrix.validate_artifact(artifact)
+                release_errors = matrix.validate_release_artifact(artifact)
+                self.assertTrue(artifact_errors)
+                self.assertTrue(release_errors)
+                self.assertNotIn(raw_key, "\n".join(artifact_errors + release_errors))
+
+        raw_key = "R58 M1234567"
+        artifact = artifact_fixture()
+        artifact[raw_key] = "ok"
+        gate = matrix.evaluate_gate(
+            [],
+            matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+            expected_artifact=artifact,
+            expected_run_id="12345",
+        )
+        self.assertEqual(gate["status"], "BLOCKED")
+        self.assertNotIn(raw_key, json.dumps(gate))
+
     def test_public_serial_policy_rejects_prefixed_and_single_digit_mixed_tokens(self):
         self.assertTrue(matrix._contains_public_serial_like_token("R58 M1234567"))
         self.assertFalse(matrix._contains_public_serial_like_token("Ordinary prose describes a model with seven lights."))
