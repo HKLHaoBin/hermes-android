@@ -868,6 +868,10 @@ def _field_allows_generic_mixed_identifier(path: str) -> bool:
         ("artifact", "build", "artifact_name"), ("artifact", "build", "run_id"),
         ("artifact", "runtime", "version"), ("artifact", "runtime", "payload_id"),
         ("preconditions", "backend_id", "value"), ("preconditions", "backend_id", "evidence"),
+        ("preconditions", "install_mode", "observed_at"), ("preconditions", "notification_permission", "observed_at"),
+        ("preconditions", "battery_optimization", "observed_at"), ("preconditions", "network_mode", "observed_at"),
+        ("preconditions", "screen_state", "observed_at"), ("preconditions", "backend_id", "observed_at"),
+        ("device", "battery", "oem_policy_evidence", "observed_at"), ("generated_at",),
         ("tests", "installed_apk", "application_id"), ("tests", "installed_apk", "version_name"),
         ("tests", "installed_apk", "version_code"),
     }
@@ -990,7 +994,8 @@ def _contains_alphanumeric_hyphenated_serial_fragment(value: str) -> bool:
 
 def _contains_numeric_dotted_serial_fragment(value: str) -> bool:
     for match in re.finditer(r"(?<![A-Za-z0-9])[0-9]+(?:\.[0-9]+){2,}(?![A-Za-z0-9])", value):
-        if sum(len(part) for part in match.group(0).split(".")) >= 9:
+        parts = match.group(0).split(".")
+        if sum(len(part) for part in parts) >= 9 and all(len(part) >= 3 for part in parts):
             return True
     return False
 
@@ -1047,6 +1052,19 @@ def _canonical_composite_value_has_unsafe_serial(
         return True
     if _contains_alphanumeric_hyphenated_serial_fragment(value):
         return True
+    normalized_value = _normalize_serial_scan_text(value)
+    if _contains_numeric_dotted_serial_fragment(normalized_value):
+        return True
+    whole_candidates = re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~+:-]{9,}(?![A-Za-z0-9])", normalized_value)
+    for candidate in whole_candidates:
+        candidate_parts = [part for part in re.split(r"[-_.:]+", candidate) if part]
+        numeric_parts = [part for part in candidate_parts if part.isdigit()]
+        if allow_numeric_components and len(numeric_parts) == 1 and len(numeric_parts[0]) >= 9 and all(
+            part.isalpha() for part in candidate_parts if not part.isdigit()
+        ):
+            continue
+        if _looks_like_grouped_mixed_serial_token(candidate):
+            return True
     components = [component for component in re.split(split_pattern, value) if component]
     unsafe_group: list[str] = []
     group_has_serial_seed = False
@@ -1114,6 +1132,8 @@ def _canonical_value_has_unsafe_serial(
             return True
         filename_scan_value = normalized_value.replace(_PINNED_RUNTIME_VERSION, "")
         if _contains_numeric_dotted_serial_fragment(filename_scan_value):
+            return True
+        if _PINNED_RUNTIME_VERSION in normalized_value and re.search(r"[+~][0-9]{9,}(?:\.\d+)*\.apk$", normalized_value):
             return True
         return _canonical_composite_value_has_unsafe_serial(
             filename_scan_value,
@@ -1262,10 +1282,16 @@ def _looks_like_uppercase_alpha_separator_serial(token: str) -> bool:
 
 
 def _looks_like_grouped_mixed_serial_token(token: str) -> bool:
+    if _RFC3339.fullmatch(token):
+        return False
     components = [part for part in re.split(r"[-_.:]+", token) if part]
     if len(components) < 2:
         return False
     if any(part.isdigit() and len(part) >= 9 for part in components) and any(part.isalpha() for part in components):
+        return True
+    total_letters = sum(char.isalpha() for char in token)
+    total_digits = sum(char.isdigit() for char in token)
+    if len(token) >= 9 and total_letters >= 2 and total_digits >= 4 and any(char.isupper() for char in token):
         return True
     return any(
         len(part) >= 9

@@ -365,6 +365,22 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(gate["status"], "BLOCKED")
         self.assertNotIn(raw_serial, json.dumps(gate))
 
+    def test_canonical_composites_scan_grouped_serials_before_splitting(self):
+        grouped = "R58-M1234567"
+        artifact = artifact_fixture()
+        artifact["apk"]["version_name"] = grouped
+        artifact["runtime"]["payload_id"] = f"{grouped}-0123456789ab-webui-0123456789abcdef"
+        artifact_errors = matrix.validate_artifact(artifact)
+        self.assertTrue(artifact_errors)
+        self.assertNotIn(grouped, "\n".join(artifact_errors))
+
+        receipt = receipt_fixture()
+        receipt["device"]["webview"]["version"] = grouped
+        receipt["device"]["build_fingerprint"] = f"google/pixel/pixel8:13/2026/{grouped}:user/release-keys"
+        receipt_errors = matrix.validate_receipt(receipt)
+        self.assertTrue(receipt_errors)
+        self.assertNotIn(grouped, "\n".join(receipt_errors))
+
     def test_receipt_schema_document_is_valid_and_has_no_raw_serial_field(self):
         schema_path = ROOT / "docs/android-device-receipt.schema.json"
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
@@ -5273,6 +5289,11 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             safe_artifact = artifact_fixture()
             safe_artifact["apk"]["filename"] = f"hermes-android-{pinned}{separator}canary.apk"
             self.assertEqual(matrix.validate_release_artifact(safe_artifact), [])
+        unsafe_suffix = artifact_fixture()
+        unsafe_suffix["apk"]["filename"] = f"hermes-android-{pinned}+123456789012.apk"
+        unsafe_errors = matrix.validate_release_artifact(unsafe_suffix)
+        self.assertTrue(unsafe_errors)
+        self.assertNotIn("123456789012", "\n".join(unsafe_errors))
 
     def test_repository_canonical_value_is_whole_value_serial_scanned(self):
             for unsafe_repository in ("owner/R58M1234567", "owner/password=secret", "abcdefghijkl/hermes-android", "Abcdefghi/hermes-android", "abc-defghi/hermes-android", "abc_defghi/hermes-android", "abc\u200bdefghijk/hermes-android"):
