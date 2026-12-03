@@ -120,7 +120,7 @@ def artifact_fixture() -> dict:
             "version": "0.23.2~canary.test-1",
             "sha256": "d" * 64,
             "source_commit": "e" * 40,
-            "payload_id": "payload-test",
+            "payload_id": "0.23.2~canary.test-1-0123456789ab-webui-0123456789abcdef",
         },
         "webui_revision": "f" * 40,
     }
@@ -380,6 +380,83 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         receipt_errors = matrix.validate_receipt(receipt)
         self.assertTrue(receipt_errors)
         self.assertNotIn(grouped, "\n".join(receipt_errors))
+
+    def test_canonical_identity_fields_keep_grouped_serial_scanning_with_stale_metadata(self):
+        cases = (
+            (("device", "model"), "R58 M1234567"),
+            (("operator", "id"), "R58\u2003M1234567"),
+        )
+        for path, raw_serial in cases:
+            with self.subTest(path=path):
+                receipt = receipt_fixture()
+                receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=9)
+                target = receipt
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = raw_serial
+                errors = matrix.validate_receipt(receipt)
+                self.assertTrue(errors)
+                self.assertNotIn(raw_serial, "\n".join(errors))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_root = root / "A13-Google"
+            bad_receipt = self._materialize_pass_receipt(bad_root, device_updates={"model": "R58 M1234567"})
+            bad_receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=9)
+            receipts = [bad_receipt]
+            roots = [bad_root]
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"] and item["slot_id"] != "A13-Google"):
+                slot_root = root / slot["slot_id"]
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
+                roots.append(slot_root)
+            gate = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertFalse(gate["eligible"])
+            self.assertNotIn("R58 M1234567", json.dumps(gate))
+
+    def test_payload_id_requires_canonical_format_across_artifact_release_receipt_and_gate(self):
+        invalid_values = ("R58 M1234567", "payload id with spaces")
+        for invalid in invalid_values:
+            with self.subTest(invalid=invalid):
+                artifact = artifact_fixture()
+                artifact["runtime"]["payload_id"] = invalid
+                self.assertTrue(matrix.validate_artifact(artifact))
+                self.assertTrue(matrix.validate_release_artifact(artifact))
+                receipt = receipt_fixture()
+                receipt["artifact"]["runtime"]["payload_id"] = invalid
+                receipt_errors = matrix.validate_receipt(receipt)
+                self.assertTrue(receipt_errors)
+                self.assertNotIn(invalid, "\n".join(receipt_errors))
+
+        invalid = invalid_values[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unsafe_artifact = artifact_fixture()
+            unsafe_artifact["runtime"]["payload_id"] = invalid
+            bad_root = root / "A13-Google"
+            bad_receipt = self._materialize_pass_receipt(bad_root, "A13-Google", artifact=unsafe_artifact)
+            receipts = [bad_receipt]
+            roots = [bad_root]
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"] and item["slot_id"] != "A13-Google"):
+                slot_root = root / slot["slot_id"]
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
+                roots.append(slot_root)
+            gate = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=unsafe_artifact,
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertFalse(gate["eligible"])
+            self.assertNotIn(invalid, json.dumps(gate))
 
     def test_receipt_schema_document_is_valid_and_has_no_raw_serial_field(self):
         schema_path = ROOT / "docs/android-device-receipt.schema.json"
@@ -1506,6 +1583,15 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             ])
         self.assertEqual(exit_code, matrix.EXIT_FAIL)
         self.assertNotIn(raw_token, stderr.getvalue())
+
+    def test_adb_diagnostics_redact_ascii_and_unicode_whitespace_grouped_serials(self):
+        for grouped in ("R58 M1234567", "R58\tM1234567", "R58\u2003M1234567"):
+            with self.subTest(grouped=grouped):
+                diagnostic = matrix._sanitize_adb_diagnostic(f"adb failed for {grouped}")
+                self.assertNotIn(grouped, diagnostic)
+                self.assertIn("<unknown-serial>", diagnostic)
+        prose = "adb failed: retry"
+        self.assertEqual(matrix._sanitize_adb_diagnostic(prose), prose)
 
     def test_path_fields_reject_c0_c1_controls_through_validate_record_and_gate(self):
         control_values = (
@@ -3750,7 +3836,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 "--version-code", "R58M1234567", "--signer-sha256", "b" * 64,
                 "--build-run-id", "12345", "--head-sha", "c" * 40, "--runtime-version", "runtime-test",
                 "--runtime-sha256", "d" * 64, "--runtime-source-commit", "e" * 40,
-                "--payload-id", "payload-test", "--webui-revision", "f" * 40,
+                "--payload-id", "runtime-test-0123456789ab-webui-0123456789abcdef", "--webui-revision", "f" * 40,
                 "--repository", "ExampleOwner/example-repo",
             ])
         self.assertEqual(exit_code, matrix.EXIT_USAGE)
@@ -4346,7 +4432,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     runtime_version="runtime-test",
                     runtime_sha256="d" * 64,
                     runtime_source_commit="e" * 40,
-                    payload_id="payload-test",
+                    payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
                     webui_revision="f" * 40,
                 )
             manifest = matrix.build_artifact_manifest(
@@ -4360,7 +4446,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 runtime_version="runtime-test",
                 runtime_sha256="d" * 64,
                 runtime_source_commit="e" * 40,
-                payload_id="payload-test",
+                payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
                 webui_revision="f" * 40,
                 owner="ExampleOwner",
                 repo="example-repo",
@@ -4382,7 +4468,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                         runtime_version="runtime-test",
                         runtime_sha256="d" * 64,
                         runtime_source_commit="e" * 40,
-                        payload_id="payload-test",
+                        payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
                         webui_revision="f" * 40,
                         repository=unsafe_repository,
                     )
@@ -4419,7 +4505,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 "--runtime-version", "runtime-test",
                 "--runtime-sha256", "d" * 64,
                 "--runtime-source-commit", "e" * 40,
-                "--payload-id", "payload-test",
+                "--payload-id", "runtime-test-0123456789ab-webui-0123456789abcdef",
                 "--webui-revision", "f" * 40,
                 "--repository", "ExampleOwner/example-repo",
             ])
@@ -4444,7 +4530,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 runtime_version="runtime-test",
                 runtime_sha256="d" * 64,
                 runtime_source_commit="e" * 40,
-                payload_id="payload-test",
+                payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
                 webui_revision="f" * 40,
                 repository="ExampleOwner/example-repo",
             )
@@ -4636,7 +4722,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 runtime_version="runtime-test",
                 runtime_sha256="d" * 64,
                 runtime_source_commit="e" * 40,
-                payload_id="payload-test",
+                payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
                 webui_revision="f" * 40,
                 repository="ExampleOwner/example-repo",
             )
@@ -4654,7 +4740,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     runtime_version="0.1.2~R58M1234567",
                     runtime_sha256="d" * 64,
                     runtime_source_commit="e" * 40,
-                    payload_id="payload-test",
+                    payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
                     webui_revision="f" * 40,
                     repository="ExampleOwner/example-repo",
                 )
@@ -4671,7 +4757,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     runtime_version="runtime-test",
                     runtime_sha256="d" * 64,
                     runtime_source_commit="e" * 40,
-                    payload_id="payload-test",
+                    payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
                     webui_revision="f" * 40,
                     repository="ExampleOwner/example-repo",
                 )

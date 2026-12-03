@@ -228,7 +228,7 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             },
             "runtime": {
                 "version": "R58M1234567", "sha256": "d" * 64,
-                "source_commit": "e" * 40, "payload_id": "payload-test",
+                "source_commit": "e" * 40, "payload_id": "runtime-test-0123456789ab-webui-0123456789abcdef",
             },
             "webui_revision": "f" * 40,
         }
@@ -568,7 +568,7 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
                 runtime_version="runtime-test",
                 runtime_sha256="d" * 64,
                 runtime_source_commit="e" * 40,
-                payload_id="payload-test",
+                payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
                 webui_revision="f" * 40,
                 repository=matrix.EXPECTED_REPOSITORY,
             )

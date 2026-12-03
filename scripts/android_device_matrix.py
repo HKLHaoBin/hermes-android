@@ -271,7 +271,8 @@ _LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
 _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
 _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 _CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~\-]*\.apk$")
-_CANONICAL_PAYLOAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}$")
+_CANONICAL_PAYLOAD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}(?![\s\S])"
+_CANONICAL_PAYLOAD_ID = re.compile(_CANONICAL_PAYLOAD_ID_PATTERN)
 _PINNED_RUNTIME_VERSION = "0.23.2~canary.20261118T064620Z-1"
 _CANONICAL_WEBVIEW_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
 _CANONICAL_WEBVIEW_SEMANTIC_VERSION = re.compile(r"^[0-9]{2,3}\.0\.[0-9]{3,5}\.[0-9]{2,4}$")
@@ -332,7 +333,7 @@ _SAFE_DIAGNOSTIC_TOKENS = _SAFE_DIAGNOSTIC_TOKENS | frozenset({
 })
 _SAFE_STABLE_DIAGNOSTIC_TOKENS = frozenset({
     "operator-01", "unit-test-authorization", "pixel-serial-redacted",
-    "payload-test", "runtime-test", "controlled-lab", "arm64-v8a", "aosp-2026", "release-keys",
+    "runtime-test", "controlled-lab", "arm64-v8a", "aosp-2026", "release-keys",
     "reported-by-deviceidle", "reported-by-deviceidle-whitelist", "reported-by-deviceidle-whitelist-absent",
     "mWakefulness=Awake", "mWakefulness=Dreaming", "mWakefulness=Asleep", "mWakefulness=Dozing",
     "adb:wm", "adb:pm-path", "adb:appops", "adb:deviceidle", "adb:connectivity", "adb:power",
@@ -853,9 +854,9 @@ def _contains_public_serial_like_token(
             if mixed_shape or uppercase_alpha_shape:
                 grouped_candidates.append(candidate)
     candidates = (
-        *grouped_candidates,
-        *re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~/:-]{9,}(?![A-Za-z0-9])", value),
-        *re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9]*(?:[._][a-z0-9._]*)+(?![A-Za-z0-9])", value),
+        *((candidate, True) for candidate in grouped_candidates),
+        *((candidate, False) for candidate in re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~/:-]{9,}(?![A-Za-z0-9])", value)),
+        *((candidate, False) for candidate in re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9]*(?:[._][a-z0-9._]*)+(?![A-Za-z0-9])", value)),
     )
     return any(
         candidate.casefold() not in _SAFE_SERIAL_METADATA_FIELDS
@@ -863,10 +864,10 @@ def _contains_public_serial_like_token(
             candidate,
             allow_package_identifier=allow_package_identifier,
             allow_stable_identifier=allow_stable_identifier,
-            allow_mixed_alphanumeric=allow_mixed_alphanumeric,
-            allow_grouped_mixed_serial=allow_grouped_mixed_serial,
+            allow_mixed_alphanumeric=(True if whitespace_grouped else allow_mixed_alphanumeric),
+            allow_grouped_mixed_serial=(True if whitespace_grouped else allow_grouped_mixed_serial),
         )
-        for candidate in candidates
+        for candidate, whitespace_grouped in candidates
     )
 
 
@@ -910,7 +911,7 @@ def _field_allows_generic_mixed_identifier(path: str) -> bool:
 
 
 def _field_allows_grouped_mixed_serial(path: str) -> bool:
-    """Keep grouped serial rejection off ordinary captured identifier fields."""
+    """Keep punctuation-based grouped serial rejection off ordinary identifiers."""
     segments = _diagnostic_path_segments(path)
     return not segments or segments[-1] not in {
         "abi", "backend_id", "device_id", "id", "manufacturer", "model", "oem", "oem_skin", "operator_id",
@@ -938,10 +939,7 @@ def _canonical_artifact_identifier_allowed(path: str, value: Any) -> bool:
     if segments == ("artifact", "build", "repository"):
         return isinstance(value, str) and _REPOSITORY.fullmatch(value) is not None
     if segments == ("artifact", "runtime", "payload_id"):
-        return isinstance(value, str) and (
-            _CANONICAL_PAYLOAD_ID.fullmatch(value) is not None
-            or _known_safe_stable_identifier(value, allow_receipt_id=False)
-        )
+        return isinstance(value, str) and _CANONICAL_PAYLOAD_ID.fullmatch(value) is not None
     return False
 
 
@@ -1520,6 +1518,21 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
 
 def _redact_unknown_diagnostic_text(text: str) -> str:
     sanitized = _SECRET_VALUE.sub("<redacted-secret>", text)
+
+    def replace_grouped_token(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        compact = "".join(re.findall(r"[A-Za-z0-9]+", raw))
+        if _public_serial_like_token(compact, allow_package_identifier=False) or (
+            any(char.isdigit() for char in compact) and _unknown_sensitive_diagnostic_token(compact)
+        ):
+            return "<unknown-serial>"
+        return raw
+
+    sanitized = re.sub(
+        rf"(?<![A-Za-z0-9])(?=[A-Za-z0-9]{{1,16}}\d|[A-Z]{{2,16}}(?:\s|{_DIAGNOSTIC_ALIGNMENT_SEPARATOR}))[A-Za-z0-9]{{1,16}}(?:(?:\s|{_DIAGNOSTIC_ALIGNMENT_SEPARATOR})+[A-Za-z0-9]{{1,16}}){{1,3}}(?![A-Za-z0-9])",
+        replace_grouped_token,
+        sanitized,
+    )
     alignment_marker = "\ue000"
     sanitized = re.sub(_DIAGNOSTIC_ALIGNMENT_SEPARATOR, alignment_marker, sanitized)
 
@@ -3754,6 +3767,8 @@ def _validate_artifact_structure(artifact: Any) -> list[str]:
     ):
         for field in ("version", "payload_id"):
             _known_identity(runtime.get(field), f"artifact.runtime.{field}", errors)
+        if not isinstance(runtime.get("payload_id"), str) or _CANONICAL_PAYLOAD_ID.fullmatch(runtime["payload_id"]) is None:
+            errors.append("artifact.runtime.payload_id must use the canonical runtime-digest-webui-digest format")
         _sha(runtime.get("sha256"), "artifact.runtime.sha256", errors)
         _sha(runtime.get("source_commit"), "artifact.runtime.source_commit", errors, length=40)
     _sha(artifact.get("webui_revision"), "artifact.webui_revision", errors, length=40)
@@ -4501,6 +4516,11 @@ def _redact_adb_alpha_serials(text: str) -> str:
             if sum(len(part) for part in parts) < 9 or any(len(part) > 4 for part in parts):
                 return token
         elif len(token) < 9:
+            return token
+        elif token.casefold() in _SAFE_DIAGNOSTIC_WORDS or not (
+            _unknown_sensitive_diagnostic_token(token)
+            or _public_serial_like_token(token, allow_package_identifier=False)
+        ):
             return token
         return "<unknown-serial>"
 
