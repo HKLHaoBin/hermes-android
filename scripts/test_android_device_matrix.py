@@ -868,6 +868,68 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn(grouped, rendered)
         self.assertNotIn(raw_serial, rendered)
 
+    def test_receipt_bound_serial_matching_accepts_grouped_hyphen_space_and_format_variants(self):
+        raw_serial = "R58M1234567"
+        serial_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+        variants = ("R58-M1234567", "R58 M1234567", "R58\u2060M1234567")
+        for variant in variants:
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = receipt_fixture()
+                receipt["device"].update(
+                    model=variant,
+                    serial_sha256=serial_digest,
+                    serial_suffix=raw_serial[-4:],
+                    serial_length=len(raw_serial),
+                )
+                receipt["receipt_id"] = f"A13-Google-{serial_digest[:12]}-20261126T000000Z"
+                evidence = root / "serial.log"
+                evidence.write_text(f"serial={variant}\n", encoding="utf-8")
+                receipt["tests"][0].update(
+                    status="FAIL",
+                    observed="Grouped serial evidence was rejected.",
+                    reason="Receipt-bound grouped serials must remain protected.",
+                    failure_class="device",
+                    evidence=[{"path": evidence.name, "sha256": hashlib.sha256(evidence.read_bytes()).hexdigest(), "kind": "log"}],
+                    started_at="2026-11-26T00:00:00Z",
+                    finished_at="2026-11-26T00:01:00Z",
+                )
+                receipt["aggregate_status"] = "FAIL"
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                rendered = "\n".join(errors)
+                self.assertTrue(errors)
+                self.assertNotIn(variant, rendered)
+                self.assertTrue(matrix._serial_digest_matches(variant, serial_digest, raw_serial[-4:], len(raw_serial)))
+
+    def test_gate_rejects_empty_optional_only_and_tampered_matrices(self):
+        canonical = matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH)
+        matrices = {
+            "empty": {"slots": []},
+            "optional-only": {
+                **canonical,
+                "slots": [slot for slot in canonical["slots"] if not slot["required"]],
+            },
+            "tampered": {
+                **canonical,
+                "slots": [
+                    {**slot, "required": False} if slot["slot_id"] == "A13-Google" else slot
+                    for slot in canonical["slots"]
+                ],
+            },
+        }
+        for name, candidate in matrices.items():
+            with self.subTest(matrix=name):
+                gate = matrix.evaluate_gate(
+                    [],
+                    candidate,
+                    receipt_roots=[],
+                    expected_artifact=artifact_fixture(),
+                    expected_run_id="12345",
+                )
+                self.assertEqual(gate["status"], "BLOCKED")
+                self.assertFalse(gate["eligible"])
+                self.assertTrue(gate["reasons"])
+
     def test_free_form_prose_is_not_classified_as_serial_like(self):
         prose = "The background operation completed successfully."
         self.assertFalse(matrix._public_serial_like_token("background", allow_package_identifier=False))
@@ -5093,7 +5155,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(gate["status"], "PASS")
 
     def test_repository_canonical_value_is_whole_value_serial_scanned(self):
-            for unsafe_repository in ("owner/R58M1234567", "owner/password=secret", "abcdefghijkl/hermes-android", "Abcdefghi/hermes-android", "abc-defghi/hermes-android", "abc_defghi/hermes-android"):
+            for unsafe_repository in ("owner/R58M1234567", "owner/password=secret", "abcdefghijkl/hermes-android", "Abcdefghi/hermes-android", "abc-defghi/hermes-android", "abc_defghi/hermes-android", "abc\u200bdefghijk/hermes-android"):
                 with self.subTest(repository=unsafe_repository):
                     artifact = artifact_fixture()
                     artifact["build"]["repository"] = unsafe_repository

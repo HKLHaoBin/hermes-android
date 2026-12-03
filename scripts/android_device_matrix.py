@@ -980,6 +980,7 @@ def _contains_alphanumeric_hyphenated_serial_fragment(value: str) -> bool:
 
 
 def _contains_alpha_only_repository_serial_fragment(value: str) -> bool:
+    value = _normalize_serial_scan_text(value)
     if value in _SAFE_REPOSITORY_IDENTITIES:
         return False
     owner = value.split("/", 1)[0]
@@ -2781,7 +2782,12 @@ def _serial_digest_matches_uncached(
         # bounded digest search remains the final source of truth.
         return scan_all(token, _MAX_SERIAL_LENGTH if declared_length is not None else _SERIAL_SCAN_CANDIDATE_MAX)
 
-    tokens = [value] if not any(char.isspace() for char in value) else _SERIAL_TOKEN.findall(value)
+    grouped_value = re.sub(r"(?<=[A-Za-z0-9])(?:[\s._:-]+)(?=[A-Za-z0-9])", "", value)
+    scan_values = [grouped_value] if grouped_value != value else []
+    scan_values.append(value)
+    tokens: list[str] = []
+    for scan_value in scan_values:
+        tokens.extend([scan_value] if not any(char.isspace() for char in scan_value) else _SERIAL_TOKEN.findall(scan_value))
     return any(scan_token(token) for token in tokens)
 
 
@@ -5027,6 +5033,30 @@ def evaluate_gate(
     optional_failures: list[dict[str, Any]] = []
     valid_receipts: dict[str, dict[str, Any]] = {}
     required_has_fail = False
+    matrix_errors = validate_matrix(matrix)
+    if not matrix_errors and isinstance(matrix, dict):
+        try:
+            canonical_matrix = load_matrix(DEFAULT_MATRIX_PATH)
+        except HarnessError:
+            matrix_errors = ["canonical Android device matrix could not be loaded"]
+        else:
+            if matrix != canonical_matrix:
+                matrix_errors = ["gate matrix must exactly match the canonical Android device matrix"]
+    if matrix_errors:
+        return {
+            "gate_kind": "android-device-release-gate",
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": utc_now(),
+            "status": "BLOCKED",
+            "eligible": False,
+            "reasons": [f"matrix: {reason}" for reason in matrix_errors],
+            "slots": [],
+            "optional_slots": [],
+            "optional_failures": [],
+            "artifact": None,
+            "artifact_identity_sha256": None,
+            "expected_run_id": expected_run_id if isinstance(expected_run_id, str) and _RUN_ID.fullmatch(expected_run_id) else None,
+        }
     if receipt_count_exceeded:
         reasons.append(f"gate receipt count exceeds aggregate limit of {_MAX_GATE_RECEIPTS}")
     if len(receipts) > _MAX_GATE_RECEIPTS:
