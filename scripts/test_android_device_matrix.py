@@ -4746,6 +4746,139 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), receipt)
             self.assertTrue(output.exists())
 
+    def test_capture_accepts_model_and_numeric_operator_backend_ids(self):
+        serial = "R58M1234567"
+        props = "\n".join(
+            (
+                "[ro.product.cpu.abilist]: [arm64-v8a]",
+                "[ro.build.version.sdk]: [33]",
+                "[ro.product.manufacturer]: [Google]",
+                "[ro.product.model]: [2312DRA50G]",
+                "[ro.build.version.release]: [13]",
+                "[ro.build.fingerprint]: [google/pixel/pixel8:13/2026/1234567:user/release-keys]",
+                "[ro.build.version.security_patch]: [2026-01-01]",
+                "[ro.build.display.id]: [AOSP-2026]",
+            )
+        )
+
+        def run_capture(_adb, selected_serial, *args):
+            self.assertEqual(selected_serial, serial)
+            if args == ("shell", "getprop"):
+                return props
+            if args == ("shell", "wm", "size"):
+                return "Physical size: 1080x2400\n"
+            if args == ("shell", "wm", "density"):
+                return "Physical density: 420\n"
+            if args == ("shell", "cmd", "webviewupdate", "get-current-webview-package"):
+                return "com.test.webview 1.2.3\n"
+            if args == ("shell", "settings", "get", "secure", "enabled_accessibility_services"):
+                return "\n"
+            if args == ("shell", "settings", "get", "secure", "default_input_method"):
+                return "com.google.android.inputmethod.latin\n"
+            if args == ("shell", "settings", "get", "global", "airplane_mode_on"):
+                return "0\n"
+            raise AssertionError(args)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "receipt.json"
+            with patch.object(matrix, "list_adb_devices", return_value=[{"serial": serial, "state": "device"}]), \
+                 patch.object(matrix, "_run_adb", side_effect=run_capture), \
+                 patch.object(matrix, "_parse_webview", return_value={"package": "com.test.webview", "version": "1.2.3", "provider": "com.test.webview"}), \
+                 patch.object(matrix, "_installed_apk_metadata", return_value=installed_apk_fixture()), \
+                 patch.object(matrix, "_notification_permission", return_value="default"), \
+                 patch.object(matrix, "_battery_optimization", return_value=("optimized", "reported-by-deviceidle-whitelist-absent")), \
+                 patch.object(matrix, "_oem_policy", return_value=("allowed", {"source": "adb:oem-policy:vendor-settings", "observed_at": "2026-11-26T00:00:00Z", "evidence": "sha256:" + "0" * 64})), \
+                 patch.object(matrix, "_network_mode", return_value="connected"), \
+                 patch.object(matrix, "_screen_state", return_value=("interactive", "mWakefulness=Awake")):
+                receipt = matrix.capture_receipt(
+                    artifact=artifact_fixture(),
+                    output=output,
+                    slot_id="A13-Google",
+                    serial=None,
+                    adb="adb",
+                    operator_id="operator-2026",
+                    authorization_ref="auth-record",
+                    backend_id="backend-42",
+                )
+            self.assertEqual(receipt["device"]["model"], "2312DRA50G")
+            self.assertEqual(receipt["operator"]["id"], "operator-2026")
+            self.assertEqual(receipt["device"]["network"]["backend_id"], "backend-42")
+            self.assertEqual(matrix.validate_receipt(receipt), [])
+
+    def test_mixed_identifiers_survive_record_and_gate_but_bound_serial_is_rejected(self):
+        model = "2312DRA50G"
+        operator_id = "operator-2026"
+        backend_id = "backend-42"
+        with tempfile.TemporaryDirectory() as tmp:
+            safe_root = Path(tmp) / "safe" / "A13-Google"
+            safe_receipt = self._pass_receipt()
+            safe_receipt["device"]["model"] = model
+            safe_receipt["device"]["network"]["backend_id"] = backend_id
+            safe_receipt["operator"]["id"] = operator_id
+            safe_receipt["preconditions"]["backend_id"]["value"] = backend_id
+            safe_receipt["preconditions"]["backend_id"]["evidence"] = backend_id
+            safe_root.mkdir(parents=True, exist_ok=True)
+            for test in safe_receipt["tests"]:
+                evidence_path = safe_root / f"{test['id']}.log"
+                evidence_path.write_text(json.dumps(proof_fixture(safe_receipt, test)), encoding="utf-8")
+                test["evidence"] = [{
+                    "path": evidence_path.name,
+                    "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+                    "kind": "json",
+                }]
+            self.assertEqual(matrix.validate_receipt(safe_receipt, receipt_root=safe_root, check_evidence=True), [])
+
+            record_path = safe_root / "record.json"
+            record_path.write_text(json.dumps(safe_receipt), encoding="utf-8")
+            failure_path = safe_root / "failure.json"
+            failure_path.write_text(json.dumps({
+                "failure_class": "device",
+                "message": "The mixed model identity was observed.",
+                "observed": "The mixed model identity was observed.",
+                "reason": "The legitimate model and backend identifiers remain valid.",
+            }), encoding="utf-8")
+            matrix.record_test(
+                record_path,
+                "RD-ID-01",
+                status="FAIL",
+                observed="The mixed model identity was observed.",
+                reason="The legitimate model and backend identifiers remain valid.",
+                failure_class="device",
+                evidence_paths=[failure_path],
+                evidence_kinds=["json"],
+            )
+            self.assertEqual(matrix.validate_receipt(json.loads(record_path.read_text(encoding="utf-8"))), [])
+
+            gate_receipts = [safe_receipt]
+            gate_roots = [safe_root]
+            for slot in (item for item in matrix.REQUIRED_SLOTS if item["required"] and item["slot_id"] != "A13-Google"):
+                slot_root = Path(tmp) / "gate" / slot["slot_id"]
+                gate_receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
+                gate_roots.append(slot_root)
+            gate = matrix.evaluate_gate(
+                gate_receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=gate_roots,
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "PASS")
+
+            raw_serial = "R58M1234567"
+            bound = receipt_fixture()
+            bound_digest = hashlib.sha256(raw_serial.encode("utf-8")).hexdigest()
+            bound["device"].update(
+                model=raw_serial,
+                serial_sha256=bound_digest,
+                serial_suffix=raw_serial[-4:],
+                serial_length=len(raw_serial),
+            )
+            bound["receipt_id"] = f"A13-Google-{bound_digest[:12]}-20261126T000000Z"
+            bound_errors = matrix.validate_receipt(bound)
+            self.assertTrue(bound_errors)
+            self.assertNotIn(raw_serial, "\n".join(bound_errors))
+
+
     def test_oem_policy_is_separate_from_battery_provenance_and_unknown_blocks_capture(self):
         self.assertEqual(matrix._oem_policy("adb", "serial", "io.github.hkhaobin.hermeswebui")[0], "unknown")
         serial = "R58M1234567"

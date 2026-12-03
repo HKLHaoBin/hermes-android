@@ -817,6 +817,8 @@ def _contains_public_serial_like_token(
     *,
     allow_package_identifier: bool = False,
     allow_stable_identifier: bool = False,
+    allow_mixed_alphanumeric: bool = True,
+    allow_grouped_mixed_serial: bool = True,
 ) -> bool:
     value = _normalize_serial_scan_text(value)
     candidates = (
@@ -829,6 +831,8 @@ def _contains_public_serial_like_token(
             candidate,
             allow_package_identifier=allow_package_identifier,
             allow_stable_identifier=allow_stable_identifier,
+            allow_mixed_alphanumeric=allow_mixed_alphanumeric,
+            allow_grouped_mixed_serial=allow_grouped_mixed_serial,
         )
         for candidate in candidates
     )
@@ -848,6 +852,25 @@ def _field_allows_package_identifier(path: str, key: str) -> bool:
     if normalized == "ime":
         return segments == ("device", "input")
     return False
+
+
+def _field_allows_generic_mixed_identifier(path: str) -> bool:
+    """Disable broad mixed-token rejection for ordinary identifier fields."""
+    segments = _diagnostic_path_segments(path)
+    return not segments or segments[-1] not in {
+        "abi", "application_id", "authorization_ref", "backend_id", "device_id", "evidence",
+        "expected", "actual", "id", "ime", "manufacturer", "message", "model", "name", "observed",
+        "oem", "oem_skin", "operator_id", "package", "path", "profile_id", "provider", "reason",
+        "repository", "source", "value",
+    }
+
+
+def _field_allows_grouped_mixed_serial(path: str) -> bool:
+    """Keep grouped serial rejection off ordinary captured identifier fields."""
+    segments = _diagnostic_path_segments(path)
+    return not segments or segments[-1] not in {
+        "abi", "backend_id", "device_id", "id", "manufacturer", "model", "oem", "oem_skin", "operator_id",
+    }
 
 
 def _canonical_artifact_identifier_allowed(path: str, value: Any) -> bool:
@@ -1081,7 +1104,11 @@ def _canonical_value_has_unsafe_serial(
             return True
         return any(
             any(char.isdigit() for char in component)
-            and _public_serial_like_token(component, allow_package_identifier=False)
+            and _public_serial_like_token(
+                component,
+                allow_package_identifier=False,
+                allow_mixed_alphanumeric=True,
+            )
             for component in value.split("/")
         )
     if segments == ("artifact", "runtime", "payload_id"):
@@ -1192,11 +1219,46 @@ def _looks_like_uppercase_alpha_separator_serial(token: str) -> bool:
     return not all(part.casefold() in _SAFE_DIAGNOSTIC_WORDS for part in parts)
 
 
+def _looks_like_grouped_mixed_serial_token(token: str) -> bool:
+    components = [part for part in re.split(r"[-_.:]+", token) if part]
+    if len(components) < 2:
+        return False
+    if any(part.isdigit() and len(part) >= 9 for part in components) and any(part.isalpha() for part in components):
+        return True
+    return any(
+        len(part) >= 9
+        and sum(char.isalpha() for char in part) >= 2
+        and sum(char.isdigit() for char in part) >= 4
+        and (any(char.isupper() for char in part) or len(part) <= 4)
+        for part in components
+    )
+
+
+def _looks_like_demonstrated_mixed_serial_token(token: str, *, allow_grouped: bool = True) -> bool:
+    """Recognize bounded mixed tokens with serial-shaped structure."""
+    if len(token) > _MAX_SERIAL_LENGTH or len(token) < 9:
+        return False
+    if _looks_like_grouped_mixed_serial_token(token):
+        return allow_grouped
+    components = [part for part in re.split(r"[-_.:]+", token) if part]
+    if len(components) > 1:
+        return False
+    letters = sum(char.isalpha() for char in token)
+    digits = sum(char.isdigit() for char in token)
+    if not letters or not digits:
+        return False
+    if letters >= 8 and digits <= 2 and token[:1].isupper() and sum(char.isupper() for char in token) == 1:
+        return True
+    return token.isupper() and letters >= 2 and digits >= 3
+
+
 def _public_serial_like_token(
     value: str,
     *,
     allow_package_identifier: bool,
     allow_stable_identifier: bool = False,
+    allow_mixed_alphanumeric: bool = True,
+    allow_grouped_mixed_serial: bool = True,
 ) -> bool:
     token = _normalize_serial_scan_text(value).strip("[](){}<>,\"'")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
@@ -1210,7 +1272,13 @@ def _public_serial_like_token(
     if _looks_like_uppercase_alpha_separator_serial(token):
         return True
     if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
-        return True
+        parts = token.split("-")
+        normal_numeric_id = parts[-1].isdigit() and all(
+            part.casefold() in _SAFE_DIAGNOSTIC_WORDS or part.casefold() in {"backend", "lab", "operator"}
+            for part in parts[:-1]
+        )
+        if not normal_numeric_id:
+            return True
     if "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
         field = token.split(".", 1)[1].casefold()
         if not field:
@@ -1228,11 +1296,9 @@ def _public_serial_like_token(
         return True
     if token.isalpha() and len(token) >= 9 and not allow_package_identifier:
         return token.isupper() and token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
-    if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
-        if re.match(r"^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}", token) or re.match(r"^\d{4}T", token):
-            return False
-        if token.casefold() in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
-            return False
+    if allow_grouped_mixed_serial and _looks_like_grouped_mixed_serial_token(token):
+        return True
+    if allow_mixed_alphanumeric and _looks_like_demonstrated_mixed_serial_token(token, allow_grouped=allow_grouped_mixed_serial):
         return True
     if any(
         part.isalpha() and part.isupper() and len(part) >= 9 and part.casefold() not in _SAFE_DIAGNOSTIC_WORDS
@@ -1312,14 +1378,22 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if token.isdigit() and len(token) >= 9:
         return True
-    if any(char.isalpha() for char in token) and any(char.isdigit() for char in token) and len(token) >= 9:
-        if token.casefold() not in {"aosp-2026", "pixel-8", "api-level-33", "version-code-99"}:
-            return True
-    if token.isalpha() and len(token) >= 9:
-        return token.isupper() and token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
-    if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
+    if _looks_like_demonstrated_mixed_serial_token(token):
         return True
-    if ("." in token or "_" in token) and not _known_safe_stable_identifier(token, allow_receipt_id=False):
+    if token.isalpha() and len(token) >= 9:
+        diversity = len(set(token.casefold())) * 10 >= len(token) * 9
+        return diversity and token.casefold() not in _SAFE_DIAGNOSTIC_WORDS
+    if len(token) <= _MAX_SERIAL_LENGTH and re.fullmatch(r"[a-z][a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{4,}", token) and sum(len(part) for part in token.split("-")) >= 13:
+        parts = token.split("-")
+        normal_numeric_id = parts[-1].isdigit() and all(
+            part.casefold() in _SAFE_DIAGNOSTIC_WORDS or part.casefold() in {"backend", "lab", "operator"}
+            for part in parts[:-1]
+        )
+        if not normal_numeric_id:
+            return True
+    if "." in token and not _known_safe_stable_identifier(token, allow_receipt_id=False):
+        return True
+    if "_" in token and not _known_safe_stable_identifier(token, allow_receipt_id=False) and _looks_like_lowercase_serial_token(token, allow_package_identifier=False, allow_diagnostic_path=False):
         return True
     if not _SERIAL_LIKE_DIAGNOSTIC_FIELD.fullmatch(token):
         return False
@@ -1331,7 +1405,7 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         for part in components
     ):
         return True
-    return any(char.isalpha() for char in token) and sum(char.isdigit() for char in token) >= 2
+    return False
 
 
 def _redact_unknown_diagnostic_text(text: str) -> str:
@@ -1363,7 +1437,7 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
         if unknown_id_context and token.strip("[](){}<>,\"'").isalpha() and len(token.strip("[](){}<>,\"'")) >= 9:
             return "<unknown-serial>"
         if identity_context and any(
-            part[:1].isupper() and len(part) >= 9
+            _unknown_sensitive_diagnostic_token(part)
             for part in re.split(r"[^A-Za-z0-9]+", token)
             if part
         ):
@@ -1502,6 +1576,8 @@ def _redaction_findings(
     serial_scan_budget: _SerialScanBudget | None = None,
     allow_package_identifier: bool = False,
     allow_stable_identifier: bool = False,
+    allow_mixed_alphanumeric: bool = True,
+    allow_grouped_mixed_serial: bool = True,
     _schema_path: str | None = None,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget()
@@ -1514,6 +1590,8 @@ def _redaction_findings(
             normalized_key = re.sub(r"[\s.-]+", "_", key_lower)
             child_schema_path = f"{schema_path}.{key_text}"
             child_allows_package = _field_allows_package_identifier(schema_path, key_text)
+            child_allows_mixed_alphanumeric = _field_allows_generic_mixed_identifier(child_schema_path)
+            child_allows_grouped_mixed_serial = _field_allows_grouped_mixed_serial(child_schema_path)
             child_allows_stable_identifier = (
                 key_lower.replace("-", "_").replace(".", "_") == "receipt_id"
                 and (schema_path == "$" or schema_path.endswith(".bytes"))
@@ -1540,6 +1618,8 @@ def _redaction_findings(
                     serial_scan_budget=budget,
                     allow_package_identifier=child_allows_package,
                     allow_stable_identifier=child_allows_stable_identifier,
+                    allow_mixed_alphanumeric=child_allows_mixed_alphanumeric,
+                    allow_grouped_mixed_serial=child_allows_grouped_mixed_serial,
                     _schema_path=child_schema_path,
                 )
             )
@@ -1555,6 +1635,8 @@ def _redaction_findings(
                     serial_scan_budget=budget,
                     allow_package_identifier=allow_package_identifier,
                     allow_stable_identifier=allow_stable_identifier,
+                    allow_mixed_alphanumeric=allow_mixed_alphanumeric,
+                    allow_grouped_mixed_serial=allow_grouped_mixed_serial,
                     _schema_path=f"{schema_path}[{index}]",
                 )
             )
@@ -1589,6 +1671,8 @@ def _redaction_findings(
                 value,
                 allow_package_identifier=allow_package_identifier,
                 allow_stable_identifier=allow_stable_identifier,
+                allow_mixed_alphanumeric=allow_mixed_alphanumeric,
+                allow_grouped_mixed_serial=allow_grouped_mixed_serial,
             )
         ):
             findings.append(f"redaction: {path}: serial-like identifier is forbidden in public evidence")
