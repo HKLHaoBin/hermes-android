@@ -314,6 +314,30 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             }]
         return receipt
 
+    def test_manifest_creation_accepts_pinned_runtime_identity(self):
+        pinned = matrix._PINNED_RUNTIME_VERSION
+        payload_id = f"{pinned}-0123456789ab-webui-0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "candidate.apk"
+            apk.write_bytes(b"test apk")
+            manifest = matrix.build_artifact_manifest(
+                apk,
+                application_id="io.github.hkhaobin.hermeswebui",
+                version_name="0.1.2",
+                version_code=99,
+                signer_sha256="b" * 64,
+                build_run_id="12345",
+                head_sha="c" * 40,
+                runtime_version=pinned,
+                runtime_sha256="d" * 64,
+                runtime_source_commit="e" * 40,
+                payload_id=payload_id,
+                webui_revision="f" * 40,
+                repository="Cloudflare/workers",
+            )
+        self.assertEqual(manifest["runtime"]["version"], pinned)
+        self.assertEqual(matrix.validate_artifact(manifest), [])
+
     def test_receipt_schema_document_is_valid_and_has_no_raw_serial_field(self):
         schema_path = ROOT / "docs/android-device-receipt.schema.json"
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
@@ -929,6 +953,60 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertEqual(gate["status"], "BLOCKED")
                 self.assertFalse(gate["eligible"])
                 self.assertTrue(gate["reasons"])
+
+    def test_stale_serial_metadata_keeps_public_free_form_evidence_redacted(self):
+        raw_serial = "R58M1234567"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = receipt_fixture()
+            receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=11)
+            evidence_path = root / f"failure-{raw_serial}.json"
+            evidence_path.write_text(json.dumps({
+                "failure_class": "device",
+                "message": raw_serial,
+                "observed": raw_serial,
+                "reason": raw_serial,
+            }), encoding="utf-8")
+            target = receipt["tests"][0]
+            target.update(
+                status="FAIL",
+                observed=raw_serial,
+                reason=raw_serial,
+                failure_class="device",
+                evidence=[{"path": evidence_path.name, "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(), "kind": "json"}],
+                started_at="2026-11-26T00:00:00Z",
+                finished_at="2026-11-26T00:01:00Z",
+            )
+            receipt["aggregate_status"] = "FAIL"
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn(raw_serial, rendered)
+
+            record_path = root / "record.json"
+            record_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
+            with self.assertRaises(matrix.HarnessError) as raised:
+                matrix.record_test(
+                    record_path,
+                    "RD-ID-01",
+                    status="FAIL",
+                    observed=raw_serial,
+                    reason=raw_serial,
+                    failure_class="device",
+                    evidence_paths=[evidence_path],
+                    evidence_kinds=["json"],
+                )
+            self.assertNotIn(raw_serial, str(raised.exception))
+
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertNotIn(raw_serial, json.dumps(gate))
 
     def test_free_form_prose_is_not_classified_as_serial_like(self):
         prose = "The background operation completed successfully."
@@ -5153,6 +5231,16 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 expected_run_id="12345",
             )
             self.assertEqual(gate["status"], "PASS")
+
+    def test_canonical_filename_scans_numeric_dotted_serial_fragments(self):
+        artifact = artifact_fixture()
+        unsafe_filename = "hermes-android-0.1.2-1234.5678.9012.apk"
+        artifact["apk"]["filename"] = unsafe_filename
+        errors = matrix.validate_release_artifact(artifact)
+        rendered = "\n".join(errors)
+        self.assertTrue(errors)
+        self.assertNotIn(unsafe_filename, rendered)
+        self.assertTrue(any("serial" in error.lower() or "redaction" in error.lower() for error in errors), errors)
 
     def test_repository_canonical_value_is_whole_value_serial_scanned(self):
             for unsafe_repository in ("owner/R58M1234567", "owner/password=secret", "abcdefghijkl/hermes-android", "Abcdefghi/hermes-android", "abc-defghi/hermes-android", "abc_defghi/hermes-android", "abc\u200bdefghijk/hermes-android"):

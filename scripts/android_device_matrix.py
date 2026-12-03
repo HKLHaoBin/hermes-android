@@ -272,6 +272,7 @@ _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx."
 _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 _CANONICAL_APK_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$")
 _CANONICAL_PAYLOAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}$")
+_PINNED_RUNTIME_VERSION = "0.23.2~canary.20261118T064620Z-1"
 _CANONICAL_WEBVIEW_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
 _SAFE_REPOSITORY_IDENTITIES = frozenset({
     EXPECTED_REPOSITORY,
@@ -855,14 +856,22 @@ def _field_allows_package_identifier(path: str, key: str) -> bool:
 
 
 def _field_allows_generic_mixed_identifier(path: str) -> bool:
-    """Disable broad mixed-token rejection for ordinary identifier fields."""
+    """Allow mixed identifiers only at exact canonical identity paths."""
     segments = _diagnostic_path_segments(path)
-    return not segments or segments[-1] not in {
-        "abi", "application_id", "authorization_ref", "backend_id", "device_id", "evidence",
-        "expected", "actual", "id", "ime", "manufacturer", "message", "model", "name", "observed",
-        "oem", "oem_skin", "operator_id", "package", "path", "profile_id", "provider", "reason",
-        "repository", "source", "value",
+    safe_paths = {
+        ("device", "abi"), ("device", "device_id"), ("device", "manufacturer"), ("device", "model"),
+        ("device", "oem"), ("device", "oem_skin"), ("device", "network", "backend_id"),
+        ("device", "webview", "package"), ("device", "webview", "provider"), ("device", "input", "ime"),
+        ("operator", "id"), ("operator", "authorization_ref"),
+        ("artifact", "apk", "application_id"),
+        ("artifact", "build", "repository"), ("artifact", "build", "workflow"),
+        ("artifact", "build", "artifact_name"), ("artifact", "build", "run_id"),
+        ("artifact", "runtime", "version"), ("artifact", "runtime", "payload_id"),
+        ("preconditions", "backend_id", "value"), ("preconditions", "backend_id", "evidence"),
+        ("tests", "installed_apk", "application_id"), ("tests", "installed_apk", "version_name"),
+        ("tests", "installed_apk", "version_code"),
     }
+    return tuple(segments) not in safe_paths
 
 
 def _field_allows_grouped_mixed_serial(path: str) -> bool:
@@ -979,6 +988,13 @@ def _contains_alphanumeric_hyphenated_serial_fragment(value: str) -> bool:
     return False
 
 
+def _contains_numeric_dotted_serial_fragment(value: str) -> bool:
+    for match in re.finditer(r"(?<![A-Za-z0-9])[0-9]+(?:\.[0-9]+){2,}(?![A-Za-z0-9])", value):
+        if sum(len(part) for part in match.group(0).split(".")) >= 9:
+            return True
+    return False
+
+
 def _contains_alpha_only_repository_serial_fragment(value: str) -> bool:
     value = _normalize_serial_scan_text(value)
     if value in _SAFE_REPOSITORY_IDENTITIES:
@@ -1080,8 +1096,20 @@ def _canonical_value_has_unsafe_serial(
         )
     )
     if is_artifact_filename:
+        normalized_value = _normalize_serial_scan_text(value)
+        if serial_sha256 and _serial_digest_matches_uncached(
+            normalized_value,
+            serial_sha256,
+            serial_suffix,
+            serial_length,
+            serial_scan_budget=serial_scan_budget,
+            force_fallback=True,
+        ):
+            return True
+        if _contains_numeric_dotted_serial_fragment(normalized_value):
+            return True
         return _canonical_composite_value_has_unsafe_serial(
-            value,
+            normalized_value,
             split_pattern=r"[._~-]+",
             allow_numeric_components=True,
             serial_sha256=serial_sha256,
@@ -1128,6 +1156,8 @@ def _canonical_value_has_unsafe_serial(
                 for component in (runtime_digest, webui_digest)
             ):
                 return True
+            if version == _PINNED_RUNTIME_VERSION:
+                return False
             value = version
         return _canonical_composite_value_has_unsafe_serial(
             value,
@@ -1138,6 +1168,8 @@ def _canonical_value_has_unsafe_serial(
             serial_scan_budget=serial_scan_budget,
         )
     if segments == ("artifact", "apk", "version_name") or segments == ("artifact", "runtime", "version"):
+        if segments == ("artifact", "runtime", "version") and value == _PINNED_RUNTIME_VERSION:
+            return False
         return _canonical_composite_value_has_unsafe_serial(
             value,
             split_pattern=r"[._~-]+",
