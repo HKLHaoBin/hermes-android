@@ -822,8 +822,38 @@ def _contains_public_serial_like_token(
     allow_mixed_alphanumeric: bool = True,
     allow_grouped_mixed_serial: bool = True,
 ) -> bool:
+    raw_value = value
     value = _normalize_serial_scan_text(value)
+    grouped_candidates: list[str] = []
+    if len(raw_value) <= _SERIAL_SCAN_INPUT_MAX:
+        for match in re.finditer(
+            r"(?<![A-Za-z0-9])([A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){1,3})(?![A-Za-z0-9])",
+            raw_value,
+        ):
+            parts = re.findall(r"[A-Za-z0-9]+", match.group(1))
+            candidate = "".join(parts)
+            if not 9 <= len(candidate) <= _MAX_SERIAL_LENGTH:
+                continue
+            mixed_parts = [
+                part for part in parts
+                if any(char.isalpha() for char in part) and any(char.isdigit() for char in part)
+            ]
+            digit_count = sum(char.isdigit() for char in candidate)
+            mixed_shape = (
+                digit_count >= 6
+                and any(len(part) <= 4 for part in mixed_parts)
+                and any(len(part) >= 6 for part in parts)
+            )
+            uppercase_alpha_shape = (
+                all(part.isalpha() and part.isupper() for part in parts)
+                and sum(len(part) for part in parts) >= 9
+                and any(len(part) <= 6 for part in parts)
+                and any(len(part) >= 8 for part in parts)
+            )
+            if mixed_shape or uppercase_alpha_shape:
+                grouped_candidates.append(candidate)
     candidates = (
+        *grouped_candidates,
         *re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~/:-]{9,}(?![A-Za-z0-9])", value),
         *re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9]*(?:[._][a-z0-9._]*)+(?![A-Za-z0-9])", value),
     )

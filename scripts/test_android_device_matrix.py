@@ -527,12 +527,15 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertNotIn(package_like_serial, package_rendered)
 
     def test_public_serial_policy_rejects_prefixed_and_single_digit_mixed_tokens(self):
-        raw_serials = ("test-R58M1234567", "android-R58M1234567", "ABCDEFGHI", "Abcdefghi1", "Abcdefgh1")
+        self.assertTrue(matrix._contains_public_serial_like_token("R58 M1234567"))
+        self.assertFalse(matrix._contains_public_serial_like_token("Ordinary prose describes a model with seven lights."))
+        raw_serials = ("test-R58M1234567", "android-R58M1234567", "R58 M1234567", "ABCDEFGHI", "Abcdefghi1", "Abcdefgh1")
         for raw_serial in raw_serials:
             with self.subTest(raw_serial=raw_serial), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "A13-Google"
                 receipt = self._materialize_pass_receipt(root)
                 receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=9)
+                receipt["device"]["webview"]["version"] = raw_serial
                 target = next(test for test in receipt["tests"] if test["id"] == "RD-JOB-01")
                 for test in receipt["tests"]:
                     evidence_path = root / test["evidence"][0]["path"]
@@ -551,6 +554,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 record_root.mkdir()
                 record_receipt = receipt_fixture()
                 record_receipt["device"].update(serial_sha256="0" * 64, serial_suffix="STALE", serial_length=9)
+                record_receipt["device"]["webview"]["version"] = raw_serial
                 record_path = record_root / "receipt.json"
                 record_path.write_text(json.dumps(record_receipt), encoding="utf-8")
                 record_evidence = record_root / "proof.json"
