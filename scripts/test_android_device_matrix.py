@@ -483,13 +483,20 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     self.assertNotIn(raw_serial, json.dumps(gate))
 
     def test_delimiter_bearing_mixed_serial_components_are_rejected_from_public_paths(self):
-        safe_values = ("ordinary-prose-with-colons:bar", "2026-11-26T00:00:00Z", "com.example.long_component_name")
+        safe_values = ("ordinary-prose-with-colons:bar", "foo-pixelmodel1:bar", "2026-11-26T00:00:00Z", "com.example.long_component_name")
         for safe_value in safe_values:
             self.assertFalse(matrix._contains_public_serial_like_token(safe_value), safe_value)
 
-        for raw_serial in ("foo-abcdef123:bar", "foo-A12345678:bar"):
+        for raw_serial in ("foo-abcdef123:bar", "foo-A12345678:bar", "foo-Abcdefghi1:bar", "foo-abcdefghi1:bar"):
             with self.subTest(raw_serial=raw_serial):
                 self.assertTrue(matrix._contains_public_serial_like_token(raw_serial))
+                self.assertTrue(
+                    matrix._contains_public_serial_like_token(
+                        raw_serial,
+                        allow_mixed_alphanumeric=False,
+                        allow_grouped_mixed_serial=False,
+                    )
+                )
                 self.assertNotIn(raw_serial, matrix._redact_unknown_diagnostic_text(f"invalid test id: {raw_serial}"))
 
                 receipt = receipt_fixture()

@@ -415,7 +415,7 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
 
             with patch.object(
                 artifact_verifier.subprocess,
-                "run",
+                "Popen",
                 side_effect=OSError(f"cannot execute {raw_token} for {missing}"),
             ):
                 with self.assertRaises(matrix.HarnessError) as aapt_error:
@@ -551,6 +551,45 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
                         run_id="12345",
                         head_sha="c" * 40,
                     )
+
+    def test_aapt_capture_is_bounded_and_timeout_is_sanitized(self):
+        class FakeProcess:
+            def __init__(self, stdout=b"", stderr=b"", *, timeout=False):
+                self.stdout = io.BytesIO(stdout)
+                self.stderr = io.BytesIO(stderr)
+                self.timeout = timeout
+                self.killed = False
+                self.wait_calls = []
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if self.timeout and timeout is not None:
+                    raise subprocess.TimeoutExpired("aapt", timeout)
+                self.returncode = -9 if self.killed else 0
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+
+        timed_out = FakeProcess(timeout=True)
+        with patch.object(artifact_verifier.subprocess, "Popen", return_value=timed_out):
+            with self.assertRaisesRegex(matrix.HarnessError, "timed out") as raised:
+                artifact_verifier.read_apk_metadata(Path("aapt"), Path("candidate.apk"))
+        self.assertEqual(timed_out.wait_calls[0], artifact_verifier._AAPT_TIMEOUT_SECONDS)
+        self.assertNotIn("candidate.apk", str(raised.exception))
+
+        oversized = FakeProcess(stderr=b"x" * (artifact_verifier._MAX_AAPT_OUTPUT_BYTES + 1))
+        with patch.object(artifact_verifier.subprocess, "Popen", return_value=oversized):
+            with self.assertRaisesRegex(matrix.HarnessError, "bounded limit"):
+                artifact_verifier.read_apk_metadata(Path("aapt"), Path("candidate.apk"))
+
+        normal = FakeProcess(stdout=b"package: name='io.github.hkhaobin.hermeswebui' versionCode='99' versionName='0.1.2'\n")
+        with patch.object(artifact_verifier.subprocess, "Popen", return_value=normal):
+            self.assertEqual(
+                artifact_verifier.read_apk_metadata(Path("aapt"), Path("candidate.apk")),
+                {"application_id": "io.github.hkhaobin.hermeswebui", "version_code": 99, "version_name": "0.1.2"},
+            )
 
     def test_publish_verifier_rejects_noncanonical_apk_filename_before_rebinding(self):
         with tempfile.TemporaryDirectory() as tmp:

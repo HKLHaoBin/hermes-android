@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ _PACKAGE_BADGING = re.compile(
     r"versionName='(?P<version_name>[^']*)'"
 )
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_AAPT_TIMEOUT_SECONDS = 30
+_MAX_AAPT_OUTPUT_BYTES = 4 * 1024 * 1024
 
 
 def _read_text(path: Path, label: str) -> str:
@@ -44,21 +47,70 @@ def parse_aapt_badging(output: str) -> dict[str, Any]:
     raise HarnessError("aapt dump badging did not expose package, versionCode and versionName")
 
 
+def _run_bounded_aapt(command: list[str]) -> tuple[int, str, str]:
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout = bytearray()
+    stderr = bytearray()
+    output_exceeded = threading.Event()
+
+    def drain(stream: Any, target: bytearray) -> None:
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    return
+                remaining = _MAX_AAPT_OUTPUT_BYTES - len(target)
+                if len(chunk) > remaining:
+                    target.extend(chunk[:max(0, remaining)])
+                    output_exceeded.set()
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    return
+                target.extend(chunk)
+        finally:
+            stream.close()
+
+    readers = (
+        threading.Thread(target=drain, args=(process.stdout, stdout), daemon=True),
+        threading.Thread(target=drain, args=(process.stderr, stderr), daemon=True),
+    )
+    for reader in readers:
+        reader.start()
+    timed_out = False
+    try:
+        process.wait(timeout=_AAPT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            process.kill()
+        except OSError:
+            pass
+        process.wait()
+    for reader in readers:
+        reader.join(timeout=2)
+    if timed_out:
+        raise HarnessError("aapt dump badging timed out")
+    if output_exceeded.is_set():
+        raise HarnessError("aapt dump badging output exceeded the bounded limit")
+    return (
+        process.returncode,
+        bytes(stdout).decode("utf-8", errors="replace"),
+        bytes(stderr).decode("utf-8", errors="replace"),
+    )
+
+
 def read_apk_metadata(aapt: Path, apk: Path) -> dict[str, Any]:
     try:
-        completed = subprocess.run(
-            [str(aapt), "dump", "badging", str(apk)],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        returncode, stdout, _stderr = _run_bounded_aapt([str(aapt), "dump", "badging", str(apk)])
+    except HarnessError:
+        raise
     except OSError as exc:
         raise HarnessError(f"cannot execute aapt: {type(exc).__name__}") from exc
-    if completed.returncode != 0:
+    if returncode != 0:
         raise HarnessError("aapt dump badging failed; diagnostics suppressed")
-    return parse_aapt_badging(completed.stdout)
+    return parse_aapt_badging(stdout)
 
 
 def validate_payload_sources(

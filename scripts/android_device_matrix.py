@@ -820,6 +820,14 @@ def _looks_like_lowercase_alpha_serial_component(token: str) -> bool:
     )
 
 
+def _looks_like_delimiter_mixed_serial_component(token: str) -> bool:
+    match = re.fullmatch(r"(?P<letters>[A-Za-z]{8,12})(?P<digits>[0-9]{1,3})", token)
+    if match is None:
+        return False
+    letters = match.group("letters")
+    return len(set(letters.casefold())) * 10 >= len(letters) * 9
+
+
 def _looks_like_lowercase_serial_token(
     value: str,
     *,
@@ -911,6 +919,8 @@ def _contains_public_serial_like_token(
             if not re.search(r"[-:;/~+;|]", candidate):
                 continue
             for component in re.split(r"[-:;/~+;|]+", candidate):
+                if _looks_like_delimiter_mixed_serial_component(component):
+                    return True
                 mixed_component = (
                     any(char.isalpha() for char in component)
                     and any(char.isdigit() for char in component)
