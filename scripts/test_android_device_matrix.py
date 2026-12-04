@@ -421,7 +421,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertNotIn("R58 M1234567", json.dumps(gate))
 
     def test_short_mixed_serials_are_rejected_from_stale_identity_and_gate_diagnostics(self):
-        for raw_serial in ("A12345678", "abcdef123"):
+        for raw_serial in ("A12345678", "abcdef123", "A12345678:", "abcdef123:"):
             with self.subTest(raw_serial=raw_serial):
                 self.assertTrue(matrix._public_serial_like_token(raw_serial, allow_package_identifier=False))
                 self.assertNotIn(raw_serial, matrix._redact_unknown_diagnostic_text(f"invalid test id: {raw_serial}"))
@@ -437,6 +437,21 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 rendered = "\n".join(receipt_errors)
                 self.assertTrue(receipt_errors)
                 self.assertNotIn(raw_serial, rendered)
+
+                evidence_receipt = self._pass_receipt("A13-Google")
+                evidence_test = next(test for test in evidence_receipt["tests"] if test["id"] == "RD-JOB-01")
+                evidence = proof_fixture(evidence_receipt, evidence_test)
+                evidence["measurements"]["job_id"] = raw_serial
+                evidence_errors = matrix._evidence_content_findings(
+                    json.dumps(evidence).encode("utf-8"),
+                    "evidence.json",
+                    "0" * 64,
+                    "STALE",
+                    9,
+                    kind="json",
+                )
+                self.assertTrue(evidence_errors)
+                self.assertNotIn(raw_serial, "\n".join(evidence_errors))
 
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
@@ -466,6 +481,87 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     self.assertEqual(gate["status"], "BLOCKED")
                     self.assertFalse(gate["eligible"])
                     self.assertNotIn(raw_serial, json.dumps(gate))
+
+    def test_display_numeric_bounds_reject_serial_shaped_leaves_before_gate(self):
+        raw_dimension = 123456789
+        receipt = receipt_fixture()
+        receipt["device"]["display"]["width"] = raw_dimension
+        errors = matrix.validate_receipt(receipt)
+        rendered = "\n".join(errors)
+        self.assertTrue(errors)
+        self.assertIn("display.width", rendered)
+        self.assertNotIn(str(raw_dimension), rendered)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_root = root / "A13-Google"
+            bad_receipt = self._materialize_pass_receipt(
+                bad_root,
+                device_updates={"display": {"width": raw_dimension, "height": 2400, "density": 420}},
+            )
+            receipts = [bad_receipt]
+            roots = [bad_root]
+            for slot in (
+                item for item in matrix.REQUIRED_SLOTS
+                if item["required"] and item["slot_id"] != "A13-Google"
+            ):
+                slot_root = root / slot["slot_id"]
+                receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
+                roots.append(slot_root)
+            gate = matrix.evaluate_gate(
+                receipts,
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=roots,
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertFalse(gate["eligible"])
+            self.assertIsNone(re.search(rf"(?<![0-9]){raw_dimension}(?![0-9])", json.dumps(gate)))
+
+    def test_jpeg_restart_segments_are_bounded_before_allocation(self):
+        restart_count = matrix._MAX_JPEG_RESTART_SEGMENTS + 100
+        scan_data = b"\x3f" + b"".join(b"\xff\xd0\x3f" for _ in range(restart_count)) + b"\x3f"
+        error = matrix._jpeg_screenshot_error(_jpeg_1x1(scan_data))
+        self.assertIsNotNone(error)
+        assert error is not None
+        self.assertIn("restart", error.lower())
+
+    def test_adb_subprocess_timeout_and_output_limits_become_blocked(self):
+        class FakeProcess:
+            def __init__(self, stdout=b"", stderr=b"", *, timeout=False):
+                self.stdout = io.BytesIO(stdout)
+                self.stderr = io.BytesIO(stderr)
+                self.timeout = timeout
+                self.killed = False
+                self.wait_calls = []
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if self.timeout and timeout is not None:
+                    raise matrix.subprocess.TimeoutExpired("adb", timeout)
+                self.returncode = -9 if self.killed else 0
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+
+        timed_out = FakeProcess(timeout=True)
+        with patch.object(matrix.subprocess, "Popen", return_value=timed_out):
+            with self.assertRaises(matrix.BlockedError) as raised:
+                matrix._run_adb("adb", "R58M1234567", "shell", "getprop")
+            self.assertIn("timed out", str(raised.exception))
+        self.assertEqual(timed_out.wait_calls[0], matrix._ADB_TIMEOUT_SECONDS)
+
+        oversized = FakeProcess(stdout=b"x" * (matrix._MAX_ADB_OUTPUT_BYTES + 1))
+        with patch.object(matrix.subprocess, "Popen", return_value=oversized):
+            with self.assertRaises(matrix.BlockedError) as raised:
+                matrix.list_adb_devices("adb")
+            self.assertIn("bounded limit", str(raised.exception))
+
+        normal = FakeProcess(stdout=b"List of devices attached\nR58M1234567\tdevice\n")
+        with patch.object(matrix.subprocess, "Popen", return_value=normal):
+            self.assertEqual(matrix.list_adb_devices("adb"), [{"serial": "R58M1234567", "state": "device"}])
 
     def test_payload_id_requires_canonical_format_across_artifact_release_receipt_and_gate(self):
         invalid_values = ("R58 M1234567", "payload id with spaces")
@@ -3940,7 +4036,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 "stderr": f"adb server failed while inspecting {raw_serial}",
             },
         )()
-        with patch.object(matrix.subprocess, "run", return_value=completed):
+        with patch.object(matrix, "_run_bounded_subprocess", return_value=(completed.returncode, completed.stdout, completed.stderr)):
             with self.assertRaises(matrix.BlockedError) as raised:
                 matrix.list_adb_devices("adb")
         self.assertNotIn(raw_serial, str(raised.exception))
@@ -3965,7 +4061,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 "stderr": f"failed for {casefolded} via {transformed}; other={other}; transformed={other_transformed}; lower={other_lower}; dotted={dotted}; numeric_hyphenated={numeric_hyphenated}; hyphenated={hyphenated}",
             },
         )()
-        with patch.object(matrix.subprocess, "run", return_value=completed), \
+        with patch.object(matrix, "_run_bounded_subprocess", return_value=(completed.returncode, completed.stdout, completed.stderr)), \
              patch.object(matrix, "list_adb_devices", return_value=[{"serial": selected, "state": "device"}]), \
              tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(matrix.BlockedError) as raised:
@@ -3987,7 +4083,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
     def test_run_adb_failure_redacts_mixed_case_serial_with_one_digit(self):
         raw_serial = "Abcdefgh1"
         completed = type("Completed", (), {"returncode": 1, "stdout": "", "stderr": f"failed for {raw_serial}"})()
-        with patch.object(matrix.subprocess, "run", return_value=completed):
+        with patch.object(matrix, "_run_bounded_subprocess", return_value=(completed.returncode, completed.stdout, completed.stderr)):
             with self.assertRaises(matrix.BlockedError) as raised:
                 matrix._run_adb("adb", "serial", "shell", "getprop")
         self.assertNotIn(raw_serial, str(raised.exception))

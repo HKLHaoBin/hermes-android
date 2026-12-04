@@ -93,9 +93,9 @@ CANONICAL_EVIDENCE_PATH_PATTERN = r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[
 CANONICAL_RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[A-Za-z0-9._+~\-]+|Hermes-Android)\.apk(?![\s\S])"
 CANONICAL_PAYLOAD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}(?![\s\S])"
 CANONICAL_PACKAGE_IDENTIFIER_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+(?![\s\S])"
-CANONICAL_PACKAGE_SERIAL_EXCLUSION_PATTERN = r"(?:^|\.)(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,})(?:\.|$)|(?:^|[._])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._]|$)"
+CANONICAL_PACKAGE_SERIAL_EXCLUSION_PATTERN = r"(?:^|\.)(?:[a-z]{1,6}[0-9]{6,}|[a-z]{2,8}[0-9]{3,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,})(?:\.|$)|(?:^|[._])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._]|$)"
 CANONICAL_IME_COMPONENT_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*(?![\s\S])"
-CANONICAL_IME_SERIAL_EXCLUSION_PATTERN = r"(?:^|[./])(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,})(?:[./]|$)|(?:^|[._/])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._/]|$)|(?:^|[./])(?=[A-Z0-9]{9,}(?:[./]|$))[A-Z]{2,}[0-9]{3,}(?:[./]|$)"
+CANONICAL_IME_SERIAL_EXCLUSION_PATTERN = r"(?:^|[./])(?:[a-z]{1,6}[0-9]{6,}|[a-z]{2,8}[0-9]{3,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,}|[A-Z]{1,6}[0-9]{6,})(?:[./]|$)|(?:^|[._/])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._/]|$)|(?:^|[./])(?=[A-Z0-9]{9,}(?:[./]|$))[A-Z]{2,}[0-9]{3,}(?:[./]|$)"
 CANONICAL_OEM_SOURCE_PATTERN = (
     r"^adb:oem-policy:"
     r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"
@@ -263,6 +263,19 @@ class ReceiptSchemaParityTests(unittest.TestCase):
                         parent = parent[key]
                     parent[path[-1]] = value
                     self.assert_both(invalid, False)
+
+    def test_new_short_mixed_package_and_ime_forms_match_schema_runtime_rejection(self):
+        for path, value in (
+            (("device", "webview", "package"), "com.abcdef123"),
+            (("device", "input", "ime"), "com.example/A12345678"),
+        ):
+            with self.subTest(path=path, value=value):
+                receipt = receipt_fixture()
+                parent = receipt
+                for key in path[:-1]:
+                    parent = parent[key]
+                parent[path[-1]] = value
+                self.assert_both(receipt, False)
 
     def test_embedded_wildcard_identity_tokens_are_rejected_without_rejecting_real_names(self):
         for value in ("any.device", "device.any", "any/device", "any:device", "any_device"):

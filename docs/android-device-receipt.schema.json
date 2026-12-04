@@ -101,7 +101,7 @@
     "package_identifier": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+(?![\\s\\S])",
-      "not": { "pattern": "(?:^|\\.)(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,})(?:\\.|$)|(?:^|[._])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._]|$)" }
+      "not": { "pattern": "(?:^|\\.)(?:[a-z]{1,6}[0-9]{6,}|[a-z]{2,8}[0-9]{3,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,})(?:\\.|$)|(?:^|[._])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._]|$)" }
     },
     "oem_policy_observation": {
       "type": "object",
@@ -151,7 +151,7 @@
     "ime_component": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)*(?![\\s\\S])",
-      "not": { "pattern": "(?:^|[./])(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,})(?:[./]|$)|(?:^|[._/])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._/]|$)|(?:^|[./])(?=[A-Z0-9]{9,}(?:[./]|$))[A-Z]{2,}[0-9]{3,}(?:[./]|$)" }
+      "not": { "pattern": "(?:^|[./])(?:[a-z]{1,6}[0-9]{6,}|[a-z]{2,8}[0-9]{3,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,}|[A-Z]{1,6}[0-9]{6,})(?:[./]|$)|(?:^|[._/])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._/]|$)|(?:^|[./])(?=[A-Z0-9]{9,}(?:[./]|$))[A-Z]{2,}[0-9]{3,}(?:[./]|$)" }
     },
     "device": {
       "type": "object",
@@ -212,9 +212,9 @@
           "additionalProperties": false,
           "required": ["width", "height", "density"],
           "properties": {
-            "width": { "type": "integer", "minimum": 1 },
-            "height": { "type": "integer", "minimum": 1 },
-            "density": { "type": "integer", "minimum": 1 }
+            "width": { "type": "integer", "minimum": 1, "maximum": 10000 },
+            "height": { "type": "integer", "minimum": 1, "maximum": 10000 },
+            "density": { "type": "integer", "minimum": 1, "maximum": 1000 }
           }
         },
         "input": {
@@ -357,7 +357,7 @@
       "required": ["kind", "minimum_dimension_dp", "source"],
       "properties": {
         "kind": {"enum": ["phone", "large-screen"]},
-        "minimum_dimension_dp": {"type": "integer", "minimum": 1},
+        "minimum_dimension_dp": {"type": "integer", "minimum": 1, "maximum": 10000},
         "source": {"const": "adb:wm"}
       },
       "allOf": [{

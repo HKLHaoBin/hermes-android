@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 import zlib
 from collections import OrderedDict
@@ -192,6 +193,11 @@ _MAX_PNG_METADATA_BYTES = _MAX_JSON_INPUT_BYTES
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_INTEGER_DIGITS = 1024
 _MAX_IMAGE_DECODE_BYTES = 64 * 1024 * 1024
+_MAX_DISPLAY_DIMENSION = 10_000
+_MAX_DISPLAY_DENSITY = 1_000
+_MAX_JPEG_RESTART_SEGMENTS = 4_096
+_ADB_TIMEOUT_SECONDS = 30
+_MAX_ADB_OUTPUT_BYTES = 4 * 1024 * 1024
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _JPEG_SIGNATURE = b"\xff\xd8\xff"
 _SERIAL_SUFFIX_PATTERN = r"^[^\s\x00-\x1f\x7f-\x9f]{1,8}(?![\s\S])"
@@ -1443,7 +1449,7 @@ def _public_serial_like_token(
     allow_mixed_alphanumeric: bool = True,
     allow_grouped_mixed_serial: bool = True,
 ) -> bool:
-    token = _normalize_serial_scan_text(value).strip("[](){}<>,\"'")
+    token = _normalize_serial_scan_text(value).strip("[](){}<>,\"':;")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     if _known_safe_stable_identifier(token, allow_receipt_id=allow_stable_identifier):
@@ -1534,7 +1540,7 @@ def _is_safe_diagnostic_path_token(value: str) -> bool:
 
 
 def _unknown_sensitive_diagnostic_token(value: str) -> bool:
-    token = _normalize_serial_scan_text(value).strip("[](){}<>,\"'").rstrip(".,;!?")
+    token = _normalize_serial_scan_text(value).strip("[](){}<>,\"':;").rstrip(".,;!?")
     if not token or token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     normalized = token.casefold()
@@ -2399,6 +2405,8 @@ def _jpeg_screenshot_error(data: bytes) -> str | None:
             elif 0xD0 <= marker <= 0xD7:
                 if not segments[-1]:
                     return segments, None, "JPEG screenshot has an empty restart interval"
+                if len(segments) >= _MAX_JPEG_RESTART_SEGMENTS:
+                    return segments, None, "JPEG screenshot restart segment count exceeds the bounded limit"
                 segments.append(bytearray())
             elif marker == 0xD9:
                 if not saw_data or not segments[-1]:
@@ -3594,7 +3602,7 @@ def _is_large_screen_capability(capability: Any) -> bool:
         return False
     minimum = capability.get("minimum_dimension_dp")
     return (
-        type(minimum) is int and minimum >= 600
+        type(minimum) is int and 600 <= minimum <= _MAX_DISPLAY_DIMENSION
         and capability.get("kind") == "large-screen"
         and capability.get("source") == "adb:wm"
     )
@@ -3607,10 +3615,14 @@ def _validate_screen_capability(value: Any, display: dict[str, Any], name: str, 
     if value.get("kind") not in ("phone", "large-screen"):
         errors.append(f"{name}.kind must be phone or large-screen")
     minimum = value.get("minimum_dimension_dp")
-    if type(minimum) is not int or minimum <= 0:
-        errors.append(f"{name}.minimum_dimension_dp must be a positive integer")
+    if type(minimum) is not int or not 1 <= minimum <= _MAX_DISPLAY_DIMENSION:
+        errors.append(f"{name}.minimum_dimension_dp must be an integer from 1 through {_MAX_DISPLAY_DIMENSION}")
     dimensions = [display.get(field) for field in ("width", "height", "density")]
-    if all(type(number) is int and number > 0 for number in dimensions):
+    if all(
+        type(number) is int
+        and 1 <= number <= (_MAX_DISPLAY_DENSITY if field == "density" else _MAX_DISPLAY_DIMENSION)
+        for field, number in zip(("width", "height", "density"), dimensions)
+    ):
         measured = min(display["width"], display["height"]) * 160 // display["density"]
         if minimum != measured:
             errors.append(f"{name}.minimum_dimension_dp does not match the measured display/density")
@@ -4066,9 +4078,11 @@ def validate_device(
         allowed={"width", "height", "density"},
         errors=errors,
     ):
-        for field in ("width", "height", "density"):
-            if type(display.get(field)) is not int or display[field] <= 0:
-                errors.append(f"device.display.{field} must be a positive integer")
+        for field in ("width", "height"):
+            if type(display.get(field)) is not int or not 1 <= display[field] <= _MAX_DISPLAY_DIMENSION:
+                errors.append(f"device.display.{field} must be an integer from 1 through {_MAX_DISPLAY_DIMENSION}")
+        if type(display.get("density")) is not int or not 1 <= display["density"] <= _MAX_DISPLAY_DENSITY:
+            errors.append(f"device.display.density must be an integer from 1 through {_MAX_DISPLAY_DENSITY}")
     if isinstance(display, dict):
         capability = device.get("screen_capability")
         _validate_screen_capability(capability, display, "device.screen_capability", errors)
@@ -4685,29 +4699,87 @@ def _sanitize_adb_diagnostic(text: str, serial: str | None = None) -> str:
     return _redact_adb_alpha_serials(redacted)
 
 
+def _run_bounded_subprocess(command: list[str]) -> tuple[int, str, str]:
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout = bytearray()
+    stderr = bytearray()
+    output_exceeded = threading.Event()
+
+    def drain(stream: Any, target: bytearray) -> None:
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    return
+                remaining = _MAX_ADB_OUTPUT_BYTES - len(target)
+                if len(chunk) > remaining:
+                    target.extend(chunk[:max(0, remaining)])
+                    output_exceeded.set()
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    return
+                target.extend(chunk)
+        finally:
+            stream.close()
+
+    readers = (
+        threading.Thread(target=drain, args=(process.stdout, stdout), daemon=True),
+        threading.Thread(target=drain, args=(process.stderr, stderr), daemon=True),
+    )
+    for reader in readers:
+        reader.start()
+    timed_out = False
+    try:
+        process.wait(timeout=_ADB_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            process.kill()
+        except OSError:
+            pass
+        process.wait()
+    for reader in readers:
+        reader.join(timeout=2)
+    if timed_out:
+        raise BlockedError("ADB command timed out")
+    if output_exceeded.is_set():
+        raise BlockedError("ADB command output exceeded the bounded limit")
+    return (
+        process.returncode,
+        bytes(stdout).decode("utf-8", errors="replace"),
+        bytes(stderr).decode("utf-8", errors="replace"),
+    )
+
+
 def _run_adb(adb: str, serial: str | None, *args: str) -> str:
     command = _adb_command(adb, serial, *args)
     try:
-        completed = subprocess.run(command, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        returncode, stdout, stderr = _run_bounded_subprocess(command)
+    except BlockedError as exc:
+        raise BlockedError(_sanitize_adb_diagnostic(str(exc), serial)) from exc
     except OSError as exc:
         raise BlockedError(f"cannot execute ADB: {_sanitize_adb_diagnostic(str(exc), serial)}") from exc
-    if completed.returncode != 0:
-        source = completed.stderr or completed.stdout
+    if returncode != 0:
+        source = stderr or stdout
         detail = [_sanitize_adb_diagnostic(line, serial) for line in source.strip().splitlines()]
         safe_args = " ".join(_sanitize_adb_diagnostic(arg, serial) for arg in args)
-        raise BlockedError(f"ADB command failed ({safe_args}): {detail[-1] if detail else completed.returncode}")
-    return completed.stdout
+        raise BlockedError(f"ADB command failed ({safe_args}): {detail[-1] if detail else returncode}")
+    return stdout
 
 
 def list_adb_devices(adb: str = "adb") -> list[dict[str, str]]:
     try:
-        completed = subprocess.run([adb, "devices"], check=False, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        returncode, stdout, _stderr = _run_bounded_subprocess([adb, "devices"])
+    except BlockedError as exc:
+        raise BlockedError(_sanitize_adb_diagnostic(str(exc), None)) from exc
     except OSError as exc:
         raise BlockedError(f"cannot execute ADB: {_sanitize_adb_diagnostic(str(exc), None)}") from exc
-    if completed.returncode != 0:
-        raise BlockedError(f"adb devices failed with exit status {completed.returncode}; daemon diagnostics suppressed")
+    if returncode != 0:
+        raise BlockedError(f"adb devices failed with exit status {returncode}; daemon diagnostics suppressed")
     devices: list[dict[str, str]] = []
-    for line in completed.stdout.splitlines():
+    for line in stdout.splitlines():
         line = line.strip()
         if not line or line.startswith("List of devices"):
             continue
@@ -4734,12 +4806,15 @@ def _parse_display(text: str) -> tuple[int, int]:
     matches = re.findall(r"(?:Physical|Override) size:\s*(\d+)x(\d+)", text)
     if not matches:
         raise BlockedError("cannot capture exact device display size")
-    return int(matches[-1][0]), int(matches[-1][1])
+    width, height = (int(value) for value in matches[-1])
+    if not 1 <= width <= _MAX_DISPLAY_DIMENSION or not 1 <= height <= _MAX_DISPLAY_DIMENSION:
+        raise BlockedError("captured device display dimensions exceed the bounded contract")
+    return width, height
 
 
 def _parse_density(text: str) -> int:
     matches = re.findall(r"(?:Physical|Override) density:\s*(\d+)", text)
-    if not matches or int(matches[-1]) <= 0:
+    if not matches or not 1 <= int(matches[-1]) <= _MAX_DISPLAY_DENSITY:
         raise BlockedError("cannot capture exact device density")
     return int(matches[-1])
 
