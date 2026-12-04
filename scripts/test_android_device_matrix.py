@@ -1985,10 +1985,12 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         valid["device"]["input"]["ime"] = "com.example.long_component_name/com.example.LongComponentName"
         self.assertEqual(matrix.validate_receipt(valid), [])
         invalid_values = {
-            ("device", "webview", "package"): ("abc123456789", "com.abc123456789", "com.abc.defghijkl", "com.foo_123456789", "com.abc_foo123456"),
-            ("device", "webview", "provider"): ("abc123456789", "com.abc123456789", "com.abc.defghijkl", "com.foo_123456789", "com.abc_foo123456"),
+            ("device", "webview", "package"): ("abc123456789", "a123456", "a_b123456", "com.example.a123456", "com.example.a_b123456", "com.abc123456789", "com.abc.defghijkl", "com.foo_123456789", "com.abc_foo123456"),
+            ("device", "webview", "provider"): ("abc123456789", "a123456", "a_b123456", "com.example.a123456", "com.example.a_b123456", "com.abc123456789", "com.abc.defghijkl", "com.foo_123456789", "com.abc_foo123456"),
             ("device", "input", "ime"): (
                 "abc123456789",
+                "com.example.a123456/com.example.InputMethod",
+                "com.example.a_b123456/com.example.InputMethod",
                 "com.android.abc123456789/com.example.InputMethod",
                 "com.abc.defghijkl/com.example.InputMethod",
                 "com.example.foo_abcdefghij/com.example.InputMethod",

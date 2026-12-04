@@ -223,7 +223,7 @@ class ReceiptSchemaParityTests(unittest.TestCase):
         self.assert_both(valid, True)
         valid["device"]["input"]["ime"] = "com.example.long_component_name/com.example.LongComponentName"
         self.assert_both(valid, True)
-        for value in ("abc123456789", "com.example.input", "com.example.input/123456789", "com.android.abc123456789/com.example.InputMethod", "com.abc.defghijkl/com.example.InputMethod", "com.example.foo_abcdefghij/com.example.InputMethod", "com.example/ABC123456789"):
+        for value in ("abc123456789", "com.example.input", "com.example.input/123456789", "com.example.a123456/com.example.InputMethod", "com.example.a_b123456/com.example.InputMethod", "com.android.abc123456789/com.example.InputMethod", "com.abc.defghijkl/com.example.InputMethod", "com.example.foo_abcdefghij/com.example.InputMethod", "com.example/ABC123456789"):
             with self.subTest(value=value):
                 receipt = receipt_fixture()
                 receipt["device"]["input"]["ime"] = value
@@ -251,6 +251,8 @@ class ReceiptSchemaParityTests(unittest.TestCase):
                     "not a package",
                     "com.abc123456789",
                     "com.R58M1234567",
+                    "com.example.a123456",
+                    "com.example.a_b123456",
                     "com.abc.defghijkl",
                     "com.foo_123456789",
                     "com.abc_foo123456",

@@ -821,6 +821,8 @@ def _looks_like_lowercase_serial_token(
     allow_diagnostic_path: bool = False,
 ) -> bool:
     token = value.strip("[](){}<>,\"'")
+    if re.fullmatch(r"[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,}", token):
+        return len(token) <= _MAX_SERIAL_LENGTH
     if not _LOWERCASE_SERIAL_SHAPED_FIELD.fullmatch(token):
         if not _LOWERCASE_SERIAL_PREFIXED.fullmatch(token):
             return False
