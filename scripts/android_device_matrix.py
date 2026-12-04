@@ -301,6 +301,11 @@ _SAFE_DIAGNOSTIC_PATH_FIELDS = frozenset({
     "aggregate_status", "receipt_kind", "schema_version", "redaction_checked", "raw_serial_stored", "secrets_stored", "patterns_checked",
     "install_mode", "screen_state", "network_mode", "battery_optimization", "backend_id", "notification_permission",
 })
+_POLICY_KEY_CANONICAL_NAMES = frozenset(_SAFE_REDACTION_KEYS) | _SAFE_DIAGNOSTIC_PATH_FIELDS | frozenset({
+    "api_key", "password", "secret", "token", "cookie", "authorization", "private_key",
+    "access_token", "refresh_token", "serial", "raw_serial", "device_serial", "serial_number",
+    "serialno", "ro_serialno", "ro_boot_serialno",
+})
 _SAFE_EVIDENCE_SUFFIXES = frozenset({"log", "json", "txt", "bin", "png", "jpg", "jpeg"})
 _FAILURE_DETAIL_FIELDS = frozenset({"context", "expected", "actual", "source", "error_code"})
 _SAFE_DIAGNOSTIC_TOKENS = (
@@ -807,6 +812,8 @@ def _looks_like_lowercase_serial_token(
         return False
     if allow_package_identifier and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(token):
         return False
+    if not any(separator in token for separator in "._"):
+        return bool(re.fullmatch(r"[a-z]{1,6}[0-9]{6,}", token))
     components = [part for part in re.split(r"[._]+", token) if part]
     return len(components[0]) <= 6 and any(len(part) >= 9 for part in components) and any(separator in token for separator in "._")
 
@@ -1769,7 +1776,7 @@ def _redaction_findings(
             elif normalized_key not in _SAFE_REDACTION_KEYS and _SECRET_KEY.search(normalized_key):
                 findings.append(f"redaction: {child_path}: secret-like field name is forbidden")
             elif not declared_safe_key and _contains_public_serial_like_token(
-                key_text,
+                _normalize_serial_scan_text(key_text),
                 allow_package_identifier=False,
                 allow_mixed_alphanumeric=True,
                 allow_grouped_mixed_serial=True,
@@ -4678,7 +4685,19 @@ def _release_identity(value: str) -> tuple[int, ...] | None:
 
 def _normalize_json_policy_key(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value.casefold())
-    return "".join(character for character in normalized if unicodedata.category(character) != "Cf")
+    normalized = "".join(
+        character
+        for character in normalized
+        if unicodedata.category(character) != "Cf"
+        and not character.isspace()
+        and unicodedata.category(character) not in {"Zs", "Zl", "Zp"}
+    )
+    normalized = re.sub(r"[.-]+", "_", normalized)
+    compact = re.sub(r"[^a-z0-9]+", "", normalized)
+    for canonical in _POLICY_KEY_CANONICAL_NAMES:
+        if compact == re.sub(r"[^a-z0-9]+", "", canonical):
+            return canonical
+    return normalized
 
 
 def _device_identity_coherence_errors(device: Any) -> list[str]:

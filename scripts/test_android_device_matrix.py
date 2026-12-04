@@ -605,6 +605,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
 
     def test_json_evidence_scans_arbitrary_object_keys_through_record_and_gate(self):
         raw_key = "R58 M1234567"
+        spaced_policy_key = "t o k e n"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "A13-Google"
             receipt = self._materialize_pass_receipt(root)
@@ -616,6 +617,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 proof = proof_fixture(receipt, test)
                 if test is target:
                     proof["measurements"][raw_key] = "ok"
+                    proof["measurements"][spaced_policy_key] = "opaque-secret"
                     test["evidence"][0]["kind"] = "log"
                 evidence_path.write_text(json.dumps(proof), encoding="utf-8")
                 test["evidence"][0]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
@@ -624,11 +626,12 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             rendered = "\n".join(errors)
             self.assertTrue(errors)
             self.assertNotIn(raw_key, rendered)
+            self.assertNotIn(spaced_policy_key, rendered)
 
             receipt_path = root / "record-receipt.json"
             receipt_path.write_text(json.dumps(receipt_fixture()), encoding="utf-8")
             evidence_path = root / "supplemental.log"
-            evidence_path.write_text(json.dumps({raw_key: "ok"}), encoding="utf-8")
+            evidence_path.write_text(json.dumps({raw_key: "ok", spaced_policy_key: "opaque-secret"}), encoding="utf-8")
             with self.assertRaises(matrix.HarnessError) as raised:
                 matrix.record_test(
                     receipt_path,
@@ -641,6 +644,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     evidence_kinds=["log"],
                 )
             self.assertNotIn(raw_key, str(raised.exception))
+            self.assertNotIn(spaced_policy_key, str(raised.exception))
 
             gate = matrix.evaluate_gate(
                 [receipt],
@@ -651,6 +655,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             )
             self.assertEqual(gate["status"], "BLOCKED")
             self.assertNotIn(raw_key, json.dumps(gate))
+            self.assertNotIn(spaced_policy_key, json.dumps(gate))
 
     def test_json_key_format_characters_are_normalized_before_evidence_policy_checks(self):
         secret_key = "token\u200b"
@@ -675,6 +680,28 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertIn("object key is forbidden", rendered)
             self.assertNotIn(secret_key, rendered)
             self.assertNotIn(serial_key, rendered)
+
+    def test_json_policy_key_normalization_collapses_spaced_variants_and_preserves_safe_keys(self):
+        forbidden = (
+            "t o k e n",
+            "r a w _ s e r i a l",
+            "t\u200bo\u200bk\u200be\u200bn",
+            "r\u200ba\u200bw_\u200bs\u200be\u200br\u200bi\u200ba\u200bl",
+        )
+        for key in forbidden:
+            with self.subTest(key=key):
+                findings = matrix._redaction_findings({key: "opaque-secret"})
+                rendered = "\n".join(findings)
+                self.assertTrue(findings)
+                self.assertNotIn(key, rendered)
+                self.assertTrue(any("forbidden" in finding for finding in findings), findings)
+
+        safe = {
+            "a u t h o r i z a t i o n _ r e f": "unit-test-authorization",
+            "p o l i c y _ v e r s i o n": "v1",
+            "s\u200bo\u200bu\u200br\u200bc\u200be_\u200bc\u200bo\u200bm\u200bm\u200bi\u200bt": "a" * 40,
+        }
+        self.assertEqual(matrix._redaction_findings(safe), [])
 
     def test_artifact_validation_sanitizes_undeclared_grouped_serial_keys(self):
         for raw_key in ("R58 M1234567", "R58\u2003M1234567"):
@@ -701,8 +728,9 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
 
     def test_public_serial_policy_rejects_prefixed_and_single_digit_mixed_tokens(self):
         self.assertTrue(matrix._contains_public_serial_like_token("R58 M1234567"))
+        self.assertTrue(matrix._contains_public_serial_like_token("abc123456789"))
         self.assertFalse(matrix._contains_public_serial_like_token("Ordinary prose describes a model with seven lights."))
-        raw_serials = ("test-R58M1234567", "android-R58M1234567", "R58 M1234567", "ABCDEFGHI", "Abcdefghi1", "Abcdefgh1")
+        raw_serials = ("test-R58M1234567", "android-R58M1234567", "R58 M1234567", "abc123456789", "ABCDEFGHI", "Abcdefghi1", "Abcdefgh1")
         for raw_serial in raw_serials:
             with self.subTest(raw_serial=raw_serial), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "A13-Google"
@@ -1681,7 +1709,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn(raw_token, stderr.getvalue())
 
     def test_adb_diagnostics_redact_ascii_and_unicode_whitespace_grouped_serials(self):
-        for grouped in ("R58 M1234567", "R58\tM1234567", "R58\u2003M1234567"):
+        for grouped in ("R58 M1234567", "R58\tM1234567", "R58\u2003M1234567", "abc123456789"):
             with self.subTest(grouped=grouped):
                 diagnostic = matrix._sanitize_adb_diagnostic(f"adb failed for {grouped}")
                 self.assertNotIn(grouped, diagnostic)
@@ -1817,6 +1845,40 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         )
         self.assertEqual(gate["status"], "BLOCKED")
         self.assertNotIn(invalid, json.dumps(gate))
+
+    def test_lowercase_mixed_serial_classifier_keeps_canonical_identifiers_and_stable_ids_safe(self):
+        self.assertFalse(
+            matrix._public_serial_like_token(
+                "com.example.hermes",
+                allow_package_identifier=True,
+            )
+        )
+        self.assertFalse(
+            matrix._public_serial_like_token(
+                "com.example.input/com.example.input.LatinIME",
+                allow_package_identifier=True,
+            )
+        )
+        self.assertFalse(
+            matrix._public_serial_like_token(
+                "runtime-test",
+                allow_package_identifier=False,
+                allow_stable_identifier=True,
+            )
+        )
+        for field, value in (
+            ("filename", "hermes-android-abc123456789.apk"),
+            ("payload_id", "abc123456789-0123456789ab-webui-0123456789abcdef"),
+        ):
+            with self.subTest(field=field):
+                artifact = artifact_fixture()
+                if field == "filename":
+                    artifact["apk"][field] = value
+                else:
+                    artifact["runtime"][field] = value
+                errors = matrix.validate_release_artifact(artifact)
+                self.assertTrue(errors)
+                self.assertNotIn(value, "\n".join(errors))
 
     def test_release_filename_rejects_unicode_format_and_whitespace_spoofing(self):
         for filename in (
