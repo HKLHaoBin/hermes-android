@@ -101,7 +101,7 @@
     "package_identifier": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+(?![\\s\\S])",
-      "not": { "pattern": "(?:^|\\.)(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_[0-9]{6,})(?:\\.|$)|(?:^|[._])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._]|$)" }
+      "not": { "pattern": "(?:^|\\.)(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,})(?:\\.|$)|(?:^|[._])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._]|$)" }
     },
     "oem_policy_observation": {
       "type": "object",
@@ -151,7 +151,7 @@
     "ime_component": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)*(?![\\s\\S])",
-      "not": { "pattern": "(?:^|[./])(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_[0-9]{6,})(?:[./]|$)|(?:^|[._/])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._/]|$)" }
+      "not": { "pattern": "(?:^|[./])(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_(?:[a-z]{1,6})?[0-9]{6,})(?:[./]|$)|(?:^|[._/])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._/]|$)|(?:^|[./])(?=[A-Z0-9]{9,}(?:[./]|$))[A-Z]{2,}[0-9]{3,}(?:[./]|$)" }
     },
     "device": {
       "type": "object",
