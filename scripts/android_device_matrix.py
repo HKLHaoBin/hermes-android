@@ -895,11 +895,30 @@ def _contains_public_serial_like_token(
             )
             if mixed_shape or uppercase_alpha_shape:
                 grouped_candidates.append(candidate)
-    candidates = (
+    base_candidates = (
         *((candidate, True) for candidate in grouped_candidates),
-        *((candidate, False) for candidate in re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~/:-]{9,}(?![A-Za-z0-9])", value)),
+        *((candidate, False) for candidate in re.findall(r"(?<![A-Za-z0-9])[A-Za-z0-9._~/+:;|-]{9,}(?![A-Za-z0-9])", value)),
         *((candidate, False) for candidate in re.findall(r"(?<![A-Za-z0-9])[a-z][a-z0-9]*(?:[._][a-z0-9._]*)+(?![A-Za-z0-9])", value)),
     )
+    component_candidates: list[tuple[str, bool]] = []
+    if len(raw_value) <= _SERIAL_SCAN_INPUT_MAX:
+        for candidate, whitespace_grouped in base_candidates:
+            if (
+                _known_safe_stable_identifier(candidate, allow_receipt_id=allow_stable_identifier)
+                or _RFC3339.fullmatch(candidate)
+            ):
+                continue
+            if not re.search(r"[-:;/~+;|]", candidate):
+                continue
+            for component in re.split(r"[-:;/~+;|]+", candidate):
+                mixed_component = (
+                    any(char.isalpha() for char in component)
+                    and any(char.isdigit() for char in component)
+                )
+                numeric_component = component.isdigit() and len(component) >= 9
+                if 9 <= len(component) <= _MAX_SERIAL_LENGTH and (mixed_component or numeric_component):
+                    component_candidates.append((component, whitespace_grouped))
+    candidates = (*base_candidates, *component_candidates)
     return any(
         candidate.casefold() not in _SAFE_SERIAL_METADATA_FIELDS
         and _public_serial_like_token(
@@ -1685,9 +1704,17 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
 
     def replace_serial_fragment(match: re.Match[str]) -> str:
         token = match.group(0)
-        return "<unknown-serial>" if _unknown_sensitive_diagnostic_token(token) else token
+        return (
+            "<unknown-serial>"
+            if _unknown_sensitive_diagnostic_token(token)
+            or (
+                not _is_safe_diagnostic_path_token(token)
+                and _contains_public_serial_like_token(token, allow_package_identifier=False)
+            )
+            else token
+        )
 
-    return re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9._:\-\[\]]{9,}(?![A-Za-z0-9])", replace_serial_fragment, sanitized)
+    return re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9._:/;~+|\-\[\]]{9,}(?![A-Za-z0-9])", replace_serial_fragment, sanitized)
 
 
 def _diagnostic_field_name(value: Any) -> str:

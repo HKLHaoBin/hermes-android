@@ -482,6 +482,67 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                     self.assertFalse(gate["eligible"])
                     self.assertNotIn(raw_serial, json.dumps(gate))
 
+    def test_delimiter_bearing_mixed_serial_components_are_rejected_from_public_paths(self):
+        safe_values = ("ordinary-prose-with-colons:bar", "2026-11-26T00:00:00Z", "com.example.long_component_name")
+        for safe_value in safe_values:
+            self.assertFalse(matrix._contains_public_serial_like_token(safe_value), safe_value)
+
+        for raw_serial in ("foo-abcdef123:bar", "foo-A12345678:bar"):
+            with self.subTest(raw_serial=raw_serial):
+                self.assertTrue(matrix._contains_public_serial_like_token(raw_serial))
+                self.assertNotIn(raw_serial, matrix._redact_unknown_diagnostic_text(f"invalid test id: {raw_serial}"))
+
+                receipt = receipt_fixture()
+                receipt["device"].update(
+                    model=raw_serial,
+                    serial_sha256="0" * 64,
+                    serial_suffix="STALE",
+                    serial_length=9,
+                )
+                receipt_errors = matrix.validate_receipt(receipt)
+                self.assertTrue(receipt_errors)
+                self.assertNotIn(raw_serial, "\n".join(receipt_errors))
+
+                evidence_errors = matrix._evidence_content_findings(
+                    json.dumps({"observed": raw_serial}).encode("utf-8"),
+                    "evidence.json",
+                    "0" * 64,
+                    "STALE",
+                    9,
+                    kind="json",
+                )
+                self.assertTrue(evidence_errors)
+                self.assertNotIn(raw_serial, "\n".join(evidence_errors))
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    bad_root = root / "A13-Google"
+                    bad_receipt = self._materialize_pass_receipt(bad_root, device_updates={"model": raw_serial})
+                    bad_receipt["device"].update(
+                        serial_sha256="0" * 64,
+                        serial_suffix="STALE",
+                        serial_length=9,
+                    )
+                    receipts = [bad_receipt]
+                    roots = [bad_root]
+                    for slot in (
+                        item for item in matrix.REQUIRED_SLOTS
+                        if item["required"] and item["slot_id"] != "A13-Google"
+                    ):
+                        slot_root = root / slot["slot_id"]
+                        receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
+                        roots.append(slot_root)
+                    gate = matrix.evaluate_gate(
+                        receipts,
+                        matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                        receipt_roots=roots,
+                        expected_artifact=artifact_fixture(),
+                        expected_run_id="12345",
+                    )
+                    self.assertEqual(gate["status"], "BLOCKED")
+                    self.assertFalse(gate["eligible"])
+                    self.assertNotIn(raw_serial, json.dumps(gate))
+
     def test_display_numeric_bounds_reject_serial_shaped_leaves_before_gate(self):
         raw_dimension = 123456789
         receipt = receipt_fixture()
