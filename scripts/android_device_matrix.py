@@ -1149,6 +1149,10 @@ def _contains_long_numeric_serial_fragment(value: str) -> bool:
     return re.search(r"(?<![A-Za-z0-9])[0-9]{9,}(?![A-Za-z0-9])", value) is not None
 
 
+def _contains_serial_shaped_digest_component(value: str) -> bool:
+    return re.fullmatch(r"[A-Za-z]{3,}[0-9]{3,}", value) is not None
+
+
 def _contains_alpha_only_repository_serial_fragment(value: str) -> bool:
     value = _normalize_serial_scan_text(value)
     if value in _SAFE_REPOSITORY_IDENTITIES:
@@ -1340,7 +1344,11 @@ def _canonical_value_has_unsafe_serial(
                 for component in (runtime_digest, webui_digest)
             ):
                 return True
-            if _contains_long_numeric_serial_fragment(runtime_digest) or _contains_long_numeric_serial_fragment(webui_digest):
+            if any(
+                _contains_long_numeric_serial_fragment(component)
+                or _contains_serial_shaped_digest_component(component)
+                for component in (runtime_digest, webui_digest)
+            ):
                 return True
             if version == _PINNED_RUNTIME_VERSION:
                 return False

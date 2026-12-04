@@ -338,6 +338,41 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(manifest["runtime"]["version"], pinned)
         self.assertEqual(matrix.validate_artifact(manifest), [])
 
+    def test_pinned_payload_id_still_scans_serial_shaped_digest_components(self):
+        pinned = matrix._PINNED_RUNTIME_VERSION
+        unsafe_payload_ids = (
+            f"{pinned}-abcdef123456-webui-0123456789abcdef",
+            f"{pinned}-ABCDEF123456-webui-0123456789abcdef",
+            f"{pinned}-Abcdef123456-webui-0123456789abcdef",
+        )
+        for payload_id in unsafe_payload_ids:
+            with self.subTest(payload_id=payload_id):
+                artifact = artifact_fixture()
+                artifact["runtime"]["payload_id"] = payload_id
+                errors = matrix.validate_artifact(artifact)
+                self.assertTrue(errors)
+                self.assertNotIn(payload_id, "\n".join(errors))
+                with tempfile.TemporaryDirectory() as tmp:
+                    apk = Path(tmp) / "candidate.apk"
+                    apk.write_bytes(b"synthetic artifact bytes")
+                    with self.assertRaises(matrix.HarnessError) as raised:
+                        matrix.build_artifact_manifest(
+                            apk,
+                            application_id="io.github.hkhaobin.hermeswebui",
+                            version_name="0.1.2",
+                            version_code=99,
+                            signer_sha256="b" * 64,
+                            build_run_id="12345",
+                            head_sha="c" * 40,
+                            runtime_version=pinned,
+                            runtime_sha256="d" * 64,
+                            runtime_source_commit="e" * 40,
+                            payload_id=payload_id,
+                            webui_revision="f" * 40,
+                            repository="Cloudflare/workers",
+                        )
+                    self.assertNotIn(payload_id, str(raised.exception))
+
     def test_artifact_repository_scans_delimiter_composite_serial_components(self):
         unsafe_repositories = ("foo-abcdefghi1:bar/repo", "foo-Abcdefghi1:bar/repo")
         safe_repositories = ("HKLHaoBin/hermes-android", "Cloudflare/workers", "ordinary-owner/repo")
