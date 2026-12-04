@@ -190,6 +190,7 @@ _MAX_GATE_RECEIPTS = 64
 _MAX_JSON_INPUT_BYTES = 4 * 1024 * 1024
 _MAX_PNG_METADATA_BYTES = _MAX_JSON_INPUT_BYTES
 _MAX_JSON_DEPTH = 64
+_MAX_JSON_INTEGER_DIGITS = 1024
 _MAX_IMAGE_DECODE_BYTES = 64 * 1024 * 1024
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _JPEG_SIGNATURE = b"\xff\xd8\xff"
@@ -692,6 +693,12 @@ def _known_identity(value: Any, name: str, errors: list[str]) -> None:
         errors.append(f"{name} must contain a captured identity, not {_safe_identity_placeholder(value)}")
 
 
+def _bounded_json_int(value: str) -> int:
+    if len(value.lstrip("-")) > _MAX_JSON_INTEGER_DIGITS:
+        raise ValueError("JSON integer exceeds the bounded digit limit")
+    return int(value)
+
+
 def _known_precondition(value: Any, name: str, errors: list[str]) -> None:
     _non_empty(value, name, errors)
     if isinstance(value, str) and not re.fullmatch(_KNOWN_PRECONDITION_PATTERN, value):
@@ -900,6 +907,20 @@ def _is_package_identifier_field(path: str) -> bool:
 
 def _is_ime_identifier_field(path: str) -> bool:
     return _diagnostic_path_segments(path) == ("device", "input", "ime")
+
+
+def _package_components_have_unsafe_serial(value: str) -> bool:
+    components = [component for side in value.split("/") for component in side.split(".") if component]
+    return any(
+        _public_serial_like_token(
+            component,
+            allow_package_identifier=False,
+            allow_stable_identifier=False,
+            allow_mixed_alphanumeric=True,
+            allow_grouped_mixed_serial=True,
+        )
+        for component in components
+    )
 
 
 def _field_allows_package_identifier(path: str, key: str, value: Any = None) -> bool:
@@ -1848,19 +1869,26 @@ def _redaction_findings(
             ("artifact", "runtime", "version"),
         } and not _canonical_stable_value_allowed(schema_path, value):
             findings.append(f"redaction: {path}: canonical artifact identity is not a permitted version value")
+        canonical_package = _is_package_identifier_field(schema_path) and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(value) is not None
+        canonical_ime = _is_ime_identifier_field(schema_path) and _CANONICAL_IME_COMPONENT.fullmatch(value) is not None
         canonical_exemption = (
             _canonical_artifact_identifier_allowed(schema_path, value)
             or _canonical_digest_value_allowed(schema_path, value)
             or _canonical_stable_value_allowed(schema_path, value)
-            or (_is_ime_identifier_field(schema_path) and _CANONICAL_IME_COMPONENT.fullmatch(value) is not None)
+            or canonical_package
+            or canonical_ime
         )
-        unsafe_canonical_value = canonical_exemption and _canonical_value_has_unsafe_serial(
-            schema_path,
-            value,
-            serial_sha256=serial_sha256,
-            serial_suffix=serial_suffix,
-            serial_length=serial_length,
-            serial_scan_budget=budget,
+        unsafe_canonical_value = (
+            (canonical_package or canonical_ime) and _package_components_have_unsafe_serial(value)
+        ) or (
+            canonical_exemption and _canonical_value_has_unsafe_serial(
+                schema_path,
+                value,
+                serial_sha256=serial_sha256,
+                serial_suffix=serial_suffix,
+                serial_length=serial_length,
+                serial_scan_budget=budget,
+            )
         )
         if unsafe_canonical_value or (
             not canonical_exemption
@@ -2718,7 +2746,7 @@ def _evidence_content_findings(
         return result
 
     try:
-        parsed = json.loads(text, object_pairs_hook=object_pairs)
+        parsed = json.loads(text, object_pairs_hook=object_pairs, parse_int=_bounded_json_int)
     except RecursionError:
         findings.append(f"redaction: {path}: JSON exceeds the maximum nesting depth of {_MAX_JSON_DEPTH}")
         return findings
@@ -2742,6 +2770,9 @@ def _evidence_content_findings(
                 serial_scan_budget=budget,
             ):
                 findings.append(f"redaction: {path}: unredacted device serial matches receipt identity")
+        return findings
+    except ValueError:
+        findings.append(f"redaction: {path}: JSON contains an oversized integer")
         return findings
     structure_error = _json_structure_error(parsed, path)
     if structure_error:
@@ -3327,8 +3358,8 @@ def _failure_evidence_errors(
     if len(data) > _MAX_JSON_INPUT_BYTES:
         return [f"{path} exceeds the bounded JSON input limit"]
     try:
-        envelope = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        envelope = json.loads(data.decode("utf-8"), parse_int=_bounded_json_int)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         return [f"{test.get('id')}.FAIL evidence must contain a failure JSON object: {path}"]
     structure_error = _json_structure_error(envelope, f"{test.get('id')}.failure_evidence")
     if structure_error:
@@ -3364,8 +3395,8 @@ def _blocked_evidence_numeric_errors(data: bytes, path: str) -> list[str]:
     if len(data) > _MAX_JSON_INPUT_BYTES:
         return [f"{path} exceeds the bounded JSON input limit"]
     try:
-        value = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        value = json.loads(data.decode("utf-8"), parse_int=_bounded_json_int)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         return [f"{path} must contain valid UTF-8 JSON"]
     structure_error = _json_structure_error(value, path)
     if structure_error:
@@ -3701,11 +3732,13 @@ def _structured_evidence_errors(
     if len(data) > _MAX_JSON_INPUT_BYTES:
         return [f"{test.get('id')}.evidence JSON exceeds the bounded input limit: {path}"]
     try:
-        envelope = json.loads(data.decode("utf-8"))
+        envelope = json.loads(data.decode("utf-8"), parse_int=_bounded_json_int)
     except RecursionError:
         return [f"{test.get('id')}.evidence JSON exceeds the maximum nesting depth of {_MAX_JSON_DEPTH}: {path}"]
     except (UnicodeDecodeError, json.JSONDecodeError):
         return [f"{test.get('id')}.evidence must contain a structured JSON proof envelope: {path}"]
+    except ValueError:
+        return [f"{test.get('id')}.evidence JSON contains an oversized integer: {path}"]
     structure_error = _json_structure_error(envelope, f"{test.get('id')}.structured_evidence")
     if structure_error:
         return [f"{structure_error}: {path}"]
@@ -4442,11 +4475,13 @@ def load_json(path: Path) -> dict[str, Any]:
     if len(raw) > _MAX_JSON_INPUT_BYTES:
         raise HarnessError(f"cannot read JSON {safe_path}: input exceeds the bounded limit")
     try:
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=object_pairs)
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=object_pairs, parse_int=_bounded_json_int)
     except RecursionError as exc:
         raise HarnessError(f"cannot read JSON {safe_path}: nesting exceeds the maximum depth of {_MAX_JSON_DEPTH}") from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HarnessError(f"cannot read JSON {safe_path}: {_redact_unknown_diagnostic_text(str(exc))}") from exc
+    except ValueError as exc:
+        raise HarnessError(f"cannot read JSON {safe_path}: integer exceeds the bounded digit limit") from exc
     structure_error = _json_structure_error(value, f"JSON {safe_path}")
     if structure_error:
         raise HarnessError(structure_error)
@@ -5238,8 +5273,8 @@ def record_test(
         if proof_data is None:
             raise HarnessError(f"{test_id}.PASS proof could not be read safely")
         try:
-            proof = json.loads(proof_data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            proof = json.loads(proof_data.decode("utf-8"), parse_int=_bounded_json_int)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
             raise HarnessError(f"{test_id}.PASS requires a structured JSON evidence proof") from exc
         if not isinstance(proof, dict):
             raise HarnessError(f"{test_id}.PASS requires a structured JSON evidence proof")

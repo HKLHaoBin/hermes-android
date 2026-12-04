@@ -92,7 +92,10 @@ CANONICAL_INSTALLED_PATH_PATTERN = r"^(?!.*(?:^|/)\.\.(?:/|$))/(?:data/app|produ
 CANONICAL_EVIDENCE_PATH_PATTERN = r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[^\\\x00-\x1f\x7f-\x9f]+(?![\s\S])"
 CANONICAL_RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[A-Za-z0-9._+~\-]+|Hermes-Android)\.apk(?![\s\S])"
 CANONICAL_PAYLOAD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}(?![\s\S])"
+CANONICAL_PACKAGE_IDENTIFIER_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+(?![\s\S])"
+CANONICAL_PACKAGE_SERIAL_EXCLUSION_PATTERN = r"(?:^|\.)[a-z]{1,6}[0-9]{6,}(?:\.|$)"
 CANONICAL_IME_COMPONENT_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*(?![\s\S])"
+CANONICAL_IME_SERIAL_EXCLUSION_PATTERN = r"(?:^|[./])[a-z]{1,6}[0-9]{6,}(?:[./]|$)"
 CANONICAL_OEM_SOURCE_PATTERN = (
     r"^adb:oem-policy:"
     r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"
@@ -211,14 +214,44 @@ class ReceiptSchemaParityTests(unittest.TestCase):
             self.schema["$defs"]["ime_component"]["pattern"],
             CANONICAL_IME_COMPONENT_PATTERN,
         )
+        self.assertEqual(
+            self.schema["$defs"]["ime_component"]["not"]["pattern"],
+            CANONICAL_IME_SERIAL_EXCLUSION_PATTERN,
+        )
         self.assertEqual(matrix._CANONICAL_IME_COMPONENT_PATTERN, CANONICAL_IME_COMPONENT_PATTERN)
         valid = receipt_fixture()
         self.assert_both(valid, True)
-        for value in ("abc123456789", "com.example.input", "com.example.input/123456789"):
+        for value in ("abc123456789", "com.example.input", "com.example.input/123456789", "com.android.abc123456789/com.example.InputMethod"):
             with self.subTest(value=value):
                 receipt = receipt_fixture()
                 receipt["device"]["input"]["ime"] = value
                 self.assert_both(receipt, False)
+
+    def test_package_identity_uses_one_canonical_safe_component_format(self):
+        package_schema = self.schema["$defs"]["package_identifier"]
+        self.assertEqual(package_schema["pattern"], CANONICAL_PACKAGE_IDENTIFIER_PATTERN)
+        self.assertEqual(package_schema["not"]["pattern"], CANONICAL_PACKAGE_SERIAL_EXCLUSION_PATTERN)
+        paths = (
+            ("device", "webview", "package"),
+            ("device", "webview", "provider"),
+            ("artifact", "apk", "application_id"),
+            ("tests", 0, "installed_apk", "application_id"),
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                valid = receipt_fixture()
+                target = valid
+                for key in path:
+                    target = target[key]
+                self.assertTrue(isinstance(target, str))
+                self.assert_both(valid, True)
+                for value in ("not a package", "com.abc123456789", "com.R58M1234567"):
+                    invalid = receipt_fixture()
+                    parent = invalid
+                    for key in path[:-1]:
+                        parent = parent[key]
+                    parent[path[-1]] = value
+                    self.assert_both(invalid, False)
 
     def test_embedded_wildcard_identity_tokens_are_rejected_without_rejecting_real_names(self):
         for value in ("any.device", "device.any", "any/device", "any:device", "any_device"):

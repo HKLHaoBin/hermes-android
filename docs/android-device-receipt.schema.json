@@ -98,6 +98,11 @@
       "type": "string", "minLength": 1,
       "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f])(?!.*[uU][nN][kK][nN][oO][wW][nN])(?!.*(?:^|[^A-Za-z0-9])[aA][nN][yY](?:$|[^A-Za-z0-9]))(?!.*(?:^|[-_\\s])(?:[nN]/?[aA]|[nN][oO][nN][eE]|[nN][uU][lL][lL]|[uU][nN][sS][eE][tT]|[fF][iI][xX][tT][uU][rR][eE]|[mM][oO][cC][kK]|[tT][eE][sS][tT][-_ ]?[oO][nN][lL][yY]|[nN][oO][tT][-_ ]+[aA][vV][aA][iI][lL][aA][bB][lL][eE]|[oO][pP][eE][rR][aA][tT][oO][rR]-[sS][eE][tT]-[bB][eE][fF][oO][rR][eE]-[rR][uU][nN])(?:$|[-_\\s]))(?=\\S)(?=.*\\S$).+(?![\\s\\S])"
     },
+    "package_identifier": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+(?![\\s\\S])",
+      "not": { "pattern": "(?:^|\\.)[a-z]{1,6}[0-9]{6,}(?:\\.|$)" }
+    },
     "oem_policy_observation": {
       "type": "object",
       "additionalProperties": false,
@@ -138,14 +143,15 @@
       "additionalProperties": false,
       "required": ["package", "version", "provider"],
       "properties": {
-        "package": { "$ref": "#/$defs/known_precondition" },
+        "package": { "$ref": "#/$defs/package_identifier" },
         "version": { "$ref": "#/$defs/known_precondition" },
-        "provider": { "$ref": "#/$defs/known_precondition" }
+        "provider": { "$ref": "#/$defs/package_identifier" }
       }
     },
     "ime_component": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)*(?![\\s\\S])"
+      "pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)*(?![\\s\\S])",
+      "not": { "pattern": "(?:^|[./])[a-z]{1,6}[0-9]{6,}(?:[./]|$)" }
     },
     "device": {
       "type": "object",
@@ -278,7 +284,7 @@
             "filename": { "allOf": [{ "$ref": "#/$defs/known_precondition" }], "pattern": "^(?:hermes-android-[A-Za-z0-9._+~\\-]+|Hermes-Android)\\.apk(?![\\s\\S])" },
             "sha256": { "$ref": "#/$defs/sha256" },
             "size_bytes": { "type": "integer", "minimum": 1 },
-            "application_id": { "$ref": "#/$defs/known_precondition" },
+            "application_id": { "$ref": "#/$defs/package_identifier" },
             "version_name": { "$ref": "#/$defs/known_precondition" },
             "version_code": { "type": "integer", "minimum": 1 },
             "signer_sha256": { "$ref": "#/$defs/sha256" }
@@ -415,7 +421,7 @@
             "package_path": { "$ref": "#/$defs/installed_path", "description": "Path returned by adb shell pm path for the installed package; its content/version fields must match artifact.apk." },
             "sha256": { "$ref": "#/$defs/sha256" },
             "size_bytes": { "type": "integer", "minimum": 1 },
-            "application_id": { "$ref": "#/$defs/known_precondition" },
+            "application_id": { "$ref": "#/$defs/package_identifier" },
             "version_name": { "$ref": "#/$defs/known_precondition" },
             "version_code": { "type": "integer", "minimum": 1 }
           }

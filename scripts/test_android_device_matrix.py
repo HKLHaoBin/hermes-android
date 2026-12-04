@@ -1604,6 +1604,78 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertNotIn("RecursionError", gate_text)
             self.assertNotIn("Traceback", gate_text)
 
+    def test_fail_and_blocked_json_giant_integer_fail_closed_through_public_paths(self):
+        giant = "9" * 5000
+        cases = (
+            ("FAIL", '{"failure_class":"device","message":"blocked","details":{"context":' + giant + "}}"),
+            ("BLOCKED", '{"value":' + giant + "}"),
+        )
+        for status, evidence_text in cases:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                receipt = receipt_fixture()
+                target = receipt["tests"][0]
+                target.update(status=status, observed="Blocked", reason="Giant integer evidence", failure_class="device")
+                evidence_path = root / f"{status.lower()}.json"
+                evidence_path.write_text(evidence_text, encoding="utf-8")
+                target["evidence"] = [{
+                    "path": evidence_path.name,
+                    "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+                    "kind": "json",
+                }]
+                receipt["aggregate_status"] = status
+                receipt_path = root / "receipt.json"
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                original = receipt_path.read_text(encoding="utf-8")
+
+                errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+                rendered = "\n".join(errors)
+                self.assertTrue(errors)
+                self.assertIn("integer", rendered.lower())
+                self.assertNotIn(giant, rendered)
+                self.assertNotIn("ValueError", rendered)
+                self.assertNotIn("Traceback", rendered)
+
+                with self.assertRaises(matrix.HarnessError) as raised:
+                    matrix.record_test(
+                        receipt_path,
+                        "RD-ID-01",
+                        status=status,
+                        observed="Blocked",
+                        reason="Giant integer evidence",
+                        failure_class="device",
+                        evidence_paths=[evidence_path],
+                        evidence_kinds=["json"],
+                    )
+                record_error = str(raised.exception)
+                self.assertNotIn(giant, record_error)
+                self.assertNotIn("ValueError", record_error)
+                self.assertNotIn("Traceback", record_error)
+                self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+
+                gate = matrix.evaluate_gate(
+                    [receipt],
+                    matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                    receipt_roots=[root],
+                    expected_artifact=artifact_fixture(),
+                    expected_run_id="12345",
+                )
+                gate_text = json.dumps(gate)
+                self.assertEqual(gate["status"], "BLOCKED")
+                self.assertNotIn(giant, gate_text)
+                self.assertNotIn("ValueError", gate_text)
+                self.assertNotIn("Traceback", gate_text)
+
+                printed: list[str] = []
+                with patch("builtins.print", side_effect=lambda *args, **kwargs: printed.append(" ".join(map(str, args)))):
+                    exit_code = matrix.main(["validate-receipt", "--receipt", str(receipt_path), "--check-evidence"])
+                cli_output = "\n".join(printed)
+                self.assertEqual(exit_code, matrix.EXIT_FAIL)
+                self.assertIn('"valid": false', cli_output)
+                self.assertNotIn(giant, cli_output)
+                self.assertNotIn("ValueError", cli_output)
+                self.assertNotIn("Traceback", cli_output)
+
     def test_pass_structured_evidence_rejects_numeric_serials_before_record_and_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1907,29 +1979,30 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertNotIn("com.R58M1234567:secret", str(raised.exception))
 
     def test_package_exemptions_require_canonical_identifiers_and_gate_blocks_invalid_values(self):
-        invalid = "abc123456789"
-        for path in (
-            ("device", "webview", "package"),
-            ("device", "webview", "provider"),
-            ("device", "input", "ime"),
-        ):
-            with self.subTest(path=path):
-                receipt = receipt_fixture()
-                target = receipt
-                for key in path[:-1]:
-                    target = target[key]
-                target[path[-1]] = invalid
-                errors = matrix.validate_receipt(receipt)
-                self.assertTrue(errors)
-                self.assertNotIn(invalid, "\n".join(errors))
+        invalid_values = {
+            ("device", "webview", "package"): ("abc123456789", "com.abc123456789"),
+            ("device", "webview", "provider"): ("abc123456789", "com.abc123456789"),
+            ("device", "input", "ime"): ("abc123456789", "com.android.abc123456789/com.example.InputMethod"),
+        }
+        for path, values in invalid_values.items():
+            for invalid in values:
+                with self.subTest(path=path, invalid=invalid):
+                    receipt = receipt_fixture()
+                    target = receipt
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = invalid
+                    errors = matrix.validate_receipt(receipt)
+                    self.assertTrue(errors)
+                    self.assertNotIn(invalid, "\n".join(errors))
 
         artifact = artifact_fixture()
-        artifact["apk"]["application_id"] = invalid
+        artifact["apk"]["application_id"] = "com.abc123456789"
         artifact_errors = matrix.validate_artifact(artifact)
         release_errors = matrix.validate_release_artifact(artifact)
         self.assertTrue(artifact_errors)
         self.assertTrue(release_errors)
-        self.assertNotIn(invalid, "\n".join(artifact_errors + release_errors))
+        self.assertNotIn("com.abc123456789", "\n".join(artifact_errors + release_errors))
         gate = matrix.evaluate_gate(
             [],
             matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
@@ -1937,7 +2010,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             expected_run_id="12345",
         )
         self.assertEqual(gate["status"], "BLOCKED")
-        self.assertNotIn(invalid, json.dumps(gate))
+        self.assertNotIn("com.abc123456789", json.dumps(gate))
 
     def test_lowercase_mixed_serial_classifier_keeps_canonical_identifiers_and_stable_ids_safe(self):
         self.assertFalse(
