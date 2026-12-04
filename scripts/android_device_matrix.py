@@ -1303,6 +1303,14 @@ def _canonical_value_has_unsafe_serial(
             force_fallback=True,
         ):
             return True
+        if _contains_public_serial_like_token(
+            value,
+            allow_package_identifier=False,
+            allow_stable_identifier=False,
+            allow_mixed_alphanumeric=True,
+            allow_grouped_mixed_serial=True,
+        ):
+            return True
         if _contains_numeric_hyphenated_serial_fragment(value) or _contains_alphanumeric_hyphenated_serial_fragment(value):
             return True
         if _contains_alpha_only_repository_serial_fragment(value):

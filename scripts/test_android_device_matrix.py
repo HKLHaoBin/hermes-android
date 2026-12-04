@@ -338,6 +338,64 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(manifest["runtime"]["version"], pinned)
         self.assertEqual(matrix.validate_artifact(manifest), [])
 
+    def test_artifact_repository_scans_delimiter_composite_serial_components(self):
+        unsafe_repositories = ("foo-abcdefghi1:bar/repo", "foo-Abcdefghi1:bar/repo")
+        safe_repositories = ("HKLHaoBin/hermes-android", "Cloudflare/workers", "ordinary-owner/repo")
+        for repository in unsafe_repositories:
+            with self.subTest(repository=repository):
+                artifact = artifact_fixture()
+                artifact["build"]["repository"] = repository
+                errors = matrix.validate_artifact(artifact)
+                self.assertTrue(errors)
+                self.assertNotIn(repository, "\n".join(errors))
+
+        for repository in safe_repositories:
+            with self.subTest(repository=repository):
+                artifact = artifact_fixture()
+                artifact["build"]["repository"] = repository
+                self.assertEqual(matrix.validate_artifact(artifact), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "candidate.apk"
+            apk.write_bytes(b"synthetic artifact bytes")
+            for repository in unsafe_repositories:
+                with self.subTest(build_repository=repository):
+                    with self.assertRaises(matrix.HarnessError) as raised:
+                        matrix.build_artifact_manifest(
+                            apk,
+                            application_id="io.github.hkhaobin.hermeswebui",
+                            version_name="0.1.2",
+                            version_code=99,
+                            signer_sha256="b" * 64,
+                            build_run_id="12345",
+                            head_sha="c" * 40,
+                            runtime_version="runtime-test",
+                            runtime_sha256="d" * 64,
+                            runtime_source_commit="e" * 40,
+                            payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
+                            webui_revision="f" * 40,
+                            repository=repository,
+                        )
+                    self.assertNotIn(repository, str(raised.exception))
+            for repository in safe_repositories:
+                with self.subTest(build_repository=repository):
+                    manifest = matrix.build_artifact_manifest(
+                        apk,
+                        application_id="io.github.hkhaobin.hermeswebui",
+                        version_name="0.1.2",
+                        version_code=99,
+                        signer_sha256="b" * 64,
+                        build_run_id="12345",
+                        head_sha="c" * 40,
+                        runtime_version="runtime-test",
+                        runtime_sha256="d" * 64,
+                        runtime_source_commit="e" * 40,
+                        payload_id="runtime-test-0123456789ab-webui-0123456789abcdef",
+                        webui_revision="f" * 40,
+                        repository=repository,
+                    )
+                    self.assertEqual(manifest["build"]["repository"], repository)
+
     def test_pinned_payload_does_not_exempt_numeric_serial_without_receipt_binding(self):
         pinned = matrix._PINNED_RUNTIME_VERSION
         raw_serial = "123456789012"
