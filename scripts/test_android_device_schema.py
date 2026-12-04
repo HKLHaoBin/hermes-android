@@ -93,9 +93,9 @@ CANONICAL_EVIDENCE_PATH_PATTERN = r"^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\.\.(?:/|$))[
 CANONICAL_RELEASE_APK_FILENAME_PATTERN = r"^(?:hermes-android-[A-Za-z0-9._+~\-]+|Hermes-Android)\.apk(?![\s\S])"
 CANONICAL_PAYLOAD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._~+-]*-[0-9a-f]{12}-webui-[0-9a-f]{16}(?![\s\S])"
 CANONICAL_PACKAGE_IDENTIFIER_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+(?![\s\S])"
-CANONICAL_PACKAGE_SERIAL_EXCLUSION_PATTERN = r"(?:^|\.)[a-z]{1,6}[0-9]{6,}(?:\.|$)"
+CANONICAL_PACKAGE_SERIAL_EXCLUSION_PATTERN = r"(?:^|\.)(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_[0-9]{6,})(?:\.|$)|(?:^|[._])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._]|$)"
 CANONICAL_IME_COMPONENT_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*(?![\s\S])"
-CANONICAL_IME_SERIAL_EXCLUSION_PATTERN = r"(?:^|[./])[a-z]{1,6}[0-9]{6,}(?:[./]|$)"
+CANONICAL_IME_SERIAL_EXCLUSION_PATTERN = r"(?:^|[./])(?:[a-z]{1,6}[0-9]{6,}|[a-z][a-z0-9]{0,5}_[0-9]{6,})(?:[./]|$)|(?:^|[._/])(?:abcdefghi|bcdefghij|cdefghijk|defghijkl|efghijklm|fghijklmn|ghijklmno|hijklmnop|ijklmnopq|jklmnopqr|klmnopqrs|lmnopqrst|mnopqrstu|nopqrstuv|opqrstuvw|pqrstuvwx|qrstuvwxy|rstuvwxyz)[a-z]*(?:[._/]|$)"
 CANONICAL_OEM_SOURCE_PATTERN = (
     r"^adb:oem-policy:"
     r"(?![uU][nN][kK][nN][oO][wW][nN](?:$|[-_.]))"
@@ -221,7 +221,9 @@ class ReceiptSchemaParityTests(unittest.TestCase):
         self.assertEqual(matrix._CANONICAL_IME_COMPONENT_PATTERN, CANONICAL_IME_COMPONENT_PATTERN)
         valid = receipt_fixture()
         self.assert_both(valid, True)
-        for value in ("abc123456789", "com.example.input", "com.example.input/123456789", "com.android.abc123456789/com.example.InputMethod"):
+        valid["device"]["input"]["ime"] = "com.example.long_component_name/com.example.LongComponentName"
+        self.assert_both(valid, True)
+        for value in ("abc123456789", "com.example.input", "com.example.input/123456789", "com.android.abc123456789/com.example.InputMethod", "com.abc.defghijkl/com.example.InputMethod", "com.example.foo_abcdefghij/com.example.InputMethod"):
             with self.subTest(value=value):
                 receipt = receipt_fixture()
                 receipt["device"]["input"]["ime"] = value
@@ -245,7 +247,13 @@ class ReceiptSchemaParityTests(unittest.TestCase):
                     target = target[key]
                 self.assertTrue(isinstance(target, str))
                 self.assert_both(valid, True)
-                for value in ("not a package", "com.abc123456789", "com.R58M1234567"):
+                for value in (
+                    "not a package",
+                    "com.abc123456789",
+                    "com.R58M1234567",
+                    "com.abc.defghijkl",
+                    "com.foo_123456789",
+                ):
                     invalid = receipt_fixture()
                     parent = invalid
                     for key in path[:-1]:

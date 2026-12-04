@@ -1979,10 +1979,20 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 self.assertNotIn("com.R58M1234567:secret", str(raised.exception))
 
     def test_package_exemptions_require_canonical_identifiers_and_gate_blocks_invalid_values(self):
+        valid = receipt_fixture()
+        valid["device"]["webview"]["package"] = "com.example.long_component_name"
+        valid["device"]["webview"]["provider"] = "com.example.long_component_name"
+        valid["device"]["input"]["ime"] = "com.example.long_component_name/com.example.LongComponentName"
+        self.assertEqual(matrix.validate_receipt(valid), [])
         invalid_values = {
-            ("device", "webview", "package"): ("abc123456789", "com.abc123456789"),
-            ("device", "webview", "provider"): ("abc123456789", "com.abc123456789"),
-            ("device", "input", "ime"): ("abc123456789", "com.android.abc123456789/com.example.InputMethod"),
+            ("device", "webview", "package"): ("abc123456789", "com.abc123456789", "com.abc.defghijkl", "com.foo_123456789"),
+            ("device", "webview", "provider"): ("abc123456789", "com.abc123456789", "com.abc.defghijkl", "com.foo_123456789"),
+            ("device", "input", "ime"): (
+                "abc123456789",
+                "com.android.abc123456789/com.example.InputMethod",
+                "com.abc.defghijkl/com.example.InputMethod",
+                "com.example.foo_abcdefghij/com.example.InputMethod",
+            ),
         }
         for path, values in invalid_values.items():
             for invalid in values:

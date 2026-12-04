@@ -805,6 +805,15 @@ def _secret_like_diagnostic_token(value: str) -> bool:
     )
 
 
+def _looks_like_lowercase_alpha_serial_component(token: str) -> bool:
+    if not 9 <= len(token) <= _MAX_SERIAL_LENGTH or not token.isalpha() or not token.islower():
+        return False
+    return any(
+        all(ord(token[index + offset + 1]) - ord(token[index + offset]) == 1 for offset in range(8))
+        for index in range(len(token) - 8)
+    )
+
+
 def _looks_like_lowercase_serial_token(
     value: str,
     *,
@@ -824,8 +833,12 @@ def _looks_like_lowercase_serial_token(
     if _LOWERCASE_SERIAL_PREFIXED.fullmatch(token):
         return len(token) <= _MAX_SERIAL_LENGTH
     if not any(separator in token for separator in "._"):
+        if token.isalpha():
+            return _looks_like_lowercase_alpha_serial_component(token)
         return bool(re.fullmatch(r"[a-z]{1,6}[0-9]{6,}", token))
     components = [part for part in re.split(r"[._]+", token) if part]
+    if components and all(part.isalpha() for part in components):
+        return any(_looks_like_lowercase_alpha_serial_component(part) for part in components)
     return len(components[0]) <= 6 and any(len(part) >= 9 for part in components) and any(separator in token for separator in "._")
 
 
@@ -910,16 +923,17 @@ def _is_ime_identifier_field(path: str) -> bool:
 
 
 def _package_components_have_unsafe_serial(value: str) -> bool:
-    components = [component for side in value.split("/") for component in side.split(".") if component]
+    scan_values = [value, *(side for side in value.split("/") if side)]
+    scan_values.extend(component for side in value.split("/") for component in side.split(".") if component)
     return any(
         _public_serial_like_token(
-            component,
+            candidate,
             allow_package_identifier=False,
             allow_stable_identifier=False,
             allow_mixed_alphanumeric=True,
             allow_grouped_mixed_serial=True,
         )
-        for component in components
+        for candidate in scan_values
     )
 
 
