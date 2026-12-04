@@ -420,6 +420,53 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             self.assertFalse(gate["eligible"])
             self.assertNotIn("R58 M1234567", json.dumps(gate))
 
+    def test_short_mixed_serials_are_rejected_from_stale_identity_and_gate_diagnostics(self):
+        for raw_serial in ("A12345678", "abcdef123"):
+            with self.subTest(raw_serial=raw_serial):
+                self.assertTrue(matrix._public_serial_like_token(raw_serial, allow_package_identifier=False))
+                self.assertNotIn(raw_serial, matrix._redact_unknown_diagnostic_text(f"invalid test id: {raw_serial}"))
+
+                receipt = receipt_fixture()
+                receipt["device"].update(
+                    model=raw_serial,
+                    serial_sha256="0" * 64,
+                    serial_suffix="STALE",
+                    serial_length=9,
+                )
+                receipt_errors = matrix.validate_receipt(receipt)
+                rendered = "\n".join(receipt_errors)
+                self.assertTrue(receipt_errors)
+                self.assertNotIn(raw_serial, rendered)
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    bad_root = root / "A13-Google"
+                    bad_receipt = self._materialize_pass_receipt(bad_root, device_updates={"model": raw_serial})
+                    bad_receipt["device"].update(
+                        serial_sha256="0" * 64,
+                        serial_suffix="STALE",
+                        serial_length=9,
+                    )
+                    receipts = [bad_receipt]
+                    roots = [bad_root]
+                    for slot in (
+                        item for item in matrix.REQUIRED_SLOTS
+                        if item["required"] and item["slot_id"] != "A13-Google"
+                    ):
+                        slot_root = root / slot["slot_id"]
+                        receipts.append(self._materialize_pass_receipt(slot_root, slot["slot_id"]))
+                        roots.append(slot_root)
+                    gate = matrix.evaluate_gate(
+                        receipts,
+                        matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                        receipt_roots=roots,
+                        expected_artifact=artifact_fixture(),
+                        expected_run_id="12345",
+                    )
+                    self.assertEqual(gate["status"], "BLOCKED")
+                    self.assertFalse(gate["eligible"])
+                    self.assertNotIn(raw_serial, json.dumps(gate))
+
     def test_payload_id_requires_canonical_format_across_artifact_release_receipt_and_gate(self):
         invalid_values = ("R58 M1234567", "payload id with spaces")
         for invalid in invalid_values:

@@ -1448,6 +1448,8 @@ def _public_serial_like_token(
         return False
     if _known_safe_stable_identifier(token, allow_receipt_id=allow_stable_identifier):
         return False
+    if re.fullmatch(r"[A-Z]{1,6}[0-9]{6,}|[a-z]{2,8}[0-9]{3,}", token):
+        return len(token) <= _MAX_SERIAL_LENGTH
     if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,}", token):
         return True
     if _looks_like_numeric_hyphenated_serial_token(token):
@@ -1564,6 +1566,8 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
     if "." in token and not any(char.isalpha() for char in token) and ":" not in token:
         return True
     if "serial" in lowered:
+        return True
+    if re.fullmatch(r"[A-Z]{1,6}[0-9]{6,}|[a-z]{2,8}[0-9]{3,}", token):
         return True
     if _looks_like_lowercase_serial_token(token, allow_package_identifier=False, allow_diagnostic_path=False):
         return True
