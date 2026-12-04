@@ -268,6 +268,7 @@ _RAW_SERIAL_VALUE = re.compile(
 )
 _SERIAL_LIKE_DIAGNOSTIC_FIELD = re.compile(r"^[A-Za-z0-9._:-]{9,}$")
 _LOWERCASE_SERIAL_SHAPED_FIELD = re.compile(r"^[a-z][a-z0-9._]{8,}$")
+_LOWERCASE_SERIAL_PREFIXED = re.compile(r"^[a-z][a-z0-9]{2,15}-[a-z]{1,6}[0-9]{6,}$")
 _SAFE_PACKAGE_PREFIXES = ("com.", "org.", "net.", "io.", "android.", "androidx.")
 _CANONICAL_PACKAGE_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$")
 _CANONICAL_IME_COMPONENT_PATTERN = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*/[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*(?![\s\S])"
@@ -805,13 +806,16 @@ def _looks_like_lowercase_serial_token(
 ) -> bool:
     token = value.strip("[](){}<>,\"'")
     if not _LOWERCASE_SERIAL_SHAPED_FIELD.fullmatch(token):
-        return False
+        if not _LOWERCASE_SERIAL_PREFIXED.fullmatch(token):
+            return False
     if token in _SAFE_DIAGNOSTIC_TOKENS or token in _SAFE_SERIAL_METADATA_FIELDS or token in _SAFE_DIAGNOSTIC_PATH_FIELDS:
         return False
     if allow_diagnostic_path and "." in token and token.split(".", 1)[0] in _SAFE_DIAGNOSTIC_PATH_ROOTS:
         return False
     if allow_package_identifier and _CANONICAL_PACKAGE_IDENTIFIER.fullmatch(token):
         return False
+    if _LOWERCASE_SERIAL_PREFIXED.fullmatch(token):
+        return len(token) <= _MAX_SERIAL_LENGTH
     if not any(separator in token for separator in "._"):
         return bool(re.fullmatch(r"[a-z]{1,6}[0-9]{6,}", token))
     components = [part for part in re.split(r"[._]+", token) if part]
@@ -1503,7 +1507,13 @@ def _unknown_sensitive_diagnostic_token(value: str) -> bool:
         return False
     if _is_safe_diagnostic_path_token(token):
         return False
-    if re.fullmatch(r"(?:evidence/)?[A-Za-z0-9_-]+\.(?:log|json|txt|bin|png|jpg|jpeg)", token):
+    filename_match = re.fullmatch(r"(?:evidence/)?(?P<basename>[A-Za-z0-9_-]+)\.(?:log|json|txt|bin|png|jpg|jpeg)", token)
+    if filename_match:
+        basename = filename_match.group("basename")
+        if _looks_like_lowercase_serial_token(basename, allow_package_identifier=False):
+            return True
+        if _public_serial_like_token(basename, allow_package_identifier=False):
+            return True
         return False
     lowered = token.lower()
     if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}", token):
@@ -1635,9 +1645,11 @@ def _redact_unknown_diagnostic_text(text: str) -> str:
 
 def _diagnostic_field_name(value: Any) -> str:
     text = str(value)
-    normalized = text.lower().replace("-", "_").replace(".", "_")
-    if normalized in _SAFE_REDACTION_KEYS or normalized in _SAFE_DIAGNOSTIC_PATH_FIELDS:
+    if _is_safe_diagnostic_path_token(text):
         return text
+    normalized = _normalize_json_policy_key(text)
+    if normalized in _SAFE_REDACTION_KEYS or normalized in _SAFE_DIAGNOSTIC_PATH_FIELDS:
+        return normalized
     if normalized in {
         "serial",
         "raw_serial",
@@ -1647,17 +1659,17 @@ def _diagnostic_field_name(value: Any) -> str:
         "ro_serialno",
         "ro_boot_serialno",
     } or _unknown_sensitive_diagnostic_token(text) or _contains_public_serial_like_token(
-        text,
+        _normalize_serial_scan_text(text),
         allow_package_identifier=False,
         allow_mixed_alphanumeric=True,
         allow_grouped_mixed_serial=True,
     ):
         return "<redacted-serial>"
-    if _SECRET_KEY.search(text):
+    if _SECRET_KEY.search(normalized):
         return "<redacted-secret-field>"
-    if text.isalpha() and len(text) >= 9:
+    if normalized.isalpha() and len(normalized) >= 9:
         return "<redacted-serial>"
-    return text
+    return normalized
 
 
 def _sha(value: Any, name: str, errors: list[str], *, length: int = 64) -> None:
@@ -1744,10 +1756,13 @@ def _redaction_findings(
     allow_stable_identifier: bool = False,
     allow_mixed_alphanumeric: bool = True,
     allow_grouped_mixed_serial: bool = True,
+    _depth: int = 0,
     _schema_path: str | None = None,
 ) -> list[str]:
     budget = serial_scan_budget or _SerialScanBudget()
     schema_path = path if _schema_path is None else _schema_path
+    if _depth > _MAX_JSON_DEPTH:
+        return [f"redaction: {path}: JSON exceeds the maximum nesting depth of {_MAX_JSON_DEPTH}"]
     findings: list[str] = []
     if isinstance(value, dict):
         for key, child in value.items():
@@ -1794,6 +1809,7 @@ def _redaction_findings(
                     allow_stable_identifier=child_allows_stable_identifier,
                     allow_mixed_alphanumeric=child_allows_mixed_alphanumeric,
                     allow_grouped_mixed_serial=child_allows_grouped_mixed_serial,
+                    _depth=_depth + 1,
                     _schema_path=child_schema_path,
                 )
             )
@@ -1811,6 +1827,7 @@ def _redaction_findings(
                     allow_stable_identifier=allow_stable_identifier,
                     allow_mixed_alphanumeric=allow_mixed_alphanumeric,
                     allow_grouped_mixed_serial=allow_grouped_mixed_serial,
+                    _depth=_depth + 1,
                     _schema_path=f"{schema_path}[{index}]",
                 )
             )
@@ -3103,6 +3120,19 @@ def _sanitize_public_validation_errors(errors: Iterable[str]) -> list[str]:
 
 def _safe_diagnostic_value(value: Any) -> str:
     text = str(value)
+    normalized_policy_key = _normalize_json_policy_key(text)
+    if normalized_policy_key in {
+        "serial",
+        "raw_serial",
+        "device_serial",
+        "serial_number",
+        "serialno",
+        "ro_serialno",
+        "ro_boot_serialno",
+    }:
+        return "<redacted-serial>"
+    if _SECRET_KEY.search(normalized_policy_key):
+        return "<redacted-secret-field>"
     if _unknown_sensitive_diagnostic_token(text) or (text.isalpha() and len(text) >= 9 and text.islower()):
         return "<unknown-serial>"
     return _redact_unknown_diagnostic_text(text)
@@ -3294,6 +3324,8 @@ def _failure_evidence_errors(
     test: dict[str, Any],
 ) -> list[str]:
     errors: list[str] = []
+    if len(data) > _MAX_JSON_INPUT_BYTES:
+        return [f"{path} exceeds the bounded JSON input limit"]
     try:
         envelope = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
@@ -3329,10 +3361,15 @@ def _failure_evidence_errors(
 
 
 def _blocked_evidence_numeric_errors(data: bytes, path: str) -> list[str]:
+    if len(data) > _MAX_JSON_INPUT_BYTES:
+        return [f"{path} exceeds the bounded JSON input limit"]
     try:
         value = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return [f"{path} must contain valid UTF-8 JSON"]
+    structure_error = _json_structure_error(value, path)
+    if structure_error:
+        return [f"{structure_error}: {path}"]
     errors: list[str] = []
     allowed_fields = {
         *(_SAFE_DIAGNOSTIC_PATH_FIELDS),
@@ -3346,7 +3383,7 @@ def _blocked_evidence_numeric_errors(data: bytes, path: str) -> list[str]:
                 key_text = str(key)
                 safe_key_path = f"{child_path}.{_diagnostic_field_name(key_text)}"
                 if key_text not in allowed_fields:
-                    normalized_key = re.sub(r"[\s._-]+", "_", key_text.casefold())
+                    normalized_key = _normalize_json_policy_key(key_text)
                     if _SECRET_KEY.search(normalized_key):
                         errors.append(f"{safe_key_path} contains a secret-like field name")
                     else:

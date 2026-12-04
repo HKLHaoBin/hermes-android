@@ -703,6 +703,39 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         }
         self.assertEqual(matrix._redaction_findings(safe), [])
 
+    def test_structural_fail_and_blocked_diagnostics_normalize_policy_keys(self):
+        variants = ("t o k e n", "r a w _ s e r i a l", "to\u200bken")
+        for key in variants:
+            with self.subTest(key=key):
+                field_name = matrix._diagnostic_field_name(key)
+                safe_value = matrix._safe_diagnostic_value(key)
+                self.assertNotIn(key, field_name)
+                self.assertNotIn(key, safe_value)
+                self.assertIn(field_name, {"<redacted-secret-field>", "<redacted-serial>"})
+
+                structural_errors: list[str] = []
+                matrix._object_shape(
+                    {key: "token=opaque-secret"},
+                    "structured",
+                    required=set(),
+                    allowed=set(),
+                    errors=structural_errors,
+                )
+                failure_errors = matrix._failure_evidence_errors(
+                    json.dumps({"failure_class": "device", "message": "blocked", key: "opaque-secret"}).encode("utf-8"),
+                    "failure.json",
+                    test={"id": "RD-ID-01", "failure_class": "device"},
+                )
+                blocked_errors = matrix._blocked_evidence_numeric_errors(
+                    json.dumps({key: 7}).encode("utf-8"),
+                    "blocked.json",
+                )
+                for errors in (structural_errors, failure_errors, blocked_errors):
+                    rendered = "\n".join(errors)
+                    self.assertNotIn(key, rendered)
+                    self.assertNotIn("opaque-secret", rendered)
+                    self.assertNotIn("token=", rendered)
+
     def test_artifact_validation_sanitizes_undeclared_grouped_serial_keys(self):
         for raw_key in ("R58 M1234567", "R58\u2003M1234567"):
             with self.subTest(raw_key=raw_key):
@@ -730,7 +763,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertTrue(matrix._contains_public_serial_like_token("R58 M1234567"))
         self.assertTrue(matrix._contains_public_serial_like_token("abc123456789"))
         self.assertFalse(matrix._contains_public_serial_like_token("Ordinary prose describes a model with seven lights."))
-        raw_serials = ("test-R58M1234567", "android-R58M1234567", "R58 M1234567", "abc123456789", "ABCDEFGHI", "Abcdefghi1", "Abcdefgh1")
+        raw_serials = ("test-R58M1234567", "android-R58M1234567", "android-abc123456789", "R58 M1234567", "abc123456789", "ABCDEFGHI", "Abcdefghi1", "Abcdefgh1")
         for raw_serial in raw_serials:
             with self.subTest(raw_serial=raw_serial), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "A13-Google"
@@ -1511,6 +1544,66 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
             )
             self.assertEqual(next(item for item in updated["tests"] if item["id"] == "RD-ID-01")["status"], "BLOCKED")
 
+    def test_blocked_json_depth_is_bounded_through_record_and_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = receipt_fixture()
+            test = receipt["tests"][0]
+            test.update(status="BLOCKED", observed="Blocked", reason="Blocked evidence", failure_class="device")
+            nested: dict[str, object] = {}
+            cursor: dict[str, object] = nested
+            for _ in range(matrix._MAX_JSON_DEPTH + 8):
+                child: dict[str, object] = {}
+                cursor["nested"] = child
+                cursor = child
+            cursor["value"] = 7
+            evidence_path = root / "deep-blocked.json"
+            evidence_path.write_text(json.dumps(nested), encoding="utf-8")
+            test["evidence"] = [{
+                "path": evidence_path.name,
+                "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+                "kind": "json",
+            }]
+            receipt["aggregate_status"] = "BLOCKED"
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            original = receipt_path.read_text(encoding="utf-8")
+
+            errors = matrix.validate_receipt(receipt, receipt_root=root, check_evidence=True)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertIn("maximum JSON nesting depth", rendered)
+            self.assertNotIn("RecursionError", rendered)
+            self.assertNotIn("Traceback", rendered)
+            with self.assertRaises(matrix.HarnessError) as raised:
+                matrix.record_test(
+                    receipt_path,
+                    "RD-ID-01",
+                    status="BLOCKED",
+                    observed="Blocked",
+                    reason="Blocked evidence",
+                    failure_class="device",
+                    evidence_paths=[evidence_path],
+                    evidence_kinds=["json"],
+                )
+            record_error = str(raised.exception)
+            self.assertIn("maximum JSON nesting depth", record_error)
+            self.assertNotIn("RecursionError", record_error)
+            self.assertNotIn("Traceback", record_error)
+            self.assertEqual(receipt_path.read_text(encoding="utf-8"), original)
+
+            gate = matrix.evaluate_gate(
+                [receipt],
+                matrix.load_matrix(matrix.DEFAULT_MATRIX_PATH),
+                receipt_roots=[root],
+                expected_artifact=artifact_fixture(),
+                expected_run_id="12345",
+            )
+            gate_text = json.dumps(gate)
+            self.assertEqual(gate["status"], "BLOCKED")
+            self.assertNotIn("RecursionError", gate_text)
+            self.assertNotIn("Traceback", gate_text)
+
     def test_pass_structured_evidence_rejects_numeric_serials_before_record_and_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1709,7 +1802,7 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn(raw_token, stderr.getvalue())
 
     def test_adb_diagnostics_redact_ascii_and_unicode_whitespace_grouped_serials(self):
-        for grouped in ("R58 M1234567", "R58\tM1234567", "R58\u2003M1234567", "abc123456789"):
+        for grouped in ("R58 M1234567", "R58\tM1234567", "R58\u2003M1234567", "abc123456789", "android-abc123456789"):
             with self.subTest(grouped=grouped):
                 diagnostic = matrix._sanitize_adb_diagnostic(f"adb failed for {grouped}")
                 self.assertNotIn(grouped, diagnostic)
@@ -1866,9 +1959,18 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 allow_stable_identifier=True,
             )
         )
+        for field in ("device_id", "model"):
+            receipt = receipt_fixture()
+            receipt["device"][field] = "android-abc123456789"
+            errors = matrix.validate_receipt(receipt)
+            rendered = "\n".join(errors)
+            self.assertTrue(errors)
+            self.assertNotIn("android-abc123456789", rendered)
         for field, value in (
             ("filename", "hermes-android-abc123456789.apk"),
             ("payload_id", "abc123456789-0123456789ab-webui-0123456789abcdef"),
+            ("filename", "hermes-android-android-abc123456789.apk"),
+            ("payload_id", "android-abc123456789-0123456789ab-webui-0123456789abcdef"),
         ):
             with self.subTest(field=field):
                 artifact = artifact_fixture()
@@ -1879,6 +1981,30 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
                 errors = matrix.validate_release_artifact(artifact)
                 self.assertTrue(errors)
                 self.assertNotIn(value, "\n".join(errors))
+
+    def test_filename_suffix_exemption_does_not_hide_serial_like_basename(self):
+        for value in ("abc123456789.log", "android-abc123456789.json"):
+            with self.subTest(value=value):
+                self.assertTrue(matrix._unknown_sensitive_diagnostic_token(value))
+                self.assertNotIn(value, matrix._safe_diagnostic_value(value))
+                self.assertNotIn(value, matrix._redact_unknown_diagnostic_text(f"invalid evidence: {value}"))
+                artifact = artifact_fixture()
+                artifact["apk"]["filename"] = value
+                errors = matrix.validate_release_artifact(artifact)
+                self.assertTrue(errors)
+                self.assertNotIn(value, "\n".join(errors))
+                stderr = io.StringIO()
+                with patch("sys.stderr", stderr):
+                    exit_code = matrix.main([
+                        "record", "--receipt", "missing-receipt.json", "--test-id", value,
+                        "--status", "PASS", "--observed", "observed", "--reason", "reason",
+                    ])
+                self.assertEqual(exit_code, matrix.EXIT_FAIL)
+                self.assertNotIn(value, stderr.getvalue())
+        for safe in ("evidence/RD-JOB-01.json", "safe.log"):
+            with self.subTest(safe=safe):
+                self.assertFalse(matrix._unknown_sensitive_diagnostic_token(safe))
+                self.assertEqual(matrix._safe_diagnostic_value(safe), safe)
 
     def test_release_filename_rejects_unicode_format_and_whitespace_spoofing(self):
         for filename in (
