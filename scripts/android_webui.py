@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server
 from api.auth import _auth_cookie_header, create_session, is_auth_enabled
 from api.config import verify_hermes_imports
+from android_gateway_bridge import install as install_gateway_bridge
 
 
 class AndroidServer(server.QuietHTTPServer):
@@ -29,4 +30,5 @@ class AndroidServer(server.QuietHTTPServer):
 
 
 server.QuietHTTPServer = AndroidServer
+install_gateway_bridge(server)
 server.main()

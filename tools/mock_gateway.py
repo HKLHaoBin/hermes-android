@@ -17,6 +17,8 @@ import time
 UI = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 9119
 TOKEN = "test-token"
+SHELL_ORIGIN = "http://hermes.localhost:19123"
+AUTH_COOKIE = os.environ.get("MOCK_AUTH_COOKIE", "hermes_session=smoke-token")
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MIME = {"html": "text/html", "js": "text/javascript", "css": "text/css", "json": "application/json"}
 
@@ -26,6 +28,14 @@ SESSIONS = {"stored-1": {"title": "旧会话：安装 Python 包", "messages": [
     {"role": "tool", "name": "terminal", "context": "df -h", "text": "Filesystem  Size  Used\n/data  110G  52G"},
     {"role": "assistant", "text": "**/data** 分区共 110G，已用 52G。"},
 ]}}
+
+
+def cookie_value(header, name):
+    for part in str(header or "").split(";"):
+        key, separator, value = part.strip().partition("=")
+        if separator and key == name:
+            return value
+    return ""
 
 
 async def http_response(writer, code, ctype, body, extra=""):
@@ -141,7 +151,8 @@ async def gateway(reader, writer):
             result = {"session_id": "live-r", "stored_session_id": params["session_id"], "message_count": len(s["messages"]),
                       "messages": s["messages"], "info": {"model": "deepseek-chat", "title": s["title"]}, "running": False}
         elif method == "prompt.submit":
-            result = {"status": "streaming"}
+            counter["n"] += 1
+            result = {"status": "streaming", "stream_id": f"mock-stream-{counter['n']}"}
             asyncio.ensure_future(turn(params["session_id"], params.get("text")))
         elif method == "session.close" or method == "session.interrupt":
             result = {}
@@ -159,8 +170,14 @@ async def handle(reader, writer):
     headers = {l.split(":", 1)[0].lower(): l.split(":", 1)[1].strip() for l in lines[1:] if ":" in l}
     path = target.split("?", 1)[0]
     if path == "/api/ws":
-        if f"token={TOKEN}" not in target:
-            await http_response(writer, 403, "text/plain", "bad token")
+        origin = headers.get("origin", "")
+        cookie = headers.get("cookie", "")
+        allowed_origins = {SHELL_ORIGIN}
+        configured_cookie_value = cookie_value(AUTH_COOKIE, "hermes_session")
+        cookie_ok = bool(configured_cookie_value) and \
+            cookie_value(cookie, "hermes_session") == configured_cookie_value
+        if origin not in allowed_origins or not cookie_ok:
+            await http_response(writer, 403, "text/plain", "authentication or origin rejected")
             writer.close()
             return
         accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + GUID).encode()).digest()).decode()

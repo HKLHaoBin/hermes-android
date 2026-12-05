@@ -37,7 +37,12 @@ class PayloadInstaller(private val context: Context) {
         installedId() != manifest.getString("payload_id") || !File(root, manifest.getJSONObject("launcher").getString("python")).exists()
 
     /** Blocking; call from a worker thread. [progress] gets 0..1 and a short label. */
-    fun install(manifest: JSONObject, progress: (Float, String) -> Unit) {
+    fun install(
+        manifest: JSONObject,
+        progress: (Float, String) -> Unit,
+        shouldContinue: () -> Boolean = { true },
+    ) {
+        check(shouldContinue()) { "runtime install cancelled" }
         val files = context.filesDir
         val staging = File(files, "hermes-agent.staging")
         val old = File(files, "hermes-agent.old")
@@ -53,6 +58,7 @@ class PayloadInstaller(private val context: Context) {
 
         ZipInputStream(BufferedInputStream(context.assets.open(ZIP_ASSET), 1 shl 20)).use { zip ->
             while (true) {
+                check(shouldContinue()) { "runtime install cancelled" }
                 val entry = zip.nextEntry ?: break
                 val name = entry.name
                 checkEntryName(name)
@@ -64,6 +70,7 @@ class PayloadInstaller(private val context: Context) {
                 out.parentFile?.mkdirs()
                 FileOutputStream(out).use { fos ->
                     while (true) {
+                        check(shouldContinue()) { "runtime install cancelled" }
                         val n = zip.read(buffer)
                         if (n < 0) break
                         fos.write(buffer, 0, n)
@@ -88,6 +95,7 @@ class PayloadInstaller(private val context: Context) {
         progress(0.97f, "配置运行环境")
         val rewrite = manifest.getJSONArray("rewrite")
         for (i in 0 until rewrite.length()) {
+            check(shouldContinue()) { "runtime install cancelled" }
             val file = File(staging, rewrite.getString(i))
             if (!file.isFile) continue
             // ISO-8859-1 round-trips arbitrary bytes; the placeholders are ASCII.
@@ -98,6 +106,7 @@ class PayloadInstaller(private val context: Context) {
 
         val links = manifest.getJSONArray("symlinks")
         for (i in 0 until links.length()) {
+            check(shouldContinue()) { "runtime install cancelled" }
             val pair = links.getJSONArray(i)
             val link = File(staging, pair.getString(0))
             val target = resolve(pair.getString(1))
@@ -112,6 +121,7 @@ class PayloadInstaller(private val context: Context) {
 
         val executables = manifest.getJSONArray("executables")
         for (i in 0 until executables.length()) {
+            check(shouldContinue()) { "runtime install cancelled" }
             val file = File(staging, executables.getString(i))
             if (file.isFile) {
                 try {
@@ -124,12 +134,14 @@ class PayloadInstaller(private val context: Context) {
 
         File(staging, ID_FILE).writeText(manifest.getString("payload_id"))
 
+        check(shouldContinue()) { "runtime install cancelled" }
         progress(0.99f, "切换运行环境")
         if (root.exists() && !root.renameTo(old)) {
             FileTools.deleteTree(root)
         }
         if (!staging.renameTo(root)) throw IOException("无法启用新的运行环境")
         FileTools.deleteTree(old)
+        check(shouldContinue()) { "runtime install cancelled" }
         progress(1f, "运行环境已就绪")
     }
 
