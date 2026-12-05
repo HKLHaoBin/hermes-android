@@ -492,14 +492,16 @@ object AgentJobCoordinator {
         val schedule = ledger?.scheduleForJob(record.profileId, record.jobId) ?: return null
         val payload = loadPayloadLocked(record, schedule) ?: return null
         val expectedIdentity = payload.runIdentity()
-        if (expectedIdentity == null && payload.admissionPending && action == JobAction.CANCEL) {
-            // A lost chat/start response can leave an admitted run without its
-            // owner tuple. Persist cancellation custody instead of deleting the
-            // native payload or settling the UI handoff locally.
+        if (expectedIdentity == null && action == JobAction.CANCEL &&
+            (payload.admissionPending || payload.mode == AgentJobMode.UI_HANDOFF)
+        ) {
+            // A lost chat/start response or a UI handoff cancellation race can
+            // leave an admitted run without its owner tuple. Persist cancellation
+            // custody instead of deleting the payload or settling locally.
             val persistedCancellation = runCatching {
                 payloadStore!!.save(
                     schedule.payloadRef,
-                    payload.copy(pendingAction = "cancel"),
+                    payload.copy(pendingAction = "cancel", admissionPending = true),
                 )
             }.isSuccess
             if (!persistedCancellation) return false

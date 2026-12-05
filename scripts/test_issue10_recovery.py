@@ -320,6 +320,20 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("controlJobs.clear()", operation(COORDINATOR, "invalidateWorkerLocked"))
         self.assertIn("if (record.jobId in controlJobs) continue", operation(COORDINATOR, "tick"))
 
+    def test_ui_handoff_cancel_before_admission_marker_retains_custody(self):
+        control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
+        self.assertIn("payload.mode == AgentJobMode.UI_HANDOFF", control)
+        self.assertIn("payload.admissionPending || payload.mode == AgentJobMode.UI_HANDOFF", control)
+        self.assertIn('payload.copy(pendingAction = "cancel", admissionPending = true)', control)
+        self.assertIn("markRecoveryNeeded", control)
+        custody_branch = control[control.index("if (expectedIdentity == null && action == JobAction.CANCEL"):control.index("if (expectedIdentity == null) return null")]
+        self.assertNotIn("finishLocked", custody_branch)
+        cancel = operation(COORDINATOR, "cancelJob")
+        self.assertLess(
+            cancel.index("requestQueuedBoundActionLocked(current, JobAction.CANCEL)"),
+            cancel.index("finishLocked(current, JobState.CANCELLED"),
+        )
+
     def test_known_completed_bound_control_settles_through_the_revision_guard(self):
         control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
         settled = control[control.index("if (settled != null)"):]

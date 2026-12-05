@@ -30,6 +30,7 @@ _STREAM_CURSORS: dict[str, str] = {}
 _STREAM_OWNERS: dict[str, tuple[Any, str]] = {}
 _STREAM_EPOCHS: dict[str, str] = {}
 _STREAM_OPERATION_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
+_STREAM_HISTORY_LIMIT = 256
 _OWNER_KEYS = ("run_id", "mirror_token", "stream_id", "execution_generation")
 _SAFE_OWNER_KEYS = ("run_id", "stream_id")
 _RETRYABLE_PROMPT_409_CODES = frozenset({
@@ -67,6 +68,29 @@ def _stream_operation_lock(stream_id: str):
                     _STREAM_OPERATION_LOCKS.pop(stream_id, None)
                 else:
                     _STREAM_OPERATION_LOCKS[stream_id] = (lock, refs)
+
+
+def _stream_owner_is_active_locked(stream_id: str) -> bool:
+    owner = _STREAM_OWNERS.get(stream_id)
+    if owner is None:
+        return False
+    closed = getattr(owner[0], "closed", None)
+    return not (closed is not None and closed.is_set())
+
+
+def _trim_inactive_stream_history_locked() -> None:
+    while len(_STREAM_EPOCHS) > _STREAM_HISTORY_LIMIT:
+        oldest = next((sid for sid in _STREAM_EPOCHS if not _stream_owner_is_active_locked(sid)), None)
+        if oldest is None:
+            break
+        _STREAM_EPOCHS.pop(oldest, None)
+        _STREAM_CURSORS.pop(oldest, None)
+        _STREAM_OWNERS.pop(oldest, None)
+    while len(_STREAM_CURSORS) > _STREAM_HISTORY_LIMIT:
+        oldest = next((sid for sid in _STREAM_CURSORS if not _stream_owner_is_active_locked(sid)), None)
+        if oldest is None:
+            break
+        _STREAM_CURSORS.pop(oldest, None)
 
 
 def _json_body(body: bytes) -> Any:
@@ -934,10 +958,7 @@ class _GatewayBridge:
                 token = uuid.uuid4().hex
                 _STREAM_OWNERS[stream_id] = (self, token)
                 _STREAM_EPOCHS[stream_id] = token
-                while len(_STREAM_EPOCHS) > 256:
-                    oldest = next(iter(_STREAM_EPOCHS))
-                    _STREAM_EPOCHS.pop(oldest, None)
-                    _STREAM_CURSORS.pop(oldest, None)
+                _trim_inactive_stream_history_locked()
                 self.stream_tokens[stream_id] = token
                 self.stream_pending[stream_id] = []
                 self.stream_ids.add(stream_id)
@@ -980,8 +1001,7 @@ class _GatewayBridge:
                     return
             _STREAM_CURSORS[sid] = event_id
             # Checkpoints contain opaque IDs only, not prompts or event bodies.
-            while len(_STREAM_CURSORS) > 256:
-                _STREAM_CURSORS.pop(next(iter(_STREAM_CURSORS)))
+            _trim_inactive_stream_history_locked()
 
     def _deliver_sse(self, event: str, raw: str, session_id: str, stream_id: str, token: str, event_id: str | None) -> bool:
         with _stream_operation_lock(stream_id):

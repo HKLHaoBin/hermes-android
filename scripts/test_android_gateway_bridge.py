@@ -20,6 +20,7 @@ from android_gateway_bridge import (
     BridgeHttpError,
     _GatewayBridge,
     _STREAM_CURSORS,
+    _STREAM_CURSOR_LOCK,
     _STREAM_OWNERS,
     _STREAM_EPOCHS,
     _STREAM_OPERATION_LOCKS,
@@ -321,6 +322,34 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             first.close()
             if second is not None:
                 second.close()
+
+    def test_live_stream_epoch_and_cursor_survive_more_than_256_other_claims(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        stream_ids = ["live-stream"]
+        try:
+            live_token = bridge._claim_stream("live-stream")
+            bridge.stream_pending["live-stream"] = ["live-stream:1"]
+            _STREAM_CURSORS["live-stream"] = "live-stream:0"
+            for index in range(257):
+                stream_id = f"other-stream-{index}"
+                stream_ids.append(stream_id)
+                bridge._claim_stream(stream_id)
+            bridge._ack_stream({
+                "stream_id": "live-stream",
+                "subscription_id": live_token,
+                "event_id": "live-stream:1",
+            })
+            self.assertEqual(_STREAM_EPOCHS.get("live-stream"), live_token)
+            self.assertEqual(_STREAM_CURSORS.get("live-stream"), "live-stream:1")
+        finally:
+            with _STREAM_CURSOR_LOCK:
+                for stream_id in stream_ids:
+                    _STREAM_CURSORS.pop(stream_id, None)
+                    _STREAM_EPOCHS.pop(stream_id, None)
+                    _STREAM_OWNERS.pop(stream_id, None)
 
     def test_prompt_recovery_deduplicates_and_uses_unique_ids(self):
         handler = types.SimpleNamespace(
