@@ -321,6 +321,14 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("if (record.jobId in controlJobs) continue", operation(COORDINATOR, "tick"))
 
     def test_ui_handoff_cancel_before_admission_marker_retains_custody(self):
+        activate = operation(COORDINATOR, "activateJob")
+        self.assertIn("enableScheduleLocked", activate)
+        self.assertIn("wakeService()", activate)
+        execute = operation(COORDINATOR, "execute")
+        self.assertLess(
+            execute.index("val marked = boundPayload.copy(admissionPending = true)"),
+            execute.index("val recovered = recoverUiHandoffIdentity(client, binding)"),
+        )
         control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
         self.assertIn("payload.mode == AgentJobMode.UI_HANDOFF", control)
         self.assertIn("payload.admissionPending || payload.mode == AgentJobMode.UI_HANDOFF", control)
@@ -333,6 +341,10 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
             cancel.index("requestQueuedBoundActionLocked(current, JobAction.CANCEL)"),
             cancel.index("finishLocked(current, JobState.CANCELLED"),
         )
+        binding = operation(COORDINATOR, "bindUiStream")
+        self.assertIn('pendingAction = "cancel"', binding)
+        self.assertIn("payloadStore!!.save(schedule.payloadRef, boundPayload)", binding)
+        self.assertIn("requestLateBoundCancellationLocked", binding)
 
     def test_known_completed_bound_control_settles_through_the_revision_guard(self):
         control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
