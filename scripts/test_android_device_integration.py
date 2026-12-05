@@ -591,6 +591,20 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
                 {"application_id": "io.github.hkhaobin.hermeswebui", "version_code": 99, "version_name": "0.1.2"},
             )
 
+    def test_payload_manifest_sidecars_are_read_with_the_json_size_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bounded = root / "payload.json"
+            bounded.write_bytes(b"{}")
+            self.assertEqual(artifact_verifier._read_bounded_file(bounded, "payload manifest"), b"{}")
+            for name in ("payload.json", "payload-artifact.json"):
+                path = root / name
+                path.write_bytes(b"x" * (artifact_verifier._MAX_JSON_INPUT_BYTES + 1))
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(matrix.HarnessError, "bounded JSON input limit") as raised:
+                        artifact_verifier._read_bounded_file(path, name)
+                    self.assertNotIn("x" * 128, str(raised.exception))
+
     def test_publish_verifier_rejects_noncanonical_apk_filename_before_rebinding(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

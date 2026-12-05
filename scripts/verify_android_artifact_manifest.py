@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from android_device_matrix import EXIT_USAGE, HarnessError, _ArgumentUsageError, _SafeArgumentParser, _artifact_redaction_errors, _safe_diagnostic_value, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
+from android_device_matrix import EXIT_USAGE, HarnessError, _ArgumentUsageError, _MAX_JSON_INPUT_BYTES, _SafeArgumentParser, _artifact_redaction_errors, _safe_diagnostic_value, _safe_path_diagnostic, load_json, sha256_file, validate_release_artifact
 
 
 _PACKAGE_BADGING = re.compile(
@@ -33,6 +33,17 @@ def _read_text(path: Path, label: str) -> str:
     if not value:
         raise HarnessError(f"{label} is empty: {_safe_path_diagnostic(path)}")
     return value
+
+
+def _read_bounded_file(path: Path, label: str) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(_MAX_JSON_INPUT_BYTES + 1)
+    except OSError as exc:
+        raise HarnessError(f"cannot read {label}: {_safe_path_diagnostic(path)}: {type(exc).__name__}") from exc
+    if len(data) > _MAX_JSON_INPUT_BYTES:
+        raise HarnessError(f"{label} exceeds the bounded JSON input limit: {_safe_path_diagnostic(path)}")
+    return data
 
 
 def parse_aapt_badging(output: str) -> dict[str, Any]:
@@ -227,14 +238,10 @@ def verify_manifest(
         runtime_sha256=runtime_meta.get("sha256"),
         runtime_source_commit=install_stamp.get("commit"),
     )
-    try:
-        payload_digest = hashlib.sha256(payload_manifest_path.read_bytes()).hexdigest()
-    except OSError as exc:
-        raise HarnessError(f"cannot read payload manifest: {_safe_path_diagnostic(payload_manifest_path)}: {type(exc).__name__}") from exc
-    try:
-        payload_artifact_digest = hashlib.sha256(payload_artifact_manifest_path.read_bytes()).hexdigest()
-    except OSError as exc:
-        raise HarnessError(f"cannot read payload artifact manifest: {_safe_path_diagnostic(payload_artifact_manifest_path)}: {type(exc).__name__}") from exc
+    payload_digest = hashlib.sha256(_read_bounded_file(payload_manifest_path, "payload manifest")).hexdigest()
+    payload_artifact_digest = hashlib.sha256(
+        _read_bounded_file(payload_artifact_manifest_path, "payload artifact manifest")
+    ).hexdigest()
     if payload_digest != payload_artifact_digest:
         errors.append("payload manifest in apk artifact differs from payload Actions artifact")
     runtime = manifest["runtime"]

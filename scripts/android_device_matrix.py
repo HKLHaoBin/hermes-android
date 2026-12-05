@@ -5168,12 +5168,12 @@ def capture_receipt(
         raise BlockedError("device properties identify an emulator/test endpoint")
     abi = _first_abi(props.get("ro.product.cpu.abilist", ""))
     api_level_text = props.get("ro.build.version.sdk", "")
-    if not api_level_text.isdigit():
+    if re.fullmatch(r"[0-9]{1,3}", api_level_text) is None:
         raise BlockedError("cannot capture exact ro.build.version.sdk")
     api_level = int(api_level_text)
     if abi != "arm64-v8a" or api_level not in {33, 34, 35, 36}:
         safe_abi = _redact_unknown_diagnostic_text(f"abi={abi}").removeprefix("abi=")
-        raise BlockedError(f"device is outside Issue #14 M0 API/ABI scope: abi={safe_abi!r}, api={api_level}")
+        raise BlockedError(f"device is outside Issue #14 M0 API/ABI scope: abi={safe_abi!r}, api=<out-of-scope>")
     manufacturer = props.get("ro.product.manufacturer", "")
     oem = _normalize_oem(manufacturer)
     matrix_data = matrix or load_matrix()

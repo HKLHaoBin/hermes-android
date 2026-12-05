@@ -4143,6 +4143,32 @@ class AndroidDeviceMatrixTests(unittest.TestCase):
         self.assertNotIn(raw_abi, str(raised.exception))
         self.assertIn("<unknown-serial>", str(raised.exception))
 
+    def test_capture_bounds_and_sanitizes_untrusted_sdk_values(self):
+        for raw_sdk in ("123456789", "9" * 4096, "abcdef123"):
+            getprop = "\n".join(
+                (
+                    "[ro.product.cpu.abilist]: [arm64-v8a]",
+                    f"[ro.build.version.sdk]: [{raw_sdk}]",
+                    "[ro.product.manufacturer]: [Google]",
+                )
+            )
+            with self.subTest(raw_sdk=raw_sdk), tempfile.TemporaryDirectory() as tmp:
+                with patch.object(matrix, "list_adb_devices", return_value=[{"serial": "R58M1234567", "state": "device"}]), \
+                     patch.object(matrix, "_run_adb", return_value=getprop):
+                    with self.assertRaises(matrix.BlockedError) as raised:
+                        matrix.capture_receipt(
+                            artifact=artifact_fixture(),
+                            output=Path(tmp) / "receipt.json",
+                            slot_id="A13-Google",
+                            serial="R58M1234567",
+                            adb="adb",
+                            operator_id="operator",
+                            authorization_ref="auth-record",
+                            backend_id="controlled",
+                        )
+                self.assertNotIn(raw_sdk, str(raised.exception))
+                self.assertNotIn("ValueError", str(raised.exception))
+
     def test_capture_redacts_structured_getprop_abi_and_slot_oem_errors(self):
         cases = (
             ("A13-Google", "foo-Abcdefghi-bar", "Google"),
