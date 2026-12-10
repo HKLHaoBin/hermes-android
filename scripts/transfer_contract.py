@@ -385,6 +385,7 @@ _SECRET_KEY_NAMES = {
     "access_token",
     "api_key",
     "apikey",
+    "api_keys",
     "auth",
     "auth_header",
     "auth_headers",
@@ -402,44 +403,91 @@ _SECRET_KEY_NAMES = {
     "password",
     "passwd",
     "private_key",
+    "private_signing_key",
     "refresh_token",
     "secret",
     "signing_key",
     "token",
+    "tokens",
+    "passwords",
+    "secrets",
+    "credentials",
+    "private_keys",
+    "signing_keys",
+    "keystores",
 }
 _SECRET_KEY_SUFFIXES = (
     "_access_token",
+    "_access_tokens",
     "_api_key",
     "_auth_header",
     "_authorization",
     "_client_secret",
     "_cookie",
+    "_credentials",
+    "_client_secrets",
+    "_keystore",
+    "_keystores",
     "_password",
+    "_passwords",
     "_private_key",
+    "_private_keys",
     "_refresh_token",
+    "_refresh_tokens",
     "_secret",
+    "_secrets",
+    "_signing_key",
+    "_signing_keys",
     "_token",
+    "_tokens",
 )
 _SECRET_PATH = re.compile(
     r"(?:^|[\\/])(?:[^\\/]*\.env(?:\.[^\\/]*)?|[^\\/]+\.(?:jks|keystore))$",
     re.I,
 )
 _SENSITIVE_TEXT = re.compile(
-    r"(?:authorization\s*:\s*(?:bearer|basic)\s+\S+|"
-    r"cookie\s*:\s*\S+|"
-    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token)\s*[:=]\s*\S+)",
+    r"(?:[\"']?(?:auth[_-]?header|authorization[_-]?header|authorization)[\"']?\s*[:=]\s*[\"']?\S+|"
+    r"[\"']?cookie[\"']?\s*:\s*[\"']?\S+|"
+    r"[\"']?(?:api[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|tokens?|passwords?|passwd|secrets?|client[_-]?secrets?|credentials?|private[_-]?keys?|signing[_-]?keys?|keystores?)[\"']?\s*[:=]\s*[\"']?\S+)",
+    re.I,
+)
+_COMPACT_SECRET_KEY = re.compile(
+    r"(?:apikeys?|accesstokens?|refreshtokens?|authheaders?|authorizationheaders?|"
+    r"authorizationvalues?|clientsecrets?|privatekeys?|signingkeys?)",
     re.I,
 )
 _DROP = object()
 
 
 def _normalized_key(key: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
+    separated = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)
+    separated = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", separated)
+    return re.sub(r"[^a-z0-9]+", "_", separated.lower()).strip("_")
 
 
 def _is_secret_key(key: str) -> bool:
     normalized = _normalized_key(key)
-    return normalized in _SECRET_KEY_NAMES or normalized.endswith(_SECRET_KEY_SUFFIXES)
+    parts = normalized.split("_")
+    sensitive_parts = {
+        "authorization", "auth", "cookie", "credential",
+        "credentials", "keystore", "keystores", "key", "password", "passwords", "passwd",
+        "secret", "secrets", "token", "tokens",
+    }
+    sensitive_pairs = {
+        ("api", "key"), ("api", "keys"), ("access", "token"), ("access", "tokens"),
+        ("refresh", "token"), ("refresh", "tokens"), ("auth", "header"), ("auth", "headers"),
+        ("authorization", "header"), ("authorization", "headers"),
+        ("authorization", "value"), ("authorization", "values"),
+        ("client", "secret"), ("client", "secrets"),
+        ("private", "key"), ("private", "keys"), ("signing", "key"), ("signing", "keys"),
+    }
+    return (
+        normalized in _SECRET_KEY_NAMES
+        or normalized.endswith(_SECRET_KEY_SUFFIXES)
+        or _COMPACT_SECRET_KEY.search(normalized.replace("_", "")) is not None
+        or any(part in sensitive_parts for part in parts if part not in {"id", "name"})
+        or any(pair in zip(parts, parts[1:]) for pair in sensitive_pairs)
+    )
 
 
 def _is_secret_path(value: str) -> bool:
@@ -457,6 +505,19 @@ def _secret_ref_from(value: Any) -> str | None:
         if key in value and _valid_secret_ref(value[key]):
             return value[key]
     return None
+
+
+class _DuplicateJsonKeyError(ValueError):
+    pass
+
+
+def _json_object_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJsonKeyError(key)
+        result[key] = value
+    return result
 
 
 @dataclass(frozen=True)
@@ -487,6 +548,41 @@ def sanitize_transfer_data(
         redacted.append(path)
         return _DROP
 
+    def retain_references(current: Any, path: str) -> Any:
+        if isinstance(current, dict):
+            direct_reference = _secret_ref_from(current)
+            if direct_reference is not None:
+                for extra_key in sorted(current):
+                    if _normalized_key(extra_key) not in {"secret_ref", "secret_reference"}:
+                        redact(f"{path}.{extra_key}", "secret material beside reference")
+                return {"secret_ref": direct_reference}
+            result: dict[str, Any] = {}
+            for key in sorted(current):
+                if not isinstance(key, str):
+                    raise TransferValidationError(f"{path} contains a non-string object key")
+                child = retain_references(current[key], f"{path}.{key}")
+                if child is not _DROP:
+                    result[key] = child
+            return result if result else _DROP
+        if isinstance(current, list):
+            result = []
+            for index, item in enumerate(current):
+                child = retain_references(item, f"{path}[{index}]")
+                if child is not _DROP:
+                    result.append(child)
+            return result if result else _DROP
+        if isinstance(current, str):
+            try:
+                decoded = json.loads(
+                    current,
+                    object_pairs_hook=_json_object_no_duplicates,
+                )
+            except (TypeError, json.JSONDecodeError, _DuplicateJsonKeyError):
+                decoded = None
+            if isinstance(decoded, (dict, list)):
+                return retain_references(decoded, path)
+        return redact(path, "secret material without an explicit reference")
+
     def visit(current: Any, path: str, *, key_context: str | None = None) -> Any:
         if current is None or isinstance(current, (bool, int)):
             return current
@@ -497,6 +593,20 @@ def sanitize_transfer_data(
         if isinstance(current, str):
             if _is_secret_path(current):
                 return redact(path, "secret file path")
+            try:
+                decoded = json.loads(
+                    current,
+                    object_pairs_hook=_json_object_no_duplicates,
+                )
+            except _DuplicateJsonKeyError:
+                return redact(path, "duplicate JSON object key")
+            except (TypeError, json.JSONDecodeError):
+                decoded = None
+            if isinstance(decoded, (dict, list)):
+                sanitized = visit(decoded, path)
+                if sanitized != decoded:
+                    return redact(path, "serialized JSON secret material")
+                return current
             if _SENSITIVE_TEXT.search(current):
                 return redact(path, "credential or authorization text")
             return current
@@ -521,15 +631,9 @@ def sanitize_transfer_data(
                     else:
                         child = raw
                 elif _is_secret_key(key) or _is_secret_path(key):
-                    reference = _secret_ref_from(raw)
-                    if reference is not None:
-                        if isinstance(raw, dict):
-                            for extra_key in sorted(raw):
-                                if _normalized_key(extra_key) not in {"secret_ref", "secret_reference"}:
-                                    extra = redact(f"{child_path}.{extra_key}", "secret material beside reference")
-                                    if extra is _DROP:
-                                        continue
-                        child = {"secret_ref": reference}
+                    reference_only = retain_references(raw, child_path)
+                    if reference_only is not _DROP:
+                        child = reference_only
                     else:
                         child = redact(child_path, "secret key or value")
                 else:
@@ -670,6 +774,10 @@ class TransferManifest:
         if self.format_name != FORMAT_NAME:
             raise TransferValidationError(f"unsupported format name: {self.format_name}")
         _require_version(self.format_version, "format.version")
+        if self.format_version > CURRENT_FORMAT_VERSION:
+            raise UnknownFutureVersionError(
+                f"unknown future format version: {self.format_version}"
+            )
         if not isinstance(self.producer, ProducerIdentity) or not isinstance(self.runtime, RuntimeIdentity):
             raise TransferValidationError("manifest identities are invalid")
         object.__setattr__(self, "capabilities", _string_tuple(self.capabilities, "capabilities"))
@@ -710,13 +818,35 @@ class TransferManifest:
         metadata_ids = tuple(item.section_id for item in self.sections)
         if metadata_ids != self.selected_sections:
             raise TransferValidationError("section metadata order does not match selected sections")
+        positions = {section_id: index for index, section_id in enumerate(metadata_ids)}
+        metadata_by_id = {item.section_id: item for item in self.sections}
         for metadata in self.sections:
             if not set(metadata.dependencies) <= selected:
                 raise TransferValidationError(
                     f"{metadata.section_id} has a dependency outside selected sections"
                 )
+            definition = DEFAULT_SECTION_REGISTRY.get(metadata.section_id)
+            if definition is not None and tuple(metadata.dependencies) != tuple(definition.dependencies):
+                raise TransferValidationError(
+                    f"{metadata.section_id} dependencies do not match the section registry"
+                )
+        reachable = set(requested)
+        frontier = list(requested)
+        while frontier:
+            section_id = frontier.pop()
+            for dependency in metadata_by_id[section_id].dependencies:
+                if dependency not in reachable:
+                    reachable.add(dependency)
+                    frontier.append(dependency)
+        if reachable != selected:
+            raise TransferValidationError("selected sections are not the requested dependency closure")
+        for metadata in self.sections:
             if metadata.section_id in metadata.dependencies:
                 raise TransferValidationError(f"{metadata.section_id} depends on itself")
+            if any(positions[dependency] >= positions[metadata.section_id] for dependency in metadata.dependencies):
+                raise TransferValidationError(
+                    f"{metadata.section_id} dependencies must precede the section"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -873,6 +1003,11 @@ class TransferPackage:
         metadata_by_id = {metadata.section_id: metadata for metadata in self.manifest.sections}
         for section in self.sections:
             metadata = metadata_by_id[section.section_id]
+            definition = DEFAULT_SECTION_REGISTRY.get(section.section_id)
+            if definition is not None and section.schema_version > definition.schema_version:
+                raise UnknownFutureVersionError(
+                    f"unknown future section version for {section.section_id}: {section.schema_version}"
+                )
             if section.schema_version != metadata.schema_version:
                 raise TransferValidationError(f"schema version mismatch for {section.section_id}")
             data_bytes = canonical_json_bytes(section.data)
@@ -905,7 +1040,12 @@ class TransferPackage:
     @classmethod
     def from_json(cls, value: bytes | str) -> "TransferPackage":
         try:
-            decoded = json.loads(value)
+            decoded = json.loads(
+                value,
+                object_pairs_hook=_json_object_no_duplicates,
+            )
+        except _DuplicateJsonKeyError as exc:
+            raise TransferValidationError("duplicate package JSON object key") from exc
         except (TypeError, json.JSONDecodeError) as exc:
             raise TransferValidationError(f"invalid package JSON: {exc}") from exc
         return cls.from_dict(decoded)
@@ -1095,6 +1235,8 @@ class MigrationRegistry:
         _require_version(to_version, f"{label} to_version")
         if from_version >= to_version:
             raise MigrationError(f"{label} migrations must move forward")
+        if to_version != from_version + 1:
+            raise MigrationError(f"{label} migrations must be adjacent")
         if not callable(function):
             raise MigrationError(f"{label} migration must be callable")
         actual_key = (from_version, to_version) if key is None else key
@@ -1168,6 +1310,16 @@ class MigrationRegistry:
         )
         migrated_manifest["format"]["version"] = target_format
         requested_targets = dict(target_section_versions or {})
+        if target_format > CURRENT_FORMAT_VERSION:
+            raise UnknownFutureVersionError(
+                f"cannot materialize future format version: {target_format}"
+            )
+        for section_id, target_version in requested_targets.items():
+            definition = DEFAULT_SECTION_REGISTRY.get(section_id)
+            if definition is not None and target_version > definition.schema_version:
+                raise UnknownFutureVersionError(
+                    f"cannot materialize future section version for {section_id}: {target_version}"
+                )
         payloads: list[SectionPayload] = []
         for section in package.sections:
             if section.section_id not in self.current_section_versions:
@@ -1338,18 +1490,27 @@ class RestoreTransaction:
         self._stores: dict[str, SectionStore] = {}
         self._snapshots: dict[str, Any] = {}
         self._active: tuple[str, ...] = ()
+        self._rollback_pending: set[str] = set()
 
     def _enter(self, phase: RestorePhase, history: list[RestorePhase]) -> None:
         history.append(phase)
         self.failure_injector.check(phase)
 
     def _rollback(self) -> bool:
-        preserved = True
         for section_id in reversed(self._active):
+            if section_id not in self._rollback_pending:
+                continue
+            previous = self._snapshots[section_id]
             try:
-                self._stores[section_id].rollback(self.transaction_id, self._snapshots[section_id])
+                self._stores[section_id].rollback(self.transaction_id, previous)
             except Exception:
-                preserved = False
+                continue
+            try:
+                if self._stores[section_id].snapshot() == previous:
+                    self._rollback_pending.discard(section_id)
+            except Exception:
+                continue
+        preserved = not self._rollback_pending
         for section_id, previous in self._snapshots.items():
             try:
                 if self._stores[section_id].snapshot() != previous:
@@ -1374,8 +1535,10 @@ class RestoreTransaction:
         self._stores = dict(stores)
         self._snapshots = {}
         self._active = ()
+        self._rollback_pending = set()
         self.recovery_record = None
         last_phase: RestorePhase | None = None
+        cleanup_attempted = False
         try:
             self._enter(RestorePhase.VALIDATE, history)
             last_phase = RestorePhase.VALIDATE
@@ -1400,6 +1563,7 @@ class RestoreTransaction:
                     for item in preview.items
                 )
             )
+            self._rollback_pending = set(self._active)
 
             self._enter(RestorePhase.STAGE, history)
             last_phase = RestorePhase.STAGE
@@ -1431,7 +1595,8 @@ class RestoreTransaction:
 
             self._enter(RestorePhase.CLEANUP, history)
             last_phase = RestorePhase.CLEANUP
-            cleanup_error = self._cleanup([])
+            cleanup_attempted = True
+            cleanup_error = self._cleanup(history)
             if cleanup_error:
                 raise RuntimeError(cleanup_error)
             return RestoreResult(
@@ -1442,7 +1607,10 @@ class RestoreTransaction:
                 self._active,
             )
         except Exception as exc:
-            cleanup_error = self._cleanup(history)
+            cleanup_error = None
+            if not cleanup_attempted:
+                cleanup_attempted = True
+                cleanup_error = self._cleanup(history)
             preserved = self._rollback() if self._snapshots else None
             if cleanup_error:
                 exc = RuntimeError(f"{exc}; cleanup: {cleanup_error}")
