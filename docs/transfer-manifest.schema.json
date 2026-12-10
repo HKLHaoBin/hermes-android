@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hklhaobin.github.io/hermes-android/schemas/transfer-manifest.schema.json",
+  "title": "Hermes selective transfer manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["capabilities", "format", "payload", "producer", "runtime", "secret_policy", "sections", "selection"],
+  "properties": {
+    "capabilities": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "format": {
+      "type": "object", "additionalProperties": false, "required": ["name", "version"],
+      "properties": {"name": {"const": "hermes-selective-transfer"}, "version": {"type": "integer", "minimum": 1, "maximum": 1}}
+    },
+    "payload": {
+      "type": "object", "additionalProperties": false, "required": ["sha256", "size"],
+      "properties": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "size": {"type": "integer", "minimum": 0}}
+    },
+    "producer": {
+      "type": "object", "additionalProperties": false, "required": ["build", "product", "version"],
+      "properties": {"build": {"type": "string", "minLength": 1}, "product": {"type": "string", "minLength": 1}, "version": {"type": "string", "minLength": 1}}
+    },
+    "runtime": {
+      "type": "object", "additionalProperties": false, "required": ["platform", "runtime_id", "version"],
+      "properties": {"platform": {"type": "string", "minLength": 1}, "runtime_id": {"type": "string", "minLength": 1}, "version": {"type": "string", "minLength": 1}}
+    },
+    "secret_policy": {
+      "type": "object", "additionalProperties": false, "required": ["encrypted", "mode", "redacted_paths"],
+      "properties": {
+        "encrypted": {"const": false},
+        "mode": {"enum": ["strip", "reject"]},
+        "redacted_paths": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      }
+    },
+    "sections": {
+      "type": "array", "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["dependencies", "id", "schema_version", "sha256", "size"],
+        "properties": {
+          "dependencies": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._/-]*$"},
+          "schema_version": {"type": "integer", "minimum": 1, "maximum": 1},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "size": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "selection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["dependency_closure", "requested_sections", "selected_sections"],
+      "properties": {
+        "dependency_closure": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "requested_sections": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "selected_sections": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      }
+    }
+  }
+}
