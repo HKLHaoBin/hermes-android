@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hklhaobin.github.io/hermes-android/schemas/android-component-manifest.schema.json",
+  "title": "Hermes Android profile-scoped component manifest",
+  "description": "Issue #8 foundation metadata contract. It declares capabilities and file scopes; it does not describe downloads, archives, activation or process launch.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "version", "kind", "profile_id", "display_name"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "$ref": "#/$defs/id" },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$" },
+    "kind": { "enum": ["skill", "plugin", "mcp", "provider"] },
+    "profile_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+    "display_name": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "description": { "type": "string", "maxLength": 2000 },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "version": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      }
+    },
+    "abi": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 32 } },
+    "api_level": { "type": "integer", "minimum": 1 },
+    "libc": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 32 } },
+    "toolchain_capabilities": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+    "permissions": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_hosts": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[^/\\\\]+$", "maxLength": 253 } },
+        "allowed_ports": { "type": "array", "uniqueItems": true, "items": { "type": "integer", "minimum": 1, "maximum": 65535 } },
+        "tls_required": { "type": "boolean", "default": true }
+      }
+    },
+    "file_scopes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "read", "write"],
+        "properties": {
+          "path": { "type": "string", "pattern": "^(?![\\\\/])(?!.{0,1024}:)(?!.*(^|[\\\\/])\\.\\.([\\\\/]|$)).+$" },
+          "read": { "type": "boolean" },
+          "write": { "type": "boolean" }
+        },
+        "anyOf": [{ "required": ["read"], "properties": { "read": { "const": true } } }, { "required": ["write"], "properties": { "write": { "const": true } } }]
+      }
+    },
+    "secret_references": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^secret-ref:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$" }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" }
+  }
+}
