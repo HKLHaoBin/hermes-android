@@ -47,6 +47,7 @@ object ComponentLifecycle {
             ComponentLifecycleState.FAILED,
         ),
         ComponentLifecycleState.READY to setOf(
+            ComponentLifecycleState.READY,
             ComponentLifecycleState.PREFLIGHTING,
             ComponentLifecycleState.BLOCKED,
             ComponentLifecycleState.FAILED,
@@ -54,6 +55,7 @@ object ComponentLifecycle {
             ComponentLifecycleState.REMOVED,
         ),
         ComponentLifecycleState.BLOCKED to setOf(
+            ComponentLifecycleState.BLOCKED,
             ComponentLifecycleState.PREFLIGHTING,
             ComponentLifecycleState.READY,
             ComponentLifecycleState.FAILED,
@@ -97,4 +99,12 @@ data class ComponentMetadata(
     val updatedAt: Long,
     val reasonCode: String? = null,
     val remediation: String? = null,
-)
+) {
+    init {
+        require(generation >= 0) { "generation must be non-negative" }
+        require(reasonCode == null || ComponentReasonCode.fromValue(reasonCode).value == reasonCode) {
+            "reasonCode is not allow-listed"
+        }
+        validateRemediation(remediation)
+    }
+}

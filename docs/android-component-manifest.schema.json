@@ -9,11 +9,11 @@
   "properties": {
     "schema_version": { "const": 1 },
     "id": { "$ref": "#/$defs/id" },
-    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$" },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$", "maxLength": 64 },
     "kind": { "enum": ["skill", "plugin", "mcp", "provider"] },
     "profile_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
-    "display_name": { "type": "string", "minLength": 1, "maxLength": 120 },
-    "description": { "type": "string", "maxLength": 2000 },
+    "display_name": { "type": "string", "pattern": "^(?=.*\\S)(?![\\s\\S]*[\\r\\n])[\\s\\S]+$", "maxLength": 120, "allOf": [{ "$ref": "#/$defs/no_secret_text" }] },
+    "description": { "type": "string", "maxLength": 2000, "allOf": [{ "$ref": "#/$defs/no_secret_text" }] },
     "dependencies": {
       "type": "array",
       "items": {
@@ -22,20 +22,20 @@
         "required": ["id"],
         "properties": {
           "id": { "$ref": "#/$defs/id" },
-          "version": { "type": "string", "minLength": 1, "maxLength": 64 }
+          "version": { "type": "string", "pattern": "^(?=.*\\S).+$", "maxLength": 64, "allOf": [{ "$ref": "#/$defs/no_secret_text" }] }
         }
       }
     },
-    "abi": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 32 } },
+    "abi": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "$ref": "#/$defs/no_secret_text" }] } },
     "api_level": { "type": "integer", "minimum": 1 },
-    "libc": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 32 } },
-    "toolchain_capabilities": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
-    "permissions": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+    "libc": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "$ref": "#/$defs/no_secret_text" }] } },
+    "toolchain_capabilities": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "$ref": "#/$defs/no_secret_text" }] } },
+    "permissions": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "$ref": "#/$defs/no_secret_text" }] } },
     "network": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "allowed_hosts": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[^/\\\\]+$", "maxLength": 253 } },
+        "allowed_hosts": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^(?=.*\\S)[^/\\\\]+$", "maxLength": 253, "allOf": [{ "$ref": "#/$defs/no_secret_text" }] } },
         "allowed_ports": { "type": "array", "uniqueItems": true, "items": { "type": "integer", "minimum": 1, "maximum": 65535 } },
         "tls_required": { "type": "boolean", "default": true }
       }
@@ -47,7 +47,7 @@
         "additionalProperties": false,
         "required": ["path", "read", "write"],
         "properties": {
-          "path": { "type": "string", "pattern": "^(?![\\\\/])(?!.{0,1024}:)(?!.*(^|[\\\\/])\\.\\.([\\\\/]|$)).+$" },
+          "path": { "type": "string", "pattern": "^(?![\\\\/])(?=.*\\S)(?!.*:)(?!.*\\\\)(?!.*//)(?!.*/$)(?!.*(^|/)\\.{1,2}(/|$)).+$", "allOf": [{ "$ref": "#/$defs/no_secret_text" }] },
           "read": { "type": "boolean" },
           "write": { "type": "boolean" }
         },
@@ -61,6 +61,11 @@
     }
   },
   "$defs": {
-    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" }
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+    "no_secret_text": {
+      "not": {
+        "pattern": "\\\\u[0-9A-Fa-f]{4}|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]|[Bb][Ee][Aa][Rr][Ee][Rr]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee](?:[\\s_-]|\\\\u[0-9A-Fa-f]{4})*[Kk][Ee][Yy]|[Aa][Pp][Ii](?:[\\s_-]|\\\\u[0-9A-Fa-f]{4})*[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss](?:[\\s_-]|\\\\u[0-9A-Fa-f]{4})*[Tt][Oo][Kk][Ee][Nn]|[Rr][Ee][Ff][Rr][Ee][Ss][Hh](?:[\\s_-]|\\\\u[0-9A-Fa-f]{4})*[Tt][Oo][Kk][Ee][Nn]|[Cc][Ll][Ii][Ee][Nn][Tt](?:[\\s_-]|\\\\u[0-9A-Fa-f]{4})*[Ss][Ee][Cc][Rr][Ee][Tt]|[Ss][Ii][Gg][Nn][Ii][Nn][Gg](?:[\\s_-]|\\\\u[0-9A-Fa-f]{4})*[Kk][Ee][Yy]"
+      }
+    }
   }
 }

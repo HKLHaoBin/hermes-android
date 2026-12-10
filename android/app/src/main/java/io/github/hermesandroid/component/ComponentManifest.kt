@@ -2,6 +2,7 @@ package io.github.hermesandroid.component
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Collections
 
 /** Supported metadata-only component kinds for the Issue #8 foundation. */
 enum class ComponentKind(val value: String) {
@@ -21,9 +22,19 @@ enum class ComponentKind(val value: String) {
 data class ComponentDependency(
     val id: String,
     val versionConstraint: String? = null,
-)
+) {
+    init {
+        require(versionConstraint == null || versionConstraint.isNotBlank()) {
+            "dependency version constraint must not be blank"
+        }
+        require(versionConstraint == null || versionConstraint.length <= 64) {
+            "dependency version constraint is too long"
+        }
+        versionConstraint?.let { requireNonSensitiveManifestText(it, "dependency version constraint") }
+    }
+}
 
-data class ComponentManifest(
+class ComponentManifest(
     val schemaVersion: Int,
     val id: String,
     val version: String,
@@ -31,35 +42,71 @@ data class ComponentManifest(
     val profileId: String,
     val displayName: String,
     val description: String? = null,
-    val dependencies: List<ComponentDependency> = emptyList(),
-    val abi: Set<String> = emptySet(),
+    dependencies: List<ComponentDependency> = emptyList(),
+    abi: Set<String> = emptySet(),
     val apiLevel: Int? = null,
-    val libc: Set<String> = emptySet(),
-    val toolchainCapabilities: Set<String> = emptySet(),
-    val permissions: Set<String> = emptySet(),
-    val network: NetworkContract = NetworkContract(),
-    val fileScopes: List<FileScope> = emptyList(),
-    val secretReferences: Set<String> = emptySet(),
+    libc: Set<String> = emptySet(),
+    toolchainCapabilities: Set<String> = emptySet(),
+    permissions: Set<String> = emptySet(),
+    network: NetworkContract = NetworkContract(),
+    fileScopes: List<FileScope> = emptyList(),
+    secretReferences: Set<String> = emptySet(),
 ) {
+    private val dependencySnapshot = Collections.unmodifiableList(dependencies.toList())
+    private val abiSnapshot = Collections.unmodifiableSet(abi.toSet())
+    private val libcSnapshot = Collections.unmodifiableSet(libc.toSet())
+    private val toolchainCapabilitySnapshot = Collections.unmodifiableSet(toolchainCapabilities.toSet())
+    private val permissionSnapshot = Collections.unmodifiableSet(permissions.toSet())
+    private val fileScopeSnapshot = Collections.unmodifiableList(fileScopes.toList())
+    private val secretReferenceSnapshot = Collections.unmodifiableSet(secretReferences.toSet())
+
+    val dependencies: List<ComponentDependency> get() = dependencySnapshot
+    val abi: Set<String> get() = abiSnapshot
+    val libc: Set<String> get() = libcSnapshot
+    val toolchainCapabilities: Set<String> get() = toolchainCapabilitySnapshot
+    val permissions: Set<String> get() = permissionSnapshot
+    val network: NetworkContract = network
+    val fileScopes: List<FileScope> get() = fileScopeSnapshot
+    val secretReferences: Set<String> get() = secretReferenceSnapshot
+
     init {
         require(schemaVersion == CURRENT_SCHEMA_VERSION) { "unsupported component schema version: $schemaVersion" }
         require(ID_PATTERN.matches(id)) { "invalid component id" }
-        require(VERSION_PATTERN.matches(version)) { "invalid component version" }
+        require(version.length <= MAX_VERSION_LENGTH && VERSION_PATTERN.matches(version)) {
+            "invalid or unbounded component version"
+        }
         require(profileId.isNotBlank() && PROFILE_PATTERN.matches(profileId)) { "invalid profile id" }
         require(displayName.isNotBlank() && displayName.length <= MAX_DISPLAY_NAME) {
             "displayName must be non-blank and bounded"
         }
-        require(description == null || description.length <= MAX_DESCRIPTION) { "description is too long" }
-        require(dependencies.all { ID_PATTERN.matches(it.id) }) { "invalid dependency id" }
-        require(dependencies.map { it.id }.distinct().size == dependencies.size) {
-            "duplicate dependency"
+        require(!displayName.contains('\n') && !displayName.contains('\r')) {
+            "displayName must be single-line"
         }
-        require(abi.all { it.length in 1..MAX_CAPABILITY_LENGTH }) { "ABI name is too long" }
-        require(libc.all { it.length in 1..MAX_CAPABILITY_LENGTH }) { "libc name is too long" }
+        require(!containsSensitiveText(displayName)) {
+            "displayName must not contain secret material"
+        }
+        require(description == null || description.length <= MAX_DESCRIPTION) { "description is too long" }
+        require(description == null || !containsSensitiveText(description)) {
+            "description must not contain secret material"
+        }
+        require(apiLevel == null || apiLevel >= 1) { "apiLevel must be positive" }
+        require(dependencies.all { ID_PATTERN.matches(it.id) }) { "invalid dependency id" }
+
+        require(abi.all { it.length in 1..MAX_CAPABILITY_LENGTH && !containsSensitiveText(it) }) {
+            "ABI name is invalid"
+        }
+        require(libc.all { it.length in 1..MAX_CAPABILITY_LENGTH && !containsSensitiveText(it) }) {
+            "libc name is invalid"
+        }
         require(toolchainCapabilities.all { it.length in 1..MAX_CAPABILITY_LENGTH }) {
             "toolchain capability is too long"
         }
-        require(permissions.all { it.length in 1..MAX_CAPABILITY_LENGTH }) { "permission name is too long" }
+        require(toolchainCapabilities.none(::containsSensitiveText)) {
+            "toolchain capability contains secret material"
+        }
+        require(permissions.all { it.length in 1..MAX_CAPABILITY_LENGTH && !containsSensitiveText(it) }) {
+            "permission name is invalid"
+        }
         require(secretReferences.all { SECRET_REFERENCE_PATTERN.matches(it) }) {
             "secret references must use the secret-ref: namespace"
         }
@@ -97,6 +144,7 @@ data class ComponentManifest(
         private const val MAX_DISPLAY_NAME = 120
         private const val MAX_DESCRIPTION = 2000
         private const val MAX_CAPABILITY_LENGTH = 128
+        private const val MAX_VERSION_LENGTH = 64
         private val ID_PATTERN = Regex("[a-z0-9][a-z0-9._-]{0,63}")
         private val PROFILE_PATTERN = Regex("[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
         private val VERSION_PATTERN = Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
@@ -104,13 +152,24 @@ data class ComponentManifest(
     }
 }
 
-data class NetworkContract(
-    val allowedHosts: Set<String> = emptySet(),
-    val allowedPorts: Set<Int> = emptySet(),
+class NetworkContract(
+    allowedHosts: Set<String> = emptySet(),
+    allowedPorts: Set<Int> = emptySet(),
     val tlsRequired: Boolean = true,
 ) {
+    private val allowedHostSnapshot = Collections.unmodifiableSet(allowedHosts.toSet())
+    private val allowedPortSnapshot = Collections.unmodifiableSet(allowedPorts.toSet())
+
+    val allowedHosts: Set<String> get() = allowedHostSnapshot
+    val allowedPorts: Set<Int> get() = allowedPortSnapshot
+
     init {
-        require(allowedHosts.all { it.isNotBlank() && it.length <= 253 && !it.contains('/') && !it.contains('\\') }) {
+        require(
+            allowedHosts.all {
+                it.isNotBlank() && it.length <= 253 && !it.contains('/') && !it.contains('\\') &&
+                    !containsSensitiveText(it)
+            },
+        ) {
             "network hosts must be host names, not paths"
         }
         require(allowedPorts.all { it in 1..65535 }) { "network port out of range" }
@@ -131,6 +190,7 @@ data class FileScope(
     fun isSafe(): Boolean {
         if (relativePath.isBlank() || relativePath.startsWith('/') || relativePath.startsWith('\\')) return false
         if (relativePath.contains(':') || relativePath.contains('\\')) return false
+        if (containsSensitiveText(relativePath)) return false
         val segments = relativePath.replace('\\', '/').split('/')
         return segments.none { it.isEmpty() || it == "." || it == ".." } && (read || write)
     }
@@ -152,7 +212,7 @@ data class RegisteredComponent(
 object ComponentDependencyChecks {
     fun validate(components: Collection<ComponentManifest>): List<ComponentDiagnostic> {
         val result = mutableListOf<ComponentDiagnostic>()
-        val byId = components.associateBy { it.id }
+        val byId = components.groupBy { it.id }
         components.groupBy { it.id }.filterValues { it.size > 1 }.keys.forEach { id ->
             result += ComponentDiagnostic(
                 code = ComponentReasonCode.VERSION_CONFLICT,
@@ -161,23 +221,37 @@ object ComponentDependencyChecks {
             )
         }
         for (component in components.distinctBy { it.id to it.version }) {
+            component.dependencies.groupBy { it.id }.filterValues { it.size > 1 }.keys.forEach { dependencyId ->
+                result += ComponentDiagnostic(
+                    code = ComponentReasonCode.VERSION_CONFLICT,
+                    componentId = component.id,
+                    dependencyId = dependencyId,
+                    remediation = "Declare each dependency ID once in this component profile.",
+                )
+            }
             for (dependency in component.dependencies) {
-                val target = byId[dependency.id]
+                val candidates = byId[dependency.id].orEmpty().sortedBy { it.version }
+                val target = if (dependency.versionConstraint == null) {
+                    candidates.firstOrNull()
+                } else {
+                    candidates.firstOrNull {
+                        VersionConstraint.matches(dependency.versionConstraint, it.version)
+                    }
+                }
                 if (target == null) {
                     result += ComponentDiagnostic(
-                        code = ComponentReasonCode.MISSING_DEPENDENCY,
+                        code = if (candidates.isEmpty()) {
+                            ComponentReasonCode.MISSING_DEPENDENCY
+                        } else {
+                            ComponentReasonCode.VERSION_CONFLICT
+                        },
                         componentId = component.id,
                         dependencyId = dependency.id,
-                        remediation = "Register the dependency in the same profile before preflight.",
-                    )
-                } else if (dependency.versionConstraint != null &&
-                    !VersionConstraint.matches(dependency.versionConstraint, target.version)
-                ) {
-                    result += ComponentDiagnostic(
-                        code = ComponentReasonCode.VERSION_CONFLICT,
-                        componentId = component.id,
-                        dependencyId = dependency.id,
-                        remediation = "Select a dependency version satisfying ${dependency.versionConstraint}.",
+                        remediation = if (candidates.isEmpty()) {
+                            "Register the dependency in the same profile before preflight."
+                        } else {
+                            "Select a dependency version satisfying the declared constraint."
+                        },
                     )
                 }
             }
@@ -194,7 +268,7 @@ object ComponentDependencyChecks {
                 return
             }
             if (id in visited) return
-            val component = byId[id] ?: return
+            val component = byId[id].orEmpty().sortedBy { it.version }.firstOrNull() ?: return
             visited += id
             visiting += id
             component.dependencies.forEach { visit(it.id) }
@@ -205,7 +279,7 @@ object ComponentDependencyChecks {
     }
 }
 
-private object VersionConstraint {
+internal object VersionConstraint {
     fun matches(constraint: String, version: String): Boolean {
         val clean = constraint.trim()
         if (clean == "*" || clean == version) return true

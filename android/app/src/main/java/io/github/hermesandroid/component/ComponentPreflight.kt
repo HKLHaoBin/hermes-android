@@ -3,6 +3,9 @@ package io.github.hermesandroid.component
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import java.util.Collections
+
+internal const val MAX_COMPONENT_DIAGNOSTICS = 64
 
 /**
  * Stable, machine-readable reasons. These values are part of the diagnostics
@@ -45,15 +48,48 @@ data class ComponentDiagnostic(
     val remediation: String,
 ) {
     init {
-        require(remediation.isNotBlank()) { "remediation must not be blank" }
+        validateRemediation(remediation)
     }
 }
 
-data class ComponentPreflightResult(
+class ComponentPreflightResult(
     val supported: Boolean,
-    val diagnostics: List<ComponentDiagnostic>,
+    diagnostics: List<ComponentDiagnostic>,
+    val componentId: String? = null,
+    val profileId: String? = null,
+    val registryFingerprint: String? = null,
+    val manifestFingerprint: String? = null,
 ) {
+    private val diagnosticsSnapshot = Collections.unmodifiableList(diagnostics.toList())
+
+    val diagnostics: List<ComponentDiagnostic> get() = diagnosticsSnapshot
+
+    init {
+        require(diagnostics.size <= MAX_COMPONENT_DIAGNOSTICS) {
+            "diagnostics must be bounded"
+        }
+        require(supported == diagnosticsSnapshot.isEmpty()) {
+            "supported must be equivalent to an empty diagnostics list"
+        }
+    }
+
     val reasonCodes: Set<ComponentReasonCode> get() = diagnostics.map { it.code }.toSet()
+
+    fun copy(
+        supported: Boolean = this.supported,
+        diagnostics: List<ComponentDiagnostic> = this.diagnostics,
+        componentId: String? = this.componentId,
+        profileId: String? = this.profileId,
+        registryFingerprint: String? = this.registryFingerprint,
+        manifestFingerprint: String? = this.manifestFingerprint,
+    ): ComponentPreflightResult = ComponentPreflightResult(
+        supported,
+        diagnostics,
+        componentId,
+        profileId,
+        registryFingerprint,
+        manifestFingerprint,
+    )
 
     companion object {
         fun pass(): ComponentPreflightResult = ComponentPreflightResult(true, emptyList())
@@ -64,18 +100,32 @@ data class ComponentPreflightResult(
  * Capability snapshot supplied by the Issue #5 boundary. This class is only a
  * value contract; it performs no probing or toolchain changes.
  */
-data class CapabilitySnapshot(
+class CapabilitySnapshot(
     val profileId: String,
-    val abi: Set<String>,
+    abi: Set<String>,
     val apiLevel: Int,
-    val libc: Set<String>,
-    val toolchainCapabilities: Set<String>,
-    val permissions: Set<String>,
-    val networkHosts: Set<String>,
-    val networkPorts: Set<Int>,
+    libc: Set<String>,
+    toolchainCapabilities: Set<String>,
+    permissions: Set<String>,
+    networkHosts: Set<String>,
+    networkPorts: Set<Int>,
     val tlsAvailable: Boolean,
     val appPrivateRoot: String,
 ) {
+    private val abiSnapshot = Collections.unmodifiableSet(abi.toSet())
+    private val libcSnapshot = Collections.unmodifiableSet(libc.toSet())
+    private val toolchainCapabilitySnapshot = Collections.unmodifiableSet(toolchainCapabilities.toSet())
+    private val permissionSnapshot = Collections.unmodifiableSet(permissions.toSet())
+    private val networkHostSnapshot = Collections.unmodifiableSet(networkHosts.toSet())
+    private val networkPortSnapshot = Collections.unmodifiableSet(networkPorts.toSet())
+
+    val abi: Set<String> get() = abiSnapshot
+    val libc: Set<String> get() = libcSnapshot
+    val toolchainCapabilities: Set<String> get() = toolchainCapabilitySnapshot
+    val permissions: Set<String> get() = permissionSnapshot
+    val networkHosts: Set<String> get() = networkHostSnapshot
+    val networkPorts: Set<Int> get() = networkPortSnapshot
+
     init {
         require(profileId.isNotBlank()) { "profileId must not be blank" }
         require(apiLevel >= 1) { "apiLevel must be positive" }
@@ -124,7 +174,7 @@ class ComponentPreflight {
             diagnostics += ComponentDiagnostic(
                 code = ComponentReasonCode.TOOLCHAIN_CAPABILITY_MISSING,
                 componentId = manifest.id,
-                remediation = "Provide the declared toolchain capabilities: ${missingCapabilities.sorted().joinToString(", ")}.",
+                remediation = "Provide the declared toolchain capabilities required by this component.",
             )
         }
         val missingPermissions = manifest.permissions - snapshot.permissions
@@ -151,7 +201,10 @@ class ComponentPreflight {
                 remediation = "Allow the declared ports through the Issue #5 capability boundary.",
             )
         }
-        if (manifest.network.tlsRequired && !snapshot.tlsAvailable) {
+        if (manifest.network.tlsRequired &&
+            (manifest.network.allowedHosts.isNotEmpty() || manifest.network.allowedPorts.isNotEmpty()) &&
+            !snapshot.tlsAvailable
+        ) {
             diagnostics += ComponentDiagnostic(
                 code = ComponentReasonCode.TLS_REQUIRED,
                 componentId = manifest.id,
@@ -172,11 +225,64 @@ class ComponentPreflight {
                 )
             }
         }
-        diagnostics += ComponentDependencyChecks.validate(
-            registered.filterNot { it.id == manifest.id } + manifest,
+        val registeredForProfile = registered.filter { it.profileId == manifest.profileId }
+        val relevantIds = mutableSetOf<String>()
+        val traversedComponents = mutableSetOf<Pair<String, String>>()
+        fun collectDependencies(component: ComponentManifest) {
+            if (!traversedComponents.add(component.id to component.version)) return
+            relevantIds += component.id
+            component.dependencies.forEach { dependency ->
+                val candidates = registeredForProfile
+                    .filter { it.id == dependency.id }
+                    .sortedBy { it.version }
+                val matchingCandidates = if (dependency.versionConstraint == null) {
+                    candidates
+                } else {
+                    candidates.filter {
+                        VersionConstraint.matches(dependency.versionConstraint, it.version)
+                    }
+                }
+                // Traverse every matching version, or every candidate when the
+                // constraint is unsatisfied, solely to report full diagnostics.
+                // ComponentDependencyChecks remains authoritative for resolution.
+                (matchingCandidates.ifEmpty { candidates }).forEach(::collectDependencies)
+            }
+        }
+        collectDependencies(manifest)
+        val dependencyReasonCodes = setOf(
+            ComponentReasonCode.MISSING_DEPENDENCY,
+            ComponentReasonCode.VERSION_CONFLICT,
+            ComponentReasonCode.DEPENDENCY_CYCLE,
         )
-            .filter { it.componentId == manifest.id || it.dependencyId in manifest.dependencies.map { dependency -> dependency.id } }
-        return ComponentPreflightResult(diagnostics.isEmpty(), diagnostics.distinct())
+        for (dependency in registeredForProfile.filter { it.id in relevantIds && it.id != manifest.id }) {
+            diagnostics += check(dependency, snapshot)
+                .diagnostics
+                .filterNot { it.code in dependencyReasonCodes }
+        }
+        diagnostics += ComponentDependencyChecks.validate(
+            registeredForProfile.filterNot {
+                it.id == manifest.id && it.version == manifest.version
+            } + manifest,
+        ).filter { diagnostic ->
+            diagnostic.componentId in relevantIds
+        }
+        val distinctDiagnostics = diagnostics.distinct()
+        val boundedDiagnostics = if (distinctDiagnostics.size <= MAX_COMPONENT_DIAGNOSTICS) {
+            distinctDiagnostics
+        } else {
+            distinctDiagnostics.take(MAX_COMPONENT_DIAGNOSTICS - 1) + ComponentDiagnostic(
+                code = ComponentReasonCode.UNKNOWN,
+                componentId = manifest.id,
+                remediation = "Additional preflight diagnostics were omitted due to the contract limit.",
+            )
+        }
+        return ComponentPreflightResult(
+            supported = boundedDiagnostics.isEmpty(),
+            diagnostics = boundedDiagnostics,
+            componentId = manifest.id,
+            profileId = manifest.profileId,
+            manifestFingerprint = manifest.toJson().toString(),
+        )
     }
 }
 
@@ -235,7 +341,7 @@ object ComponentPathPolicy {
 
     private fun isSymlink(file: java.io.File): Boolean = try {
         OsConstants.S_ISLNK(Os.lstat(file.absolutePath).st_mode)
-    } catch (_: ErrnoException) {
-        false
+    } catch (error: ErrnoException) {
+        error.errno != OsConstants.ENOENT
     }
 }
