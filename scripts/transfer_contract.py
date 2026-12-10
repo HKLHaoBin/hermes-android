@@ -13,7 +13,7 @@ import math
 import re
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, Protocol, Sequence
 
 
 FORMAT_NAME = "hermes-selective-transfer"
@@ -88,7 +88,7 @@ class RestoreStatus(str, Enum):
 
 _IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_SECRET_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_SECRET_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)+$")
 
 
 def _require_string(value: Any, label: str, *, nonempty: bool = True) -> str:
@@ -293,10 +293,10 @@ class SectionRegistry:
 
     def plan(self, requested: Iterable[str]) -> SelectionPlan:
         requested_values = list(requested)
-        if len(set(requested_values)) != len(requested_values):
-            raise SelectionError("requested sections contain duplicates")
         for section_id in requested_values:
             _require_identifier(section_id, "requested section")
+        if len(set(requested_values)) != len(requested_values):
+            raise SelectionError("requested sections contain duplicates")
         requested_tuple = tuple(sorted(requested_values))
         state: dict[str, int] = {}
         selected: list[str] = []
@@ -456,6 +456,12 @@ _COMPACT_SECRET_KEY = re.compile(
     r"authorizationvalues?|clientsecrets?|privatekeys?|signingkeys?)",
     re.I,
 )
+_SENSITIVE_SCALAR = re.compile(
+    r"(?i)(?:\b(?:sk|rk|pk)-[A-Za-z0-9][A-Za-z0-9_-]{2,}\b|"
+    r"\b(?:gh[pousr])_[A-Za-z0-9_-]{8,}\b|"
+    r"\b(?:xox[baprs])-[A-Za-z0-9-]{8,}\b|"
+    r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b)"
+)
 _DROP = object()
 
 
@@ -470,7 +476,7 @@ def _is_secret_key(key: str) -> bool:
     parts = normalized.split("_")
     sensitive_parts = {
         "authorization", "auth", "cookie", "credential",
-        "credentials", "keystore", "keystores", "key", "password", "passwords", "passwd",
+        "credentials", "keystore", "keystores", "password", "passwords", "passwd",
         "secret", "secrets", "token", "tokens",
     }
     sensitive_pairs = {
@@ -494,17 +500,36 @@ def _is_secret_path(value: str) -> bool:
     return bool(_SECRET_PATH.search(value))
 
 
+def _redacted_path_exposes_secret(path: str) -> bool:
+    if _SENSITIVE_TEXT.search(path) or _SENSITIVE_SCALAR.search(path):
+        return True
+    return any(
+        segment and (_is_secret_key(segment) or _is_secret_path(segment))
+        for segment in re.split(r"[.\[\]/]+", path)
+    )
+
+
 def _valid_secret_ref(value: Any) -> bool:
-    return isinstance(value, str) and bool(_SECRET_REF.fullmatch(value))
+    if not isinstance(value, str) or not _SECRET_REF.fullmatch(value):
+        return False
+    if _SENSITIVE_SCALAR.search(value):
+        return False
+    return not any(_is_secret_key(segment) for segment in value.split("/"))
 
 
 def _secret_ref_from(value: Any) -> str | None:
     if not isinstance(value, dict):
         return None
-    for key in ("secret_ref", "secret_reference"):
-        if key in value and _valid_secret_ref(value[key]):
-            return value[key]
-    return None
+    references = [
+        raw
+        for key, raw in value.items()
+        if isinstance(key, str)
+        and _normalized_key(key) in {"secret_ref", "secret_reference"}
+        and _valid_secret_ref(raw)
+    ]
+    if len(set(references)) > 1:
+        raise TransferValidationError("conflicting secret references")
+    return references[0] if references else None
 
 
 class _DuplicateJsonKeyError(ValueError):
@@ -518,6 +543,21 @@ def _json_object_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise _DuplicateJsonKeyError(key)
         result[key] = value
     return result
+
+
+def _reject_surrogates(value: Any, path: str = "$") -> None:
+    if isinstance(value, str):
+        if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+            raise TransferValidationError(f"{path} contains an unencodable surrogate")
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _reject_surrogates(item, f"{path}[{index}]")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_surrogates(key, f"{path}.<key>")
+            _reject_surrogates(item, f"{path}.{key}")
 
 
 @dataclass(frozen=True)
@@ -539,7 +579,7 @@ def sanitize_transfer_data(
     try:
         mode = SecretMode(mode)
     except ValueError as exc:
-        raise SecretDataError(f"unknown secret policy: {mode}") from exc
+        raise TransferValidationError(f"unknown secret policy: {mode}") from exc
     redacted: list[str] = []
 
     def redact(path: str, reason: str) -> object:
@@ -548,19 +588,32 @@ def sanitize_transfer_data(
         redacted.append(path)
         return _DROP
 
+    def safe_child_path(path: str, key: str) -> str:
+        if _SENSITIVE_SCALAR.search(key) or _is_secret_key(key) or _is_secret_path(key):
+            return f"{path}.[redacted-key]"
+        return f"{path}.{key}"
+
+    def object_keys(current: dict[Any, Any], path: str) -> list[str]:
+        if any(not isinstance(key, str) for key in current):
+            raise TransferValidationError(f"{path} contains a non-string object key")
+        return sorted(current)
+
     def retain_references(current: Any, path: str) -> Any:
         if isinstance(current, dict):
+            keys = object_keys(current, path)
+            _secret_ref_from(current)
+            for key in keys:
+                if _normalized_key(key) in {"secret_ref", "secret_reference"} and not _valid_secret_ref(current[key]):
+                    redact(safe_child_path(path, key), "invalid secret reference")
             direct_reference = _secret_ref_from(current)
             if direct_reference is not None:
-                for extra_key in sorted(current):
+                for extra_key in keys:
                     if _normalized_key(extra_key) not in {"secret_ref", "secret_reference"}:
-                        redact(f"{path}.{extra_key}", "secret material beside reference")
+                        redact(safe_child_path(path, extra_key), "secret material beside reference")
                 return {"secret_ref": direct_reference}
             result: dict[str, Any] = {}
-            for key in sorted(current):
-                if not isinstance(key, str):
-                    raise TransferValidationError(f"{path} contains a non-string object key")
-                child = retain_references(current[key], f"{path}.{key}")
+            for key in keys:
+                child = retain_references(current[key], safe_child_path(path, key))
                 if child is not _DROP:
                     result[key] = child
             return result if result else _DROP
@@ -577,7 +630,9 @@ def sanitize_transfer_data(
                     current,
                     object_pairs_hook=_json_object_no_duplicates,
                 )
-            except (TypeError, json.JSONDecodeError, _DuplicateJsonKeyError):
+            except _DuplicateJsonKeyError as exc:
+                raise TransferValidationError("duplicate JSON object key") from exc
+            except (TypeError, json.JSONDecodeError):
                 decoded = None
             if isinstance(decoded, (dict, list)):
                 return retain_references(decoded, path)
@@ -598,16 +653,29 @@ def sanitize_transfer_data(
                     current,
                     object_pairs_hook=_json_object_no_duplicates,
                 )
-            except _DuplicateJsonKeyError:
-                return redact(path, "duplicate JSON object key")
+            except _DuplicateJsonKeyError as exc:
+                raise TransferValidationError("duplicate JSON object key") from exc
             except (TypeError, json.JSONDecodeError):
                 decoded = None
             if isinstance(decoded, (dict, list)):
                 sanitized = visit(decoded, path)
                 if sanitized != decoded:
+                    if sanitized is not _DROP:
+                        return json.dumps(
+                            _copy_json(sanitized),
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
                     return redact(path, "serialized JSON secret material")
                 return current
-            if _SENSITIVE_TEXT.search(current):
+            if isinstance(decoded, str) and (
+                _is_secret_path(decoded)
+                or _SENSITIVE_TEXT.search(decoded)
+                or _SENSITIVE_SCALAR.search(decoded)
+            ):
+                return redact(path, "credential or authorization text")
+            if _SENSITIVE_TEXT.search(current) or _SENSITIVE_SCALAR.search(current):
                 return redact(path, "credential or authorization text")
             return current
         if isinstance(current, list):
@@ -618,14 +686,16 @@ def sanitize_transfer_data(
                     result.append(child)
             return result
         if isinstance(current, dict):
+            keys = object_keys(current, path)
+            _secret_ref_from(current)
             result: dict[str, Any] = {}
-            for key in sorted(current):
-                if not isinstance(key, str):
-                    raise TransferValidationError(f"{path} contains a non-string object key")
-                child_path = f"{path}.{key}"
+            for key in keys:
+                child_path = safe_child_path(path, key)
                 normalized = _normalized_key(key)
                 raw = current[key]
-                if normalized in {"secret_ref", "secret_reference"}:
+                if _SENSITIVE_SCALAR.search(key):
+                    child = redact(child_path, "credential-shaped object key")
+                elif normalized in {"secret_ref", "secret_reference"}:
                     if not _valid_secret_ref(raw):
                         child = redact(child_path, "invalid secret reference")
                     else:
@@ -665,6 +735,8 @@ class SecretPolicyMetadata:
             "redacted_paths",
             _string_tuple(self.redacted_paths, "secret_policy.redacted_paths"),
         )
+        if any(_redacted_path_exposes_secret(path) for path in self.redacted_paths):
+            raise TransferValidationError("secret_policy.redacted_paths must not expose secret material")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -681,7 +753,11 @@ class SecretPolicyMetadata:
             raise TransferValidationError("secret_policy.encrypted must be boolean")
         if not isinstance(value["redacted_paths"], list):
             raise TransferValidationError("secret_policy.redacted_paths must be an array")
-        return cls(SecretMode(value["mode"]), value["encrypted"], tuple(value["redacted_paths"]))
+        try:
+            mode = SecretMode(value["mode"])
+        except ValueError as exc:
+            raise TransferValidationError("secret_policy.mode is invalid") from exc
+        return cls(mode, value["encrypted"], tuple(value["redacted_paths"]))
 
 
 @dataclass(frozen=True)
@@ -729,16 +805,23 @@ class SectionMetadata:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class SectionPayload:
     section_id: str
     schema_version: int
-    data: Any
+    _data: Any
 
-    def __post_init__(self) -> None:
-        _require_identifier(self.section_id, "section payload id")
-        _require_version(self.schema_version, f"{self.section_id}.schema_version")
-        _validate_json(self.data, f"section:{self.section_id}")
+    def __init__(self, section_id: str, schema_version: int, data: Any) -> None:
+        _require_identifier(section_id, "section payload id")
+        _require_version(schema_version, f"{section_id}.schema_version")
+        _validate_json(data, f"section:{section_id}")
+        object.__setattr__(self, "section_id", section_id)
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "_data", copy.deepcopy(data))
+
+    @property
+    def data(self) -> Any:
+        return _copy_json(self._data)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -820,6 +903,31 @@ class TransferManifest:
             raise TransferValidationError("section metadata order does not match selected sections")
         positions = {section_id: index for index, section_id in enumerate(metadata_ids)}
         metadata_by_id = {item.section_id: item for item in self.sections}
+        canonical_selected: list[str] = []
+        visited: set[str] = set()
+        visiting: set[str] = set()
+
+        def visit(section_id: str) -> None:
+            if section_id in visited:
+                return
+            if section_id not in metadata_by_id:
+                raise TransferValidationError(f"section metadata is missing for {section_id}")
+            if section_id in visiting:
+                raise TransferValidationError("section dependencies contain a cycle")
+            visiting.add(section_id)
+            for dependency in sorted(metadata_by_id[section_id].dependencies):
+                visit(dependency)
+            visiting.remove(section_id)
+            visited.add(section_id)
+            canonical_selected.append(section_id)
+
+        for section_id in sorted(requested):
+            visit(section_id)
+        if tuple(canonical_selected) != self.selected_sections:
+            raise TransferValidationError("selected sections are not in deterministic registry order")
+        canonical_closure = tuple(section_id for section_id in canonical_selected if section_id not in requested)
+        if canonical_closure != self.dependency_closure:
+            raise TransferValidationError("dependency closure is not in deterministic registry order")
         for metadata in self.sections:
             if not set(metadata.dependencies) <= selected:
                 raise TransferValidationError(
@@ -829,6 +937,10 @@ class TransferManifest:
             if definition is not None and tuple(metadata.dependencies) != tuple(definition.dependencies):
                 raise TransferValidationError(
                     f"{metadata.section_id} dependencies do not match the section registry"
+                )
+            if definition is not None and metadata.schema_version > definition.schema_version:
+                raise UnknownFutureVersionError(
+                    f"unknown future section version for {metadata.section_id}: {metadata.schema_version}"
                 )
         reachable = set(requested)
         frontier = list(requested)
@@ -930,6 +1042,9 @@ class TransferPackage:
     sections: tuple[SectionPayload, ...]
 
     def __post_init__(self) -> None:
+        if not isinstance(self.manifest, TransferManifest):
+            raise TransferValidationError("package manifest is invalid")
+        object.__setattr__(self, "manifest", TransferManifest.from_dict(self.manifest.to_dict()))
         object.__setattr__(self, "sections", tuple(self.sections))
         if any(not isinstance(section, SectionPayload) for section in self.sections):
             raise TransferValidationError("package sections are invalid")
@@ -950,6 +1065,8 @@ class TransferPackage:
         plan = registry.plan(requested_sections).require_supported()
         if not isinstance(section_data, Mapping):
             raise SelectionError("section_data must be a mapping")
+        if any(not isinstance(key, str) for key in section_data):
+            raise TransferValidationError("section_data keys must be strings")
         extra = set(section_data) - set(plan.selected)
         if extra:
             raise SelectionError(f"section_data contains unselected sections: {', '.join(sorted(extra))}")
@@ -1039,6 +1156,13 @@ class TransferPackage:
 
     @classmethod
     def from_json(cls, value: bytes | str) -> "TransferPackage":
+        if isinstance(value, bytes):
+            try:
+                value = value.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise TransferValidationError(f"invalid package UTF-8: {exc}") from exc
+        elif not isinstance(value, str):
+            raise TransferValidationError("package JSON must be UTF-8 bytes or text")
         try:
             decoded = json.loads(
                 value,
@@ -1046,8 +1170,9 @@ class TransferPackage:
             )
         except _DuplicateJsonKeyError as exc:
             raise TransferValidationError("duplicate package JSON object key") from exc
-        except (TypeError, json.JSONDecodeError) as exc:
+        except (TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise TransferValidationError(f"invalid package JSON: {exc}") from exc
+        _reject_surrogates(decoded)
         return cls.from_dict(decoded)
 
 
@@ -1137,13 +1262,39 @@ def preview_conflicts(
         package.validate()
     except TransferContractError as exc:
         return ConflictPreview((ConflictItem("__package__", None, ConflictOutcome.INVALID, str(exc)),))
+
+    def selector_set(values: Iterable[str], label: str) -> set[str]:
+        if isinstance(values, (str, bytes)):
+            raise TransferValidationError(f"{label} must be an iterable of section identifiers")
+        try:
+            values_list = list(values)
+        except TypeError as exc:
+            raise TransferValidationError(f"{label} must be an iterable of section identifiers") from exc
+        for section_id in values_list:
+            _require_identifier(section_id, label)
+        return set(values_list)
+
     supported = (
         {definition.section_id for definition in registry.definitions}
         if supported_sections is None
-        else set(supported_sections)
+        else selector_set(supported_sections, "supported section")
     )
-    skipped = set(skip_sections)
+    registry_ids = {definition.section_id for definition in registry.definitions}
+    if not supported <= registry_ids:
+        unknown_supported = ", ".join(sorted(supported - registry_ids))
+        raise TransferValidationError(f"supported sections are not registered: {unknown_supported}")
+    skipped = selector_set(skip_sections, "skipped section")
     items: list[ConflictItem] = []
+    package_section_ids = {section.section_id for section in package.sections}
+    for section_id in sorted(skipped - package_section_ids):
+        items.append(
+            ConflictItem(
+                "__selection__",
+                section_id,
+                ConflictOutcome.INVALID,
+                "skipped section is not present in the package",
+            )
+        )
     for section in package.sections:
         section_id = section.section_id
         if section_id in skipped:
@@ -1198,8 +1349,12 @@ class MigrationRegistry:
         *,
         current_format_version: int = CURRENT_FORMAT_VERSION,
         current_section_versions: Mapping[str, int] | None = None,
+        section_registry: SectionRegistry = DEFAULT_SECTION_REGISTRY,
     ) -> None:
         self.current_format_version = _require_version(current_format_version, "current format version")
+        if not isinstance(section_registry, SectionRegistry):
+            raise TransferValidationError("section registry is invalid")
+        self.section_registry = section_registry
         self.current_section_versions = {
             _require_identifier(section_id, "section id"): _require_version(version, f"{section_id} version")
             for section_id, version in dict(current_section_versions or {}).items()
@@ -1305,16 +1460,21 @@ class MigrationRegistry:
     ) -> TransferPackage:
         package.validate()
         target_format = self.current_format_version if target_format_version is None else target_format_version
+        _require_version(target_format, "target format version")
+        if target_format > CURRENT_FORMAT_VERSION:
+            raise UnknownFutureVersionError(
+                f"cannot materialize future format version: {target_format}"
+            )
         migrated_manifest = self.migrate_format(
             package.manifest.to_dict(), package.manifest.format_version, target_format
         )
         migrated_manifest["format"]["version"] = target_format
         requested_targets = dict(target_section_versions or {})
-        if target_format > CURRENT_FORMAT_VERSION:
-            raise UnknownFutureVersionError(
-                f"cannot materialize future format version: {target_format}"
-            )
         for section_id, target_version in requested_targets.items():
+            _require_identifier(section_id, "target section id")
+            if section_id not in self.current_section_versions:
+                raise UnsupportedSectionError(f"no current schema registered for {section_id}")
+            _require_version(target_version, f"target {section_id} version")
             definition = DEFAULT_SECTION_REGISTRY.get(section_id)
             if definition is not None and target_version > definition.schema_version:
                 raise UnknownFutureVersionError(
@@ -1331,17 +1491,34 @@ class MigrationRegistry:
             manifest = TransferManifest.from_dict(migrated_manifest)
         except TransferContractError as exc:
             raise MigrationError(f"format migration produced an invalid manifest: {exc}") from exc
+        payload_ids = tuple(section.section_id for section in payloads)
+        try:
+            plan = self.section_registry.plan(manifest.requested_sections).require_supported()
+        except TransferContractError as exc:
+            raise MigrationError(f"format migration produced an unsupported selection: {exc}") from exc
+        if plan.selected != tuple(manifest.selected_sections) or plan.dependency_closure != tuple(manifest.dependency_closure):
+            raise MigrationError("format migration produced non-canonical selection metadata")
+        if plan.selected != payload_ids:
+            raise MigrationError("format migration selection does not match payload sections")
+        if set(manifest.selected_sections) != set(payload_ids):
+            raise MigrationError("format migration changed section selection without migrating payloads")
+        metadata_by_id = {item.section_id: item for item in manifest.sections}
+        if set(metadata_by_id) != set(payload_ids):
+            raise MigrationError("format migration metadata does not match payload sections")
         metadata = tuple(
             _metadata_for(
                 section,
-                next(item.dependencies for item in manifest.sections if item.section_id == section.section_id),
+                metadata_by_id[section.section_id].dependencies,
             )
             for section in payloads
         )
         payload = _payload_bytes(payloads)
         manifest = replace(
             manifest,
-            selected_sections=tuple(section.section_id for section in payloads),
+            selected_sections=payload_ids,
+            dependency_closure=tuple(
+                section_id for section_id in payload_ids if section_id not in manifest.requested_sections
+            ),
             sections=metadata,
             payload_size=len(payload),
             payload_sha256=sha256_hex(payload),
@@ -1365,7 +1542,13 @@ class FailureInjector:
 class SectionStore(Protocol):
     def snapshot(self) -> Any: ...
 
-    def stage(self, transaction_id: str, data: Any) -> None: ...
+    def stage(
+        self,
+        transaction_id: str,
+        data: Any,
+        *,
+        preserve_record_ids: Collection[str] = (),
+    ) -> None: ...
 
     def verify(self, transaction_id: str) -> None: ...
 
@@ -1404,11 +1587,23 @@ class FakeSectionStore:
         self.operation_log.append("snapshot")
         return self.current
 
-    def stage(self, transaction_id: str, data: Any) -> None:
+    def stage(
+        self,
+        transaction_id: str,
+        data: Any,
+        *,
+        preserve_record_ids: Collection[str] = (),
+    ) -> None:
         self._check("stage")
         incoming = _record_map(data, f"stage:{self.section_id}")
         existing = _record_map(self._current, f"current:{self.section_id}")
-        existing.update(copy.deepcopy(incoming))
+        preserve_ids = set(preserve_record_ids)
+        if not preserve_ids.issubset(incoming) or not preserve_ids.issubset(existing):
+            raise TransferValidationError(f"preserved records are missing for {self.section_id}")
+        for record_id in preserve_ids:
+            if canonical_json_bytes(existing[record_id]) != canonical_json_bytes(incoming[record_id]):
+                raise TransferValidationError(f"preserved record changed for {self.section_id}:{record_id}")
+        existing.update(copy.deepcopy({key: value for key, value in incoming.items() if key not in preserve_ids}))
         self._staged[transaction_id] = existing
 
     def verify(self, transaction_id: str) -> None:
@@ -1496,6 +1691,9 @@ class RestoreTransaction:
         history.append(phase)
         self.failure_injector.check(phase)
 
+    def _check_section(self, phase: RestorePhase, section_id: str) -> None:
+        self.failure_injector.check(phase, section_id)
+
     def _rollback(self) -> bool:
         for section_id in reversed(self._active):
             if section_id not in self._rollback_pending:
@@ -1505,18 +1703,8 @@ class RestoreTransaction:
                 self._stores[section_id].rollback(self.transaction_id, previous)
             except Exception:
                 continue
-            try:
-                if self._stores[section_id].snapshot() == previous:
-                    self._rollback_pending.discard(section_id)
-            except Exception:
-                continue
+            self._rollback_pending.discard(section_id)
         preserved = not self._rollback_pending
-        for section_id, previous in self._snapshots.items():
-            try:
-                if self._stores[section_id].snapshot() != previous:
-                    preserved = False
-            except Exception:
-                preserved = False
         return preserved
 
     def _cleanup(self, history: list[RestorePhase]) -> str | None:
@@ -1525,6 +1713,7 @@ class RestoreTransaction:
         errors: list[str] = []
         for section_id in self._active:
             try:
+                self._check_section(RestorePhase.CLEANUP, section_id)
                 self._stores[section_id].cleanup(self.transaction_id)
             except Exception as exc:
                 errors.append(f"{section_id}: {type(exc).__name__}: {exc}")
@@ -1543,9 +1732,12 @@ class RestoreTransaction:
             self._enter(RestorePhase.VALIDATE, history)
             last_phase = RestorePhase.VALIDATE
             package.validate()
+            self._active = tuple(package.manifest.selected_sections)
+            self._rollback_pending = set()
             for section in package.sections:
                 if section.section_id not in self._stores:
                     raise TransferValidationError(f"no store for section {section.section_id}")
+                self._check_section(RestorePhase.VALIDATE, section.section_id)
                 self._snapshots[section.section_id] = self._stores[section.section_id].snapshot()
             preview = preview_conflicts(
                 package,
@@ -1555,42 +1747,51 @@ class RestoreTransaction:
             )
             if preview.blocking:
                 raise TransferValidationError("restore requires a non-blocking conflict preview")
-            self._active = tuple(
-                section_id
-                for section_id in package.manifest.selected_sections
-                if any(
-                    item.section_id == section_id and item.outcome is ConflictOutcome.CREATE
+            preserved_record_ids = {
+                section_id: {
+                    item.record_id
                     for item in preview.items
-                )
-            )
-            self._rollback_pending = set(self._active)
+                    if item.section_id == section_id
+                    and item.outcome is ConflictOutcome.UNCHANGED
+                    and item.record_id is not None
+                }
+                for section_id in package.manifest.selected_sections
+            }
+            self._rollback_pending = set()
 
             self._enter(RestorePhase.STAGE, history)
             last_phase = RestorePhase.STAGE
             for section_id in self._active:
+                self._check_section(RestorePhase.STAGE, section_id)
+                self._rollback_pending.add(section_id)
                 self._stores[section_id].stage(
                     self.transaction_id,
                     next(section.data for section in package.sections if section.section_id == section_id),
+                    preserve_record_ids=preserved_record_ids[section_id],
                 )
 
             self._enter(RestorePhase.VERIFY, history)
             last_phase = RestorePhase.VERIFY
             for section_id in self._active:
+                self._check_section(RestorePhase.VERIFY, section_id)
                 self._stores[section_id].verify(self.transaction_id)
 
             self._enter(RestorePhase.PREPARE, history)
             last_phase = RestorePhase.PREPARE
             for section_id in self._active:
+                self._check_section(RestorePhase.PREPARE, section_id)
                 self._stores[section_id].prepare(self.transaction_id)
 
             self._enter(RestorePhase.COMMIT, history)
             last_phase = RestorePhase.COMMIT
             for section_id in self._active:
+                self._check_section(RestorePhase.COMMIT, section_id)
                 self._stores[section_id].commit(self.transaction_id)
 
             self._enter(RestorePhase.COMPLETE, history)
             last_phase = RestorePhase.COMPLETE
             for section_id in self._active:
+                self._check_section(RestorePhase.COMPLETE, section_id)
                 self._stores[section_id].complete(self.transaction_id)
 
             self._enter(RestorePhase.CLEANUP, history)
