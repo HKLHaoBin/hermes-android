@@ -1,10 +1,9 @@
 // Simplified-Chinese labels for the Hermes dashboard (控制台) shown in the app.
 //
-// The dashboard is same-origin with this shell (both are served from
-// http://127.0.0.1:<port>), so the shell can read and translate its DOM directly.
-// Some dashboard pages still hard-code English labels that upstream's zh locale
-// does not cover; this table fills those gaps without patching or rebuilding the
-// upstream web UI.
+// This script is injected into the dashboard's own document-start context by
+// MainActivity. The shell and dashboard use different ports, so the shell never
+// reads the dashboard DOM directly. The fallback table fills labels that the
+// pinned upstream locale does not cover without rebuilding the WebUI.
 //
 // Matching is exact on a whole text node (after trimming) or on an attribute value,
 // so a generic word such as "Name" only changes when it is a label of its own.
