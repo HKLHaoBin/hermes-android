@@ -2447,8 +2447,8 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         explicit_null = _session_projection({"session": {
             "session_id": None, "id": "legacy-id", "profile": None,
         }})
-        self.assertEqual(explicit_null["session_id"], "")
-        self.assertEqual(explicit_null["stored_session_id"], "")
+        self.assertIsNone(explicit_null["session_id"])
+        self.assertIsNone(explicit_null["stored_session_id"])
         self.assertIsNone(explicit_null["profile"])
 
         missing = _session_projection({"session": {"id": "fallback-id"}})
@@ -2456,6 +2456,33 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(missing["stored_session_id"], "fallback-id")
         self.assertEqual(missing["profile"], "default")
         self.assertIsNone(missing["workspace"])
+
+    def test_session_create_and_resume_fences_preserve_explicit_null_session_id(self):
+        for method in ("session.create", "session.resume"):
+            with self.subTest(method=method):
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123),
+                    headers={"Cookie": "hermes_session=[REDACTED]"},
+                ))
+                bridge._request = Mock(return_value={"session": {
+                    "session_id": None, "id": "legacy-id", "messages": [],
+                }})
+                bridge._response = Mock()
+                bridge._start_session_stream = Mock(return_value=False)
+                params = {"session_id": "requested-session"} if method == "session.resume" else {}
+
+                bridge._dispatch({"id": method, "method": method, "params": params})
+
+                result = bridge._response.call_args.args[1]
+                self.assertTrue(result["fenced"])
+                self.assertIsNone(result["session_id"])
+                if method == "session.create":
+                    self.assertIsNone(result["stored_session_id"])
+                bridge._start_session_stream.assert_called_once_with(
+                    None if method == "session.create" else "requested-session",
+                    known_count=0,
+                    request_id=1,
+                )
 
     def test_nonterminal_journal_without_active_pointer_projects_running(self):
         for key in ("runtime_journal", "runtime_journal_snapshot"):

@@ -33,7 +33,9 @@ value is used as:
 `stored_session_id` is a projection alias for the server session identifier; it
 is not a second identity. A client may retain it for reconnect, but may only
 resume the exact server id. A blank or absent server id is not converted into a
-local id.
+local id. An explicit `session_id: null` remains `null`, even when a legacy `id`
+is also present; only an omitted `session_id` may use that legacy id for
+compatibility.
 
 `profile` and `workspace` are server-authoritative session fields. The gateway
 forwards explicitly supplied creation values to `/api/session/new` and returns
