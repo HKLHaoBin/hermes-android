@@ -4,11 +4,21 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
-_SECRET_WORDS = ("secret", "token", "password", "passwd", "private", "credential", "apikey", "api_key")
+_SECRET_KEY = re.compile(
+    r"(?:^|_)(?:api_?key|token|password|passwd|private_?key|secret|credential)(?:$|_)",
+    re.IGNORECASE,
+)
+_SECRET_ASSIGNMENT = re.compile(
+    r"^\s*(?:api[_-]?key|token|password|passwd|private[_-]?key|secret|credential)\s*[:=]\s*\S",
+    re.IGNORECASE,
+)
+_PRIVATE_KEY_MATERIAL = re.compile(r"-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----", re.IGNORECASE)
 _HEX64 = set("0123456789abcdef")
+_IDENTITY_FIELDS = ("package_identity", "compatibility_identity", "webui_lock_identity")
 
 
 def _reject_secrets(value: Any, path: str = "$") -> None:
@@ -17,7 +27,7 @@ def _reject_secrets(value: Any, path: str = "$") -> None:
             if not isinstance(key, str):
                 raise ValueError(f"non-string key at {path}")
             normalized = key.lower().replace("-", "_")
-            if any(word in normalized for word in _SECRET_WORDS):
+            if _SECRET_KEY.search(normalized):
                 raise ValueError(f"secret-looking field rejected: {path}.{key}")
             _reject_secrets(child, f"{path}.{key}")
     elif isinstance(value, (list, tuple)):
@@ -25,6 +35,8 @@ def _reject_secrets(value: Any, path: str = "$") -> None:
             _reject_secrets(child, f"{path}[{index}]")
     elif isinstance(value, (bytes, bytearray)):
         raise ValueError(f"raw material rejected at {path}")
+    elif isinstance(value, str) and (_SECRET_ASSIGNMENT.search(value) or _PRIVATE_KEY_MATERIAL.search(value)):
+        raise ValueError(f"secret-looking scalar rejected at {path}")
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -57,7 +69,11 @@ def sha256_tree(root: os.PathLike[str] | str) -> str:
     if not base.is_dir() or base.is_symlink():
         raise ValueError("tree root must be a real directory")
     entries = []
-    for current, dirs, files in os.walk(base, followlinks=False):
+
+    def _walk_error(error: OSError) -> None:
+        raise ValueError("tree traversal failed") from error
+
+    for current, dirs, files in os.walk(base, followlinks=False, onerror=_walk_error):
         current_path = Path(current)
         for name in dirs + files:
             path = current_path / name
@@ -71,7 +87,10 @@ def sha256_tree(root: os.PathLike[str] | str) -> str:
     digest = hashlib.sha256()
     for relative, path in sorted(entries):
         name = relative.encode("utf-8")
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise ValueError("tree read failed") from exc
         digest.update(len(name).to_bytes(8, "big")); digest.update(name)
         digest.update(len(data).to_bytes(8, "big")); digest.update(data)
     return digest.hexdigest()
@@ -94,12 +113,24 @@ def payload_id(payload: Mapping[str, Any]) -> str:
     """Return the full canonical payload digest; required fields are explicit."""
     if not isinstance(payload, Mapping):
         raise ValueError("payload must be an object")
-    required = {"runtime_digest", "webui_digest", "manifest_version"}
+    required = {"manifest_version", "runtime_digest", "webui_digest", *_IDENTITY_FIELDS}
     missing = required - set(payload)
     if missing:
         raise ValueError(f"missing required fields: {sorted(missing)}")
-    if not isinstance(payload["manifest_version"], str) or not payload["manifest_version"]:
+    if (not isinstance(payload["manifest_version"], str)
+            or not payload["manifest_version"].strip()):
         raise ValueError("manifest_version must be a non-empty string")
-    _digest(payload["runtime_digest"], "runtime_digest")
-    _digest(payload["webui_digest"], "webui_digest")
-    return sha256_bytes(canonical_json_bytes(dict(payload)))
+    runtime_digest = _digest(payload["runtime_digest"], "runtime_digest")
+    webui_digest = _digest(payload["webui_digest"], "webui_digest")
+    for field in _IDENTITY_FIELDS:
+        identity = payload[field]
+        if not isinstance(identity, Mapping) or not identity:
+            raise ValueError(f"{field} must be a non-empty object")
+        if any(not isinstance(key, str) or not key for key in identity):
+            raise ValueError(f"{field} has malformed keys")
+        if any(isinstance(value, str) and not value.strip() for value in identity.values()):
+            raise ValueError(f"{field} has empty values")
+    canonical_payload = dict(payload)
+    canonical_payload["runtime_digest"] = runtime_digest
+    canonical_payload["webui_digest"] = webui_digest
+    return sha256_bytes(canonical_json_bytes(canonical_payload))

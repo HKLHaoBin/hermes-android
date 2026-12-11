@@ -3,5 +3,7 @@
   "runtime_version": "0.23.2~canary.20261118T064620Z-1",
   "runtime_sha256": "47d65ab4fceb5de40ed010bc94ce73ff0ae2b411f8a3587472e909d391e7e793",
   "runtime_source_commit": "f7e2898aaefc8f967dbf7345e3999a65672fe60e",
-  "resolution": "disabled"
+  "resolution": "disabled",
+  "repository": "nesquena/hermes-webui",
+  "commit": "21426ee7ffcd620f5e9d53401ee21c4c6dbb9c9d"
 }
