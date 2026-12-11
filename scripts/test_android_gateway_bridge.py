@@ -2434,6 +2434,22 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         }})
         self.assertEqual(result["message_count"], 1)
 
+    def test_session_projection_keeps_canonical_identity_and_missing_field_semantics(self):
+        projected = _session_projection({"session": {
+            "session_id": "canonical-sid", "id": "legacy-id",
+            "profile": "", "workspace": None,
+        }})
+        self.assertEqual(projected["session_id"], "canonical-sid")
+        self.assertEqual(projected["stored_session_id"], "canonical-sid")
+        self.assertEqual(projected["profile"], "")
+        self.assertIsNone(projected["workspace"])
+
+        missing = _session_projection({"session": {"id": "fallback-id"}})
+        self.assertEqual(missing["session_id"], "fallback-id")
+        self.assertEqual(missing["stored_session_id"], "fallback-id")
+        self.assertEqual(missing["profile"], "default")
+        self.assertIsNone(missing["workspace"])
+
     def test_nonterminal_journal_without_active_pointer_projects_running(self):
         for key in ("runtime_journal", "runtime_journal_snapshot"):
             with self.subTest(key=key):
