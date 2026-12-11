@@ -293,6 +293,7 @@ class MainActivity : Activity() {
         val id = request.optString("id")
         val nonce = request.optString("nonce")
         if (id.isBlank() || nonce != bridgeNonce) return
+        if (!shellPageReady) return
         val args = request.optJSONArray("args")
         val methodName = request.optString("method")
         val admission = nativeCapabilityBoundary.admit(methodName)
