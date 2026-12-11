@@ -193,6 +193,16 @@ class AndroidNativeCapabilityContractTests(unittest.TestCase):
         self.assertEqual(self.activity.count("nativeCapabilityBoundary.admit(methodName)"), 1)
         self.assertEqual(self.activity.count("val nativeCapabilityBoundary = NativeCapabilityBoundary.shared"), 1)
 
+    def test_main_activity_orders_shell_ready_gate_before_admission_and_dispatch(self) -> None:
+        handle_start = self.activity.index("    private fun handleNativeMessage(")
+        handle_end = self.activity.index("    private fun installDashboardHistoryScript(", handle_start)
+        handle = self.activity[handle_start:handle_end]
+        shell_ready = handle.index("if (!shellPageReady) return")
+        admission = handle.index("val admission = nativeCapabilityBoundary.admit(methodName)")
+        dispatch = handle.index("val result: Any? = when (methodName)")
+        self.assertLess(shell_ready, admission)
+        self.assertLess(admission, dispatch)
+
     def test_status_projection_contains_only_sanitized_native_snapshot(self) -> None:
         self.assertIn('put("nativeCapabilities", nativeCapabilitySnapshotJson())', self.runtime)
         self.assertIn("NativeCapabilityBoundary.shared.snapshot().toJson()", self.runtime)
