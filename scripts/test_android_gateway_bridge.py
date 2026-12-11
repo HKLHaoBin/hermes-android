@@ -26,6 +26,7 @@ from android_gateway_bridge import (
     _STREAM_OPERATION_LOCKS,
     _admission_matches_session,
     _admission_operation_token,
+    _canonical_attachment_envelope,
     _prompt_identity,
     _recovered_owner,
     _session_projection,
@@ -224,7 +225,8 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
                     "workspace_inherited_from_prev_session": True, "profile": "default",
                 }},
                 {"jsonrpc": "2.0", "id": "u1", "method": "file.attach", "params": {
-                    "session_id": "sid-1", "name": "a.txt", "data_url": "data:text/plain;base64,SGVsbG8="}},
+                    "session_id": "sid-1", "operation_token": "op-upload-1",
+                    "name": "a.txt", "data_url": "data:text/plain;base64,SGVsbG8="}},
             ):
                 payload = json.dumps(request).encode()
                 if request["id"] == "p1":
@@ -238,7 +240,12 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
                     frame = json.loads(payload)
                     if frame.get("id") == request["id"]:
                         break
-                self.assertNotIn("error", frame)
+                if request["id"] == "u1":
+                    self.assertIn("error", frame)
+                    self.assertEqual(frame["error"]["data"]["code"], "attachment_capability_unavailable")
+                    self.assertFalse(frame["error"]["data"]["delivery_uncertain"])
+                else:
+                    self.assertNotIn("error", frame)
                 if request["id"] == "s1":
                     self.assertEqual(frame["result"]["session_id"], "sid-1")
                     new_session_body = getattr(self.server, "new_session_body", None)
@@ -246,6 +253,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
                     self.assertEqual(new_session_body["prev_session_id"], "prev-sid")
                     self.assertEqual(new_session_body["workspace"], "D:/workspace")
                     self.assertTrue(new_session_body["workspace_inherited_from_prev_session"])
+
         finally:
             try:
                 sock.close()
@@ -1734,14 +1742,322 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             headers={"Cookie": "hermes_session=[REDACTED]"},
         )
         bridge = _GatewayBridge(handler)
+        bridge._attachment_capability_preflight = Mock(return_value={"supported": True})
         bridge._multipart_request = Mock(return_value={"path": "/workspace/note.md", "size": 4})
         result = bridge._upload_attachment({
             "session_id": "sid-1",
+            "operation_token": "op-1",
             "filename": "note.md",
             "mime": "text/markdown",
             "content_base64": "bm90ZQ==",
         })
         self.assertEqual(result["ref_text"], "附件路径：/workspace/note.md")
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["session_id"], "sid-1")
+        self.assertEqual(result["operation_token"], "op-1")
+        self.assertEqual(result["filename"], "note.md")
+        self.assertEqual(result["size"], 4)
+        self.assertEqual(result["sha256"], hashlib.sha256(b"note").hexdigest())
+        self.assertEqual(result["attachment_id"], result["sha256"])
+        self.assertEqual(result["upload"]["path"], "/workspace/note.md")
+
+    def test_attachment_upload_requires_nonblank_session_and_operation_token(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._multipart_request = Mock()
+        for field in ("session_id", "operation_token"):
+            with self.subTest(field=field):
+                params = {
+                    "session_id": "sid-1",
+                    "operation_token": "op-1",
+                    "filename": "note.md",
+                    "mime": "text/markdown",
+                    "content_base64": "bm90ZQ==",
+                }
+                params[field] = "   "
+                with self.assertRaises(BridgeHttpError) as raised:
+                    bridge._upload_attachment(params)
+                self.assertEqual(raised.exception.data["code"], "attachment_binding_invalid")
+                self.assertFalse(raised.exception.data["delivery_uncertain"])
+        bridge._multipart_request.assert_not_called()
+
+    def test_attachment_upload_preserves_digest_case_in_canonical_identity(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        attachment = {
+            "schema_version": 1,
+            "attachment_id": "A" * 64,
+            "session_id": "sid-1",
+            "operation_token": "op-1",
+            "filename": "hello.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "A" * 64,
+        }
+        with self.assertRaises(BridgeHttpError) as raised:
+            _canonical_attachment_envelope(attachment, session_id="sid-1", operation_token="op-1")
+        self.assertEqual(raised.exception.data["code"], "attachment_envelope_invalid")
+
+    def test_attachment_envelope_requires_explicit_integer_schema_version(self):
+        attachment = {
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-1",
+            "operation_token": "op-1",
+            "filename": "hello.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        with self.assertRaises(BridgeHttpError) as raised:
+            _canonical_attachment_envelope(attachment, session_id="sid-1", operation_token="op-1")
+        self.assertEqual(raised.exception.data["code"], "attachment_envelope_invalid")
+
+        attachment["schema_version"] = 1
+        canonical = _canonical_attachment_envelope(
+            attachment, session_id="sid-1", operation_token="op-1",
+        )
+        self.assertEqual(canonical["schema_version"], 1)
+
+    def test_attachment_envelope_rejects_boolean_schema_version(self):
+        attachment = {
+            "schema_version": True,
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-1",
+            "operation_token": "op-1",
+            "filename": "hello.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        with self.assertRaises(BridgeHttpError) as raised:
+            _canonical_attachment_envelope(attachment, session_id="sid-1", operation_token="op-1")
+        self.assertEqual(raised.exception.data["code"], "attachment_envelope_invalid")
+
+    def test_attachment_envelope_rejects_noncanonical_size_and_digest(self):
+        base = {
+            "schema_version": 1,
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-1", "operation_token": "op-1", "filename": "hello.txt",
+            "mime": "text/plain", "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        for field, value in (("size", True), ("sha256", "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824")):
+            with self.subTest(field=field):
+                with self.assertRaises(BridgeHttpError) as raised:
+                    _canonical_attachment_envelope(dict(base, **{field: value}), session_id="sid-1", operation_token="op-1")
+                self.assertEqual(raised.exception.data["code"], "attachment_envelope_invalid")
+
+    def test_attachment_preflight_is_fail_closed_when_capability_contract_is_missing(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._response = Mock()
+        bridge._dispatch({"id": "attachment-preflight", "method": "attachment.preflight", "params": {
+            "session_id": "sid-1",
+            "operation_token": "op-1",
+            "attachments": [{
+                "schema_version": 1,
+                "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                "session_id": "sid-1",
+                "operation_token": "op-1",
+                "filename": "hello.txt",
+                "mime": "text/plain",
+                "size": 5,
+                "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            }],
+        }})
+        error = bridge._response.call_args.kwargs["error"]
+        self.assertIsInstance(error, BridgeHttpError)
+        self.assertEqual(error.status, 503)
+        self.assertEqual(error.data["code"], "attachment_capability_unavailable")
+        self.assertFalse(error.data["delivery_uncertain"])
+
+    def test_upload_dispatch_is_fail_closed_before_multipart_upload(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._multipart_request = Mock()
+        bridge._response = Mock()
+        bridge._dispatch({"id": "upload-1", "method": "file.attach", "params": {
+            "session_id": "sid-1", "operation_token": "op-1", "name": "hello.txt",
+            "data_url": "data:text/plain;base64,SGVsbG8=",
+        }})
+        error = bridge._response.call_args.kwargs["error"]
+        self.assertEqual(error.data["code"], "attachment_capability_unavailable")
+        self.assertFalse(error.data["delivery_uncertain"])
+        bridge._multipart_request.assert_not_called()
+
+    def test_upload_envelope_uses_decoded_bytes_for_exact_hash_and_size(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._attachment_capability_preflight = Mock(return_value={"supported": True})
+        bridge._multipart_request = Mock(return_value={"path": "/uploads/hello.txt"})
+        result = bridge._upload_attachment({
+            "session_id": "sid-1", "operation_token": "op-1", "name": "hello.txt",
+            "data_url": "data:text/plain;base64,SGVsbG8=",
+        })
+        self.assertEqual(result["size"], 5)
+        self.assertEqual(result["sha256"], "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969")
+        self.assertEqual(result["attachment_id"], result["sha256"])
+        bridge._attachment_capability_preflight.assert_called_once_with("sid-1", "op-1", [result])
+        bridge._multipart_request.assert_called_once_with(
+            "/api/upload", "sid-1", "hello.txt", b"Hello", "text/plain",
+        )
+
+    def test_draft_readback_rejects_attachment_envelope_metadata_mismatch(self):
+        attachment = {
+            "schema_version": 1,
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-draft",
+            "operation_token": "op-draft-attachment",
+            "filename": "hello.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        observed = dict(attachment, size=6)
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"operation_token": "op-draft-attachment", "files": [attachment]},
+            {"session": {"composer_draft": {
+                "operation_token": "op-draft-attachment", "files": [observed],
+            }}},
+        ])
+        bridge._response = Mock()
+        bridge._dispatch({"id": "draft-attachment", "method": "session.draft.save", "params": {
+            "session_id": "sid-draft", "text": "see file", "files": [attachment],
+            "operation_token": "op-draft-attachment",
+        }})
+        error = bridge._response.call_args.kwargs["error"]
+        self.assertIsInstance(error, BridgeHttpError)
+        self.assertEqual(error.status, 409)
+        self.assertEqual(error.data["code"], "attachment_metadata_persistence_unconfirmed")
+        self.assertFalse(error.data["delivery_uncertain"])
+
+    def test_attachment_submit_runs_authoritative_capability_check_before_start(self):
+        attachment = {
+            "schema_version": 1,
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-1",
+            "operation_token": "op-1",
+            "filename": "hello.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {"session_id": "sid-1", "model": "test"}})
+        with self.assertRaises(BridgeHttpError) as raised:
+            bridge._submit({
+                "session_id": "sid-1", "text": "see file", "operation_token": "op-1",
+                "attachments": [attachment],
+            })
+        self.assertEqual(raised.exception.status, 503)
+        self.assertEqual(raised.exception.data["code"], "attachment_capability_unavailable")
+        self.assertFalse(raised.exception.data["delivery_uncertain"])
+        self.assertEqual(bridge._request.call_count, 1)
+
+    def test_attachment_capability_rejection_is_not_reclassified_as_uncertain_admission(self):
+        attachment = {
+            "schema_version": 1,
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-1", "operation_token": "op-1", "filename": "hello.txt",
+            "mime": "text/plain", "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {"session_id": "sid-1", "model": "test"}})
+        with self.assertRaises(BridgeHttpError) as raised:
+            bridge._submit({"session_id": "sid-1", "text": "see file", "operation_token": "op-1", "attachments": [attachment]})
+        self.assertFalse(raised.exception.data["delivery_uncertain"])
+
+    def test_attachment_identity_is_bound_to_exact_session_and_operation(self):
+        attachment = {
+            "schema_version": 1,
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-other",
+            "operation_token": "op-other",
+            "filename": "hello.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {"session_id": "sid-1", "model": "test"}})
+        with self.assertRaises(BridgeHttpError) as raised:
+            bridge._submit({
+                "session_id": "sid-1", "text": "see file", "operation_token": "op-1",
+                "attachments": [attachment],
+            })
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(raised.exception.data["code"], "attachment_binding_mismatch")
+        self.assertFalse(raised.exception.data["delivery_uncertain"])
+        self.assertEqual(bridge._request.call_count, 0)
+
+    def test_attachment_active_stream_conflict_never_falls_back_to_text_only_steer(self):
+        attachment = {
+            "schema_version": 1,
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-1",
+            "operation_token": "op-1",
+            "filename": "hello.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._attachment_capability_preflight = Mock(return_value={"supported": True})
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            BridgeHttpError(409, "session already has an active stream", {
+                "error": "session already has an active stream", "active_stream_id": "stream-1",
+            }),
+        ])
+        with self.assertRaises(BridgeHttpError):
+            bridge._submit({
+                "session_id": "sid-1", "text": "see file", "operation_token": "op-1",
+                "attachments": [attachment],
+            })
+        self.assertEqual([item.args[1] for item in bridge._request.call_args_list], [
+            "/api/session?session_id=sid-1&messages=0", "/api/chat/start",
+        ])
+
+    def test_duplicate_attachment_identity_is_rejected_before_admission(self):
+        attachment = {
+            "schema_version": 1,
+            "attachment_id": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "session_id": "sid-1",
+            "operation_token": "op-1",
+            "filename": "hello.txt",
+            "mime": "text/plain",
+            "size": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        }
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock()
+        with self.assertRaises(BridgeHttpError) as raised:
+            bridge._submit({
+                "session_id": "sid-1", "text": "see file", "operation_token": "op-1",
+                "attachments": [attachment, dict(attachment)],
+            })
+        self.assertEqual(raised.exception.data["code"], "duplicate_attachment_identity")
+        self.assertFalse(raised.exception.data["delivery_uncertain"])
+        bridge._request.assert_not_called()
 
     def test_active_turn_is_steered_after_start_returns_conflict(self):
         handler = types.SimpleNamespace(

@@ -37,6 +37,68 @@ _RETRYABLE_PROMPT_409_CODES = frozenset({
     "gateway_run_unavailable",
     "gateway_approval_in_progress",
 })
+_ATTACHMENT_SCHEMA_VERSION = 1
+_ATTACHMENT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _attachment_error(code: str, message: str, **details: Any) -> BridgeHttpError:
+    details.update({"code": code, "delivery_uncertain": False})
+    return BridgeHttpError(409, message, details)
+
+
+def _canonical_attachment_envelope(
+    attachment: dict[str, Any], *, session_id: str | None = None,
+    operation_token: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(attachment, dict):
+        raise _attachment_error("attachment_envelope_invalid", "attachment envelope is invalid")
+    sid = str(session_id if session_id is not None else attachment.get("session_id") or "").strip()
+    token = str(operation_token if operation_token is not None else attachment.get("operation_token") or "").strip()
+    if not sid:
+        raise _attachment_error("attachment_binding_invalid", "session_id is required")
+    if not token:
+        raise _attachment_error("attachment_binding_invalid", "operation_token is required")
+    schema_version = attachment.get("schema_version")
+    if type(schema_version) is not int or schema_version != _ATTACHMENT_SCHEMA_VERSION:
+        raise _attachment_error("attachment_envelope_invalid", "unsupported attachment schema")
+    filename = str(attachment.get("filename") or attachment.get("name") or "").strip()
+    mime = str(attachment.get("mime") or "application/octet-stream").strip()
+    sha256 = str(attachment.get("sha256") or "")
+    attachment_id = str(attachment.get("attachment_id") or "")
+    size = attachment.get("size")
+    if not filename or not _ATTACHMENT_SHA256_RE.fullmatch(sha256) or attachment_id != sha256:
+        raise _attachment_error("attachment_envelope_invalid", "attachment identity is invalid")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise _attachment_error("attachment_envelope_invalid", "attachment size is invalid")
+    if str(attachment.get("session_id") or "").strip() != sid:
+        raise _attachment_error("attachment_binding_mismatch", "attachment session binding mismatch")
+    if str(attachment.get("operation_token") or "").strip() != token:
+        raise _attachment_error("attachment_binding_mismatch", "attachment operation binding mismatch")
+    return {
+        "schema_version": _ATTACHMENT_SCHEMA_VERSION,
+        "attachment_id": attachment_id,
+        "session_id": sid,
+        "operation_token": token,
+        "filename": filename,
+        "mime": mime,
+        "size": size,
+        "sha256": sha256,
+    }
+
+
+def _attachment_envelopes_equal(expected: list[Any], observed: list[Any], *, session_id: str, operation_token: str) -> bool:
+    try:
+        expected_canonical = [
+            _canonical_attachment_envelope(item, session_id=session_id, operation_token=operation_token)
+            for item in expected
+        ]
+        observed_canonical = [
+            _canonical_attachment_envelope(item, session_id=session_id, operation_token=operation_token)
+            for item in observed
+        ]
+    except (BridgeHttpError, ValueError):
+        return False
+    return expected_canonical == observed_canonical
 
 
 class BridgeHttpError(RuntimeError):
@@ -277,8 +339,10 @@ def _operation_token(payload: Any) -> str | None:
         return None
     for key in ("operation_token", "operationToken", "_gateway_operation_token"):
         value = payload.get(key)
-        if value not in (None, ""):
-            return str(value)
+        if value is not None:
+            token = str(value).strip()
+            if token:
+                return token
     return None
 
 
@@ -820,7 +884,12 @@ class _GatewayBridge:
         })
 
     def _upload_attachment(self, params: dict[str, Any]) -> Any:
-        session_id = str(params.get("session_id") or "")
+        session_id = str(params.get("session_id") or "").strip()
+        operation_token = str(params.get("operation_token") or params.get("operationToken") or "").strip()
+        if not session_id:
+            raise _attachment_error("attachment_binding_invalid", "session_id is required")
+        if not operation_token:
+            raise _attachment_error("attachment_binding_invalid", "operation_token is required")
         filename = str(params.get("filename") or params.get("name") or "attachment")
         encoded = params.get("content_base64")
         if encoded is None:
@@ -837,12 +906,64 @@ class _GatewayBridge:
         except (ValueError, TypeError):
             raise ValueError("invalid attachment data")
         mime = str(params.get("mime") or "application/octet-stream")
+        digest = hashlib.sha256(content).hexdigest()
+        envelope = {
+            "schema_version": _ATTACHMENT_SCHEMA_VERSION,
+            "attachment_id": digest,
+            "session_id": session_id,
+            "operation_token": operation_token,
+            "filename": filename,
+            "mime": mime,
+            "size": len(content),
+            "sha256": digest,
+        }
+        self._attachment_capability_preflight(session_id, operation_token, [envelope])
         result = self._multipart_request("/api/upload", session_id, filename, content, mime)
-        if isinstance(result, dict) and not mime.startswith("image/") and not result.get("ref_text"):
-            path = result.get("path") or result.get("filename") or filename
-            result = dict(result)
-            result["ref_text"] = f"附件路径：{path}"
-        return result
+        if not isinstance(result, dict):
+            result = {}
+        path = result.get("path") or result.get("filename") or filename
+        envelope["upload"] = dict(result)
+        if not mime.startswith("image/") and not result.get("ref_text"):
+            envelope["ref_text"] = f"附件路径：{path}"
+        return envelope
+
+    def _attachment_capability_preflight(
+        self, session_id: str, operation_token: str, attachments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Fail closed because the pinned WebUI has no attachment capability contract.
+
+        The exact upstream capability/upload response is intentionally not
+        inferred from the legacy /api/upload response.  A future contract can
+        replace this local guard without weakening the envelope checks.
+        """
+        raise BridgeHttpError(503, "attachment capability is unavailable", {
+            "code": "attachment_capability_unavailable",
+            "session_id": session_id,
+            "operation_token": operation_token,
+            "attachments": attachments,
+            "delivery_uncertain": False,
+        })
+
+    def _validate_attachment_submission(self, params: dict[str, Any], session_id: str) -> list[dict[str, Any]]:
+        raw = params.get("attachments")
+        if not isinstance(raw, list) or not raw:
+            return []
+        operation_token = str(_operation_token(params) or "").strip()
+        if not operation_token:
+            raise ValueError("operation_token is required")
+        canonical = [
+            _canonical_attachment_envelope(item, session_id=session_id, operation_token=operation_token)
+            for item in raw
+        ]
+        identity = [(item["session_id"], item["operation_token"], item["attachment_id"]) for item in canonical]
+        if len(identity) != len(set(identity)):
+            raise _attachment_error("duplicate_attachment_identity", "attachment identity was reused")
+        return canonical
+
+    def _authoritative_attachment_check(
+        self, session_id: str, operation_token: str, attachments: list[dict[str, Any]],
+    ) -> None:
+        self._attachment_capability_preflight(session_id, operation_token, attachments)
 
     def _dispatch(self, request: dict[str, Any]) -> None:
         request_id = request.get("id")
@@ -932,14 +1053,24 @@ class _GatewayBridge:
                 sid = str(params.get("session_id") or "")
                 if not sid:
                     raise ValueError("session_id is required")
+                operation_token = _operation_token(params)
+                files = params.get("files") if isinstance(params.get("files"), list) else []
+                if files:
+                    if operation_token is None or not str(operation_token).strip():
+                        raise ValueError("operation_token is required")
+                    files = [
+                        _canonical_attachment_envelope(
+                            item, session_id=sid, operation_token=str(operation_token).strip(),
+                        )
+                        for item in files
+                    ]
                 draft_body = {
                     "session_id": sid,
                     "text": str(params.get("text") or ""),
-                    "files": params.get("files") if isinstance(params.get("files"), list) else [],
+                    "files": files,
                 }
                 if "goal_continuation_id" in params:
                     draft_body["goal_continuation_id"] = str(params.get("goal_continuation_id") or "").strip()
-                operation_token = _operation_token(params)
                 if operation_token is not None:
                     draft_body["operation_token"] = operation_token
                 saved = self._request("POST", "/api/session/draft", draft_body)
@@ -955,6 +1086,18 @@ class _GatewayBridge:
                             "code": "operation_token_persistence_unconfirmed",
                             "session_id": sid,
                             "operation_token_persistence_unconfirmed": True,
+                            "delivery_uncertain": False,
+                        })
+                    readback_draft = readback_session.get("composer_draft") if isinstance(readback_session, dict) else {}
+                    readback_files = readback_draft.get("files") if isinstance(readback_draft, dict) else []
+                    if files and not _attachment_envelopes_equal(
+                        files, readback_files if isinstance(readback_files, list) else [],
+                        session_id=sid, operation_token=str(operation_token).strip(),
+                    ):
+                        raise BridgeHttpError(409, "attachment metadata persistence unconfirmed", {
+                            "code": "attachment_metadata_persistence_unconfirmed",
+                            "session_id": sid,
+                            "operation_token": operation_token,
                             "delivery_uncertain": False,
                         })
                     if isinstance(saved, dict):
@@ -1109,6 +1252,15 @@ class _GatewayBridge:
                 self._response(request_id, result)
             elif method in {"image.attach_bytes", "pdf.attach", "file.attach"}:
                 self._response(request_id, self._upload_attachment(params))
+            elif method == "attachment.preflight":
+                sid = str(params.get("session_id") or "").strip()
+                token = str(_operation_token(params) or "").strip()
+                if not sid:
+                    raise ValueError("session_id is required")
+                if not token:
+                    raise ValueError("operation_token is required")
+                attachments = self._validate_attachment_submission(params, sid)
+                self._response(request_id, self._attachment_capability_preflight(sid, token, attachments))
             else:
                 self._response(request_id, error=RuntimeError(f"Unsupported Android gateway method: {method}"))
         except Exception as exc:
@@ -1878,12 +2030,15 @@ class _GatewayBridge:
         details: dict[str, Any] = {"session_id": session_id, "delivery_uncertain": True}
         if isinstance(error, BridgeHttpError):
             details["admission_status"] = error.status
+            if error.data.get("code") == "attachment_capability_unavailable":
+                details["delivery_uncertain"] = False
         raise BridgeHttpError(502, "chat admission unconfirmed", details) from error
 
     def _submit(self, params: dict[str, Any]) -> dict[str, Any]:
         sid = str(params.get("session_id") or "")
         if not sid:
             raise ValueError("session_id is required")
+        attachments = self._validate_attachment_submission(params, sid)
         session_data = self._request("GET", "/api/session?session_id=" + urllib.parse.quote(sid) + "&messages=0")
         session = session_data.get("session", session_data) if isinstance(session_data, dict) else {}
         if not isinstance(session, dict) or (
@@ -1907,7 +2062,8 @@ class _GatewayBridge:
         if _operation_token(params) is not None:
             body["operation_token"] = _operation_token(params)
         if params.get("attachments"):
-            body["attachments"] = params["attachments"]
+            body["attachments"] = attachments
+            self._authoritative_attachment_check(sid, str(_operation_token(params)).strip(), attachments)
         try:
             # The pinned start/steer contracts do not accept the Android-local
             # operation token. It is persisted through the draft endpoint and
