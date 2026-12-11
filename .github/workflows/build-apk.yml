@@ -88,6 +88,9 @@ jobs:
       - name: Integration preparation contract regressions
         run: python3 scripts/test_integration_prep.py
 
+      - name: Android browser capability boundary contract regressions
+        run: python3 scripts/test_android_browser_capability_contract.py
+
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.11.1'

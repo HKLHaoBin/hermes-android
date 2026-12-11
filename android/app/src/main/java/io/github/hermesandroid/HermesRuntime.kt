@@ -93,9 +93,14 @@ object HermesRuntime {
             put("androidApi", android.os.Build.VERSION.SDK_INT)
             put("abi", android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
             put("capabilities", capabilitiesJson())
+            put("browserCapabilities", browserCapabilitySnapshotJson())
             if (includeToken) put("token", s.token)
         }
     }
+
+    /** Only the boundary's sanitized browser snapshot is exposed to the status endpoint. */
+    private fun browserCapabilitySnapshotJson(): JSONObject =
+        BrowserCapabilityBoundary().snapshot().toJson()
 
     /** Conservative Android capability declaration; do not imply desktop parity. */
     private fun capabilitiesJson(): JSONArray = JSONArray().apply {
