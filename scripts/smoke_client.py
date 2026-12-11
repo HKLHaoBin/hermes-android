@@ -13,6 +13,8 @@ import urllib.request
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9119
 TOKEN = sys.argv[2] if len(sys.argv) > 2 else "smoke-token"
 BASE = f"http://127.0.0.1:{PORT}"
+ORIGIN = "http://hermes.localhost:19123"
+COOKIE = f"hermes_session={TOKEN}"
 
 
 def wait_http(deadline: float) -> None:
@@ -62,8 +64,9 @@ def main() -> int:
 
     from websockets.sync.client import connect
 
-    ws = connect(f"ws://127.0.0.1:{PORT}/api/ws?token={TOKEN}",
-                 additional_headers={"Origin": BASE}, open_timeout=30, max_size=None)
+    ws = connect(f"ws://127.0.0.1:{PORT}/api/ws",
+                 additional_headers={"Origin": ORIGIN, "Cookie": COOKIE},
+                 open_timeout=30, max_size=None)
     ready = json.loads(ws.recv(timeout=60))
     print("first frame:", ready.get("params", {}).get("type"))
     n = 0

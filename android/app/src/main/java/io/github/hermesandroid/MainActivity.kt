@@ -1,5 +1,6 @@
 package io.github.hermesandroid
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
@@ -23,7 +24,7 @@ import android.provider.Settings
 import android.util.Log
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
+
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -32,12 +33,22 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebMessageCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.util.UUID
 
 class MainActivity : Activity() {
 
     private lateinit var web: WebView
     @Volatile private var loadedPort = 0
+    @Volatile private var loadedShellPort = 0
     private var loadedStart = 0L
+    private val bridgeNonce = UUID.randomUUID().toString()
     private lateinit var statusLabel: android.widget.TextView
 
     private class PendingFileChooser(
@@ -57,6 +68,14 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val fileReader = Executors.newSingleThreadExecutor()
     @Volatile private var sharedText: String = ""
+    @Volatile private var sharedTextGeneration = 0L
+    private val sharedTextLock = Any()
+    private var pendingAgentJobId: String? = null
+    @Volatile private var shellPageReady = false
+    private var bridgePort = 0
+    private var dashboardScriptPort = 0
+    private var dashboardScriptHandler: ScriptHandler? = null
+    private val nativeBridge = Bridge()
 
     private val runtimeListener: (HermesRuntime.Snapshot) -> Unit = { s ->
         runOnUiThread {
@@ -64,9 +83,10 @@ class MainActivity : Activity() {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AgentJobCoordinator.initialize(this)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
         web = WebView(this)
@@ -80,6 +100,7 @@ class MainActivity : Activity() {
             addView(web, -1, -1)
             addView(statusLabel, -1, -1)
         })
+        requestNotificationPermission()
 
         with(web.settings) {
             javaScriptEnabled = true
@@ -98,19 +119,57 @@ class MainActivity : Activity() {
 
         web.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
-                authenticatedPageReady = false
+                if (isTrustedShellUrl(url)) {
+                    shellPageReady = false
+                    authenticatedPageReady = false
+                } else if (!isDashboardUrl(url)) {
+                    shellPageReady = false
+                    authenticatedPageReady = false
+                }
                 finishFileChooser(null)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
-                authenticatedPageReady = cookieInstalled && statusLabel.visibility == android.view.View.GONE &&
-                    AssetServer.isLocal(url?.let(Uri::parse), loadedPort) &&
-                    AssetServer.isLocal(view.url?.let(Uri::parse), loadedPort)
+                if (isTrustedShellUrl(url)) {
+                    shellPageReady = cookieInstalled && statusLabel.visibility == android.view.View.GONE
+                    authenticatedPageReady = shellPageReady && AssetServer.isLocal(view.url?.let(Uri::parse), loadedShellPort)
+                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                        view.evaluateJavascript("window.hermesHistoryBridgeAvailable=false;", null)
+                    }
+                    if (shellPageReady && sharedText.isNotBlank()) {
+                        view.evaluateJavascript("window.hermesShared && window.hermesShared()", null)
+                    }
+                    if (shellPageReady) {
+                        pendingAgentJobId?.let { jobId ->
+                            pendingAgentJobId = null
+                            view.postDelayed({ dispatchAgentJob(jobId) }, 100L)
+                        }
+                    }
+                }
+            }
+
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val path = request.url.path ?: ""
+                if (!request.isForMainFrame && isShellOrigin(request.url) &&
+                    (path == "/" || path == "/__android" || path == AssetServer.PREFIX ||
+                        path == "${AssetServer.PREFIX}index.html")) {
+                    return WebResourceResponse(
+                        "text/plain", "utf-8", 403, "Forbidden",
+                        mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
+                return AssetServer.handle(this@MainActivity, request.url, loadedShellPort, request.requestHeaders)
+                    ?: super.shouldInterceptRequest(view, request)
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url
-                if (AssetServer.isLocal(url, loadedPort)) return false
+                if (!request.isForMainFrame && isShellOrigin(url)) return true
+                if (request.isForMainFrame && !isTrustedShellUrl(url.toString())) {
+                    openExternal(url)
+                    return true
+                }
+                if (AssetServer.isLocal(url, loadedShellPort) || isDashboardUrl(url.toString())) return false
                 openExternal(url)
                 return true
             }
@@ -177,6 +236,7 @@ class MainActivity : Activity() {
 
 
         HermesRuntime.addListener(runtimeListener)
+        HermesService.recoverPersistedRuntimeJobs(this)
         if (Prefs.autoStart(this)) {
             HermesService.send(this, HermesService.ACTION_START)
         }
@@ -184,14 +244,192 @@ class MainActivity : Activity() {
         renderRuntime(HermesRuntime.snapshot)
     }
 
+    private val nativeMessageListener = object : WebViewCompat.WebMessageListener {
+        override fun onPostMessage(
+            view: WebView,
+            message: WebMessageCompat,
+            sourceOrigin: Uri,
+            isMainFrame: Boolean,
+            replyProxy: JavaScriptReplyProxy,
+        ) {
+            handleNativeMessage(message.data, sourceOrigin, isMainFrame, replyProxy)
+        }
+    }
+
+    private fun installNativeBridge(port: Int): Boolean {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            Log.e("HermesWeb", "当前 WebView 不支持安全的 WebMessageListener")
+            return false
+        }
+        if (bridgePort == port) return true
+        if (bridgePort != 0) WebViewCompat.removeWebMessageListener(web, BRIDGE_NAME)
+        WebViewCompat.addWebMessageListener(
+            web,
+            BRIDGE_NAME,
+            setOf("http://${AssetServer.SHELL_HOST}:$port"),
+            nativeMessageListener,
+        )
+        bridgePort = port
+        return true
+    }
+
+    private fun removeNativeBridge() {
+        if (bridgePort != 0 && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.removeWebMessageListener(web, BRIDGE_NAME)
+        }
+        bridgePort = 0
+    }
+
+    private fun handleNativeMessage(
+        data: String?,
+        sourceOrigin: Uri,
+        isMainFrame: Boolean,
+        replyProxy: JavaScriptReplyProxy,
+    ) {
+        val port = bridgePort
+        if (!isMainFrame || sourceOrigin.toString() != "http://${AssetServer.SHELL_HOST}:$port") return
+        val request = runCatching { JSONObject(data ?: "") }.getOrNull() ?: return
+        val id = request.optString("id")
+        val nonce = request.optString("nonce")
+        if (id.isBlank() || nonce != bridgeNonce) return
+        val args = request.optJSONArray("args")
+        val result: Any? = when (request.optString("method")) {
+            "start" -> { nativeBridge.start(nonce); true }
+            "stop" -> { nativeBridge.stop(nonce); true }
+            "restart" -> { nativeBridge.restart(nonce); true }
+            "keepAwake" -> nativeBridge.keepAwake(nonce)
+            "setKeepAwake" -> { nativeBridge.setKeepAwake(nonce, args?.optBoolean(0, false) ?: false); true }
+            "autoStart" -> nativeBridge.autoStart(nonce)
+            "setAutoStart" -> { nativeBridge.setAutoStart(nonce, args?.optBoolean(0, false) ?: false); true }
+            "batteryOptimized" -> nativeBridge.batteryOptimized(nonce)
+            "requestBatteryExemption" -> { nativeBridge.requestBatteryExemption(nonce); true }
+            "openAppSettings" -> { nativeBridge.openAppSettings(nonce); true }
+            "openExternal" -> { nativeBridge.openExternal(nonce, args?.optString(0, "") ?: ""); true }
+            "copyText" -> { nativeBridge.copyText(nonce, args?.optString(0, "") ?: ""); true }
+            "shareText" -> { nativeBridge.shareText(nonce, args?.optString(0, "") ?: ""); true }
+            "takeSharedText" -> nativeBridge.takeSharedText(nonce)
+            "clearSharedText" -> {
+                nativeBridge.clearSharedText(nonce, args?.optLong(0, -1L) ?: -1L)
+            }
+            "toast" -> { nativeBridge.toast(nonce, args?.optString(0, "") ?: ""); true }
+            "deviceInfo" -> nativeBridge.deviceInfo(nonce)
+            "registerAgentJob" -> nativeBridge.registerAgentJob(
+                nonce, args?.optString(0, "") ?: "", args?.optString(1, "") ?: "",
+                args?.optString(2, "") ?: "", args?.optString(3, "") ?: "",
+            )
+            "activateAgentJob" -> nativeBridge.activateAgentJob(nonce, args?.optString(0, "") ?: "")
+            "reconcileAgentJob" -> nativeBridge.reconcileAgentJob(nonce, args?.optString(0, "") ?: "")
+            "bindAgentJob" -> nativeBridge.bindAgentJob(
+                nonce, args?.optString(0, "") ?: "", args?.optString(1, "") ?: "",
+                args?.optString(2, "") ?: "", args?.optString(3, "") ?: "", args?.optString(4, "") ?: "",
+            )
+            "scheduleAgentJob" -> nativeBridge.scheduleAgentJob(
+                nonce,
+                args?.optString(0, "") ?: "",
+                args?.optString(1, "") ?: "",
+                args?.optLong(2, 0L) ?: 0L,
+                args?.optLong(3, 0L) ?: 0L,
+            )
+            "resumeAgentJob" -> nativeBridge.resumeAgentJob(nonce, args?.optString(0, "") ?: "")
+            "pauseAgentJob" -> nativeBridge.pauseAgentJob(nonce, args?.optString(0, "") ?: "")
+            "cancelAgentJob" -> nativeBridge.cancelAgentJob(nonce, args?.optString(0, "") ?: "")
+            else -> null
+        }
+        replyProxy.postMessage(JSONObject().put("id", id).put("value", result ?: JSONObject.NULL).toString())
+    }
+
+    private fun installDashboardHistoryScript(port: Int) {
+        if ((dashboardScriptPort == port && dashboardScriptHandler != null) ||
+            !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        dashboardScriptHandler?.let { it.remove() }
+        dashboardScriptHandler = null
+        val parentOrigin = "http://${AssetServer.SHELL_HOST}:${AssetServer.SHELL_PORT}"
+        val dashboardOrigin = "http://${AssetServer.SHELL_HOST}:$port"
+        val localizationScript = runCatching {
+            assets.open("ui/console-i18n.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrDefault("")
+        val script = ("""
+            (function () {
+              var parentOrigin = '$parentOrigin';
+              var initialUrl = location.href;
+              var routeHistory = false;
+              function report() {
+                try {
+                  window.parent.postMessage({type: 'hermes-dashboard-history', canGoBack: routeHistory,
+                    path: location.pathname + location.search + location.hash}, parentOrigin);
+                } catch (_) {}
+              }
+              window.addEventListener('message', function (event) {
+                if (event.origin !== parentOrigin || event.source !== window.parent || !event.data) return;
+                if (event.data.type === 'hermes-dashboard-reload') {
+                  location.reload();
+                  return;
+                }
+                if (event.data.type === 'hermes-dashboard-set-locale' &&
+                    (event.data.locale === 'zh' || event.data.locale === 'en')) {
+                  try {
+                    localStorage.setItem('hermes-lang', event.data.locale);
+                  } catch (_) {}
+                  if (typeof window.setLocale === 'function') window.setLocale(event.data.locale);
+                  if (typeof window.applyLocaleToDOM === 'function') window.applyLocaleToDOM();
+                  return;
+                }
+                if (event.data.type !== 'hermes-dashboard-back') return;
+                history.back();
+              });
+              window.addEventListener('popstate', function () {
+                routeHistory = location.href !== initialUrl;
+                report();
+              });
+              window.addEventListener('load', report);
+              var pushState = history.pushState;
+              history.pushState = function () {
+                var result = pushState.apply(this, arguments);
+                routeHistory = true;
+                report();
+                return result;
+              };
+              var replaceState = history.replaceState;
+              history.replaceState = function () {
+                var result = replaceState.apply(this, arguments);
+                report();
+                return result;
+              };
+              report();
+            })();
+        """.trimIndent() + "\n" + localizationScript + "\n" + """
+            document.addEventListener('DOMContentLoaded', function () {
+              if (window.installConsoleI18n) window.installConsoleI18n(document);
+            });
+        """.trimIndent()).trimIndent()
+        dashboardScriptHandler = WebViewCompat.addDocumentStartJavaScript(web, script, setOf(dashboardOrigin))
+        dashboardScriptPort = port
+    }
+
+    private fun isShellOrigin(uri: Uri?): Boolean =
+        uri != null && uri.scheme == "http" && uri.host == AssetServer.SHELL_HOST && uri.port == loadedShellPort
+
+    private fun isTrustedShellUrl(url: String?): Boolean {
+        val uri = url?.let(Uri::parse) ?: return false
+        return isShellOrigin(uri) && (uri.path ?: "").startsWith(AssetServer.PREFIX)
+    }
+
+    private fun isDashboardUrl(url: String?): Boolean {
+        val uri = url?.let(Uri::parse) ?: return false
+        return uri.scheme == "http" && uri.host == AssetServer.SHELL_HOST && uri.port == loadedPort
+    }
+
     private fun renderRuntime(s: HermesRuntime.Snapshot) {
         if (s.port != loadedPort || s.startedAt != loadedStart ||
             s.phase != HermesRuntime.Phase.RUNNING || s.webCookie.isEmpty()) cookieInstalled = false
         if (s.phase != HermesRuntime.Phase.RUNNING || s.webCookie.isEmpty()) {
+            removeNativeBridge()
+            shellPageReady = false
             authenticatedPageReady = false
             finishFileChooser(null)
             if (loadedPort != 0) web.loadUrl("about:blank")
             loadedPort = 0
+            loadedShellPort = 0
             loadedStart = 0L
             statusLabel.text = s.message.ifBlank { "正在准备手机端 Hermes…" }
             statusLabel.visibility = android.view.View.VISIBLE
@@ -200,21 +438,41 @@ class MainActivity : Activity() {
         }
         if (loadedPort == s.port && loadedStart == s.startedAt) return
         authenticatedPageReady = false
+        shellPageReady = false
         finishFileChooser(null)
+        if (!installNativeBridge(AssetServer.SHELL_PORT)) {
+            loadedPort = 0
+            loadedShellPort = 0
+            loadedStart = 0L
+            statusLabel.text = "当前系统 WebView 不支持安全桥接，请更新 Android System WebView。"
+            statusLabel.visibility = android.view.View.VISIBLE
+            web.visibility = android.view.View.INVISIBLE
+            return
+        }
         loadedPort = s.port
+        loadedShellPort = AssetServer.SHELL_PORT
+        installDashboardHistoryScript(s.port)
         loadedStart = s.startedAt
-        val origin = "http://127.0.0.1:${s.port}/"
+        val origin = "http://${AssetServer.SHELL_HOST}:${AssetServer.SHELL_PORT}/"
+        val dashboardOrigin = "http://${AssetServer.SHELL_HOST}:${s.port}/"
+        val shellUrl = origin + "__android/?bridge=" + Uri.encode(bridgeNonce)
         CookieManager.getInstance().setCookie(origin, s.webCookie) { accepted ->
             if (isDestroyed || loadedStart != s.startedAt || loadedPort != s.port) return@setCookie
             if (!accepted) {
                 statusLabel.text = "无法建立 Hermes 本地会话，请重开应用。"
                 return@setCookie
             }
-            cookieInstalled = true
-            statusLabel.visibility = android.view.View.GONE
-            web.visibility = android.view.View.VISIBLE
-
-            web.loadUrl(origin)
+            CookieManager.getInstance().setCookie(dashboardOrigin, s.webCookie) { dashboardAccepted ->
+                if (isDestroyed || loadedStart != s.startedAt || loadedPort != s.port) return@setCookie
+                if (!dashboardAccepted) {
+                    statusLabel.text = "无法建立 Hermes 控制台会话，请重开应用。"
+                    return@setCookie
+                }
+                cookieInstalled = true
+                statusLabel.visibility = android.view.View.GONE
+                web.visibility = android.view.View.VISIBLE
+                web.loadUrl(shellUrl)
+            }
         }
     }
 
@@ -224,13 +482,44 @@ class MainActivity : Activity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        intent?.getStringExtra(EXTRA_JOB_ID)?.takeIf { it.isNotBlank() }?.let { jobId ->
+            pendingAgentJobId = jobId
+            if (authenticatedPageReady) dispatchAgentJob(jobId)
+        }
         if (intent?.action == Intent.ACTION_SEND) {
             val text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
             if (text.isNotBlank()) {
-                sharedText = text
+                synchronized(sharedTextLock) {
+                    sharedText = text
+                    sharedTextGeneration += 1
+                }
                 if (::web.isInitialized) web.evaluateJavascript("window.hermesShared && window.hermesShared()", null)
             }
         }
+    }
+
+    private fun dispatchAgentJob(jobId: String) {
+        if (!::web.isInitialized) return
+        val quoted = JSONObject.quote(jobId)
+        web.evaluateJavascript("window.hermesAgentJob && window.hermesAgentJob($quoted)", null)
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        HermesRuntime.update { it.copy(appVisible = true) }
+    }
+
+    override fun onStop() {
+        HermesRuntime.update { it.copy(appVisible = false) }
+        super.onStop()
     }
 
     @Deprecated("Deprecated in Java")
@@ -250,7 +539,7 @@ class MainActivity : Activity() {
         return !isFinishing && !isDestroyed && cookieInstalled && authenticatedPageReady &&
             runtime.phase == HermesRuntime.Phase.RUNNING && runtime.webCookie.isNotEmpty() &&
             runtime.port == loadedPort && runtime.startedAt == loadedStart &&
-            AssetServer.isLocal(web.url?.let(Uri::parse), loadedPort)
+            AssetServer.isLocal(web.url?.let(Uri::parse), loadedShellPort)
     }
 
     private fun fileChooserError(message: String) {
@@ -364,6 +653,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         HermesRuntime.removeListener(runtimeListener)
+        dashboardScriptHandler?.let { it.remove() }
+        dashboardScriptHandler = null
         authenticatedPageReady = false
         finishFileChooser(null)
         mainHandler.removeCallbacksAndMessages(null)
@@ -380,38 +671,54 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Controls for the shell page. Nothing here reveals secrets (see AssetServer). */
+    private fun bridgeAuthorized(nonce: String): Boolean {
+        return nonce == bridgeNonce && shellPageReady
+    }
+
+    /** Controls for the bundled mobile shell. Every call carries a per-activity nonce. */
     inner class Bridge {
-        @JavascriptInterface
-        fun start() = HermesService.send(this@MainActivity, HermesService.ACTION_START)
 
-        @JavascriptInterface
-        fun stop() = HermesService.send(this@MainActivity, HermesService.ACTION_STOP)
+        fun start(nonce: String) {
+            if (bridgeAuthorized(nonce)) HermesService.send(this@MainActivity, HermesService.ACTION_START)
+        }
 
-        @JavascriptInterface
-        fun restart() = HermesService.send(this@MainActivity, HermesService.ACTION_RESTART)
 
-        @JavascriptInterface
-        fun keepAwake(): Boolean = Prefs.keepAwake(this@MainActivity)
+        fun stop(nonce: String) {
+            if (bridgeAuthorized(nonce)) HermesService.send(this@MainActivity, HermesService.ACTION_STOP)
+        }
 
-        @JavascriptInterface
-        fun setKeepAwake(value: Boolean) = Prefs.setKeepAwake(this@MainActivity, value)
 
-        @JavascriptInterface
-        fun autoStart(): Boolean = Prefs.autoStart(this@MainActivity)
+        fun restart(nonce: String) {
+            if (bridgeAuthorized(nonce)) HermesService.send(this@MainActivity, HermesService.ACTION_RESTART)
+        }
 
-        @JavascriptInterface
-        fun setAutoStart(value: Boolean) = Prefs.setAutoStart(this@MainActivity, value)
 
-        @JavascriptInterface
-        fun batteryOptimized(): Boolean {
+        fun keepAwake(nonce: String): Boolean = bridgeAuthorized(nonce) && Prefs.keepAwake(this@MainActivity)
+
+
+        fun setKeepAwake(nonce: String, value: Boolean) {
+            if (bridgeAuthorized(nonce)) Prefs.setKeepAwake(this@MainActivity, value)
+        }
+
+
+        fun autoStart(nonce: String): Boolean = bridgeAuthorized(nonce) && Prefs.autoStart(this@MainActivity)
+
+
+        fun setAutoStart(nonce: String, value: Boolean) {
+            if (bridgeAuthorized(nonce)) Prefs.setAutoStart(this@MainActivity, value)
+        }
+
+
+        fun batteryOptimized(nonce: String): Boolean {
+            if (!bridgeAuthorized(nonce)) return false
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             return !pm.isIgnoringBatteryOptimizations(packageName)
         }
 
         @SuppressLint("BatteryLife")
-        @JavascriptInterface
-        fun requestBatteryExemption() {
+
+        fun requestBatteryExemption(nonce: String) {
+            if (!bridgeAuthorized(nonce)) return
             runOnUiThread {
                 try {
                     startActivity(
@@ -423,21 +730,24 @@ class MainActivity : Activity() {
             }
         }
 
-        @JavascriptInterface
-        fun openAppSettings() {
+
+        fun openAppSettings(nonce: String) {
+            if (!bridgeAuthorized(nonce)) return
             runOnUiThread {
                 startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
             }
         }
 
-        @JavascriptInterface
-        fun openExternal(url: String) {
+
+        fun openExternal(nonce: String, url: String) {
+            if (!bridgeAuthorized(nonce)) return
             val uri = Uri.parse(url)
             if (uri.scheme == "http" || uri.scheme == "https") runOnUiThread { this@MainActivity.openExternal(uri) }
         }
 
-        @JavascriptInterface
-        fun copyText(text: String) {
+
+        fun copyText(nonce: String, text: String) {
+            if (!bridgeAuthorized(nonce)) return
             runOnUiThread {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Hermes", text))
@@ -445,31 +755,104 @@ class MainActivity : Activity() {
             }
         }
 
-        @JavascriptInterface
-        fun shareText(text: String) {
+
+        fun shareText(nonce: String, text: String) {
+            if (!bridgeAuthorized(nonce)) return
             runOnUiThread {
                 val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
                 startActivity(Intent.createChooser(send, "分享"))
             }
         }
 
-        @JavascriptInterface
-        fun takeSharedText(): String {
-            val text = sharedText
-            sharedText = ""
-            return text
+
+        fun takeSharedText(nonce: String): JSONObject {
+            return if (bridgeAuthorized(nonce)) {
+                synchronized(sharedTextLock) {
+                    JSONObject().put("text", sharedText).put("generation", sharedTextGeneration)
+                }
+            } else JSONObject().put("text", "").put("generation", -1)
         }
 
-        @JavascriptInterface
-        fun toast(text: String) {
-            runOnUiThread { Toast.makeText(this@MainActivity, text, Toast.LENGTH_SHORT).show() }
+        fun clearSharedText(nonce: String, generation: Long): Boolean {
+            if (!bridgeAuthorized(nonce)) return false
+            return synchronized(sharedTextLock) {
+                val matches = generation == sharedTextGeneration
+                if (matches) sharedText = ""
+                matches
+            }
         }
 
-        @JavascriptInterface
-        fun deviceInfo(): String = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}"
+
+        fun toast(nonce: String, text: String) {
+            if (bridgeAuthorized(nonce)) runOnUiThread { Toast.makeText(this@MainActivity, text, Toast.LENGTH_SHORT).show() }
+        }
+
+
+        fun deviceInfo(nonce: String): String = if (bridgeAuthorized(nonce)) {
+            "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}"
+        } else ""
+
+        fun registerAgentJob(
+            nonce: String,
+            sessionId: String,
+            prompt: String,
+            goalContinuationId: String,
+            operationToken: String,
+        ): String = if (bridgeAuthorized(nonce)) AgentJobCoordinator.registerUiJob(
+            sessionId,
+            prompt,
+            goalContinuationId.takeIf { it.isNotBlank() },
+            operationToken.takeIf { it.isNotBlank() },
+        ) else ""
+
+        fun activateAgentJob(nonce: String, jobId: String): Boolean =
+            bridgeAuthorized(nonce) && AgentJobCoordinator.activateJob(jobId)
+
+        fun reconcileAgentJob(nonce: String, operationToken: String): String =
+            if (bridgeAuthorized(nonce)) AgentJobCoordinator.reconcileUiJob(operationToken) else ""
+
+        fun bindAgentJob(
+            nonce: String,
+            jobId: String,
+            streamId: String,
+            runId: String,
+            mirrorToken: String,
+            executionGeneration: String,
+        ): Boolean = bridgeAuthorized(nonce) && AgentJobCoordinator.bindUiStream(
+            jobId,
+            streamId,
+            runId.takeIf { it.isNotBlank() },
+            mirrorToken.takeIf { it.isNotBlank() },
+            executionGeneration.takeIf { it.isNotBlank() },
+        )
+
+        fun scheduleAgentJob(
+            nonce: String,
+            sessionId: String,
+            prompt: String,
+            delayMs: Long,
+            intervalMs: Long,
+        ): String = if (bridgeAuthorized(nonce)) AgentJobCoordinator.scheduleNativeJob(
+            sessionId = sessionId,
+            prompt = prompt,
+            delayMs = delayMs,
+            intervalMs = intervalMs.takeIf { it > 0L },
+        ) else ""
+
+        fun resumeAgentJob(nonce: String, jobId: String): Boolean =
+            bridgeAuthorized(nonce) && AgentJobCoordinator.resumeJob(jobId)
+
+        fun pauseAgentJob(nonce: String, jobId: String): Boolean =
+            bridgeAuthorized(nonce) && AgentJobCoordinator.pauseJob(jobId)
+
+        fun cancelAgentJob(nonce: String, jobId: String): Boolean =
+            bridgeAuthorized(nonce) && AgentJobCoordinator.cancelJob(jobId)
     }
 
     companion object {
         private const val REQUEST_FILES = 7001
+        private const val REQUEST_NOTIFICATIONS = 7002
+        const val EXTRA_JOB_ID = "hermes_agent_job_id"
+        private const val BRIDGE_NAME = "HermesAndroid"
     }
 }

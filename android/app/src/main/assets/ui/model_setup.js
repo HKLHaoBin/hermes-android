@@ -5,12 +5,7 @@
 
   function openConsole(path) {
     try { localStorage.setItem('hermes-locale', 'zh'); } catch (_) {}
-    const tab = $('#tabs button[data-view="console"]');
-    if (tab) tab.click();
-    window.setTimeout(function () {
-      const frame = $('#console-frame');
-      if (frame) frame.setAttribute('src', path);
-    }, 30);
+    if (typeof window.hermesOpenConsole === 'function') window.hermesOpenConsole(path);
   }
 
   function openChat() {
