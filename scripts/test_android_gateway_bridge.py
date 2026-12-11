@@ -2444,6 +2444,13 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(projected["profile"], "")
         self.assertIsNone(projected["workspace"])
 
+        explicit_null = _session_projection({"session": {
+            "session_id": None, "id": "legacy-id", "profile": None,
+        }})
+        self.assertEqual(explicit_null["session_id"], "")
+        self.assertEqual(explicit_null["stored_session_id"], "")
+        self.assertIsNone(explicit_null["profile"])
+
         missing = _session_projection({"session": {"id": "fallback-id"}})
         self.assertEqual(missing["session_id"], "fallback-id")
         self.assertEqual(missing["stored_session_id"], "fallback-id")
