@@ -222,6 +222,12 @@ def _session_projection(raw: Any) -> dict[str, Any]:
     }
 
 
+def _authoritative_session_id(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value
+
+
 def _session_has_nonterminal_journal(session: dict[str, Any] | None) -> bool:
     if not isinstance(session, dict):
         return False
@@ -1022,11 +1028,11 @@ class _GatewayBridge:
             elif method == "session.create":
                 stream_request_id = self._reserve_session_stream_request()
                 body = {"worktree": False}
-                if params.get("profile"):
+                if "profile" in params:
                     body["profile"] = params["profile"]
                 if params.get("prev_session_id"):
                     body["prev_session_id"] = params["prev_session_id"]
-                if params.get("workspace"):
+                if "workspace" in params:
                     body["workspace"] = params["workspace"]
                 if params.get("workspace_inherited_from_prev_session") is True:
                     body["workspace_inherited_from_prev_session"] = True
@@ -1187,6 +1193,13 @@ class _GatewayBridge:
                 data = self._request("GET", "/api/session?session_id=" + urllib.parse.quote(sid) + "&messages=1")
                 result = _session_projection(data)
                 active_stream = result.get("active_stream_id")
+                authoritative_sid = _authoritative_session_id(result.get("session_id"))
+                if authoritative_sid is None:
+                    self._response(request_id, self._fenced_session_result(
+                        result.get("session_id"), str(active_stream) if active_stream else None,
+                    ))
+                    return
+                sid = authoritative_sid
                 recovering = params.get("recover_stream_id") == active_stream and bool(active_stream)
                 snapshot = result.get("runtime_journal_snapshot") or {}
                 cursor = params.get("after_event_id") if params.get("stream_id") == active_stream else None
