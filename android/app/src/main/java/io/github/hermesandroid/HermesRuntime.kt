@@ -93,10 +93,15 @@ object HermesRuntime {
             put("androidApi", android.os.Build.VERSION.SDK_INT)
             put("abi", android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
             put("capabilities", capabilitiesJson())
+            put("nativeCapabilities", nativeCapabilitySnapshotJson())
             put("browserCapabilities", browserCapabilitySnapshotJson())
             if (includeToken) put("token", s.token)
         }
     }
+
+    /** Only the boundary's sanitized native capability snapshot is exposed. */
+    private fun nativeCapabilitySnapshotJson(): JSONObject =
+        NativeCapabilityBoundary.shared.snapshot().toJson()
 
     /** Only the boundary's sanitized browser snapshot is exposed to the status endpoint. */
     private fun browserCapabilitySnapshotJson(): JSONObject =
