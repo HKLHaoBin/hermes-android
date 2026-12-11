@@ -174,8 +174,7 @@ def _session_projection(raw: Any) -> dict[str, Any]:
         visible_count = session.get("message_count")
     if not isinstance(visible_count, int) or isinstance(visible_count, bool):
         visible_count = len(messages)
-    sid_value = session.get("session_id") if "session_id" in session else session.get("id")
-    sid = sid_value if sid_value is not None else ""
+    sid = session.get("session_id") if "session_id" in session else session.get("id")
     profile = session.get("profile") if "profile" in session else "default"
     info = {
         "model": session.get("model") or "",
@@ -1036,7 +1035,7 @@ class _GatewayBridge:
                 # client submits immediately after creating the session must be
                 # fenced to this request, not start an unfenced per-turn stream.
                 installed = self._start_session_stream(
-                    created.get("session_id") or str(params.get("session_id") or ""),
+                    created.get("session_id"),
                     known_count=created.get("message_count"),
                     request_id=stream_request_id,
                 )
@@ -1046,7 +1045,7 @@ class _GatewayBridge:
                     # uses, so an unfenced session is never reported as ready.
                     fenced = dict(created) if isinstance(created, dict) else {}
                     fenced.update(self._fenced_session_result(
-                        str(created.get("session_id") or params.get("session_id") or ""), None,
+                        created.get("session_id"), None,
                     ))
                     self._response(request_id, fenced)
                     return
@@ -1201,7 +1200,9 @@ class _GatewayBridge:
                     request_id=stream_request_id,
                 )
                 if not installed:
-                    self._response(request_id, self._fenced_session_result(sid, str(active_stream) if active_stream else None))
+                    self._response(request_id, self._fenced_session_result(
+                        result.get("session_id"), str(active_stream) if active_stream else None,
+                    ))
                     return
                 token = self._claim_stream(
                     str(active_stream),
@@ -1211,7 +1212,9 @@ class _GatewayBridge:
                     session_request_id=stream_request_id,
                 ) if active_stream else None
                 if active_stream and token is None:
-                    self._response(request_id, self._fenced_session_result(sid, str(active_stream)))
+                    self._response(request_id, self._fenced_session_result(
+                        result.get("session_id"), str(active_stream),
+                    ))
                     return
                 # Claim, worker start and the RPC response share the same
                 # request-generation fence. A newer replacement can therefore
@@ -1221,7 +1224,7 @@ class _GatewayBridge:
                 with self.session_stream_lock:
                     if not self._session_request_is_current_locked(sid, stream_request_id):
                         self._response(request_id, self._fenced_session_result(
-                            sid, str(active_stream) if active_stream else None,
+                            result.get("session_id"), str(active_stream) if active_stream else None,
                         ))
                         return
                     if active_stream and not self._start_stream(
@@ -1231,7 +1234,9 @@ class _GatewayBridge:
                         fresh=recovering and not cursor,
                         session_request_id=stream_request_id,
                     ):
-                        self._response(request_id, self._fenced_session_result(sid, str(active_stream)))
+                        self._response(request_id, self._fenced_session_result(
+                            result.get("session_id"), str(active_stream),
+                        ))
                         return
                     self._response(request_id, result)
                 self._resume_pending_questions(
@@ -1280,7 +1285,7 @@ class _GatewayBridge:
             return self._session_request_is_current_locked(session_id, request_id)
 
     @staticmethod
-    def _fenced_session_result(session_id: str, stream_id: str | None = None) -> dict[str, Any]:
+    def _fenced_session_result(session_id: str | None, stream_id: str | None = None) -> dict[str, Any]:
         result: dict[str, Any] = {
             "status": "fenced",
             "fenced": True,
@@ -1623,7 +1628,7 @@ class _GatewayBridge:
 
     def _start_session_stream(
         self,
-        session_id: str,
+        session_id: str | None,
         known_count: int | None = None,
         request_id: int | None = None,
     ) -> bool:
