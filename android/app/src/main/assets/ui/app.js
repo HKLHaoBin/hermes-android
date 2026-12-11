@@ -55,10 +55,10 @@
     if (!value || typeof value !== 'object') return null;
     const sessionId = String(value.session_id || '').trim();
     const text = String(value.text || '').trim();
-    if (!sessionId || !text) return null;
     const attachments = Array.isArray(value.attachments)
       ? value.attachments.filter(item => item && typeof item === 'object').map(item => Object.assign({}, item))
       : [];
+    if (!sessionId || (!text && !attachments.length)) return null;
     return {
       session_id: sessionId,
       text,
@@ -151,6 +151,35 @@
       reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
       reader.readAsDataURL(file);
     });
+  }
+
+  async function attachmentEnvelope(sid, operationToken, file, base64) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    if (!window.crypto || !window.crypto.subtle) throw new Error('当前 WebView 不支持附件校验');
+    const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+    const sha256 = Array.from(new Uint8Array(digest))
+      .map(value => value.toString(16).padStart(2, '0')).join('');
+    return {
+      schema_version: 1,
+      attachment_id: sha256,
+      session_id: String(sid || '').trim(),
+      operation_token: String(operationToken || '').trim(),
+      filename: String(file.name || 'attachment'),
+      mime: file.type || 'application/octet-stream',
+      size: bytes.length,
+      sha256,
+    };
+  }
+
+  async function prepareAttachmentRows(sid, files, operationToken) {
+    const rows = [];
+    for (const file of files) {
+      const data = await fileToBase64(file);
+      rows.push({file, data, envelope: await attachmentEnvelope(sid, operationToken, file, data.base64)});
+    }
+    return rows;
   }
 
   // ───────────────────────────── runtime status ─────────────────────────────
@@ -1867,12 +1896,14 @@
     // continuation, and the operation token is the exact admission key used
     // to recover/cancel it. Pending-steer leftovers are restored from
     // localStorage; ordinary or tokenless drafts must never be auto-submitted.
-    if (!text || !continuationId || !operationToken) return;
+    if (!operationToken) return;
     const sessionId = String(storedId || '');
     if (!sessionId) return;
     const attachments = Array.isArray(draft && draft.files)
       ? draft.files.filter(item => item && typeof item === 'object').map(item => Object.assign({}, item))
       : [];
+    if (!text && !attachments.length) return;
+    if (!continuationId && !attachments.length) return;
     const existing = chat.queuedMessages.find(item => item.operation_token === operationToken);
     if (existing) {
       // A server draft carrying the exact token proves this operation may have
@@ -2069,30 +2100,50 @@
     });
   }
 
-  async function uploadAttachments(sid, files) {
+  async function uploadAttachments(sid, files, operationToken, preparedRows) {
     const refs = [];
     const attachments = [];
-    for (const file of files) {
-      const data = await fileToBase64(file);
+    const rows = Array.isArray(preparedRows) ? preparedRows : await prepareAttachmentRows(sid, files, operationToken);
+    await gw.request('attachment.preflight', {
+      session_id: sid,
+      operation_token: operationToken,
+      attachments: rows.map(row => row.envelope),
+    }, 30000);
+    for (const row of rows) {
+      const file = row.file;
+      const data = row.data;
+      const envelope = row.envelope;
       const type = file.type || '';
       let uploaded;
       if (type.startsWith('image/')) {
         uploaded = await gw.request('image.attach_bytes', {
-          session_id: sid, content_base64: data.base64, filename: file.name, mime: type,
+          session_id: sid, operation_token: operationToken,
+          content_base64: data.base64, filename: file.name, mime: type,
         }, 60000);
       } else if (type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
         uploaded = await gw.request('pdf.attach', {
-          session_id: sid, content_base64: data.base64, filename: file.name, mime: type || 'application/pdf',
+          session_id: sid, operation_token: operationToken,
+          content_base64: data.base64, filename: file.name, mime: type || 'application/pdf',
         }, 120000);
       } else {
         uploaded = await gw.request('file.attach', {
-          session_id: sid, data_url: data.dataUrl, name: file.name, mime: type,
+          session_id: sid, operation_token: operationToken,
+          data_url: data.dataUrl, name: file.name, mime: type,
         }, 60000);
       }
-      if (uploaded && typeof uploaded === 'object') {
-        attachments.push(Object.assign({ name: file.name, mime: type, size: file.size }, uploaded));
-        if (uploaded.ref_text) refs.push(uploaded.ref_text);
+      if (!uploaded || typeof uploaded !== 'object'
+          || uploaded.schema_version !== 1
+          || uploaded.session_id !== envelope.session_id
+          || uploaded.operation_token !== envelope.operation_token
+          || uploaded.attachment_id !== envelope.attachment_id
+          || uploaded.sha256 !== envelope.sha256
+          || uploaded.size !== envelope.size) {
+        throw new Error('服务端未返回可验证的附件信封');
       }
+      const attachment = Object.assign({name: file.name}, envelope, uploaded);
+      delete attachment.upload;
+      attachments.push(attachment);
+      if (uploaded.ref_text) refs.push(uploaded.ref_text);
     }
     return { refs, attachments };
   }
@@ -2104,7 +2155,7 @@
     const value = String(text || '').trim();
     const exactText = String(submittedText || value).trim();
     const queuedText = value || exactText;
-    if (!sid || !exactText) return null;
+    if (!sid || (!exactText && (!Array.isArray(attachments) || !attachments.length))) return null;
     if (!Array.isArray(chat.queuedMessages)) chat.queuedMessages = [];
     const token = String(operationToken || '').trim() || ('ui-' + (
       typeof newOperationNonce === 'function'
@@ -2188,7 +2239,8 @@
     const files = queueItem ? [] : chat.attachments.slice();
     const savedAttachments = queueItem && Array.isArray(queueItem.attachments)
       ? queueItem.attachments.map(entry => Object.assign({}, entry)) : [];
-    if (!text && !files.length) {
+    const hasAttachmentSubmission = files.length > 0 || savedAttachments.length > 0;
+    if (!text && !files.length && !savedAttachments.length) {
       if (chat.running && chat.sid) {
         const interruptSession = chat.sid;
         const interruptStream = chat.streamId;
@@ -2239,7 +2291,8 @@
     chat.activeSubmissionToken = submissionToken;
     chat.submitting = true;
     updateSendButton();
-    const shown = files.length ? (text + (text ? '\n' : '') + files.map(f => '📎 ' + f.name).join('\n')) : text;
+    const shown = files.length ? (text + (text ? '\n' : '') + files.map(f => '📎 ' + f.name).join('\n'))
+      : (savedAttachments.length ? (text || savedAttachments.map(f => '📎 ' + (f.filename || f.name || '附件')).join('\n')) : text);
     let userMessage = null;
     let wasRunning = chat.running;
     let sid = chat.sid;
@@ -2268,9 +2321,32 @@
         throw new Error('上下文压缩后的继续会话未能打开，草稿已保留');
       }
       sid = await ensureSession();
+      const preparedRows = !queueItem && files.length
+        ? await prepareAttachmentRows(sid, files, operationToken) : [];
+      if (preparedRows.length) {
+        submittedAttachments = preparedRows.map(row => Object.assign({}, row.envelope));
+      }
+      if (!queueItem && preparedRows.length) {
+        await persistQueuedDraft(sid, {
+          submitted_text: text,
+          text,
+          attachments: preparedRows.map(row => row.envelope),
+          goal_continuation_id: goalContinuationId,
+          operation_token: operationToken,
+        }, true);
+      }
+      if (queueItem && hasAttachmentSubmission && !text) {
+        await persistQueuedDraft(sid, {
+          submitted_text: text,
+          text,
+          attachments: savedAttachments,
+          goal_continuation_id: goalContinuationId,
+          operation_token: operationToken,
+        }, true);
+      }
       const upload = queueItem
         ? { refs: [], attachments: savedAttachments }
-        : files.length ? await uploadAttachments(sid, files) : { refs: [], attachments: [] };
+        : files.length ? await uploadAttachments(sid, files, operationToken, preparedRows) : { refs: [], attachments: [] };
       if (!ownsSubmission()) throw new Error('会话已经切换，草稿未发送');
       const savedRefs = savedAttachments.map(entry => entry && entry.ref_text).filter(Boolean);
       const finalText = queueItem && !queueItem.submitted_text

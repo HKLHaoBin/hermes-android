@@ -25,6 +25,26 @@ const clearEnd = source.indexOf('\n  function restoreQueuedDraft(', clearStart);
 assert.ok(clearStart >= 0 && clearEnd > clearStart, 'clear boundaries must be present');
 const clearHandler = source.slice(clearStart, clearEnd);
 
+test('attachment envelope source binds decoded bytes and preserves exact custody fields', () => {
+  assert.match(source, /schema_version:\s*1/);
+  assert.match(source, /attachment_id:\s*sha256/);
+  assert.match(source, /size:\s*bytes\.length/);
+  assert.match(source, /operation_token:\s*operationToken/);
+  assert.match(source, /uploaded\.attachment_id\s*!==\s*envelope\.attachment_id/);
+  assert.match(source, /uploaded\.sha256\s*!==\s*envelope\.sha256/);
+  assert.match(source, /uploaded\.size\s*!==\s*envelope\.size/);
+});
+
+test('attachment queue custody does not auto-upload or auto-submit uncertain rows', () => {
+  assert.match(source, /if \(item\.delivery_uncertain === true\)/);
+  assert.match(source, /已暂停自动重发/);
+  assert.match(source, /const upload = queueItem\s*\n\s*\? \{ refs: \[\], attachments: savedAttachments \}/);
+  assert.match(source, /gw\.request\('attachment\.preflight'/);
+  assert.match(source, /if \(queueItem && hasAttachmentSubmission && !text\)/);
+  assert.match(source, /if \(!sid \|\| \(!exactText && \(!Array\.isArray\(attachments\) \|\| !attachments\.length\)\)\) return null;/);
+  assert.match(source, /const hasAttachmentSubmission = files\.length > 0 \|\| savedAttachments\.length > 0/);
+});
+
 function fixture(result, overrides = {}) {
   const calls = { bind: [], cancel: [], reconcile: [], messages: [], errors: [], running: [], requests: [], drafts: [], draftClears: [], uncertain: [], journalOwners: [], sequence: [], registration: null };
   const bridge = {
@@ -350,6 +370,46 @@ test('restored operation-token draft is uncertain and cannot auto-drain', () => 
   }}, 'session-owner');
   assert.equal(restored.chat.queuedMessages.length, 1);
   assert.equal(restored.chat.queuedMessages[0].delivery_uncertain, true);
+});
+
+test('restoring an attachment-only draft retains its exact envelope in uncertain custody', () => {
+  const envelope = {
+    schema_version: 1,
+    attachment_id: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+    session_id: 'session-owner', operation_token: 'ui-attachment',
+    filename: 'hello.txt', mime: 'text/plain', size: 5,
+    sha256: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+  };
+  const restored = {chat: {queuedMessages: []}, saveQueuedMessages() {}, addSystem() {}};
+  vm.createContext(restored);
+  vm.runInContext(restoreHandler + '\nthis.restore = restoreQueuedDraft;', restored);
+  restored.restore({composer_draft: {
+    text: '', goal_continuation_id: '', operation_token: 'ui-attachment', files: [envelope],
+  }}, 'session-owner');
+  assert.equal(restored.chat.queuedMessages.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(restored.chat.queuedMessages[0].attachments)), [envelope]);
+  assert.equal(restored.chat.queuedMessages[0].delivery_uncertain, true);
+});
+
+test('explicit retry of an attachment-only row keeps its envelope for admission', async () => {
+  const envelope = {
+    schema_version: 1,
+    attachment_id: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+    session_id: 'session-owner', operation_token: 'ui-attachment',
+    filename: 'hello.txt', mime: 'text/plain', size: 5,
+    sha256: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+  };
+  const item = {
+    session_id: 'session-owner', text: '', submitted_text: '', attachments: [envelope],
+    goal_continuation_id: '', operation_token: 'ui-attachment', delivery_uncertain: false,
+  };
+  const f = fixture({status: 'streaming', stream_id: 'new-stream', operation_token: 'ui-attachment',
+    run_id: 'run-1', mirror_token: 'mirror-1', execution_generation: 'generation-1'});
+  f.context.bridge = null;
+  const accepted = await f.run({queueItem: item});
+  assert.equal(accepted, true);
+  const submit = f.calls.requests.find(([method]) => method === 'prompt.submit');
+  assert.deepEqual(JSON.parse(JSON.stringify(submit[1].attachments)), [envelope]);
 });
 
 test('restoring a token-matched draft never forks custody when the draft text differs', () => {
