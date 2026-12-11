@@ -13,7 +13,7 @@ import struct
 import threading
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.parse import urlparse
 
 from android_gateway_bridge import (
@@ -25,6 +25,7 @@ from android_gateway_bridge import (
     _STREAM_EPOCHS,
     _STREAM_OPERATION_LOCKS,
     _admission_matches_session,
+    _admission_operation_token,
     _prompt_identity,
     _recovered_owner,
     _session_projection,
@@ -257,6 +258,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             "composer_draft": {
                 "text": "continue the goal",
                 "goal_continuation_id": "goal-1",
+                "operation_token": "op-draft-1",
             },
         }})
         self.assertEqual(projected["continuation_session_id"], "sid-next")
@@ -267,22 +269,31 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(hidden["continuation_session_id"], "sid-next-hidden")
         self.assertEqual(projected["composer_draft"]["text"], "continue the goal")
         self.assertEqual(projected["composer_draft"]["goal_continuation_id"], "goal-1")
+        self.assertEqual(projected["composer_draft"]["operation_token"], "op-draft-1")
 
         bridge = _GatewayBridge(types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
         ))
-        bridge._request = Mock(return_value={"ok": True})
+        bridge._request = Mock(side_effect=[
+            {"operation_token": "op-draft-1"},
+            {"session": {"composer_draft": {"operation_token": "op-draft-1"}}},
+            {"ok": True},
+        ])
         bridge._response = Mock()
         bridge._dispatch({"id": "draft-1", "method": "session.draft.save", "params": {
             "session_id": "sid-draft", "text": "continue the goal",
-            "goal_continuation_id": "goal-1", "files": [],
+            "goal_continuation_id": "goal-1", "operation_token": "op-draft-1", "files": [],
         }})
-        bridge._request.assert_called_once_with("POST", "/api/session/draft", {
-            "session_id": "sid-draft", "text": "continue the goal",
-            "goal_continuation_id": "goal-1", "files": [],
-        })
+        bridge._request.assert_has_calls([
+            call("POST", "/api/session/draft", {
+                "session_id": "sid-draft", "text": "continue the goal",
+                "goal_continuation_id": "goal-1", "operation_token": "op-draft-1", "files": [],
+            }),
+            call("GET", "/api/session?session_id=sid-draft&messages=0"),
+        ])
+        self.assertEqual(bridge._request.call_count, 2)
 
-        bridge._request.reset_mock()
+        bridge._request = Mock(return_value={"ok": True})
         bridge._dispatch({"id": "draft-2", "method": "session.draft.save", "params": {
             "session_id": "sid-draft", "text": "ordinary", "goal_continuation_id": "", "files": [],
         }})
@@ -290,6 +301,99 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             "session_id": "sid-draft", "text": "ordinary",
             "goal_continuation_id": "", "files": [],
         })
+
+    def test_draft_save_rejects_an_operation_token_the_server_does_not_echo(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"ok": True},
+            {"session": {"composer_draft": {}}},
+        ])
+        bridge._response = Mock()
+        bridge._dispatch({"id": "draft-unconfirmed", "method": "session.draft.save", "params": {
+            "session_id": "sid-draft", "text": "handoff", "files": [],
+            "goal_continuation_id": "", "operation_token": "op-unconfirmed",
+        }})
+        error = bridge._response.call_args.kwargs["error"]
+        self.assertIsInstance(error, BridgeHttpError)
+        self.assertEqual(error.status, 409)
+        self.assertTrue(error.data["operation_token_persistence_unconfirmed"])
+
+    def test_draft_clear_compare_and_clear_requires_exact_token_and_readback(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"session": {"composer_draft": {
+                "text": "already admitted", "goal_continuation_id": "goal-1",
+                "operation_token": "op-clear-1", "files": [{"name": "a.txt"}],
+            }}},
+            {"ok": True, "draft": {}},
+            {"session": {"composer_draft": {}}},
+        ])
+        bridge._response = Mock()
+        bridge._dispatch({"id": "draft-clear", "method": "session.draft.clear", "params": {
+            "session_id": "sid-draft", "operation_token": "op-clear-1",
+        }})
+        result = bridge._response.call_args.kwargs["result"]
+        self.assertTrue(result["cleared"])
+        self.assertTrue(result["cleanup_verified"])
+        bridge._request.assert_has_calls([
+            call("GET", "/api/session?session_id=sid-draft&messages=0"),
+            call("POST", "/api/session/draft", {
+                "session_id": "sid-draft", "text": "", "files": [],
+                "goal_continuation_id": "", "operation_token": "",
+                "if_operation_token": "op-clear-1",
+                "if_text": "already admitted", "if_files": [{"name": "a.txt"}],
+            }),
+            call("GET", "/api/session?session_id=sid-draft&messages=0"),
+        ])
+
+    def test_draft_clear_refuses_to_delete_a_different_operation_token(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {"composer_draft": {
+            "text": "newer draft", "operation_token": "op-newer",
+        }}})
+        bridge._response = Mock()
+        bridge._dispatch({"id": "draft-mismatch", "method": "session.draft.clear", "params": {
+            "session_id": "sid-draft", "operation_token": "op-old",
+        }})
+        error = bridge._response.call_args.kwargs["error"]
+        self.assertIsInstance(error, BridgeHttpError)
+        self.assertEqual(error.status, 409)
+        self.assertEqual(error.data["code"], "operation_token_cleanup_mismatch")
+        self.assertEqual(bridge._request.call_count, 1)
+
+    def test_admission_token_source_must_be_direct_pending_or_draft(self):
+        session = {
+            "active_stream_id": "stream-1",
+            "session": {"operation_token": "nested-token"},
+        }
+        token, source = _admission_operation_token(session)
+        self.assertIsNone(token)
+        self.assertIsNone(source)
+
+    def test_session_prompt_resolution_uses_originating_request_fence(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        with bridge.session_stream_lock:
+            bridge.session_stream_session_id = "sid"
+            bridge.session_stream_installed_request_id = 2
+        self.assertFalse(bridge._fenced_session_event(
+            "prompt.resolved", "sid", {"request_id": "old"}, 1,
+        ))
+        self.assertTrue(bridge._fenced_session_event(
+            "prompt.resolved", "sid", {"request_id": "new"}, 2,
+        ))
+        self.assertEqual([event[2]["request_id"] for event in events], ["new"])
 
     def test_socket_sse_delivery_and_ack_checkpoint_survive_bridge_takeover(self):
         first = self._connect()
@@ -322,6 +426,402 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             first.close()
             if second is not None:
                 second.close()
+
+    def test_session_stream_rechecks_owner_before_each_buffered_event(self):
+        def run_worker(event_name, token, replacement_token=None):
+            bridge = _GatewayBridge(types.SimpleNamespace(
+                server=types.SimpleNamespace(server_port=19123),
+                headers={"Cookie": "hermes_session=[REDACTED]"},
+            ))
+            events = []
+
+            def emit(event_type, session_id=None, payload=None):
+                events.append((event_type, session_id, payload))
+                bridge.closed.set()
+
+            bridge._event = emit
+
+            class Response:
+                status = 200
+
+                def __init__(self):
+                    self.lines = [
+                        ("event: " + event_name).encode(),
+                        b'data: {"stream_id":"stream-1"}',
+                        b"\n",
+                    ]
+
+                def readline(self):
+                    if not self.lines:
+                        return b""
+                    line = self.lines.pop(0)
+                    if line == b"\n" and replacement_token is not None:
+                        with bridge.session_stream_lock:
+                            bridge.session_stream_tokens["sid"] = replacement_token
+                    return line
+
+            response = Response()
+
+            class Connection:
+                sock = None
+
+                def request(self, method, path, headers=None):
+                    return None
+
+                def getresponse(self):
+                    return response
+
+                def close(self):
+                    return None
+
+            with bridge.session_stream_lock:
+                bridge.session_stream_tokens["sid"] = token
+                bridge.session_stream_session_id = "sid"
+            with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=Connection()):
+                bridge._session_stream_worker("sid", token)
+            return events
+
+        current = run_worker("server_turn_started", "current-token")
+        self.assertEqual([event[0] for event in current], ["server_turn_started"])
+
+        replacement = run_worker("stream_end", "replacement-token")
+        self.assertEqual([event[0] for event in replacement], ["stream_end"])
+
+        stale = run_worker("server_turn_started", "old-token", "replacement-token")
+        self.assertEqual(stale, [], "replaced workers must drop buffered events")
+
+    def test_session_stream_dispatch_rechecks_token_inside_dispatch_gap(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+
+        def emit(event_type, session_id=None, payload=None):
+            events.append((event_type, session_id, payload))
+            bridge.closed.set()
+
+        bridge._event = emit
+
+        class Response:
+            status = 200
+
+            def __init__(self):
+                self.lines = [
+                    b"event: server_turn_started",
+                    b'data: {"stream_id":"stream-1"}',
+                    b"\n",
+                ]
+
+            def readline(self):
+                if not self.lines:
+                    return b""
+                return self.lines.pop(0)
+
+        response = Response()
+
+        class Connection:
+            sock = None
+
+            def request(self, method, path, headers=None):
+                return None
+
+            def getresponse(self):
+                return response
+
+            def close(self):
+                return None
+
+        original_dispatch = bridge._dispatch_session_sse
+
+        def replace_after_worker_check(event_name: str, raw: str, session_id: str,
+                                       token: str | None = None,
+                                       generation: int | None = None,
+                                       session_request_id: int | None = None) -> bool:
+            with bridge.session_stream_lock:
+                bridge.session_stream_tokens["sid"] = "replacement-token"
+                bridge.session_stream_owner_generations.pop("sid", None)
+            if token is None:
+                return original_dispatch(event_name, raw, session_id)
+            if generation is None:
+                return original_dispatch(event_name, raw, session_id, token)
+            return original_dispatch(event_name, raw, session_id, token, generation, session_request_id)
+
+        bridge._dispatch_session_sse = replace_after_worker_check
+        with bridge.session_stream_lock:
+            bridge.session_stream_tokens["sid"] = "old-token"
+            bridge.session_stream_session_id = "sid"
+        with patch("android_gateway_bridge.http.client.HTTPConnection", return_value=Connection()):
+            bridge._session_stream_worker("sid", "old-token")
+        self.assertEqual(events, [], "replacement in the dispatch gap must fence stale UI/recovery")
+
+    def test_concurrent_session_replacements_install_only_the_latest_owner(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        with bridge.session_stream_lock:
+            bridge.session_stream_session_id = "previous-session"
+            bridge.session_stream_tokens["previous-session"] = "previous-token"
+        stop_barrier = threading.Barrier(2)
+
+        def serialized_stop(session_id):
+            stop_barrier.wait()
+            with bridge.session_stream_lock:
+                bridge.session_stream_tokens.pop(session_id, None)
+                bridge.session_stream_connections.pop(session_id, None)
+                if bridge.session_stream_session_id == session_id:
+                    bridge.session_stream_session_id = None
+
+        bridge._stop_session_stream = serialized_stop
+
+        class NoStartThread:
+            def __init__(self, *args, **kwargs):
+                return None
+
+            def start(self):
+                return None
+
+        def replace(session_id):
+            bridge._start_session_stream(session_id)
+
+        runners = [
+            threading.Thread(target=replace, args=("replacement-a",)),
+            threading.Thread(target=replace, args=("replacement-b",)),
+        ]
+        for runner in runners:
+            runner.daemon = True
+        with patch("android_gateway_bridge.threading.Thread", NoStartThread):
+            for runner in runners:
+                runner.start()
+            for runner in runners:
+                runner.join(timeout=2)
+                self.assertFalse(runner.is_alive())
+
+        with bridge.session_stream_lock:
+            owners = dict(bridge.session_stream_tokens)
+            current = bridge.session_stream_session_id
+        self.assertEqual(len(owners), 1, "a concurrent replacement must retire the older token")
+        self.assertEqual(set(owners), {current})
+
+    def test_stale_session_worker_finalizer_cannot_clear_replacement_owner(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+
+        class NoStartThread:
+            def __init__(self, *args, **kwargs):
+                return None
+
+            def start(self):
+                return None
+
+        with patch("android_gateway_bridge.threading.Thread", NoStartThread):
+            bridge._start_session_stream("sid", known_count=1)
+            with bridge.session_stream_lock:
+                old_token = bridge.session_stream_tokens["sid"]
+                old_generation = bridge.session_stream_owner_generations["sid"]
+            bridge._start_session_stream("sid", known_count=2)
+            with bridge.session_stream_lock:
+                replacement_token = bridge.session_stream_tokens["sid"]
+                replacement_generation = bridge.session_stream_owner_generations["sid"]
+
+        self.assertNotEqual(old_token, replacement_token)
+        self.assertGreater(replacement_generation, old_generation)
+        bridge._session_stream_worker("sid", old_token, generation=old_generation)
+        with bridge.session_stream_lock:
+            self.assertEqual(bridge.session_stream_tokens.get("sid"), replacement_token)
+            self.assertEqual(bridge.session_stream_owner_generations.get("sid"), replacement_generation)
+
+    def test_older_session_replacement_response_cannot_override_newer_request(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+
+        class NoStartThread:
+            def __init__(self, *args, **kwargs):
+                return None
+
+            def start(self):
+                return None
+
+        with patch("android_gateway_bridge.threading.Thread", NoStartThread):
+            bridge._start_session_stream("newer-session", request_id=2)
+            bridge._start_session_stream("older-session", request_id=1)
+
+        with bridge.session_stream_lock:
+            self.assertEqual(bridge.session_stream_session_id, "newer-session")
+            self.assertEqual(set(bridge.session_stream_tokens), {"newer-session"})
+
+    def test_stale_session_resume_cannot_start_its_turn_stream_after_replacement(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {
+            "session_id": "older-session",
+            "active_stream_id": "older-stream",
+            "messages": [],
+            "message_count": 0,
+        }})
+        bridge._response = Mock()
+        bridge._claim_stream = Mock(return_value="older-stream-token")
+        started = []
+        resumed_questions = []
+        bridge._start_stream = lambda *args, **kwargs: started.append((args, kwargs))
+        bridge._resume_pending_questions = lambda *args, **kwargs: resumed_questions.append((args, kwargs))
+        original_start_session_stream = bridge._start_session_stream
+
+        def install_newer_before_old_postprocessing(*args, **kwargs):
+            original_start_session_stream("newer-session", request_id=2)
+            return False
+
+        bridge._start_session_stream = install_newer_before_old_postprocessing
+
+        class NoStartThread:
+            def __init__(self, *args, **kwargs):
+                return None
+
+            def start(self):
+                return None
+
+        with patch("android_gateway_bridge.threading.Thread", NoStartThread):
+            bridge._dispatch({"id": "resume", "method": "session.resume", "params": {
+                "session_id": "older-session",
+            }})
+
+        self.assertEqual(started, [], "a stale resume must not start its old turn SSE worker")
+        self.assertEqual(resumed_questions, [], "a stale resume must not recover old pending prompts")
+        bridge._claim_stream.assert_not_called()
+        with bridge.session_stream_lock:
+            self.assertEqual(bridge.session_stream_session_id, "newer-session")
+
+    def test_session_resume_claim_is_fenced_after_newer_stream_install(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {
+            "session_id": "older-session",
+            "active_stream_id": "older-stream",
+            "messages": [],
+            "message_count": 0,
+        }})
+        bridge._response = Mock()
+        started = []
+        bridge._start_stream = lambda *args, **kwargs: started.append((args, kwargs))
+        bridge._resume_pending_questions = lambda *args, **kwargs: None
+        original_claim = bridge._claim_stream
+
+        def claim_after_replacement(stream_id, cursor=None, reset=False, **kwargs):
+            bridge._start_session_stream("newer-session", request_id=2)
+            return original_claim(stream_id, cursor, reset, **kwargs)
+
+        bridge._claim_stream = claim_after_replacement
+        try:
+            class NoStartThread:
+                def __init__(self, *args, **kwargs):
+                    return None
+
+                def start(self):
+                    return None
+
+            with patch("android_gateway_bridge.threading.Thread", NoStartThread):
+                bridge._dispatch({"id": "resume", "method": "session.resume", "params": {
+                    "session_id": "older-session",
+                }})
+
+            self.assertEqual(started, [], "a fenced stale resume must not start its old turn worker")
+            with bridge.session_stream_lock:
+                self.assertEqual(bridge.session_stream_session_id, "newer-session")
+            with _STREAM_CURSOR_LOCK:
+                self.assertNotIn("older-stream", _STREAM_OWNERS)
+        finally:
+            bridge._stop_session_stream()
+            with _STREAM_CURSOR_LOCK:
+                _STREAM_OWNERS.pop("older-stream", None)
+                _STREAM_CURSORS.pop("older-stream", None)
+                _STREAM_EPOCHS.pop("older-stream", None)
+
+    def test_post_claim_session_replacement_retires_old_turn_and_returns_fenced_rpc(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {
+            "session_id": "older-session",
+            "active_stream_id": "older-stream",
+            "messages": [],
+            "message_count": 0,
+        }})
+        responses = []
+
+        class NoStartThread:
+            def __init__(self, *args, **kwargs):
+                return None
+
+            def start(self):
+                return None
+
+        def response(request_id, result=None, error=None):
+            responses.append((request_id, result, error))
+
+        original_claim = bridge._claim_stream
+
+        def claim_then_replace(stream_id, cursor=None, reset=False, **kwargs):
+            token = original_claim(stream_id, cursor, reset, **kwargs)
+            bridge._start_session_stream("newer-session", request_id=99)
+            return token
+
+        bridge._claim_stream = claim_then_replace
+        bridge._response = response
+        bridge._start_stream = Mock()
+        bridge._resume_pending_questions = Mock()
+        try:
+            with patch("android_gateway_bridge.threading.Thread", NoStartThread):
+                bridge._dispatch({"id": "resume", "method": "session.resume", "params": {
+                    "session_id": "older-session",
+                }})
+
+            self.assertEqual(len(responses), 1)
+            self.assertIsNone(responses[0][2])
+            self.assertTrue(responses[0][1]["fenced"], "stale RPC must return an explicit fence result")
+            self.assertEqual(bridge._start_stream.call_count, 0,
+                             "replacement after claim must not start the retired turn worker")
+            self.assertEqual(bridge._resume_pending_questions.call_count, 0,
+                             "replacement after claim must not recover stale prompts")
+            with _STREAM_CURSOR_LOCK:
+                self.assertNotIn("older-stream", _STREAM_OWNERS,
+                                 "replacement must retire the old per-turn owner")
+        finally:
+            bridge._stop_session_stream()
+            with _STREAM_CURSOR_LOCK:
+                _STREAM_OWNERS.pop("older-stream", None)
+                _STREAM_CURSORS.pop("older-stream", None)
+                _STREAM_EPOCHS.pop("older-stream", None)
+
+    def test_uncertain_admission_recovery_uses_the_current_session_request_fence(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        bridge.session_stream_session_id = "sid"
+        bridge.session_stream_installed_request_id = 42
+        bridge._request = Mock(return_value={"session": {
+            "session_id": "sid",
+            "pending_user_message": "hello",
+            "active_stream_id": "stream-1",
+            "runtime_journal": {"stream_id": "stream-1", "run_id": "run-1"},
+        }})
+        bridge._start_stream = Mock(return_value=True)
+        result = bridge._recover_uncertain_admission(
+            "sid", {"session_id": "sid", "message": "hello", "goal_continuation_id": ""},
+            OSError("response lost"), {},
+        )
+        self.assertTrue(result["recovered"])
+        self.assertEqual(bridge._start_stream.call_args.kwargs["session_request_id"], 42)
 
     def test_live_stream_epoch_and_cursor_survive_more_than_256_other_claims(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -557,8 +1057,16 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             calls.append((method, path, body))
             if path.startswith("/api/session?"):
                 return {"session": {"active_stream_id": "stream-local"}}
+            if path.startswith("/api/approval/pending?"):
+                return {"pending": {
+                    "session_id": "sid-local", "approval_id": "approval-local",
+                    "stream_id": "stream-local",
+                }}
             if path.startswith("/api/clarify/pending?"):
-                return {"pending": {"session_id": "sid-local", "clarify_id": "clarify-local"}}
+                return {"pending": {
+                    "session_id": "sid-local", "clarify_id": "clarify-local",
+                    "stream_id": "stream-local",
+                }}
             return {"ok": True}
 
         bridge._request = request
@@ -573,6 +1081,131 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             "session_id": "sid-local", "clarify_id": "clarify-local",
             "answer": "first", "response": "first",
         })
+
+    def test_late_stream_scoped_approval_is_rejected_after_stream_replacement(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+        ))
+        sent = []
+        bridge._send = sent.append
+        bridge._dispatch_sse(
+            "approval",
+            json.dumps({"session_id": "sid-reused", "approval_id": "approval-reused"}),
+            "sid-reused", "stream-old",
+        )
+        approval = next(frame for frame in sent if frame.get("method") == "approval")
+        calls = []
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": "stream-new"}}
+            return {"ok": True}
+
+        bridge._request = request
+        bridge._handle_server_response({"id": approval["id"], "result": {"choice": "once"}})
+
+        self.assertFalse(any(path == "/api/approval/respond" for _method, path, _body in calls))
+        error = next(payload for event_type, _session_id, payload in events if event_type == "prompt.error")
+        self.assertTrue(error["stale_owner"])
+        self.assertFalse(error["delivery_uncertain"])
+
+    def test_submit_reports_uncertain_custody_when_the_turn_stream_cannot_attach(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            {"stream_id": "stream-1"},
+            {"active": True, "stream_id": "stream-1", "journal": {
+                "session_id": "sid-1", "run_id": "run-1",
+                "terminal": False, "terminal_state": None,
+            }},
+        ])
+        bridge._start_stream = Mock(return_value=False)
+        result = bridge._submit({
+            "session_id": "sid-1", "text": "hello", "operation_token": "op-1",
+        })
+        self.assertTrue(result["delivery_uncertain"])
+        self.assertFalse(result["stream_attached"])
+        self.assertEqual(result["stream_id"], "stream-1")
+
+    def test_stream_scoped_approval_requires_pending_row_stream_owner(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"}
+        ))
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        bridge._dispatch_sse(
+            "approval",
+            json.dumps({"session_id": "sid-owner", "approval_id": "approval-owner"}),
+            "sid-owner", "stream-current",
+        )
+        approval = next(frame for frame in sent if frame.get("method") == "approval")
+        calls = []
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": "stream-current"}}
+            if path.startswith("/api/approval/pending?"):
+                # Same prompt id without the authoritative stream owner is
+                # ambiguous and must not be allowed to settle a successor.
+                return {"pending": {
+                    "session_id": "sid-owner", "approval_id": "approval-owner",
+                }}
+            raise AssertionError((method, path, body))
+
+        bridge._request = request
+        bridge._handle_server_response({"id": approval["id"], "result": {"choice": "once"}})
+
+        self.assertFalse(any(path == "/api/approval/respond" for _method, path, _body in calls))
+        error = next(payload for event_type, _session_id, payload in events if event_type == "prompt.error")
+        self.assertTrue(error["stale_owner"])
+        self.assertFalse(error["delivery_uncertain"])
+
+    def test_stream_scoped_approval_rejects_an_unshaped_pending_snapshot(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"}
+        ))
+        sent = []
+        setattr(bridge, "_send", sent.append)
+        bridge._dispatch_sse(
+            "approval",
+            json.dumps({"session_id": "sid-unshaped", "approval_id": "approval-unshaped"}),
+            "sid-unshaped", "stream-current",
+        )
+        approval = next(frame for frame in sent if frame.get("method") == "approval")
+        calls = []
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+
+        def request(method, path, body=None):
+            calls.append((method, path, body))
+            if path.startswith("/api/session?"):
+                return {"session": {"active_stream_id": "stream-current"}}
+            if path.startswith("/api/approval/pending?"):
+                return {"ok": True}
+            raise AssertionError((method, path, body))
+
+        bridge._request = request
+        bridge._handle_server_response({"id": approval["id"], "result": {"choice": "once"}})
+
+        self.assertFalse(any(path == "/api/approval/respond" for _method, path, _body in calls))
+        error = next(payload for event_type, _session_id, payload in events if event_type == "prompt.error")
+        self.assertTrue(error["stale_owner"])
+        self.assertFalse(error["delivery_uncertain"])
 
     def test_remote_approval_owner_metadata_is_forwarded_only_as_a_complete_pair(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -894,7 +1527,10 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             (event_type, session_id, payload)
         )
         request_id = bridge._register_prompt(
-            "approval", {"session_id": "sid-1", "approval_id": "approval-1"}
+            "approval", {
+                "session_id": "sid-1", "approval_id": "approval-1",
+                "run_id": "run-1", "stream_id": "stream-1",
+            }
         )
         bridge._request = Mock(side_effect=BridgeHttpError(502, "backend unavailable"))
 
@@ -1138,7 +1774,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         bridge._stop_session_stream = Mock()
         bridge._dispatch({"id": "create", "method": "session.create", "params": {}})
         bridge._dispatch({"id": "close", "method": "session.close", "params": {"session_id": "sid-new"}})
-        bridge._start_session_stream.assert_called_once_with("sid-new", known_count=0)
+        bridge._start_session_stream.assert_called_once_with("sid-new", known_count=0, request_id=1)
         bridge._stop_session_stream.assert_called_once_with("sid-new")
 
     def test_submit_preserves_explicit_empty_goal_continuation_for_ordinary_turns(self):
@@ -1160,7 +1796,8 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
 
     def test_submit_projects_pinned_stream_status_safe_owner_without_optional_tokens(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
-            server=types.SimpleNamespace(server_port=19123), headers={"Cookie": "[REDACTED]"},
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "[REDACTED]"},
         ))
         bridge._request = Mock(side_effect=[
             {"session": {"session_id": "sid-1", "model": "test"}},
@@ -1176,6 +1813,110 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(result["journal_run_id"], "run-1")
         self.assertIsNone(result["journal_mirror_token"])
         self.assertIsNone(result["journal_execution_generation"])
+
+    def test_submit_preserves_operation_token_with_exact_start_owner(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            {"stream_id": "stream-1"},
+            {"active": True, "stream_id": "stream-1", "journal": {
+                "session_id": "sid-1", "run_id": "run-1",
+                "terminal": False, "terminal_state": None,
+            }},
+        ])
+        bridge._start_stream = Mock()
+        result = bridge._submit({
+            "session_id": "sid-1", "text": "hello", "operation_token": "op-1",
+        })
+        self.assertEqual(result["operation_token"], "op-1")
+        self.assertEqual(result["journal_run_id"], "run-1")
+        start = bridge._request.call_args_list[1].args[2]
+        self.assertNotIn("operation_token", start)
+
+    def test_steered_submit_preserves_operation_token_with_exact_owner(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "[REDACTED]"},
+        ))
+        bridge._request = Mock(side_effect=[
+            {"session": {"session_id": "sid-1", "model": "test"}},
+            BridgeHttpError(409, "session already has an active stream", {
+                "error": "session already has an active stream", "active_stream_id": "stream-1",
+            }),
+            {"accepted": True, "stream_id": "stream-1"},
+            {"active": True, "stream_id": "stream-1", "journal": {
+                "session_id": "sid-1", "run_id": "run-1",
+                "terminal": False, "terminal_state": None,
+            }},
+        ])
+        result = bridge._submit({
+            "session_id": "sid-1", "text": "hello", "operation_token": "op-1",
+        })
+        self.assertEqual(result["operation_token"], "op-1")
+        self.assertEqual(result["stream_id"], "stream-1")
+        self.assertEqual(result["journal_run_id"], "run-1")
+        steer = bridge._request.call_args_list[2].args[2]
+        self.assertNotIn("operation_token", steer)
+
+    def test_uncertain_admission_rejects_missing_server_operation_token(self):
+        session = {
+            "active_stream_id": "stream-1",
+            "pending_user_message": "same text",
+            "runtime_journal": {
+                "session_id": "sid-1", "run_id": "run-1", "stream_id": "stream-1",
+            },
+        }
+        previous = {"session_id": "sid-1", "active_stream_id": None, "message_count": 0}
+        self.assertFalse(_admission_matches_session(
+            session,
+            {"message": "same text", "goal_continuation_id": "", "operation_token": "op-1"},
+            previous,
+        ))
+
+    def test_uncertain_admission_rejects_token_from_unrelated_nested_owner(self):
+        session = {
+            "active_stream_id": "stream-new",
+            "pending_user_message": {
+                "text": "same text", "operation_token": "op-1",
+            },
+            "runtime_journal": {
+                "run_id": "new-run", "stream_id": "stream-new",
+                "operation_token": "op-1",
+            },
+        }
+        self.assertTrue(_admission_matches_session(session, {
+            "message": "same text", "goal_continuation_id": "", "operation_token": "op-1",
+        }))
+
+        session = {
+            "active_stream_id": "stream-new",
+            "pending_user_message": {"text": "same text"},
+            "runtime_journal": {"run_id": "new-run", "stream_id": "stream-new"},
+            "composer_draft": {
+                "text": "same text", "operation_token": "op-1",
+                "runtime_journal": {"run_id": "old-run", "stream_id": "stream-old"},
+            },
+        }
+        self.assertFalse(_admission_matches_session(session, {
+            "message": "same text", "goal_continuation_id": "", "operation_token": "op-1",
+        }))
+
+    def test_uncertain_admission_rejects_token_under_a_deeper_nested_owner(self):
+        session = {
+            "active_stream_id": "stream-new",
+            "pending_user_message": {"text": "same text"},
+            "runtime_journal": {"run_id": "new-run", "stream_id": "stream-new"},
+            "composer_draft": {
+                "text": "same text", "operation_token": "op-1",
+                "session": {"run_id": "old-run", "stream_id": "stream-old"},
+            },
+        }
+        self.assertFalse(_admission_matches_session(session, {
+            "message": "same text", "goal_continuation_id": "", "operation_token": "op-1",
+        }))
 
     def test_submit_separates_local_journal_owner_from_gateway_prompt_owner(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -1288,7 +2029,10 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
                     (event_type, session_id, payload)
                 )
                 request_id = bridge._register_prompt(
-                    "approval", {"session_id": "sid-1", "approval_id": "approval-1"}
+                    "approval", {
+                        "session_id": "sid-1", "approval_id": "approval-1",
+                        "run_id": "run-1", "stream_id": "stream-1",
+                    }
                 )
                 bridge._request = Mock(side_effect=BridgeHttpError(409, code, {
                     "code": code, "error": code,
@@ -1432,7 +2176,9 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
                     "stream_id"], "fresh-stream")
                 self.assertEqual(bridge._request.call_args_list[1].args[:2],
                                  ("POST", "/api/chat/start"))
-                bridge._start_stream.assert_called_once_with("sid-1", "fresh-stream")
+                bridge._start_stream.assert_called_once_with(
+                    "sid-1", "fresh-stream", session_request_id=None,
+                )
 
     def test_session_projection_keeps_terminal_journal_stream_identity(self):
         result = _session_projection({"session": {
@@ -1451,7 +2197,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             {"session": {"session_id": "sid-1", "model": "test"}},
             OSError("response socket closed after POST"),
             {"session": {"session_id": "sid-1", "active_stream_id": "stream-1",
-                           "pending_user_message": "possibly admitted",
+                           "pending_user_message": {"text": "possibly admitted", "operation_token": "op-1"},
                            "runtime_journal": {"identity": {
                                "run_id": "run-1", "mirror_token": "mirror-1",
                                "stream_id": "stream-1", "execution_generation": "generation-1",
@@ -1464,14 +2210,16 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(result["journal_run_id"], "run-1")
         self.assertEqual(result["journal_mirror_token"], "mirror-1")
         self.assertEqual(result["journal_execution_generation"], "generation-1")
-        bridge._start_stream.assert_called_once_with("sid-1", "stream-1", reset=True)
+        bridge._start_stream.assert_called_once_with(
+            "sid-1", "stream-1", reset=True, session_request_id=None,
+        )
 
         bridge = _GatewayBridge(handler)
         bridge._request = Mock(side_effect=[
             {"session": {"session_id": "sid-1", "model": "test"}},
             BridgeHttpError(503, "admission response unavailable"),
             {"session": {"session_id": "sid-1", "active_stream_id": "stream-2",
-                           "pending_user_message": "possibly admitted",
+                           "pending_user_message": {"text": "possibly admitted", "operation_token": "op-2"},
                            "runtime_journal_snapshot": {"identity": {
                                "run_id": "run-2", "mirror_token": "mirror-2",
                                "stream_id": "stream-2", "execution_generation": "generation-2",
@@ -1481,7 +2229,9 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         result = bridge._submit({"session_id": "sid-1", "text": "possibly admitted", "operation_token": "op-2"})
         self.assertEqual(result["stream_id"], "stream-2")
         self.assertTrue(result["delivery_uncertain"])
-        bridge._start_stream.assert_called_once_with("sid-1", "stream-2", reset=True)
+        bridge._start_stream.assert_called_once_with(
+            "sid-1", "stream-2", reset=True, session_request_id=None,
+        )
 
         bridge = _GatewayBridge(handler)
         bridge._request = Mock(side_effect=[
@@ -1627,13 +2377,17 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         }})
         bridge._response = Mock()
         bridge._start_stream = Mock()
-        bridge._start_session_stream = Mock()
+        bridge._start_session_stream = Mock(return_value=True)
+        bridge.session_stream_session_id = "sid-1"
+        bridge.session_stream_installed_request_id = 1
         bridge._resume_pending_questions = Mock()
         bridge._dispatch({"id": "resume", "method": "session.resume", "params": {"session_id": "sid-1"}})
         token = _STREAM_EPOCHS["stream-1"]
         self.assertEqual(_STREAM_CURSORS["stream-1"], "stream-1:9")
-        bridge._start_stream.assert_called_once_with("sid-1", "stream-1", token=token, fresh=False)
-        bridge._start_session_stream.assert_called_once_with("sid-1", known_count=1)
+        bridge._start_stream.assert_called_once_with(
+            "sid-1", "stream-1", token=token, fresh=False, session_request_id=1,
+        )
+        bridge._start_session_stream.assert_called_once_with("sid-1", known_count=1, request_id=1)
         _STREAM_CURSORS.pop("stream-1", None)
         _STREAM_EPOCHS.pop("stream-1", None)
         _STREAM_OWNERS.pop("stream-1", None)
@@ -1649,10 +2403,14 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         bridge._start_stream = Mock()
         bridge._start_session_stream = Mock()
         bridge._resume_pending_questions = Mock()
+        bridge.session_stream_session_id = "sid-1"
+        bridge.session_stream_installed_request_id = 1
         bridge._dispatch({"id": "resume-1", "method": "session.resume", "params": {"session_id": "sid-1"}})
-        bridge._resume_pending_questions.assert_called_once_with("sid-1", None, None)
+        bridge._resume_pending_questions.assert_called_once_with(
+            "sid-1", None, None, session_request_id=1,
+        )
         bridge._start_stream.assert_not_called()
-        bridge._start_session_stream.assert_called_once_with("sid-1", known_count=0)
+        bridge._start_session_stream.assert_called_once_with("sid-1", known_count=0, request_id=1)
 
     def test_persistent_session_events_forward_server_turn_updates_and_background_completion(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
@@ -2014,7 +2772,9 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             "session_id": "sid-1", "stream_id": "stream-1", "after_event_id": "stream-1:1", "recover_stream_id": "stream-1",
         }})
         token = _STREAM_EPOCHS["stream-1"]
-        bridge._start_stream.assert_called_once_with("sid-1", "stream-1", token=token, fresh=False)
+        bridge._start_stream.assert_called_once_with(
+            "sid-1", "stream-1", token=token, fresh=False, session_request_id=1,
+        )
         self.assertEqual(_STREAM_CURSORS["stream-1"], "stream-1:50")
         _STREAM_CURSORS.pop("stream-1", None)
         _STREAM_EPOCHS.pop("stream-1", None)
@@ -2071,6 +2831,10 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertIn("with _stream_operation_lock(stream_id):", text)
         self.assertIn("cancel_result.get(\"cancelled\") is True", text)
         self.assertNotIn("with _STREAM_CURSOR_LOCK:\n                            if not self._owns_stream(stream_id, token):\n                                return\n                            cancel_result = self._request", text)
+        notice = text[text.index("                reconnects += 1"):text.index("                time.sleep", text.index("                reconnects += 1"))]
+        self.assertLess(notice.index("notice_guard"), notice.index("_stream_operation_lock(stream_id)"))
+        self.assertLess(notice.index("_stream_operation_lock(stream_id)"), notice.index("_STREAM_CURSOR_LOCK"))
+        self.assertLess(notice.index("_STREAM_CURSOR_LOCK"), notice.index("_fenced_session_event"))
 
     def test_ui_keeps_prompt_cards_until_bridge_resolution(self):
         ui_path = os.path.join(

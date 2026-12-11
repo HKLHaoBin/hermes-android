@@ -565,6 +565,39 @@ class JobLedger(context: Context) : SQLiteOpenHelper(
         return if (changed == 1) findVersion(profileId, jobId, expected, effectiveNow) else null
     }
 
+    /**
+     * Requeue an ownerless UI admission recovery row without consuming the
+     * execution retry budget. This is reconciliation of one already-admitted
+     * operation, not a fresh remote execution attempt.
+     */
+    @Synchronized
+    fun requeueAdmissionRecovery(
+        profileId: String,
+        jobId: String,
+        expected: JobState,
+        expectedUpdatedAt: Long,
+        now: Long = System.currentTimeMillis(),
+    ): JobRecord? {
+        if (expected !in setOf(JobState.PAUSED, JobState.FAILED)) return null
+        val current = findVersion(profileId, jobId, expected, expectedUpdatedAt) ?: return null
+        val effectiveNow = maxOf(now, current.updatedAt + 1)
+        val values = ContentValues().apply {
+            put("state", JobState.QUEUED.value)
+            put("updated_at", effectiveNow)
+            put("recovery_needed", 0)
+            putNull("worker_id")
+            putNull("finished_at")
+            putNull("last_error")
+        }
+        val changed = writableDatabase.update(
+            TABLE,
+            values,
+            "profile_id = ? AND job_id = ? AND state = ? AND updated_at = ?",
+            arrayOf(profileId, jobId, expected.value, expectedUpdatedAt.toString()),
+        )
+        return if (changed == 1) findVersion(profileId, jobId, JobState.QUEUED, effectiveNow) else null
+    }
+
     /** Requeue a recovery-marked row only after its previous worker is gone. */
     @Synchronized
     fun requeueRecovery(

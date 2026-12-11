@@ -168,7 +168,6 @@ class Issue10SchedulerContractTests(unittest.TestCase):
         self.assertIn("window.installConsoleI18n", ACTIVITY)
         self.assertIn("hermes-dashboard-set-locale", ACTIVITY)
         self.assertNotIn('<script src="console-i18n.js"></script>', INDEX)
-        self.assertIn("本次不接管其他任务", UI)
         self.assertIn("setData(Uri.parse", COORDINATOR)
         self.assertNotIn("% 100_000", COORDINATOR)
         self.assertLess(UI.index("activateAgentJob"), UI.index("gw.request('prompt.submit'"))

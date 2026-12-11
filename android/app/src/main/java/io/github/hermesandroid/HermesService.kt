@@ -46,6 +46,10 @@ class HermesService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private val crashTimes = java.util.concurrent.CopyOnWriteArrayList<Long>()
     private val runtimeJobs by lazy { RuntimeJobLedger(applicationContext) }
+    private data class PendingJobControl(val action: String, val jobId: String, val generation: Long, val sequence: Long)
+    private val pendingJobControls = mutableMapOf<String, PendingJobControl>()
+    private val latestJobControlSequences = mutableMapOf<String, Long>()
+    private var nextJobControlSequence = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -59,10 +63,24 @@ class HermesService : Service() {
             if (runtimeCommand) lifecycleGeneration += 1L
             if (action == ACTION_STOP || action == ACTION_RESTART) stopping = true
             if (action == ACTION_START && restartPending) stopping = true
+            if ((action == ACTION_PAUSE_JOB || action == ACTION_CANCEL_JOB) && !jobId.isNullOrBlank()) {
+                val controlJobId = jobId
+                latestJobControlSequences[controlJobId] = ++nextJobControlSequence
+                pendingJobControls.remove(controlJobId)
+            }
             lifecycleGeneration
         }
         lifecycleCommands.execute {
             if (destroyed || !isCurrentProcessGeneration()) return@execute
+            // Resume must wait for a live runtime: it reconciles the exact remote
+            // owner over HTTP. Pause/cancel are durable ledger operations and are
+            // applied immediately below, because deferring them in instance memory
+            // could drop an explicit cancel when a STOP/RESTART advances the
+            // generation or the process dies, letting the job run later.
+            if (action == ACTION_RESUME_JOB && HermesRuntime.snapshot.phase != HermesRuntime.Phase.RUNNING) {
+                deferJobControlUntilRuntimeReady(action, jobId, generation)
+                return@execute
+            }
             // Job controls remain ordered even if a later runtime command supersedes launch.
             when (action) {
                 ACTION_RESUME_JOB -> jobId?.let { AgentJobCoordinator.resumeJob(it) }
@@ -79,6 +97,10 @@ class HermesService : Service() {
                         finishStop(startId, generation)
                         return@execute
                     }
+                    // A pause/cancel already applied durably above must not launch the
+                    // runtime merely to satisfy its notification action.
+                    if ((action == ACTION_PAUSE_JOB || action == ACTION_CANCEL_JOB)
+                        && HermesRuntime.snapshot.phase != HermesRuntime.Phase.RUNNING) return@execute
                     // A newer START owns a pending STOP's cleanup; never clear stopping
                     // while an older worker can still install or launch a process.
                     if (stopping) stopRuntime()
@@ -92,6 +114,26 @@ class HermesService : Service() {
             }
         }
         return if (action == ACTION_STOP) START_NOT_STICKY else START_STICKY
+    }
+
+    private fun deferJobControlUntilRuntimeReady(
+        action: String,
+        jobId: String?,
+        generation: Long,
+    ) {
+        if (jobId.isNullOrBlank()) return
+        if (generation != lifecycleGeneration || destroyed) return
+        // Notification actions must not call resume/cancel against a stopped
+        // runtime. Launch first; the persisted job remains in custody until the
+        // runtime reaches RUNNING and the exact action is replayed.
+        synchronized(this) {
+            if (generation != lifecycleGeneration || destroyed) return
+            val sequence = ++nextJobControlSequence
+            latestJobControlSequences[jobId] = sequence
+            pendingJobControls[jobId] = PendingJobControl(action, jobId, generation, sequence)
+            if (stopping) stopping = false
+            launch()
+        }
     }
 
     override fun onDestroy() {
@@ -284,6 +326,7 @@ class HermesService : Service() {
                 publishRuntimeJob(admittedRuntimeJob)
                 HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.RUNNING, webCookie = cookie, message = "运行中") }
                 AgentJobCoordinator.onRuntimeReady(HermesRuntime.snapshot)
+                replayDeferredJobControls()
                 log("Hermes 已就绪：http://127.0.0.1:$port")
             } else if (!stopping && proc.isAliveCompat()) {
                 proc.destroy()
@@ -345,6 +388,37 @@ class HermesService : Service() {
         if (record == null || !isCurrentProcessGeneration()) return
         HermesRuntime.update {
             it.copy(runtimeJobId = record.jobId, runtimeJobState = record.state.value)
+        }
+    }
+
+    private fun replayDeferredJobControls() {
+        val pending = synchronized(this) {
+            val values = pendingJobControls.values.toList()
+            pendingJobControls.clear()
+            values
+        }
+        for (control in pending) {
+            lifecycleCommands.execute {
+                if (destroyed || control.generation != lifecycleGeneration) return@execute
+                val currentSequence = synchronized(this) {
+                    latestJobControlSequences[control.jobId]
+                }
+                if (currentSequence != control.sequence) return@execute
+                if (HermesRuntime.snapshot.phase != HermesRuntime.Phase.RUNNING) {
+                    synchronized(this) {
+                        if (!destroyed && control.generation == lifecycleGeneration) {
+                            pendingJobControls[control.jobId] = control
+                            if (!stopping) launch()
+                        }
+                    }
+                    return@execute
+                }
+                when (control.action) {
+                    ACTION_RESUME_JOB -> AgentJobCoordinator.resumeJob(control.jobId)
+                    ACTION_PAUSE_JOB -> AgentJobCoordinator.pauseJob(control.jobId)
+                    ACTION_CANCEL_JOB -> AgentJobCoordinator.cancelJob(control.jobId)
+                }
+            }
         }
     }
 

@@ -263,19 +263,36 @@ test('every exact late terminal outcome retires the cancel marker and admission 
   }
 });
 
+test('confirmed pause clears its durable pause marker before local PAUSED settles', () => {
+  assert.match(clearCancel,
+    /pendingAction != "cancel" && payload\.pendingAction != "pause"/,
+    'cleanup must accept both durable action markers');
+  const finish = between(coordinator, '    private fun finish(generation:',
+    '\n    private fun finishLocked(');
+  assert.match(finish, /target == JobState\.CANCELLED \|\| target == JobState\.PAUSED/);
+  const execute = between(coordinator, '    private fun execute(',
+    '\n    private fun recoverNativeAdmissionIdentity(');
+  assert.match(execute, /clearCancellationMarker = true/,
+    'a confirmed pause must clear its durable action marker');
+  const settle = between(coordinator, '    private fun settleTerminalOutcomeLocked(',
+    '\n    private fun isGenerationActive(');
+  assert.match(settle, /markerPayload\?\.pendingAction == "cancel" \|\| markerPayload\?\.pendingAction == "pause"/,
+    'journal settlement must also retire a confirmed pause marker');
+});
+
 test('paused or failed late-cancel payload cleanup has an explicit reconciliation retry path', () => {
   const recovery = between(coordinator, '    private fun reconcileSchedules()', '\n    private fun failMalformedLocked(');
-  const beforeRequeue = recovery.slice(0, recovery.indexOf('if (record.recoveryNeeded &&'));
-  const retry = beforeRequeue.match(/if \((record\.state in setOf\(JobState\.PAUSED, JobState\.FAILED\)[\s\S]*?)\) \{/);
-  assert.ok(retry, 'paused/failed cancel marker must retry before ordinary job recovery or schedule disable');
-  const outer = retry[1].replace(/record\.state in setOf\(([^)]*)\)/, '[$1].includes(record.state)');
-  const retryBody = beforeRequeue.slice(retry.index + retry[0].length);
-  const inner = retryBody.match(/if \((payload\?\.pendingAction == "cancel")\) \{/);
-  assert.ok(inner, 'missing durable cancel marker guard');
+  const recoveryBranch = recovery.match(/if \(record\.state in setOf\(JobState\.PAUSED, JobState\.FAILED\) && schedule != null\) \{([\s\S]*?)\n\s*\}\n\s*if \(record\.recoveryNeeded &&/);
+  assert.ok(recoveryBranch, 'paused/failed recovery branch must run before ordinary job recovery or schedule disable');
+  const retryBody = recoveryBranch[1];
+  assert.match(retryBody, /val admissionRecovery = payload\?\.admissionPending == true/);
+  assert.match(retryBody, /payload\?\.pendingAction == "cancel"/);
   assert.ok(retryBody.indexOf('requestLateBoundCancellationLocked') < retryBody.indexOf('return@forEach'));
-  const predicate = `(${outer}) && (${inner[1]})`;
+  const predicate = "['paused', 'failed'].includes(record.state) && schedule != null && "
+    + '(payload?.pendingAction == "cancel" || payload?.admissionPending == true)';
   for (const state of ['paused', 'failed']) {
     assert.equal(evaluate(predicate, {record: {state}, schedule: {}, payload: {pendingAction: 'cancel'}, JobState}), true);
+    assert.equal(evaluate(predicate, {record: {state}, schedule: {}, payload: {admissionPending: true}, JobState}), true);
     assert.equal(evaluate(predicate, {record: {state}, schedule: {}, payload: {pendingAction: null}, JobState}), false);
     assert.equal(evaluate(predicate, {record: {state}, schedule: null, payload: {pendingAction: 'cancel'}, JobState}), false);
   }
@@ -345,4 +362,161 @@ test('streamStatus retains optional identity mismatch and numeric generation con
   assert.throws(() => status(terminal({mirror_token: 'other'}), {mirrorToken: 'mirror-1'}), /mirror/i);
   assert.throws(() => status(terminal({execution_generation: 1}), {executionGeneration: '0'}), /generation/i);
   assert.equal(status(terminal({execution_generation: 0}), {executionGeneration: '0'}).identity.executionGeneration, '0');
+});
+
+test('notification pause and cancel apply durably instead of an in-memory deferral', () => {
+  // Source-contract check only: the service executor is inspected, not executed.
+  // A pause/cancel is a durable ledger operation, so it must not depend on the
+  // volatile pendingJobControls map, whose entries are dropped when a STOP or
+  // RESTART advances lifecycleGeneration or the process dies.
+  const service = source('HermesService');
+  const onStart = between(service, 'override fun onStartCommand(',
+    '\n    private fun deferJobControlUntilRuntimeReady(');
+  assert.ok(!/jobControl\s*&&/.test(onStart),
+    'no action-class check may route every job control through the volatile deferral');
+  assert.match(onStart,
+    /if \(action == ACTION_RESUME_JOB && HermesRuntime\.snapshot\.phase != HermesRuntime\.Phase\.RUNNING\) \{\s*\n\s*deferJobControlUntilRuntimeReady\(action, jobId, generation\)/,
+    'only resume, which reconciles the exact remote owner over HTTP, may be deferred');
+  assert.equal((onStart.match(/deferJobControlUntilRuntimeReady\(/g) || []).length, 1);
+  assert.match(onStart, /ACTION_PAUSE_JOB -> jobId\?\.let \{ AgentJobCoordinator\.pauseJob\(it\) \}/);
+  assert.match(onStart, /ACTION_CANCEL_JOB -> jobId\?\.let \{ AgentJobCoordinator\.cancelJob\(it\) \}/);
+  const dispatched = onStart.indexOf('AgentJobCoordinator.cancelJob');
+  const launchGate = onStart.indexOf('launch()', dispatched);
+  assert.ok(dispatched >= 0 && launchGate > dispatched,
+    'the durable cancel must be applied before any runtime launch decision');
+  assert.match(onStart.slice(dispatched, launchGate),
+    /action == ACTION_PAUSE_JOB \|\| action == ACTION_CANCEL_JOB\)\s*\n\s*&& HermesRuntime\.snapshot\.phase != HermesRuntime\.Phase\.RUNNING\) return@execute/,
+    'an already-applied pause/cancel must not launch a stopped runtime');
+});
+
+test('newer pause or cancel invalidates a deferred resume before replay', () => {
+  const service = source('HermesService');
+  assert.match(service,
+    /PendingJobControl\(val action: String, val jobId: String, val generation: Long, val sequence: Long\)/);
+  assert.match(service, /latestJobControlSequences = mutableMapOf<String, Long>\(\)/);
+  const onStart = between(service, 'override fun onStartCommand(',
+    '\n    private fun deferJobControlUntilRuntimeReady(');
+  assert.match(onStart,
+    /if \(\(action == ACTION_PAUSE_JOB \|\| action == ACTION_CANCEL_JOB\) && !jobId\.isNullOrBlank\(\)\) \{[\s\S]*?latestJobControlSequences\[controlJobId\] = \+\+nextJobControlSequence[\s\S]*?pendingJobControls\.remove\(controlJobId\)/,
+    'a durable pause/cancel must supersede the stale in-memory resume');
+  const defer = between(service, 'private fun deferJobControlUntilRuntimeReady(',
+    '\n    override fun onDestroy(');
+  assert.match(defer,
+    /val sequence = \+\+nextJobControlSequence[\s\S]*?latestJobControlSequences\[jobId\] = sequence[\s\S]*?PendingJobControl\(action, jobId, generation, sequence\)/);
+  const replay = between(service, 'private fun replayDeferredJobControls()', '\n    private fun fail(');
+  assert.match(replay,
+    /val currentSequence = synchronized\(this\)[\s\S]*?if \(currentSequence != control\.sequence\) return@execute/,
+    'replay must reject a control superseded after the map snapshot');
+});
+
+test('native admission uncertainty retains custody without a safe owner', () => {
+  // The predicate is evaluated as-is: its Kotlin expression body is also valid
+  // JavaScript, so this checks the real source logic, not a rewritten copy.
+  const body = between(coordinator,
+    'private fun admissionOutcomeUncertain(payload: AgentJobPayload?): Boolean =',
+    '\n\n    private fun retainAdmissionRecoveryLocked(').trim();
+  const uncertain = new Function('payload', 'AgentJobMode', `return (${body});`);
+  const AgentJobMode = {UI_HANDOFF: 'ui', NATIVE: 'native'};
+  const payload = (fields) => Object.assign({
+    mode: 'native', admissionPending: false, pendingAction: null,
+    runIdentity: () => null,
+  }, fields);
+  const safe = {hasSafeOwnerTuple: true};
+  assert.equal(uncertain(payload({admissionPending: true}), AgentJobMode), true,
+    'a native admission marker without an exact owner must stay in custody');
+  assert.equal(uncertain(payload({admissionPending: true, mode: 'ui'}), AgentJobMode), true);
+  assert.equal(uncertain(payload({admissionPending: false, pendingAction: 'cancel', mode: 'ui'}), AgentJobMode), true);
+  assert.equal(uncertain(payload({admissionPending: true, runIdentity: () => safe}), AgentJobMode), false,
+    'a recovered exact owner wins over the admission marker');
+  assert.equal(uncertain(payload({admissionPending: false, pendingAction: 'cancel'}), AgentJobMode), false,
+    'a cancel marker alone is not a UI handoff admission receipt');
+  assert.equal(uncertain(null, AgentJobMode), false);
+});
+
+test('pausing an ownerless admission keeps a durable pause marker', () => {
+  const pause = between(coordinator, 'fun pauseJob(jobId: String, profileId: String = AGENT_PROFILE): Boolean = synchronized(lock) {',
+    '\n    fun cancelJob(');
+  assert.match(pause, /if \(current\.state == JobState\.QUEUED\) \{/);
+  assert.match(pause, /payload\.pendingAction == null && admissionOutcomeUncertain\(payload\)/,
+    'only ownerless rows without an existing marker may take the durable pause path');
+  assert.match(pause, /payload\.copy\(pendingAction = "pause"\)/);
+  assert.match(pause, /markRecoveryNeeded\(\s*\n\s*profileId, jobId, JobState\.QUEUED, current\.updatedAt,/);
+  assert.ok(pause.indexOf('pendingAction = "pause"') < pause.indexOf('finishLocked(current, JobState.PAUSED'),
+    'the durable pause must be decided before the local PAUSED transition');
+});
+
+test('UI handoff registration refuses a missing exact operation token', () => {
+  const register = between(coordinator, 'fun registerUiJob(', '\n    fun activateJob(');
+  assert.match(register, /require\(!operationToken\.isNullOrBlank\(\)\)/,
+    'an untokened handoff can never be bound or cancelled after a reconnect');
+  assert.ok(register.indexOf('require(!operationToken.isNullOrBlank())') < register.indexOf('return createJob('));
+});
+
+test('a durable pause survives owner recovery like a cancel', () => {
+  // Projected predicate: the Kotlin expression body is valid JavaScript.
+  const body = between(coordinator,
+    'private fun pendingActionSurvivesRecovery(payload: AgentJobPayload): Boolean =',
+    '\n\n    private fun adoptUiHandoffIdentityLocked(').trim();
+  const allows = new Function('payload', `return (${body});`);
+  for (const action of [null, 'cancel', 'pause']) {
+    assert.equal(allows({pendingAction: action}), true, String(action));
+  }
+  assert.equal(allows({pendingAction: 'unknown'}), false);
+  // Both identity-adoption gates must use it instead of a cancel-only literal.
+  for (const fn of ['adoptUiHandoffIdentityLocked', 'persistIdentity']) {
+    const start = coordinator.indexOf(`private fun ${fn}(`);
+    assert.ok(start >= 0, `${fn} must exist`);
+    const slice = coordinator.slice(start, coordinator.indexOf('\n    private fun ', start + 10));
+    assert.match(slice, /pendingActionSurvivesRecovery\(latestPayload\)/,
+      `${fn} must admit a durable pause as well as a cancel`);
+    assert.ok(!/pendingAction != "cancel"/.test(slice),
+      `${fn} must not keep a cancel-only gate`);
+  }
+});
+
+test('a durable pause keeps a terminal UI handoff payload in custody', () => {
+  const retain = between(coordinator, 'private fun retainLateUiBinding(', '\n\n    private fun admissionOutcomeUncertain(');
+  assert.match(retain, /payload\.pendingAction == "cancel" \|\|\s*\n\s*payload\.pendingAction == "pause"/,
+    'a proven pause marker must retain the payload like a cancel marker');
+});
+
+test('a repeated pause keeps its own marker through admission recovery', () => {
+  const retain = between(coordinator, 'private fun retainAdmissionRecoveryLocked(', '\n\n    private fun tick(');
+  assert.match(retain, /pendingAction: String = "cancel"/,
+    'the recovery marker must be an explicit choice, not a hardcoded cancel');
+  assert.match(retain, /payload\.copy\(pendingAction = pendingAction, admissionPending = true\)/);
+  const finish = between(coordinator, 'private fun finishLocked(', '\n    private fun ');
+  assert.match(finish, /pendingAction = finishedPayload\.pendingAction \?: "cancel"/,
+    'finishing an uncertain admission must preserve the requested action');
+});
+
+test('a durable pause re-enters worker delivery instead of late-bound cancellation', () => {
+  const reconcile = between(coordinator, 'private fun reconcileSchedules()', '\n    private fun ');
+  assert.match(reconcile, /payload\?\.pendingAction == "pause" \|\| admissionOutcomeUncertain\(payload\)/,
+    'a stranded pause marker must keep admission recovery alive');
+  assert.match(reconcile, /payload\?\.pendingAction != "pause" && identity\?\.hasSafeOwnerTuple == true/,
+    'a pause must be delivered by the worker action loop, not settled as a cancellation');
+});
+
+test('a safe-owner pause requeues for worker delivery after recovery exhaustion', () => {
+  const reconcile = between(coordinator, 'private fun reconcileSchedules()', '\n    private fun ');
+  assert.match(reconcile, /payload\?\.pendingAction == "pause" \|\| admissionOutcomeUncertain\(payload\)/);
+  assert.match(reconcile, /else if \(payload\?\.pendingAction == "pause" && identity\?\.hasSafeOwnerTuple == true\)/);
+  const start = reconcile.indexOf('else if (payload?.pendingAction == "pause"');
+  const end = reconcile.indexOf('} else {', start);
+  const pauseBranch = reconcile.slice(start, end);
+  assert.match(pauseBranch, /requeueAdmissionRecovery\(/);
+  assert.match(pauseBranch, /enableScheduleLocked\(/);
+  assert.doesNotMatch(pauseBranch, /requestLateBoundCancellationLocked/);
+});
+
+test('late binding preserves a paused action instead of cancelling it', () => {
+  const bind = between(coordinator, 'fun bindUiStream(', '\n    fun scheduleNativeJob(');
+  assert.match(bind, /pendingAction = if \(payload\.pendingAction == "pause"\) "pause" else "cancel"/);
+  assert.match(bind, /if \(boundPayload\.pendingAction == "pause"\)/);
+  const start = bind.indexOf('if (boundPayload.pendingAction == "pause")');
+  const end = bind.indexOf('requestLateBoundCancellationLocked');
+  const pauseBranch = bind.slice(start, end);
+  assert.match(pauseBranch, /requeueAdmissionRecovery\(/);
+  assert.doesNotMatch(pauseBranch, /requestLateBoundCancellationLocked/);
 });

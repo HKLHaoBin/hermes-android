@@ -43,6 +43,7 @@ def operation(text: str, name: str) -> str:
 
 LEDGER = source("JobLedger")
 COORDINATOR = source("AgentJobCoordinator")
+JOB_LEDGER = source("JobLedger")
 PAYLOAD = source("AgentJobPayloadStore")
 SERVICE = source("HermesService")
 ACTIVITY = source("MainActivity")
@@ -52,6 +53,18 @@ RUNTIME_LEDGER = source("RuntimeJobLedger")
 
 
 class Issue10RecoveryRegressionTests(unittest.TestCase):
+    def test_notification_resume_defers_until_runtime_is_ready_instead_of_cancelling_early(self):
+        start = SERVICE.index("override fun onStartCommand")
+        controls = SERVICE[start:SERVICE.index("override fun onDestroy", start)]
+        self.assertIn("ACTION_RESUME_JOB", controls)
+        self.assertIn("HermesRuntime.Phase.RUNNING", controls)
+        self.assertIn("launch()", controls)
+        self.assertIn("deferJobControlUntilRuntimeReady", controls)
+        self.assertLess(controls.index("deferJobControlUntilRuntimeReady"), controls.index("ACTION_RESUME_JOB ->"))
+        replay = SERVICE[SERVICE.index("private fun replayDeferredJobControls") :]
+        self.assertIn("HermesRuntime.snapshot.phase != HermesRuntime.Phase.RUNNING", replay)
+        self.assertLess(replay.index("HermesRuntime.snapshot.phase != HermesRuntime.Phase.RUNNING"), replay.index("when (control.action)"))
+
     def test_payload_delete_is_declared_validated_and_idempotent(self):
         delete = operation(PAYLOAD, "delete")
         self.assertIn("requireValidRef(payloadRef)", delete)
@@ -91,6 +104,14 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn('put("recovery_needed", 1)', LEDGER)
         self.assertIn("record.recoveryNeeded", reconcile)
         self.assertIn("requeueRecovery", reconcile)
+
+    def test_process_death_recovery_wakes_service_after_reconciling_due_schedules(self):
+        restore = operation(COORDINATOR, "restoreAfterProcessStart")
+        recover = operation(COORDINATOR, "recoverAfterProcessDeath")
+        self.assertIn("restoreAfterProcessStart(context, wakeIfDue = true)", recover)
+        self.assertIn("reconcileSchedules()", restore)
+        self.assertIn("if (wakeIfDue && ledger?.dueSchedules()?.isNotEmpty() == true) wakeService()", restore)
+        self.assertLess(restore.index("reconcileSchedules()"), restore.index("if (wakeIfDue"))
 
     def test_periodic_recovery_precedes_terminal_disable_and_uses_atomic_successor(self):
         recovery = operation(COORDINATOR, "reconcileSchedules")
@@ -199,6 +220,9 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         native = operation(COORDINATOR, "recoverNativeAdmissionIdentity")
         self.assertIn("admission.preAdmissionSnapshot ?: return null", native)
         self.assertIn("snapshot.isIdle()", native)
+        self.assertIn("admission.operationToken", native)
+        self.assertIn("recoveredOperationToken != admission.operationToken", native)
+        self.assertNotIn("recoveredOperationToken != null &&", native)
         store = PAYLOAD
         self.assertIn("preAdmissionSnapshot", store)
         self.assertIn("JSONObject", store)
@@ -342,11 +366,136 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
             cancel.index("finishLocked(current, JobState.CANCELLED"),
         )
         binding = operation(COORDINATOR, "bindUiStream")
-        self.assertIn('pendingAction = "cancel"', binding)
+        self.assertIn('pendingAction = if (payload.pendingAction == "pause") "pause" else "cancel"', binding)
         self.assertIn("payloadStore!!.save(schedule.payloadRef, boundPayload)", binding)
         self.assertIn("requestLateBoundCancellationLocked", binding)
 
-    def test_known_completed_bound_control_settles_through_the_revision_guard(self):
+    def test_unbound_ui_handoff_pause_or_failure_cannot_drop_remote_custody(self):
+        create = operation(COORDINATOR, "createJob")
+        self.assertIn("admissionPending = mode == AgentJobMode.UI_HANDOFF", create)
+        uncertain = operation(COORDINATOR, "admissionOutcomeUncertain")
+        self.assertIn("payload.runIdentity()?.hasSafeOwnerTuple != true", uncertain)
+        self.assertIn("payload.admissionPending ||", uncertain)
+        self.assertIn('payload.pendingAction == "cancel"', uncertain)
+        finish = operation(COORDINATOR, "finishLocked")
+        self.assertIn("if (next == JobState.CANCELLED && admissionOutcomeUncertain(currentPayload))", finish)
+        self.assertIn("retainAdmissionRecoveryLocked", finish)
+        pause = operation(COORDINATOR, "pauseJob")
+        self.assertIn("finishLocked(current, JobState.PAUSED", pause)
+        cancel = operation(COORDINATOR, "cancelJob")
+        self.assertIn("admissionOutcomeUncertain(payload)", cancel)
+        reconcile = operation(COORDINATOR, "reconcileSchedules")
+        self.assertIn("admissionOutcomeUncertain(payload)", reconcile)
+
+    def test_ownerless_ui_cancel_from_app_handoff_cannot_enter_prompt_recovery(self):
+        ui = (ROOT / "android/app/src/main/assets/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("native('cancelAgentJob', localJobId)", ui)
+        self.assertIn("await discardLocalTracking()", ui)
+        execute = operation(COORDINATOR, "execute")
+        self.assertIn("if (expected != null && !expected.hasSafeOwnerTuple)", execute)
+        self.assertIn("markRecovery(generation, current, \"UI handoff identity unavailable\")", execute)
+        self.assertIn("if (boundPayload.pendingAction == \"cancel\" && identity == null)", execute)
+        self.assertLess(
+            execute.index("if (expected != null && !expected.hasSafeOwnerTuple)"),
+            execute.index("val recovered = recoverUiHandoffIdentity(client, binding)"),
+        )
+        self.assertIn("markRecovery(generation, current, \"cancel requested before exact stream identity was recovered\")", execute)
+
+    def test_ui_recovery_rechecks_cancel_and_owner_before_atomic_adoption(self):
+        execute = operation(COORDINATOR, "execute")
+        persist = operation(COORDINATOR, "persistIdentity")
+        recovery = operation(COORDINATOR, "recoverUiHandoffIdentity")
+        adopt = operation(COORDINATOR, "adoptUiHandoffIdentityLocked")
+        self.assertIn("recoverUiHandoffIdentity(client, binding)", execute)
+        self.assertIn("adoptUiHandoffIdentityLocked", execute)
+        self.assertIn("persistIdentity(current, schedule, boundPayload, identity)", execute)
+        self.assertIn("val latestPayload = loadPayloadLocked", persist)
+        self.assertIn("pendingActionSurvivesRecovery(latestPayload)", persist)
+        self.assertIn("latestPayload.runIdentity()", persist)
+        self.assertIn("latestPayload.operationToken != payload.operationToken", persist)
+        self.assertLess(
+            persist.index("pendingActionSurvivesRecovery(latestPayload)"),
+            persist.index("payloadStore?.save(schedule.payloadRef, updated)"),
+        )
+        self.assertIn("pendingActionSurvivesRecovery(latestPayload)", adopt)
+        self.assertIn("latestPayload.runIdentity()", adopt)
+        self.assertIn("latestPayload.operationToken != binding.operationToken", adopt)
+        self.assertIn("session.journalExecutionGeneration", recovery)
+
+    def test_admission_uncertain_terminal_cancel_keeps_durable_recovery_custody(self):
+        finish = operation(COORDINATOR, "finishLocked")
+        reconcile = operation(COORDINATOR, "reconcileSchedules")
+        cancel = operation(COORDINATOR, "cancelJob")
+        bind = operation(COORDINATOR, "bindUiStream")
+        retain = operation(COORDINATOR, "retainAdmissionRecoveryLocked")
+        self.assertIn("admissionOutcomeUncertain", finish)
+        self.assertIn("next == JobState.CANCELLED", finish)
+        self.assertIn("retainAdmissionRecoveryLocked", finish)
+        self.assertIn("pendingAction: String = \"cancel\"", retain)
+        self.assertIn("pendingAction = pendingAction", retain)
+        self.assertIn("admissionPending = true", retain)
+        self.assertIn("markRecoveryNeeded", retain)
+        self.assertIn("enableScheduleLocked", retain)
+        self.assertIn("wakeService()", retain)
+        self.assertIn("admissionOutcomeUncertain(payload)", cancel)
+        self.assertIn("requestLateBoundCancellationLocked", bind)
+        self.assertIn("admissionOutcomeUncertain(payload)", reconcile)
+        self.assertIn("requestLateBoundCancellationLocked", reconcile)
+        self.assertIn("enableScheduleLocked", reconcile)
+        self.assertLess(
+            finish.index("retainAdmissionRecoveryLocked"),
+            finish.index("ledger?.transition"),
+        )
+
+    def test_admission_uncertain_rows_reenter_exact_ui_recovery_on_reconcile(self):
+        reconcile = operation(COORDINATOR, "reconcileSchedules")
+        ledger = source("JobLedger")
+        self.assertIn("requeueAdmissionRecovery", reconcile)
+        self.assertIn("payload?.admissionPending", reconcile)
+        self.assertIn("payload?.pendingAction", reconcile)
+        self.assertIn("enableScheduleLocked", reconcile)
+        self.assertIn("wakeService()", reconcile)
+        self.assertIn("fun requeueAdmissionRecovery", ledger)
+        self.assertIn("JobState.PAUSED, JobState.FAILED", ledger)
+        self.assertIn("JobState.QUEUED", ledger)
+        self.assertNotIn(
+            "if (record.recoveryNeeded &&\n                            (payload?.admissionPending == true || payload?.pendingAction == \"cancel\")",
+            reconcile,
+        )
+        admission = operation(ledger, "requeueAdmissionRecovery")
+        self.assertNotIn("if (!current.recoveryNeeded) return current", admission)
+        self.assertNotIn("AND recovery_needed = 1", admission)
+
+    def test_ui_recovery_requires_exact_submission_token_before_adopting_journal_owner(self):
+        recovery = operation(COORDINATOR, "recoverUiHandoffIdentity")
+        self.assertIn("binding.operationToken", recovery)
+        self.assertIn("recoveredOperationToken", recovery)
+        self.assertIn("recoveredOperationToken != null", recovery)
+        self.assertIn("recoveredOperationToken == binding.operationToken", recovery)
+        self.assertNotIn("recoveredOperationToken == null ||", recovery)
+        self.assertNotIn("binding.operationToken == null ||", recovery)
+        adopt = operation(COORDINATOR, "adoptUiHandoffIdentityLocked")
+        self.assertIn("latestPayload.operationToken != binding.operationToken", adopt)
+        self.assertIn("pendingActionSurvivesRecovery(latestPayload)", adopt)
+
+    def test_notification_pending_intents_fence_adversarial_job_hash_collisions(self):
+        notification = source("AgentJobNotification")
+        self.assertIn("pendingIntentData(\"open\", record.jobId)", notification)
+        self.assertIn("pendingIntentData(\"action\", jobId, action)", notification)
+        self.assertIn("Uri.encode(jobId)", notification)
+        self.assertIn("Uri.encode(it)", notification)
+        self.assertIn("PendingIntent.FLAG_UPDATE_CURRENT or pendingFlags()", notification)
+
+        def java_hash(value):
+            result = 0
+            for char in value:
+                result = (31 * result + ord(char)) & 0xFFFFFFFF
+            return result - 0x100000000 if result & 0x80000000 else result
+
+        self.assertEqual(java_hash("Aa"), java_hash("BB"))
+        self.assertIn("hermes://agent-job/", notification)
+        self.assertIn("namespace", notification)
+
         control = operation(COORDINATOR, "requestQueuedBoundActionLocked")
         settled = control[control.index("if (settled != null)"):]
         self.assertIn("settleTerminalOutcomeLocked", settled)
@@ -384,12 +533,14 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("pendingUserMessage", native)
         self.assertIn("journalStreamId", native)
         self.assertIn("operationToken", native)
-        self.assertIn("recoveredOperationToken != null", native)
+        self.assertIn("admission.operationToken.isNullOrBlank()", native)
+        self.assertIn("recoveredOperationToken != admission.operationToken", native)
         handoff = operation(COORDINATOR, "recoverUiHandoffIdentity")
         self.assertIn("promptMatches", handoff)
         self.assertIn("session.composerDraftGoalContinuationId", handoff)
         self.assertIn("continuationMatches", handoff)
-        self.assertIn("recoveredOperationToken == null", handoff)
+        self.assertIn("recoveredOperationToken != null", handoff)
+        self.assertIn("operationMatches", handoff)
 
         self.assertIn("pendingGoalContinuationId", CLIENT)
         self.assertIn("composerDraftGoalContinuationId", CLIENT)
@@ -561,7 +712,7 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
             "record.state in setOf(JobState.CANCELLED, JobState.PAUSED, JobState.FAILED)",
             bind,
         )
-        self.assertIn('pendingAction = "cancel"', bind)
+        self.assertIn('pendingAction = if (payload.pendingAction == "pause") "pause" else "cancel"', bind)
         self.assertIn("requestLateBoundCancellationLocked", bind)
         cancel = operation(COORDINATOR, "cancelJob")
         self.assertIn("payload?.runIdentity()", cancel)

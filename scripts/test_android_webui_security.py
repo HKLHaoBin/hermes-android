@@ -364,6 +364,40 @@ class AndroidWebUISecurityContractTests(unittest.TestCase):
                             self.assertNotIn("Access-Control-Allow-Credentials", preflight.output)
                             self.assertEqual(preflight.output["Access-Control-Allow-Headers"], "Content-Type, Authorization")
 
+    def test_android_draft_patch_persists_and_clears_the_exact_operation_token(self):
+        tool = ROOT / "scripts/patch_android_webui_security.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "webui"
+            shutil.copytree(PINNED_WEBUI, staged)
+            result = subprocess.run(
+                [sys.executable, os.fspath(tool), os.fspath(staged)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            routes_path = staged / "api/routes.py"
+            routes_text = routes_path.read_text(encoding="utf-8")
+            self.assertIn('operation_token = body.get("operation_token")', routes_text)
+            self.assertIn('"operation_token": operation_token', routes_text)
+            self.assertIn('"operation_token"', routes_text[routes_text.index("if parsed.path == \"/api/session/draft\":"):])
+            self.assertIn('if_operation_token = body.get("if_operation_token")', routes_text)
+            self.assertIn('current_draft.get("operation_token")', routes_text)
+            projected = load_definitions(routes_path, {"_project_session_draft_write"}, {})
+            project = projected["_project_session_draft_write"]
+            first = project({
+                "text": "handoff", "files": [], "goal_continuation_id": "", "operation_token": "ui-op-1",
+            }, {})
+            self.assertEqual(first["operation_token"], "ui-op-1")
+            unchanged = project({"text": "handoff", "files": []}, first)
+            self.assertEqual(unchanged["operation_token"], "ui-op-1")
+            edited = project({"text": "edited", "files": []}, first)
+            self.assertNotIn("operation_token", edited)
+            cleared = project({
+                "text": "", "files": [], "goal_continuation_id": "", "operation_token": "",
+            }, first)
+            self.assertNotIn("operation_token", cleared)
+
     def test_security_patch_is_idempotent_and_fails_closed_on_unknown_pinned_source(self):
         tool = ROOT / "scripts/patch_android_webui_security.py"
         with tempfile.TemporaryDirectory() as tmp:

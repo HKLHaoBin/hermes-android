@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import org.json.JSONObject
@@ -32,6 +33,7 @@ object AgentJobNotification {
             context,
             requestCode(record.jobId, 0),
             Intent(context, MainActivity::class.java)
+                .setData(pendingIntentData("open", record.jobId))
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(MainActivity.EXTRA_JOB_ID, record.jobId),
             PendingIntent.FLAG_UPDATE_CURRENT or pendingFlags(),
@@ -97,6 +99,7 @@ object AgentJobNotification {
     private fun action(context: Context, action: String, jobId: String, label: String): Notification.Action {
         val intent = Intent(context, HermesService::class.java)
             .setAction(action)
+            .setData(pendingIntentData("action", jobId, action))
             .putExtra(HermesService.EXTRA_JOB_ID, jobId)
         val pending = PendingIntent.getService(
             context,
@@ -109,6 +112,12 @@ object AgentJobNotification {
             label,
             pending,
         ).build()
+    }
+
+    private fun pendingIntentData(namespace: String, jobId: String, action: String? = null): Uri {
+        val encodedJob = Uri.encode(jobId)
+        val encodedAction = action?.let { "${Uri.encode(it)}/" } ?: ""
+        return Uri.parse("hermes://agent-job/$namespace/$encodedAction$encodedJob")
     }
 
     private fun notificationId(jobId: String): Int = 1000 + (abs(jobId.hashCode()) % 100000)

@@ -29,6 +29,7 @@ function composer(rpc) {
     addUser: value => ({remove: () => removed.push(value)}),
     addSystem() {}, addError: value => errors.push(value),
     saveQueuedMessages() {}, persistQueuedDraft() {},
+    clearQueuedDraft: async () => ({cleared: true, cleanup_verified: true}),
     adoptJournalOwner(owner) {
       if (owner.journal_run_id != null || owner.run_id != null) {
         chat.journalRunId = owner.journal_run_id ?? owner.run_id;
@@ -143,10 +144,10 @@ test('uncertain attachment-only submission preserves exact uploaded text and ref
 });
 
 test('successful admission retains the complete owner tuple for later prompts', async () => {
-  const h = composer(async method => method === 'file.attach'
+  const h = composer(async (method, params) => method === 'file.attach'
     ? {path: '/ws/note.md', ref_text: 'file: /ws/note.md'}
-    : {status: 'streaming', stream_id: 'stream-owner', run_id: 'run-owner',
-      mirror_token: 'mirror-owner', execution_generation: 'generation-owner'});
+    : {status: 'streaming', stream_id: 'stream-owner', operation_token: params.operation_token,
+      run_id: 'run-owner', mirror_token: 'mirror-owner', execution_generation: 'generation-owner'});
   await h.ctx.submit();
   assert.equal(h.chat.streamId, 'stream-owner');
   assert.equal(h.chat.runId, null);
@@ -206,7 +207,9 @@ test('an owned continuation registration failure restores idle state and display
 });
 
 test('the submitted user bubble belongs to the adopted compression continuation transcript', async () => {
-  const f = continuationComposer(async () => ({status: 'streaming', stream_id: 'next-stream'}));
+  const f = continuationComposer(async method => method === 'session.draft.clear'
+    ? {cleared: true, cleanup_verified: true}
+    : {status: 'streaming', stream_id: 'next-stream'});
   assert.equal(await f.ctx.submit(), true);
   assert.deepEqual(f.visible.map(row => row.value), ['keep this']);
   assert.equal(f.calls.at(-1).params.session_id, 'sid-next');
@@ -445,12 +448,36 @@ test('session resume restores a server-persisted goal continuation into the queu
   vm.createContext(ctx);
   vm.runInContext(source.slice(start, end) + '\nthis.restoreQueuedDraft = restoreQueuedDraft;', ctx);
   ctx.restoreQueuedDraft({composer_draft: {
-    text: 'continue the goal', goal_continuation_id: 'goal-1',
+    text: 'continue the goal', goal_continuation_id: 'goal-1', operation_token: 'ui-token-1',
   }}, 'sid-a');
   assert.equal(JSON.stringify(ctx.chat.queuedMessages), JSON.stringify([{
     session_id: 'sid-a', text: 'continue the goal', submitted_text: 'continue the goal',
-    attachments: [], goal_continuation_id: 'goal-1',
+    attachments: [], goal_continuation_id: 'goal-1', operation_token: 'ui-token-1',
+    delivery_uncertain: true,
   }]));
+});
+
+test('session resume replaces a stale local operation token with the server draft token', () => {
+  const start = source.indexOf('  function restoreQueuedDraft(');
+  const end = source.indexOf('  function queueNextTurn(', start);
+  const saved = [];
+  const ctx = {
+    chat: {queuedMessages: [{session_id: 'sid-a', text: 'continue the goal', submitted_text: 'continue the goal',
+      attachments: [], goal_continuation_id: 'goal-1', operation_token: 'ui-old', delivery_uncertain: false}]},
+    saveQueuedMessages(rows) { saved.push(rows); },
+    addSystem() {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(source.slice(start, end) + '\nthis.restoreQueuedDraft = restoreQueuedDraft;', ctx);
+  ctx.restoreQueuedDraft({composer_draft: {
+    text: 'continue the goal', goal_continuation_id: 'goal-1', operation_token: 'ui-new',
+  }}, 'sid-a');
+  assert.equal(ctx.chat.queuedMessages.length, 2);
+  assert.equal(ctx.chat.queuedMessages[0].operation_token, 'ui-old');
+  assert.equal(ctx.chat.queuedMessages[0].delivery_uncertain, false);
+  assert.equal(ctx.chat.queuedMessages[1].operation_token, 'ui-new');
+  assert.equal(ctx.chat.queuedMessages[1].delivery_uncertain, true);
+  assert.equal(saved.length, 1);
 });
 
 function completionFixture() {

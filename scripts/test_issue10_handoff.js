@@ -16,9 +16,17 @@ const start = source.indexOf('  async function submit(');
 const end = source.indexOf('\n  function autosize() {', start);
 assert.ok(start >= 0 && end > start, 'submit boundaries must be present');
 const handler = source.slice(start, end);
+const restoreStart = source.indexOf('  function restoreQueuedDraft(');
+const restoreEnd = source.indexOf('\n  function queueNextTurn(', restoreStart);
+assert.ok(restoreStart >= 0 && restoreEnd > restoreStart, 'restore boundaries must be present');
+const restoreHandler = source.slice(restoreStart, restoreEnd);
+const clearStart = source.indexOf('  function clearQueuedDraft(');
+const clearEnd = source.indexOf('\n  function restoreQueuedDraft(', clearStart);
+assert.ok(clearStart >= 0 && clearEnd > clearStart, 'clear boundaries must be present');
+const clearHandler = source.slice(clearStart, clearEnd);
 
 function fixture(result, overrides = {}) {
-  const calls = { bind: [], cancel: [], reconcile: [], messages: [], errors: [], running: [], requests: [], registration: null };
+  const calls = { bind: [], cancel: [], reconcile: [], messages: [], errors: [], running: [], requests: [], drafts: [], draftClears: [], uncertain: [], journalOwners: [], sequence: [], registration: null };
   const bridge = {
     registerAgentJob(sid, prompt, goalContinuationId, operationToken) {
       assert.equal(sid, 'session-owner');
@@ -43,6 +51,12 @@ function fixture(result, overrides = {}) {
       storedId: 'session-owner', queuedMessages: [],
     },
     gw: { open: true, async request(method, params) {
+      if (method === 'session.draft.save') {
+        calls.sequence.push('draft');
+        calls.drafts.push(params);
+        return { ok: true };
+      }
+      calls.sequence.push(method);
       calls.requests.push([method, params]);
       if (result instanceof Error) throw result;
       return result;
@@ -56,13 +70,41 @@ function fixture(result, overrides = {}) {
     adoptCompressionContinuation: async () => true,
     uploadAttachments: async () => ({ refs: [], attachments: [] }),
     newOperationNonce: () => 'nonce-test',
+    persistQueuedDraft: async (sessionId, item) => {
+      calls.sequence.push('draft');
+      calls.drafts.push(Object.assign({ session_id: sessionId }, item || { text: '', files: [], goal_continuation_id: '', operation_token: '' }));
+      return true;
+    },
+    clearQueuedDraft: async (sessionId, operationToken) => {
+      if (typeof bridge.clearQueuedDraft === 'function') {
+        return bridge.clearQueuedDraft(sessionId, operationToken);
+      }
+      calls.draftClears.push({ session_id: sessionId, operation_token: operationToken });
+      return { cleared: true, cleanup_verified: true };
+    },
     autosize() {}, renderAttachments() {},
     addUser() { return { remove() {} }; },
     toast() {}, updateSendButton() {},
     sessionOpenGeneration: 0,
     openSession: async () => true,
     recoverSessionFromStream() {},
-    queueUncertainSubmission() {},
+    adoptJournalOwner(payload) { calls.journalOwners.push(payload); },
+    showUncertainSubmission() {},
+    queueUncertainSubmission(...args) {
+      calls.uncertain.push(args);
+      const [sessionId, text, goalContinuationId, operationToken, submittedText, attachments] = args;
+      const item = {
+        session_id: sessionId,
+        text,
+        submitted_text: submittedText || text,
+        goal_continuation_id: goalContinuationId || '',
+        operation_token: operationToken,
+        attachments: Array.isArray(attachments) ? attachments : [],
+        delivery_uncertain: true,
+      };
+      context.chat.queuedMessages.push(item);
+      return item;
+    },
     saveQueuedMessages() {},
     addSystem: text => calls.messages.push(text),
     addError: text => calls.errors.push(text),
@@ -78,12 +120,73 @@ function fixture(result, overrides = {}) {
 }
 
 test('only this admitted streaming response can bind its unique stream', async () => {
-  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', operation_token: 'ui-nonce-test', run_id: 'run-1',
     mirror_token: 'mirror-1', execution_generation: 'generation-1' });
-  await f.run();
+  const accepted = await f.run();
+  assert.equal(accepted, true, 'an admitted handoff must report success to queue draining');
   assert.deepEqual(f.calls.bind, [['local-job', 'new-stream', 'run-1', 'mirror-1', 'generation-1']]);
   assert.deepEqual(f.calls.cancel, []);
   assert.deepEqual(f.calls.errors, []);
+  assert.equal(f.calls.drafts[0].operation_token, 'ui-nonce-test');
+  assert.deepEqual(f.calls.draftClears, [{ session_id: 'session-owner', operation_token: 'ui-nonce-test' }]);
+});
+
+test('whitespace-only stream identity preserves custody and cannot bind', async () => {
+  const f = fixture({ status: 'streaming', stream_id: '   ', operation_token: 'ui-nonce-test', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  f.context.chat.streamId = 'existing-stream';
+  f.context.chat.retiredStreamId = '   ';
+  f.context.chat.retiredStreamIds = new Set(['   ']);
+  f.context.chat.streamFenceGenerations = new Map([['   ', 7]]);
+  await f.run();
+  assert.deepEqual(f.calls.bind, []);
+  assert.deepEqual(f.calls.draftClears, []);
+  assert.deepEqual(f.calls.cancel, []);
+  assert.equal(f.context.chat.streamId, 'existing-stream');
+  assert.equal(f.context.chat.retiredStreamId, '   ');
+  assert.deepEqual([...f.context.chat.retiredStreamIds], ['   ']);
+  assert.deepEqual([...f.context.chat.streamFenceGenerations], [['   ', 7]]);
+  assert.ok(f.context.chat.queuedMessages.some(item => item.delivery_uncertain === true));
+});
+
+test('accepted response without the exact admission token preserves uncertain queue custody', async () => {
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  f.context.chat.streamId = 'existing-stream';
+  f.context.chat.retiredStreamId = 'new-stream';
+  f.context.chat.retiredStreamIds = new Set(['new-stream']);
+  f.context.chat.streamFenceGenerations = new Map([['new-stream', 7]]);
+  await f.run();
+  assert.equal(f.calls.uncertain.length, 1);
+  assert.equal(f.calls.uncertain[0][0], 'session-owner');
+  assert.deepEqual(f.calls.cancel, []);
+  assert.equal(f.context.chat.streamId, 'existing-stream');
+  assert.equal(f.context.chat.retiredStreamId, 'new-stream');
+  assert.deepEqual([...f.context.chat.retiredStreamIds], ['new-stream']);
+  assert.deepEqual([...f.context.chat.streamFenceGenerations], [['new-stream', 7]]);
+  assert.deepEqual(f.calls.journalOwners, []);
+  assert.ok(f.calls.messages.some(text => text.includes('关联结果尚未确认')));
+});
+
+test('draft cleanup uncertainty keeps the bound handoff in custody without cancelling it', async () => {
+  const item = {
+    session_id: 'session-owner',
+    text: 'this submission',
+    submitted_text: 'this submission',
+    goal_continuation_id: 'goal-1',
+    operation_token: 'ui-nonce-test',
+    delivery_uncertain: false,
+  };
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', operation_token: 'ui-nonce-test', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' }, {
+    clearQueuedDraft: async () => { throw new Error('cleanup unavailable'); },
+  });
+  f.context.chat.queuedMessages.push(item);
+  await f.run({ queueItem: item, goal_continuation_id: 'goal-1' });
+  assert.equal(item.delivery_uncertain, true);
+  assert.equal(item.draft_cleanup_unconfirmed, true);
+  assert.deepEqual(f.calls.cancel, []);
+  assert.ok(f.calls.messages.some(text => text.includes('草稿清理结果尚未确认')));
 });
 
 test('a streaming response with only stream_id keeps custody until run_id recovery', async () => {
@@ -95,18 +198,30 @@ test('a streaming response with only stream_id keeps custody until run_id recove
   assert.ok(f.calls.messages.some(text => text.includes('关联结果尚未确认')));
 });
 
+test('an admitted streaming response without stream_id keeps immediate custody', async () => {
+  const f = fixture({ status: 'streaming', operation_token: 'ui-nonce-test', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  await f.run();
+  assert.deepEqual(f.calls.bind, []);
+  assert.deepEqual(f.calls.cancel, []);
+  assert.equal(f.calls.uncertain.length, 1);
+  assert.equal(f.calls.uncertain[0][3], 'ui-nonce-test');
+  assert.ok(f.context.chat.queuedMessages.some(item => item.delivery_uncertain === true));
+});
+
 test('goal continuation and idempotent registration token survive native handoff', async () => {
-  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', operation_token: 'ui-nonce-test', run_id: 'run-1',
     mirror_token: 'mirror-1', execution_generation: 'generation-1' });
   await f.run({goal_continuation_id: 'goal-1'});
   assert.equal(f.calls.registration.goalContinuationId, 'goal-1');
   assert.match(f.calls.registration.operationToken, /^ui-/);
   const submit = f.calls.requests.find(([method]) => method === 'prompt.submit');
   assert.equal(submit[1].goal_continuation_id, 'goal-1');
+  assert.equal(f.calls.drafts[0].operation_token, f.calls.registration.operationToken);
 });
 
 test('ordinary turns explicitly clear a server-side pending continuation', async () => {
-  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', operation_token: 'ui-nonce-test', run_id: 'run-1',
     mirror_token: 'mirror-1', execution_generation: 'generation-1' });
   await f.run();
   const submit = f.calls.requests.find(([method]) => method === 'prompt.submit');
@@ -114,35 +229,273 @@ test('ordinary turns explicitly clear a server-side pending continuation', async
 });
 
 for (const status of ['queued', 'steered', 'redirected']) {
-  test(`${status} must not claim an unrelated active stream`, async () => {
-    const f = fixture({ status, stream_id: 'unrelated-active-stream' });
+  test(`${status} preserves durable custody without claiming an unrelated active stream`, async () => {
+    const f = fixture({ status, stream_id: 'unrelated-active-stream', operation_token: 'ui-nonce-test' });
     await f.run();
     assert.deepEqual(f.calls.bind, []);
-    assert.deepEqual(f.calls.cancel, ['local-job']);
+    assert.deepEqual(f.calls.cancel, []);
     assert.deepEqual(f.calls.errors, []);
     assert.deepEqual(f.calls.running, [true]);
     assert.equal(f.calls.requests.length, 1, 'no cancellation of an unknown remote stream');
+    assert.ok(f.context.chat.queuedMessages.some(item => item.delivery_uncertain === true));
   });
 }
+
+test('non-native admission persists its exact operation token before prompt delivery', async () => {
+  const f = fixture({ status: 'streaming', stream_id: 'web-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  f.context.bridge = null;
+  await f.run();
+  const draftIndex = f.calls.sequence.indexOf('draft');
+  const promptIndex = f.calls.sequence.indexOf('prompt.submit');
+  assert.ok(draftIndex >= 0 && draftIndex < promptIndex);
+  const submit = f.calls.requests.find(([method]) => method === 'prompt.submit');
+  assert.equal(f.calls.drafts[draftIndex].operation_token, submit[1].operation_token);
+});
+
+test('non-native admission generates its token before the first draft save', async () => {
+  const f = fixture({ status: 'streaming', stream_id: 'web-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  f.context.newOperationNonce = () => 'generated-before-save';
+  f.context.bridge = null;
+  await f.run();
+  assert.equal(f.calls.drafts[0].operation_token, 'ui-generated-before-save');
+  const submit = f.calls.requests.find(([method]) => method === 'prompt.submit');
+  assert.equal(submit[1].operation_token, 'ui-generated-before-save');
+});
+
+test('non-native admitted response clears the exact persisted draft', async () => {
+  const f = fixture({ status: 'streaming', stream_id: 'web-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  f.context.bridge = null;
+  const accepted = await f.run();
+  assert.equal(accepted, true, 'confirmed non-native admission must report success to queue draining');
+  assert.deepEqual(f.calls.draftClears, [{
+    session_id: 'session-owner', operation_token: 'ui-nonce-test',
+  }]);
+});
+
+test('non-native cleanup failure keeps the exact token and blocks automatic redelivery', async () => {
+  // A queue row persisted by an older build has no operation token; normalizeQueuedMessage
+  // keeps it empty. The admitted token must still be written back so the custody marker
+  // matches this row instead of forking a second one.
+  const item = {
+    session_id: 'session-owner',
+    text: 'this submission',
+    goal_continuation_id: '',
+    operation_token: '',
+    delivery_uncertain: false,
+  };
+  const f = fixture({ status: 'streaming', stream_id: 'web-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' }, {
+    clearQueuedDraft: async () => { throw new Error('cleanup unavailable'); },
+  });
+  f.context.bridge = null;
+  f.context.chat.queuedMessages.push(item);
+  f.context.queueUncertainSubmission = (sessionId, text, goalContinuationId, operationToken, submittedText) => {
+    // Production custody lookup: exact operation token, never text alone.
+    let row = f.context.chat.queuedMessages.find(entry => entry.operation_token === operationToken);
+    if (!row) {
+      row = {
+        session_id: sessionId,
+        text,
+        submitted_text: submittedText || text,
+        goal_continuation_id: goalContinuationId || '',
+        operation_token: operationToken,
+        delivery_uncertain: true,
+      };
+      f.context.chat.queuedMessages.push(row);
+      return row;
+    }
+    row.delivery_uncertain = true;
+    return row;
+  };
+  const accepted = await f.run({ queueItem: item });
+  const submitted = f.calls.requests.find(([method]) => method === 'prompt.submit');
+  assert.equal(accepted, false, 'unverified draft cleanup must not report success to queue draining');
+  assert.equal(f.context.chat.queuedMessages.length, 1, 'custody must not fork into a second queue row');
+  assert.equal(item.operation_token, submitted[1].operation_token,
+    'the queued row must carry the exact token the prompt was admitted with');
+  assert.equal(item.delivery_uncertain, true, 'cleanup failure must block automatic redelivery');
+});
+
+test('non-native uncertain admission preserves exact draft custody', async () => {
+  const f = fixture({ status: 'streaming', stream_id: 'web-stream', operation_token: 'ui-nonce-test',
+    delivery_uncertain: true, run_id: 'run-1', mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  f.context.bridge = null;
+  await f.run();
+  assert.deepEqual(f.calls.draftClears, []);
+  assert.equal(f.calls.uncertain.length, 1);
+  assert.equal(f.calls.uncertain[0][3], 'ui-nonce-test');
+  assert.ok(f.context.chat.queuedMessages.some(item => item.delivery_uncertain === true));
+});
+
+test('admitted native bind failure preserves uncertain custody without cancelling locally', async () => {
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', operation_token: 'ui-nonce-test',
+    run_id: 'run-1', mirror_token: 'mirror-1', execution_generation: 'generation-1' }, {
+    bindAgentJob() { return false; },
+  });
+  await f.run();
+  assert.deepEqual(f.calls.cancel, []);
+  assert.equal(f.calls.uncertain.length, 1);
+  assert.equal(f.calls.uncertain[0][3], 'ui-nonce-test');
+});
+
+test('restored operation-token draft is uncertain and cannot auto-drain', () => {
+  const restored = {chat: {queuedMessages: []}, saveQueuedMessages() {}, addSystem() {}};
+  vm.createContext(restored);
+  vm.runInContext(restoreHandler + '\nthis.restore = restoreQueuedDraft;', restored);
+  restored.restore({composer_draft: {
+    text: 'this submission', goal_continuation_id: 'goal-1', operation_token: 'ui-nonce-test',
+  }}, 'session-owner');
+  assert.equal(restored.chat.queuedMessages.length, 1);
+  assert.equal(restored.chat.queuedMessages[0].delivery_uncertain, true);
+});
+
+test('restoring a token-matched draft never forks custody when the draft text differs', () => {
+  const row = {
+    session_id: 'session-owner', text: 'this submission', submitted_text: 'this submission',
+    goal_continuation_id: 'goal-1', operation_token: 'ui-nonce-test', delivery_uncertain: false,
+  };
+  const restored = {chat: {queuedMessages: [row]}, saveQueuedMessages() {}, addSystem() {}};
+  vm.createContext(restored);
+  vm.runInContext(restoreHandler + '\nthis.restore = restoreQueuedDraft;', restored);
+  restored.restore({composer_draft: {
+    text: 'this submission\n\n[file: report.pdf]',
+    goal_continuation_id: 'goal-1',
+    operation_token: 'ui-nonce-test',
+    files: [{ref_text: 'file: report.pdf'}],
+  }}, 'session-owner');
+  assert.equal(restored.chat.queuedMessages.length, 1, 'one admitted operation keeps one custody row');
+  assert.equal(row.delivery_uncertain, true, 'a surviving server draft blocks automatic redelivery');
+  assert.equal(row.submitted_text, 'this submission\n\n[file: report.pdf]');
+});
+
+test('a restored token draft marks a matching local row uncertain instead of draining it', () => {
+  const row = {
+    session_id: 'session-owner', text: 'this submission', submitted_text: 'this submission',
+    goal_continuation_id: 'goal-1', operation_token: 'ui-nonce-test', delivery_uncertain: false,
+  };
+  const restored = {chat: {queuedMessages: [row]}, saveQueuedMessages() {}, addSystem() {}};
+  vm.createContext(restored);
+  vm.runInContext(restoreHandler + '\nthis.restore = restoreQueuedDraft;', restored);
+  restored.restore({composer_draft: {
+    text: 'this submission', goal_continuation_id: 'goal-1', operation_token: 'ui-nonce-test',
+  }}, 'session-owner');
+  assert.equal(restored.chat.queuedMessages.length, 1);
+  assert.equal(row.delivery_uncertain, true, 'an exact token match must not leave the row drain-eligible');
+});
+
+test('a token match survives a stale local session id without forking custody', () => {
+  const row = {
+    session_id: 'session-stale', text: 'this submission', submitted_text: 'this submission',
+    goal_continuation_id: 'goal-1', operation_token: 'ui-nonce-test', delivery_uncertain: false,
+  };
+  const restored = {chat: {queuedMessages: [row]}, saveQueuedMessages() {}, addSystem() {}};
+  vm.createContext(restored);
+  vm.runInContext(restoreHandler + '\nthis.restore = restoreQueuedDraft;', restored);
+  restored.restore({composer_draft: {
+    text: 'this submission', goal_continuation_id: 'goal-1', operation_token: 'ui-nonce-test',
+  }}, 'session-owner');
+  assert.equal(restored.chat.queuedMessages.length, 1);
+  assert.equal(row.session_id, 'session-owner');
+  assert.equal(row.delivery_uncertain, true);
+});
+
+test('restoring a draft never relabels a row that carries a different token', () => {
+  const other = {
+    session_id: 'session-owner', text: 'this submission', submitted_text: 'this submission',
+    goal_continuation_id: 'goal-1', operation_token: 'ui-other-operation', delivery_uncertain: false,
+  };
+  const restored = {chat: {queuedMessages: [other]}, saveQueuedMessages() {}, addSystem() {}};
+  vm.createContext(restored);
+  vm.runInContext(restoreHandler + '\nthis.restore = restoreQueuedDraft;', restored);
+  restored.restore({composer_draft: {
+    text: 'this submission', goal_continuation_id: 'goal-1', operation_token: 'ui-nonce-test',
+  }}, 'session-owner');
+  assert.equal(other.operation_token, 'ui-other-operation', 'another operation keeps its own token');
+  assert.equal(restored.chat.queuedMessages.length, 2, 'the restored operation gets its own custody row');
+  const restoredRow = restored.chat.queuedMessages[1];
+  assert.equal(restoredRow.operation_token, 'ui-nonce-test');
+  assert.equal(restoredRow.delivery_uncertain, true);
+});
+
+test('restoring a tokenless same-text row keeps it separate from the server token', () => {
+  const legacy = {
+    session_id: 'session-owner', text: 'this submission', submitted_text: 'this submission',
+    goal_continuation_id: 'goal-1', operation_token: '', delivery_uncertain: false,
+  };
+  const restored = {chat: {queuedMessages: [legacy]}, saveQueuedMessages() {}, addSystem() {}};
+  vm.createContext(restored);
+  vm.runInContext(restoreHandler + '\nthis.restore = restoreQueuedDraft;', restored);
+  restored.restore({composer_draft: {
+    text: 'this submission', goal_continuation_id: 'goal-1', operation_token: 'ui-nonce-test',
+  }}, 'session-owner');
+  assert.equal(restored.chat.queuedMessages.length, 2);
+  assert.equal(legacy.operation_token, '');
+  assert.equal(legacy.delivery_uncertain, true);
+  assert.equal(restored.chat.queuedMessages[1].operation_token, 'ui-nonce-test');
+  assert.equal(restored.chat.queuedMessages[1].delivery_uncertain, true);
+});
+
+test('clearQueuedDraft rejects a resolved but unverified RPC result', async () => {
+  const ctx = {
+    queuedDraftSaves: new Map(),
+    gw: {open: true, request: async () => ({cleared: false})},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(clearHandler + '\nthis.clear = clearQueuedDraft;', ctx);
+  await assert.rejects(ctx.clear('session-owner', 'ui-nonce-test', true), /尚未确认/);
+});
+
+test('clearQueuedDraft requires explicit verified fields before cleanup success', async () => {
+  const ctx = {
+    queuedDraftSaves: new Map(),
+    gw: {open: true, request: async () => ({cleared: true, cleanup_verified: true})},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(clearHandler + '\nthis.clear = clearQueuedDraft;', ctx);
+  const result = await ctx.clear('session-owner', 'ui-nonce-test', true);
+  assert.deepEqual(result, {cleared: true, cleanup_verified: true});
+});
+
+test('accepted steer without the exact operation token preserves local custody', async () => {
+  const f = fixture({ status: 'steered', stream_id: 'active-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  await f.run();
+  const submit = f.calls.requests.find(([method]) => method === 'prompt.submit');
+  assert.equal(submit[1].operation_token, f.calls.registration.operationToken);
+  assert.deepEqual(f.calls.bind, []);
+  assert.deepEqual(f.calls.cancel, []);
+  assert.ok(f.calls.messages.some(text => text.includes('关联结果尚未确认')));
+});
+
+test('accepted start without the exact operation token cannot bind a later identical turn', async () => {
+  const f = fixture({ status: 'streaming', stream_id: 'active-stream', run_id: 'run-1',
+    mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  await f.run();
+  assert.deepEqual(f.calls.bind, []);
+  assert.deepEqual(f.calls.cancel, []);
+  assert.ok(f.calls.messages.some(text => text.includes('关联结果尚未确认')));
+});
 
 for (const extra of [{}, { stream_id: null }, { stream_id: '' }, { stream_id: 42 },
   { stream_id: 'old-stream', delivery_uncertain: true }, { stream_id: 'old-stream', recovered: true }]) {
   test(`missing, malformed or uncertain correlation fails closed: ${JSON.stringify(extra)}`, async () => {
-    const f = fixture({ status: 'streaming', ...extra });
+    const f = fixture({ status: 'streaming', operation_token: 'ui-nonce-test', ...extra });
     await f.run();
-    const uncertain = extra.delivery_uncertain === true || extra.recovered === true;
+    const uncertain = true;
     assert.deepEqual(f.calls.bind, []);
     assert.deepEqual(f.calls.cancel, uncertain ? [] : ['local-job']);
     assert.deepEqual(f.calls.errors, [], 'an admitted message must not be reported as rejected');
     assert.deepEqual(f.calls.running, [true]);
-    assert.ok(f.calls.messages.some(text => uncertain
-      ? text.includes('关联结果尚未确认')
-      : text.includes('不接管其他任务')));
+    assert.ok(f.calls.messages.some(text => text.includes('关联结果尚未确认')));
+    assert.ok(f.context.chat.queuedMessages.some(item => item.delivery_uncertain === true));
   });
 }
 
 test('uncertain native binding after admission does not cancel an already admitted remote turn', async () => {
-  const f = fixture({ status: 'streaming', stream_id: 'new-stream', run_id: 'run-1',
+  const f = fixture({ status: 'streaming', stream_id: 'new-stream', operation_token: 'ui-nonce-test', run_id: 'run-1',
     mirror_token: 'mirror-1', execution_generation: 'generation-1' }, {
     bindAgentJob() { throw new Error('native unavailable'); },
   });
@@ -228,4 +581,66 @@ test('unconfirmed gateway response never creates a successful association', asyn
     assert.equal(f.calls.errors.length, 1);
     assert.deepEqual(f.calls.cancel, ['local-job']);
   }
+});
+
+test('admitted response without a stream clears the exact draft and does not cancel local tracking', async () => {
+  const f = fixture({ status: 'streaming', operation_token: 'ui-nonce-test' });
+  f.context.bridge = null;
+  await f.run();
+  assert.deepEqual(f.calls.cancel, []);
+  assert.deepEqual(f.calls.draftClears, [{
+    session_id: 'session-owner', operation_token: 'ui-nonce-test',
+  }]);
+});
+
+test('admitted uncertain response without a stream preserves exact draft custody', async () => {
+  const f = fixture({ status: 'streaming', delivery_uncertain: true, operation_token: 'ui-nonce-test' });
+  f.context.bridge = null;
+  await f.run();
+  assert.deepEqual(f.calls.cancel, []);
+  assert.deepEqual(f.calls.draftClears, []);
+  assert.equal(f.calls.uncertain.length, 1);
+  assert.equal(f.calls.uncertain[0][3], 'ui-nonce-test');
+  assert.ok(f.context.chat.queuedMessages.some(item => item.delivery_uncertain === true));
+});
+
+test('an uncertain admission keeps a legacy tokenless row as its own custody', async () => {
+  const legacy = {
+    session_id: 'session-owner', text: 'this submission', submitted_text: 'this submission',
+    attachments: [{ref_text: 'file: legacy.pdf'}], goal_continuation_id: '',
+    operation_token: '', delivery_uncertain: false,
+  };
+  const f = fixture({ status: 'streaming', stream_id: 'web-stream', delivery_uncertain: true,
+    run_id: 'run-1', mirror_token: 'mirror-1', execution_generation: 'generation-1' });
+  f.context.bridge = null;
+  f.context.chat.queuedMessages.push(legacy);
+  f.context.queueUncertainSubmission = (sessionId, text, goalContinuationId, operationToken, submittedText) => {
+    const token = String(operationToken || '').trim();
+    let row = f.context.chat.queuedMessages.find(entry => entry.operation_token === token);
+    f.context.chat.queuedMessages.forEach(entry => {
+      if (entry.session_id === sessionId && !entry.operation_token && entry.text === String(text || '').trim()
+          && entry.goal_continuation_id === String(goalContinuationId || '').trim()) {
+        entry.delivery_uncertain = true;
+      }
+    });
+    if (!row) {
+      row = {
+        session_id: sessionId, text, submitted_text: submittedText || text,
+        attachments: [], goal_continuation_id: goalContinuationId || '',
+        operation_token: token, delivery_uncertain: true,
+      };
+      f.context.chat.queuedMessages.push(row);
+      return row;
+    }
+    row.delivery_uncertain = true;
+    return row;
+  };
+  await f.run();
+  assert.equal(f.context.chat.queuedMessages.length, 2, 'each operation keeps its own custody row');
+  assert.equal(legacy.operation_token, '', 'the legacy row is never relabelled');
+  assert.deepEqual(legacy.attachments, [{ref_text: 'file: legacy.pdf'}], 'legacy attachments are preserved');
+  assert.equal(legacy.delivery_uncertain, true, 'the legacy row can no longer auto-drain');
+  const added = f.context.chat.queuedMessages[1];
+  assert.equal(added.operation_token, 'ui-nonce-test');
+  assert.equal(added.delivery_uncertain, true);
 });

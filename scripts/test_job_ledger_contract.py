@@ -4,6 +4,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+DOCS = ROOT / 'docs/job-ledger.md'
+KOTLIN = ROOT / 'android/app/src/main/java/io/github/hermesandroid/JobLedger.kt'
+
 STATES = frozenset({
     'queued', 'running', 'paused', 'succeeded', 'failed', 'cancelled',
 })
@@ -18,8 +22,7 @@ TRANSITIONS = {
     'cancelled': frozenset(),
 }
 def documented_fields() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[1] / 'docs/job-ledger.md'
-    text = path.read_text(encoding='utf-8')
+    text = DOCS.read_text(encoding='utf-8')
     table = text.split('| 字段 | 类型 | 约束 |', 1)[1].split('## State transitions', 1)[0]
     result = {}
     for line in table.splitlines():
@@ -30,8 +33,7 @@ def documented_fields() -> dict[str, str]:
 
 
 def documented_transitions() -> dict[str, frozenset[str]]:
-    path = Path(__file__).resolve().parents[1] / 'docs/job-ledger.md'
-    text = path.read_text(encoding='utf-8')
+    text = DOCS.read_text(encoding='utf-8')
     block = text.split('```text', 1)[1].split('```', 1)[0]
     result = {}
     for line in block.splitlines():
@@ -52,6 +54,59 @@ REQUIRED_FIELDS = frozenset({
     'finished_at', 'retry_count', 'last_error', 'runtime_id', 'session_id',
     'notification_id', 'worker_id', 'heartbeat_at',
 })
+
+
+def production_job_columns() -> frozenset[str]:
+    """Read the production jobs-table DDL without compiling Android code."""
+    text = KOTLIN.read_text(encoding='utf-8')
+    match = re.search(
+        r'CREATE TABLE jobs\s*\((?P<body>.*?)\)\s*"""\.trimIndent',
+        text,
+        re.DOTALL,
+    )
+    if not match:
+        raise AssertionError('production jobs DDL not found')
+    columns = set()
+    for line in match.group('body').splitlines():
+        line = line.strip().rstrip(',')
+        if not line or line.startswith(('PRIMARY KEY', 'FOREIGN KEY', 'CONSTRAINT')):
+            continue
+        columns.add(line.split(None, 1)[0])
+    return frozenset(columns)
+
+
+def production_transitions() -> dict[str, frozenset[str]]:
+    """Parse the production canTransition matrix from JobLedger.kt."""
+    text = KOTLIN.read_text(encoding='utf-8')
+    match = re.search(
+        r'fun canTransition\(old: JobState, next: JobState\): Boolean = '
+        r'next in when \(old\) \{(?P<body>.*?)\n        \}\n    \}',
+        text,
+        re.DOTALL,
+    )
+    if not match:
+        raise AssertionError('production canTransition implementation not found')
+    result: dict[str, frozenset[str]] = {}
+    for line in match.group('body').splitlines():
+        if '->' not in line:
+            continue
+        old_text, next_text = (part.strip() for part in line.split('->', 1))
+        old_states = [
+            re.sub(r'^JobState\.', '', item.strip()).lower()
+            for item in old_text.split(',')
+        ]
+        next_states = frozenset(
+            item.lower() for item in re.findall(r'JobState\.([A-Z_]+)', next_text)
+        )
+        for old in old_states:
+            result[old] = next_states
+    return result
+
+
+def production_method(start: str, end: str) -> str:
+    text = KOTLIN.read_text(encoding='utf-8')
+    start_at = text.index(start)
+    return text[start_at:text.index(end, start_at)]
 
 
 def can_transition(old: str, new: str) -> bool:
@@ -94,10 +149,31 @@ if __name__ == '__main__':
     class JobLedgerContractTests(unittest.TestCase):
         def test_implementation_matches_documented_transition_table(self):
             self.assertEqual(TRANSITIONS, DOCUMENTED_TRANSITIONS)
+            self.assertEqual(TRANSITIONS, production_transitions())
             for old in STATES:
                 for new in STATES:
                     with self.subTest(old=old, new=new):
                         self.assertEqual(can_transition(old, new), new in DOCUMENTED_TRANSITIONS[old])
+
+        def test_production_jobs_table_contains_the_documented_fields(self):
+            columns = production_job_columns()
+            self.assertTrue(REQUIRED_FIELDS <= columns)
+            self.assertIn('recovery_needed', columns)
+
+        def test_production_transition_uses_state_and_revision_cas(self):
+            transition = production_method(
+                'fun transition(',
+                'fun settleTerminal(',
+            )
+            self.assertIn(
+                'job_id = ? AND profile_id = ? AND state = ? AND updated_at = ?',
+                transition,
+            )
+            self.assertIn(
+                'arrayOf(jobId, profileId, expected.value, expectedUpdatedAt.toString())',
+                transition,
+            )
+            self.assertIn('findVersion(profileId, jobId, next, effectiveNow)', transition)
 
         def test_implementation_matches_documented_schema(self):
             self.assertEqual(REQUIRED_FIELDS, frozenset(DOCUMENTED_FIELDS))

@@ -1814,45 +1814,96 @@
 
   const queuedDraftSaves = new Map();
 
-  function persistQueuedDraft(sessionId, item) {
+  function persistQueuedDraft(sessionId, item, requireSuccess) {
     const sid = String(sessionId || '');
-    if (!sid || typeof gw === 'undefined' || !gw.open) return;
+    if (!sid || typeof gw === 'undefined' || !gw.open) return Promise.resolve(false);
     const draft = item ? {
       session_id: sid,
       text: item.submitted_text || item.text,
       files: Array.isArray(item.attachments) ? item.attachments : [],
       goal_continuation_id: String(item.goal_continuation_id || ''),
+      operation_token: String(item.operation_token || ''),
     } : {
       session_id: sid,
       text: '',
       files: [],
       goal_continuation_id: '',
+      operation_token: '',
     };
     const previous = queuedDraftSaves.get(sid) || Promise.resolve();
-    const next = previous.catch(() => {}).then(() => gw.request('session.draft.save', draft, 30000)).catch(() => {});
-    queuedDraftSaves.set(sid, next);
+    const next = previous.catch(() => {}).then(() => gw.request('session.draft.save', draft, 30000));
+    const settled = next.catch(() => {});
+    queuedDraftSaves.set(sid, settled);
+    return requireSuccess ? next : settled;
+  }
+
+  function clearQueuedDraft(sessionId, operationToken, requireSuccess) {
+    const sid = String(sessionId || '');
+    const token = String(operationToken || '').trim();
+    if (!sid || !token || typeof gw === 'undefined' || !gw.open) {
+      return Promise.reject(new Error('精确草稿清理条件不足'));
+    }
+    const previous = queuedDraftSaves.get(sid) || Promise.resolve();
+    const next = previous.catch(() => {}).then(() => gw.request('session.draft.clear', {
+      session_id: sid,
+      operation_token: token,
+    }, 30000)).then(result => {
+      if (!result || result.cleared !== true || result.cleanup_verified !== true) {
+        throw new Error('草稿清理结果尚未确认');
+      }
+      return result;
+    });
+    const settled = next.catch(() => {});
+    queuedDraftSaves.set(sid, settled);
+    return requireSuccess ? next : settled;
   }
 
   function restoreQueuedDraft(result, storedId) {
     const draft = result && result.composer_draft;
     const text = String(draft && draft.text || '').trim();
     const continuationId = String(draft && draft.goal_continuation_id || '').trim();
+    const operationToken = String(draft && (draft.operation_token || draft.operationToken) || '').trim();
     // A goal token is the server-side proof that this draft is an Android
-    // continuation. Pending-steer leftovers are restored from localStorage;
-    // ordinary drafts must never be auto-submitted as queued turns.
-    if (!text || !continuationId) return;
+    // continuation, and the operation token is the exact admission key used
+    // to recover/cancel it. Pending-steer leftovers are restored from
+    // localStorage; ordinary or tokenless drafts must never be auto-submitted.
+    if (!text || !continuationId || !operationToken) return;
     const sessionId = String(storedId || '');
-    if (!sessionId || chat.queuedMessages.some(item => item.text === text
-        && item.goal_continuation_id === continuationId)) return;
+    if (!sessionId) return;
     const attachments = Array.isArray(draft && draft.files)
       ? draft.files.filter(item => item && typeof item === 'object').map(item => Object.assign({}, item))
       : [];
+    const existing = chat.queuedMessages.find(item => item.operation_token === operationToken);
+    if (existing) {
+      // A server draft carrying the exact token proves this operation may have
+      // crossed the gateway. Never relabel another row or merge by text; mark
+      // only the exact-token row as uncertain.
+      Object.assign(existing, {
+        session_id: sessionId,
+        submitted_text: text,
+        attachments,
+      });
+      existing.delivery_uncertain = true;
+      saveQueuedMessages(chat.queuedMessages);
+      return;
+    }
+    const legacy = chat.queuedMessages.find(item => item.session_id === sessionId
+      && !item.operation_token
+      && item.text === text && item.goal_continuation_id === continuationId);
+    if (legacy) {
+      // This legacy row cannot be proven to be the server draft's operation.
+      // Freeze it from automatic draining without changing its identity.
+      legacy.delivery_uncertain = true;
+      saveQueuedMessages(chat.queuedMessages);
+    }
     chat.queuedMessages.push({
       session_id: sessionId,
       text,
       submitted_text: text,
       attachments,
       goal_continuation_id: continuationId,
+      operation_token: operationToken,
+      delivery_uncertain: true,
     });
     saveQueuedMessages(chat.queuedMessages);
     addSystem('已恢复待执行的目标继续消息。');
@@ -1911,7 +1962,7 @@
       saveQueuedMessages(chat.queuedMessages);
       if (accepted) {
         const next = chat.queuedMessages.find(row => row.session_id === sessionId);
-        persistQueuedDraft(sessionId, next || null);
+        persistQueuedDraft(sessionId, next);
       } else if (item.session_id !== sessionId) {
         persistQueuedDraft(item.session_id, item);
       }
@@ -2059,10 +2110,16 @@
       typeof newOperationNonce === 'function'
         ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
     ));
-    let item = chat.queuedMessages.find(row => row.operation_token === token
-      || (row.session_id === sid && row.text === queuedText
-        && row.goal_continuation_id === String(goalContinuationId || '').trim()
-        && row.delivery_uncertain === true));
+    let item = chat.queuedMessages.find(row => row.operation_token === token);
+    // A legacy tokenless row cannot be proven to be this admission. Keep it
+    // uncertain without relabelling its identity or payload, then create a
+    // separate custody row for the current token.
+    chat.queuedMessages.forEach(row => {
+      if (row.session_id === sid && !row.operation_token && row.text === queuedText
+          && row.goal_continuation_id === String(goalContinuationId || '').trim()) {
+        row.delivery_uncertain = true;
+      }
+    });
     if (!item) {
       item = {
         session_id: sid,
@@ -2189,7 +2246,9 @@
     let optimisticRevision = null;
     let accepted = false;
     let localJobId = '';
-    let operationToken = '';
+    let operationToken = String(queueItem && queueItem.operation_token || '').trim()
+      || ('ui-' + (typeof newOperationNonce === 'function'
+        ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)));
     let promptAttempted = false;
     let activationUncertain = false;
     let submittedText = text;
@@ -2223,14 +2282,16 @@
       wasRunning = chat.running;
       setRunning(true);
       optimisticRevision = chat.runningRevision;
+      if (!operationToken) operationToken = 'ui-' + (typeof newOperationNonce === 'function'
+        ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+      if (queueItem && queueItem.operation_token !== operationToken) {
+        // Every admission path must persist the exact token on the caller's queue
+        // row: recovery, cancellation and custody matching all key on it, and a
+        // row without one cannot be matched back to this admitted turn.
+        Object.assign(queueItem, { operation_token: operationToken });
+        saveQueuedMessages(chat.queuedMessages);
+      }
       if (typeof bridge !== 'undefined' && bridge) {
-        operationToken = String(queueItem && queueItem.operation_token || '').trim()
-          || ('ui-' + (typeof newOperationNonce === 'function'
-            ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)));
-        if (queueItem && !queueItem.operation_token) {
-          queueItem.operation_token = operationToken;
-          saveQueuedMessages(chat.queuedMessages);
-        }
         let registered = await native('registerAgentJob', sid, finalText, goalContinuationId, operationToken);
         if (typeof registered !== 'string' || !registered) {
           // The native call may have timed out after durable registration. Read
@@ -2253,6 +2314,24 @@
           activationUncertain = true;
           throw new Error('后台任务激活结果尚未确认');
         }
+        // Persist the exact native admission token before the prompt crosses
+        // the gateway. The pinned start/steer APIs intentionally do not carry
+        // this Android-local field; recovery must find it in the server draft.
+        await persistQueuedDraft(sid, {
+          submitted_text: finalText,
+          text: finalText,
+          attachments: upload.attachments,
+          goal_continuation_id: goalContinuationId,
+          operation_token: operationToken,
+        }, true);
+      } else {
+        await persistQueuedDraft(sid, {
+          submitted_text: finalText,
+          text: finalText,
+          attachments: upload.attachments,
+          goal_continuation_id: goalContinuationId,
+          operation_token: operationToken,
+        }, true);
       }
       if (!ownsSubmission()) throw new Error('会话已经切换，草稿未发送');
       const request = {
@@ -2260,14 +2339,13 @@
         text: finalText,
       };
       request.goal_continuation_id = goalContinuationId || '';
-      if (!operationToken) operationToken = 'ui-' + (typeof newOperationNonce === 'function'
-        ? newOperationNonce() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
       request.operation_token = operationToken;
       if (upload.attachments.length) request.attachments = upload.attachments;
       promptAttempted = true;
       const r = await gw.request('prompt.submit', request, 60000);
-      if (!r || !['streaming', 'steered', 'redirected', 'queued'].includes(r.status)) throw new Error('服务端未确认接收消息，草稿已保留');
-      if (queueItem && (r.delivery_uncertain === true || r.recovered === true)) {
+      const responseUncertain = r && (r.delivery_uncertain === true || r.recovered === true);
+      if (!r || !['streaming', 'steered', 'redirected', 'queued'].includes(r.status)) throw new Error('服务端未确认接收消息，草稿已保留：' + (r && r.status ? r.status : 'unknown'));
+      if (queueItem && responseUncertain) {
         queueItem.delivery_uncertain = true;
         saveQueuedMessages(chat.queuedMessages);
       }
@@ -2277,7 +2355,12 @@
         chat.attachments = chat.attachments.filter(file => !files.includes(file));
         renderAttachments();
         autosize();
-        if (r.stream_id && chat.runningRevision === optimisticRevision) {
+        const responseOperationToken = typeof r.operation_token === 'string'
+          ? r.operation_token.trim()
+          : (typeof r.operationToken === 'string' ? r.operationToken.trim() : '');
+        const exactResponseToken = !!operationToken && responseOperationToken === operationToken;
+        const admittedStream = r && typeof r.stream_id === 'string' && !!r.stream_id.trim();
+        if (exactResponseToken && admittedStream && chat.runningRevision === optimisticRevision) {
           if (chat.retiredStreamIds instanceof Set) chat.retiredStreamIds.delete(r.stream_id);
           if (chat.streamFenceGenerations instanceof Map) chat.streamFenceGenerations.delete(r.stream_id);
           if (chat.retiredStreamId === r.stream_id) chat.retiredStreamId = null;
@@ -2302,7 +2385,16 @@
         const streamId = r && (r.stream_id || r.streamId || (r.stream && (r.stream.id || r.stream.stream_id)));
         let bound = false;
         try {
-          if (r.delivery_uncertain || r.recovered) {
+          const responseOperationToken = typeof r.operation_token === 'string'
+            ? r.operation_token.trim()
+            : (typeof r.operationToken === 'string' ? r.operationToken.trim() : '');
+          const exactSubmissionToken = !!operationToken && responseOperationToken === operationToken;
+          if (!exactSubmissionToken) {
+            // A stream/run match without this submission's durable admission
+            // token may belong to a later identical turn. Keep native custody
+            // for recovery; never bind or cancel the session's active stream.
+            bound = null;
+          } else if (r.delivery_uncertain || r.recovered) {
             // The remote turn may already exist, but its admission reply is
             // not authoritative. Keep the durable UI handoff for journal
             // reconciliation instead of cancelling it on a false negative.
@@ -2310,38 +2402,138 @@
           } else {
             const journalRunId = r.journal_run_id ?? r.local_run_id ?? r.run_id ?? r.runId ?? '';
             const ownerTupleReady = typeof journalRunId === 'string' && !!journalRunId.trim();
-            if (r.status === 'streaming' && typeof streamId === 'string' && !!streamId && !ownerTupleReady) {
+            if (r.status === 'streaming' && typeof streamId === 'string' && !!streamId.trim() && !ownerTupleReady) {
               // stream_id alone is not a safe local journal owner tuple. The
               // bridge fills the journal owner from stream status; until then
               // the admitted remote turn retains durable custody.
               bound = null;
             } else {
-              bound = r.status === 'streaming' && typeof streamId === 'string' && !!streamId &&
-                await native('bindAgentJob', localJobId, streamId,
-                  journalRunId,
-                  r.journal_mirror_token ?? r.local_mirror_token
-                    ?? r.mirror_token ?? r.mirrorToken ?? '',
-                  r.journal_execution_generation ?? r.local_execution_generation
-                    ?? r.execution_generation ?? r.generation ?? '');
+              bound = r.status === 'streaming'
+                ? (typeof streamId === 'string' && !!streamId.trim()
+                  ? await native('bindAgentJob', localJobId, streamId,
+                      journalRunId,
+                      r.journal_mirror_token ?? r.local_mirror_token
+                        ?? r.mirror_token ?? r.mirrorToken ?? '',
+                      r.journal_execution_generation ?? r.local_execution_generation
+                        ?? r.execution_generation ?? r.generation ?? '')
+                  : null)
+                : null;
             }
           }
         } catch (_) {
           bound = null;
         }
         if (bound === true) {
-          if (ownsSubmission()) addSystem('已建立本次提交的持久后台关联');
+          let cleanupVerified = false;
+          try {
+            await clearQueuedDraft(sid, operationToken, true);
+            cleanupVerified = true;
+          } catch (_) {
+            // The remote turn is already bound, but deleting the matching
+            // server draft was not confirmed. Preserve custody and block
+            // automatic restoration/submission instead of retrying the turn.
+            const unresolvedItem = queueItem || queueUncertainSubmission(
+              sid,
+              requestedText,
+              goalContinuationId,
+              operationToken,
+              submittedText,
+              submittedAttachments,
+            );
+            if (unresolvedItem) {
+              unresolvedItem.delivery_uncertain = true;
+              unresolvedItem.draft_cleanup_unconfirmed = true;
+              saveQueuedMessages(chat.queuedMessages);
+            }
+            if (ownsSubmission()) addSystem('本次后台关联已建立，但对应草稿清理结果尚未确认；已暂停自动重发');
+          }
+          if (cleanupVerified && queueItem) queueItem.draft_cleanup_verified = true;
+          if (cleanupVerified) accepted = true;
+          if (cleanupVerified && ownsSubmission()) addSystem('已建立本次提交的持久后台关联');
           localJobId = '';
         } else if (bound !== false) {
           // A timed-out native reply may already have bound this admitted turn.
-          // Do not cancel it speculatively; the durable worker reconciles it.
+          // Preserve a durable uncertain queue item even when this was an
+          // immediate (non-queued) submission; otherwise the server draft can
+          // be restored and submitted a second time after a reload.
+          const unresolvedItem = queueItem || (typeof queueUncertainSubmission === 'function'
+            ? queueUncertainSubmission(
+              sid,
+              requestedText,
+              goalContinuationId,
+              operationToken,
+              submittedText,
+              submittedAttachments,
+            ) : null);
+          if (unresolvedItem) {
+            unresolvedItem.delivery_uncertain = true;
+            saveQueuedMessages(chat.queuedMessages);
+            if (typeof persistQueuedDraft === 'function') {
+              persistQueuedDraft(sid, unresolvedItem);
+            }
+          }
           if (ownsSubmission()) addSystem('消息已提交，后台关联结果尚未确认；不会自动重复发送或取消任务');
           localJobId = '';
         } else {
-          await discardLocalTracking();
-          if (ownsSubmission()) addSystem('消息已提交，但服务端未返回可持久关联的 stream；本次不接管其他任务');
+          const unresolvedItem = queueItem || (typeof queueUncertainSubmission === 'function'
+            ? queueUncertainSubmission(
+              sid,
+              requestedText,
+              goalContinuationId,
+              operationToken,
+              submittedText,
+              submittedAttachments,
+            ) : null);
+          if (unresolvedItem) {
+            unresolvedItem.delivery_uncertain = true;
+            saveQueuedMessages(chat.queuedMessages);
+            if (typeof persistQueuedDraft === 'function') {
+              persistQueuedDraft(sid, unresolvedItem);
+            }
+          }
+          if (ownsSubmission()) addSystem('消息已提交，但服务端未返回可持久关联的 stream；已保存未决操作，不会自动重复发送或取消任务');
+          localJobId = '';
+        }
+      } else {
+        // No native handoff remains to bind, so admission itself owns exact
+        // draft cleanup. Uncertain admission must retain local custody for
+        // reconciliation instead of clearing the only retry record.
+        if (responseUncertain) {
+          const unresolvedItem = queueUncertainSubmission(
+            sid,
+            requestedText,
+            goalContinuationId,
+            operationToken,
+            submittedText,
+            submittedAttachments,
+          );
+          if (unresolvedItem) {
+            unresolvedItem.delivery_uncertain = true;
+            saveQueuedMessages(chat.queuedMessages);
+          }
+          if (ownsSubmission()) addSystem('本次提交结果尚未确认；已暂停自动重发并保留精确操作记录');
+        } else {
+          try {
+            await clearQueuedDraft(sid, operationToken, true);
+            accepted = true;
+          } catch (_) {
+            const unresolvedItem = typeof queueUncertainSubmission === 'function'
+              ? queueUncertainSubmission(
+                sid,
+                requestedText,
+                goalContinuationId,
+                operationToken,
+                submittedText,
+                submittedAttachments,
+              ) : null;
+            if (unresolvedItem) {
+              unresolvedItem.draft_cleanup_unconfirmed = true;
+              saveQueuedMessages(chat.queuedMessages);
+            }
+            if (ownsSubmission()) addSystem('本次提交已接收，但对应草稿清理结果尚未确认；已暂停自动重发');
+          }
         }
       }
-      accepted = true;
     } catch (e) {
       const data = e.data || {};
       let reconciledJobId = '';

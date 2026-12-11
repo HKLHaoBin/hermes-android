@@ -13,6 +13,7 @@ import sys
 
 MARKER = "# HERMES_ANDROID_FRAME_POLICY"
 CORS_MARKER = "# HERMES_ANDROID_CORS_POLICY"
+DRAFT_MARKER = "# HERMES_ANDROID_DRAFT_OPERATION_TOKEN"
 
 OLD = """    handler.send_header('X-Content-Type-Options', 'nosniff')
     handler.send_header('X-Frame-Options', 'DENY')
@@ -55,6 +56,64 @@ CORS_NEW = '''    if os.environ.get("HERMES_ANDROID_WEBVIEW") == "1":
         handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
     # HERMES_ANDROID_CORS_POLICY'''
 
+DRAFT_PROJECTION_ANCHOR = '    token = write.get("goal_continuation_id")\n'
+DRAFT_PROJECTION_INSERT = '''    operation_token = write.get("operation_token")
+    _stored_text = (current_draft or {}).get("text")
+'''
+DRAFT_PROJECTION_TAIL = '''    if operation_token is not None:
+        if operation_token:
+            next_draft["operation_token"] = operation_token
+        else:
+            next_draft.pop("operation_token", None)
+    elif (
+        "operation_token" in next_draft
+        and text is not None
+        and text != _stored_text
+    ):
+        # An operation token is bound to the exact draft text. A normal
+        # autosave that edits the text must not leave the old admission key
+        # attached to the new message.
+        next_draft.pop("operation_token", None)
+    return next_draft
+
+
+# HERMES_ANDROID_DRAFT_OPERATION_TOKEN
+'''
+DRAFT_ROUTE_ANCHOR = '''        # Stage-326 hardening (per Opus advisor): size + type validation on
+'''
+DRAFT_ROUTE_INSERT = '''        operation_token = body.get("operation_token")
+        if operation_token is not None and not isinstance(operation_token, str):
+            operation_token = None
+        if isinstance(operation_token, str):
+            operation_token = operation_token.strip()
+            if len(operation_token) > 256:
+                operation_token = None
+
+'''
+DRAFT_CAS_ANCHOR = '        if_files = body.get("if_files")\n'
+DRAFT_CAS_INSERT = '        if_operation_token = body.get("if_operation_token")\n'
+DRAFT_CAS_CHECK_OLD = '''                    or (isinstance(if_files, list) and list(current_draft.get("files") or []) != if_files)
+                ):'''
+DRAFT_CAS_CHECK_NEW = '''                    or (isinstance(if_files, list) and list(current_draft.get("files") or []) != if_files)
+                    or (
+                        isinstance(if_operation_token, str)
+                        and str(current_draft.get("operation_token") or "") != if_operation_token
+                    )
+                ):'''
+DRAFT_WRITE_OLD = '''                next_draft = _project_session_draft_write(
+                    {"text": text, "files": files, "goal_continuation_id": goal_continuation_id},
+                    current_draft,
+                )'''
+DRAFT_WRITE_NEW = '''                next_draft = _project_session_draft_write(
+                    {
+                        "text": text,
+                        "files": files,
+                        "goal_continuation_id": goal_continuation_id,
+                        "operation_token": operation_token,
+                    },
+                    current_draft,
+                )'''
+
 
 def main() -> int:
     if len(sys.argv) != 2:
@@ -91,6 +150,63 @@ def main() -> int:
     missing_routes = [needle for needle in required_routes if needle not in verify_routes]
     if missing_routes:
         print(f"CORS patch verification failed; missing: {missing_routes}", file=sys.stderr)
+        return 1
+
+    if DRAFT_MARKER not in verify_routes:
+        if DRAFT_PROJECTION_ANCHOR not in verify_routes:
+            print("draft projection anchor did not match the pinned WebUI", file=sys.stderr)
+            return 1
+        patched_routes = verify_routes.replace(
+            DRAFT_PROJECTION_ANCHOR,
+            DRAFT_PROJECTION_ANCHOR + DRAFT_PROJECTION_INSERT,
+            1,
+        )
+        old_tail = "    return next_draft\n\n\ndef _session_is_subagent_view_only"
+        if old_tail not in patched_routes:
+            print("draft projection tail did not match the pinned WebUI", file=sys.stderr)
+            return 1
+        patched_routes = patched_routes.replace(
+            old_tail,
+            DRAFT_PROJECTION_TAIL + "def _session_is_subagent_view_only",
+            1,
+        )
+        if DRAFT_ROUTE_ANCHOR not in patched_routes:
+            print("draft route anchor did not match the pinned WebUI", file=sys.stderr)
+            return 1
+        patched_routes = patched_routes.replace(
+            DRAFT_ROUTE_ANCHOR,
+            DRAFT_ROUTE_INSERT + DRAFT_ROUTE_ANCHOR,
+            1,
+        )
+        if DRAFT_CAS_ANCHOR not in patched_routes:
+            print("draft CAS anchor did not match the pinned WebUI", file=sys.stderr)
+            return 1
+        patched_routes = patched_routes.replace(
+            DRAFT_CAS_ANCHOR,
+            DRAFT_CAS_ANCHOR + DRAFT_CAS_INSERT,
+            1,
+        )
+        if DRAFT_CAS_CHECK_OLD not in patched_routes:
+            print("draft CAS comparison did not match the pinned WebUI", file=sys.stderr)
+            return 1
+        patched_routes = patched_routes.replace(DRAFT_CAS_CHECK_OLD, DRAFT_CAS_CHECK_NEW, 1)
+        if DRAFT_WRITE_OLD not in patched_routes:
+            print("draft write call did not match the pinned WebUI", file=sys.stderr)
+            return 1
+        patched_routes = patched_routes.replace(DRAFT_WRITE_OLD, DRAFT_WRITE_NEW, 1)
+        routes.write_text(patched_routes, encoding="utf-8")
+    verify_routes = routes.read_text(encoding="utf-8")
+    required_draft = [
+        DRAFT_MARKER,
+        'operation_token = body.get("operation_token")',
+        '"operation_token": operation_token',
+        '"operation_token" in next_draft',
+        'if_operation_token = body.get("if_operation_token")',
+        'current_draft.get("operation_token")',
+    ]
+    missing_draft = [needle for needle in required_draft if needle not in verify_routes]
+    if missing_draft:
+        print(f"draft patch verification failed; missing: {missing_draft}", file=sys.stderr)
         return 1
     print(f"patched {path} and {routes}")
     return 0
