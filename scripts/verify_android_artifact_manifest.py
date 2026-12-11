@@ -9,6 +9,8 @@ import re
 import subprocess
 import sys
 import threading
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ _PACKAGE_BADGING = re.compile(
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _AAPT_TIMEOUT_SECONDS = 30
 _MAX_AAPT_OUTPUT_BYTES = 4 * 1024 * 1024
+APK_PAYLOAD_MANIFEST = "assets/payload/payload.json"
 
 
 def _read_text(path: Path, label: str) -> str:
@@ -44,6 +47,55 @@ def _read_bounded_file(path: Path, label: str) -> bytes:
     if len(data) > _MAX_JSON_INPUT_BYTES:
         raise HarnessError(f"{label} exceeds the bounded JSON input limit: {_safe_path_diagnostic(path)}")
     return data
+
+
+def _read_embedded_payload_manifest(apk_path: Path) -> bytes:
+    try:
+        with zipfile.ZipFile(apk_path, "r") as archive:
+            entries = [
+                entry for entry in archive.infolist()
+                if entry.filename == APK_PAYLOAD_MANIFEST
+            ]
+            if not entries:
+                raise HarnessError(
+                    f"APK is missing embedded payload manifest: {APK_PAYLOAD_MANIFEST}"
+                )
+            if len(entries) > 1:
+                raise HarnessError(
+                    f"APK contains multiple embedded payload manifest entries: {APK_PAYLOAD_MANIFEST}"
+                )
+            entry = entries[0]
+            if type(entry.file_size) is not int or entry.is_dir() or entry.file_size <= 0:
+                raise HarnessError(
+                    f"embedded APK payload manifest entry is malformed: {APK_PAYLOAD_MANIFEST}"
+                )
+            if entry.file_size > _MAX_JSON_INPUT_BYTES:
+                raise HarnessError(
+                    "embedded APK payload manifest exceeds the bounded JSON input limit"
+                )
+            with archive.open(entry, "r") as stream:
+                data = stream.read(_MAX_JSON_INPUT_BYTES + 1)
+            if len(data) > _MAX_JSON_INPUT_BYTES or len(data) != entry.file_size:
+                raise HarnessError(
+                    f"embedded APK payload manifest entry is malformed: {APK_PAYLOAD_MANIFEST}"
+                )
+            return data
+    except HarnessError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        NotImplementedError,
+        EOFError,
+        zlib.error,
+    ) as exc:
+        raise HarnessError(
+            f"embedded APK payload manifest entry is malformed: {APK_PAYLOAD_MANIFEST}"
+        ) from exc
 
 
 def parse_aapt_badging(output: str) -> dict[str, Any]:
@@ -238,7 +290,15 @@ def verify_manifest(
         runtime_sha256=runtime_meta.get("sha256"),
         runtime_source_commit=install_stamp.get("commit"),
     )
-    payload_digest = hashlib.sha256(_read_bounded_file(payload_manifest_path, "payload manifest")).hexdigest()
+    payload_manifest_bytes = _read_bounded_file(payload_manifest_path, "payload manifest")
+    embedded_payload_manifest = _read_embedded_payload_manifest(apk_path)
+    payload_digest = hashlib.sha256(payload_manifest_bytes).hexdigest()
+    embedded_payload_digest = hashlib.sha256(embedded_payload_manifest).hexdigest()
+    if (
+        embedded_payload_manifest != payload_manifest_bytes
+        or embedded_payload_digest != payload_digest
+    ):
+        errors.append("embedded APK payload manifest bytes/digest differ from payload manifest")
     payload_artifact_digest = hashlib.sha256(
         _read_bounded_file(payload_artifact_manifest_path, "payload artifact manifest")
     ).hexdigest()

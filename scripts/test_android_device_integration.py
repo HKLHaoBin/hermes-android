@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -198,6 +199,33 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
         ):
             with self.subTest(required=required):
                 self.assertIn(required, self.verifier)
+
+    def test_manifest_verifier_binds_payload_to_the_exact_apk_asset(self):
+        for required in (
+            "import zipfile",
+            'APK_PAYLOAD_MANIFEST = "assets/payload/payload.json"',
+            "zipfile.ZipFile",
+            "infolist()",
+            "embedded APK payload manifest",
+            "payload manifest in apk artifact differs from payload Actions artifact",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, self.verifier)
+
+    def test_embedded_payload_manifest_requires_one_bounded_matching_entry(self):
+        payload = b'{"payload_id":"embedded"}'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.apk"
+            with zipfile.ZipFile(missing, "w"):
+                pass
+            with self.assertRaisesRegex(matrix.HarnessError, "missing embedded payload manifest"):
+                artifact_verifier._read_embedded_payload_manifest(missing)
+
+            matching = root / "matching.apk"
+            with zipfile.ZipFile(matching, "w") as archive:
+                archive.writestr(artifact_verifier.APK_PAYLOAD_MANIFEST, payload)
+            self.assertEqual(artifact_verifier._read_embedded_payload_manifest(matching), payload)
 
     def test_manifest_verifier_mismatch_diagnostics_redact_identity_values(self):
         errors = []
@@ -425,7 +453,6 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             apk = root / "hermes-android-test.apk"
-            apk.write_bytes(b"synthetic APK bytes")
             runtime_meta = root / "runtime-meta.json"
             runtime_meta.write_text(json.dumps({"version": "runtime-test", "sha256": "d" * 64}), encoding="utf-8")
             install_stamp = root / "install-stamp.json"
@@ -447,6 +474,8 @@ class AndroidIntegrationPreparationTests(unittest.TestCase):
             }
             payload_manifest = root / "payload.json"
             payload_manifest.write_text(json.dumps(payload), encoding="utf-8")
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr(artifact_verifier.APK_PAYLOAD_MANIFEST, payload_manifest.read_bytes())
             payload_artifact_manifest = root / "payload-artifact.json"
             payload_artifact_manifest.write_bytes(payload_manifest.read_bytes())
             artifact = matrix.build_artifact_manifest(
