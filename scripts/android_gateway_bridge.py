@@ -174,13 +174,9 @@ def _session_projection(raw: Any) -> dict[str, Any]:
         visible_count = session.get("message_count")
     if not isinstance(visible_count, int) or isinstance(visible_count, bool):
         visible_count = len(messages)
-    sid_value = session.get("session_id")
-    if sid_value is None:
-        sid_value = session.get("id")
+    sid_value = session.get("session_id") if "session_id" in session else session.get("id")
     sid = sid_value if sid_value is not None else ""
-    profile = session.get("profile")
-    if profile is None:
-        profile = "default"
+    profile = session.get("profile") if "profile" in session else "default"
     info = {
         "model": session.get("model") or "",
         "provider": session.get("model_provider") or session.get("provider") or "",
