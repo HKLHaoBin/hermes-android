@@ -76,6 +76,7 @@ class MainActivity : Activity() {
     private var dashboardScriptPort = 0
     private var dashboardScriptHandler: ScriptHandler? = null
     private val nativeBridge = Bridge()
+    private val nativeCapabilityBoundary = NativeCapabilityBoundary.shared
 
     private val runtimeListener: (HermesRuntime.Snapshot) -> Unit = { s ->
         runOnUiThread {
@@ -292,8 +293,15 @@ class MainActivity : Activity() {
         val id = request.optString("id")
         val nonce = request.optString("nonce")
         if (id.isBlank() || nonce != bridgeNonce) return
+        if (!shellPageReady) return
         val args = request.optJSONArray("args")
-        val result: Any? = when (request.optString("method")) {
+        val methodName = request.optString("method")
+        val admission = nativeCapabilityBoundary.admit(methodName)
+        if (!admission.admitted) {
+            replyProxy.postMessage(JSONObject().put("id", id).put("value", JSONObject.NULL).toString())
+            return
+        }
+        val result: Any? = when (methodName) {
             "start" -> { nativeBridge.start(nonce); true }
             "stop" -> { nativeBridge.stop(nonce); true }
             "restart" -> { nativeBridge.restart(nonce); true }
