@@ -52,8 +52,53 @@ def patch_environment_guidance(stage):
     return "\\n\\n".join(h for h in (*hints, _embedder_environment_hint()) if h)''')
 
 
+def patch_run_journal(stage):
+    # Android's bundled CPython does not expose os.link. There is no safe
+    # replacement for the archive publisher's atomic, no-clobber operation:
+    # os.replace could overwrite an archive already published after a crash.
+    # Detect the missing primitive at the publication boundary, remove only the
+    # verified temporary copy, and leave the live journal/counters untouched.
+    replace_once(stage / 'webui/api/run_journal.py',
+        '''        try:
+            os.link(tmp_name, archive_path.name, src_dir_fd=archive_fd, dst_dir_fd=archive_fd)
+        except FileExistsError:''',
+        '''        link = getattr(os, "link", None)
+        if not callable(link):
+            logger.info(
+                "Run-journal retention skipped archive: os.link unavailable "
+                "(atomic no-clobber publication unavailable)"
+            )
+            _unlink_archive_entry(tmp_name, archive_fd)
+            return 0
+        try:
+            link(tmp_name, archive_path.name, src_dir_fd=archive_fd, dst_dir_fd=archive_fd)
+        except (AttributeError, NotImplementedError):
+            logger.info(
+                "Run-journal retention skipped archive: os.link unsupported "
+                "(atomic no-clobber publication unavailable)"
+            )
+            _unlink_archive_entry(tmp_name, archive_fd)
+            return 0
+        except FileExistsError:''')
+    replace_once(stage / 'webui/api/run_journal.py',
+        '''    try:
+        os.link(claim, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+        os.unlink(claim, dir_fd=dir_fd)''',
+        '''    link = getattr(os, "link", None)
+    if not callable(link):
+        logger.info(
+            "Run-journal prune claim restore deferred: os.link unavailable "
+            "(atomic no-clobber publication unavailable)"
+        )
+        return
+    try:
+        link(claim, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+        os.unlink(claim, dir_fd=dir_fd)''')
+
+
 def patch_payload(stage):
     patch_environment_guidance(stage)
+    patch_run_journal(stage)
     app = stage / 'app'
     replace_once(app / 'tools/code_kernel.py',
         '        sock_tmpdir = socket_safe_tmpdir()\n        rpc_endpoint = kernel.sock_path = os.path.join(sock_tmpdir, f"hermes_rpc_{uuid.uuid4().hex}.sock")',
