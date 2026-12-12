@@ -20,13 +20,13 @@
     const test = $('#ai-test');
 
     if (oauth) oauth.addEventListener('click', function () {
-      openConsole('/env');
+      openConsole('/?panel=settings');
     });
     if (models) models.addEventListener('click', function () {
-      openConsole('/models');
+      openConsole('/?panel=settings');
     });
     if (apiKey) apiKey.addEventListener('click', function () {
-      openConsole('/env');
+      openConsole('/?panel=settings');
     });
     if (test) test.addEventListener('click', openChat);
   });

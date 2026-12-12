@@ -2842,7 +2842,7 @@
         ui.banner.appendChild(text);
         const go = el('button', 'primary', '去配置');
         go.type = 'button';
-        go.onclick = () => { showView('console', '/models'); ui.banner.hidden = true; };
+        go.onclick = () => { showView('console', '/?panel=settings'); ui.banner.hidden = true; };
         ui.banner.appendChild(go);
         const x = el('button', 'banner-close', '×');
         x.type = 'button';
