@@ -2434,6 +2434,83 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         }})
         self.assertEqual(result["message_count"], 1)
 
+    def test_session_projection_keeps_canonical_identity_and_missing_field_semantics(self):
+        projected = _session_projection({"session": {
+            "session_id": "canonical-sid", "id": "legacy-id",
+            "profile": "", "workspace": None,
+        }})
+        self.assertEqual(projected["session_id"], "canonical-sid")
+        self.assertEqual(projected["stored_session_id"], "canonical-sid")
+        self.assertEqual(projected["profile"], "")
+        self.assertIsNone(projected["workspace"])
+
+        explicit_null = _session_projection({"session": {
+            "session_id": None, "id": "legacy-id", "profile": None,
+        }})
+        self.assertIsNone(explicit_null["session_id"])
+        self.assertIsNone(explicit_null["stored_session_id"])
+        self.assertIsNone(explicit_null["profile"])
+
+        missing = _session_projection({"session": {"id": "fallback-id"}})
+        self.assertEqual(missing["session_id"], "fallback-id")
+        self.assertEqual(missing["stored_session_id"], "fallback-id")
+        self.assertEqual(missing["profile"], "default")
+        self.assertIsNone(missing["workspace"])
+
+    def test_session_create_and_resume_fences_preserve_missing_authoritative_session_id(self):
+        for method in ("session.create", "session.resume"):
+            for observed_session_id in (None, "", "   "):
+                with self.subTest(method=method, observed_session_id=observed_session_id):
+                    bridge = _GatewayBridge(types.SimpleNamespace(
+                        server=types.SimpleNamespace(server_port=19123),
+                        headers={"Cookie": "hermes_session=[REDACTED]"},
+                    ))
+                    bridge._request = Mock(return_value={"session": {
+                        "session_id": observed_session_id, "id": "legacy-id", "messages": [],
+                    }})
+                    bridge._response = Mock()
+                    bridge._start_session_stream = Mock(return_value=False)
+                    params = {"session_id": "requested-session"} if method == "session.resume" else {}
+
+                    bridge._dispatch({"id": method, "method": method, "params": params})
+
+                    result = bridge._response.call_args.args[1]
+                    self.assertTrue(result["fenced"])
+                    self.assertIs(result["session_id"], observed_session_id)
+                    if method == "session.create":
+                        self.assertIs(result["stored_session_id"], observed_session_id)
+                        bridge._start_session_stream.assert_called_once_with(
+                            observed_session_id, known_count=0, request_id=1,
+                        )
+                    else:
+                        bridge._start_session_stream.assert_not_called()
+
+    def test_session_create_forwards_explicit_empty_profile_and_workspace(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        bridge._request = Mock(return_value={"session": {
+            "session_id": "created-session", "messages": [],
+        }})
+        bridge._start_session_stream = Mock(return_value=True)
+        bridge._response = Mock()
+
+        bridge._dispatch({
+            "id": "create", "method": "session.create", "params": {
+                "profile": None, "workspace": "", "prev_session_id": "previous-session",
+            },
+        })
+
+        bridge._request.assert_called_once_with(
+            "POST", "/api/session/new", {
+                "worktree": False,
+                "profile": None,
+                "workspace": "",
+                "prev_session_id": "previous-session",
+            },
+        )
+
     def test_nonterminal_journal_without_active_pointer_projects_running(self):
         for key in ("runtime_journal", "runtime_journal_snapshot"):
             with self.subTest(key=key):
