@@ -8,6 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const root = path.resolve(__dirname, '..');
 const app = fs.readFileSync(path.join(root, 'android/app/src/main/assets/ui/app.js'), 'utf8').replace(/\r\n/g, '\n');
+const modelSetup = fs.readFileSync(path.join(root, 'android/app/src/main/assets/ui/model_setup.js'), 'utf8').replace(/\r\n/g, '\n');
 const activity = fs.readFileSync(path.join(root, 'android/app/src/main/java/io/github/hermesandroid/MainActivity.kt'), 'utf8').replace(/\r\n/g, '\n');
 const i18n = fs.readFileSync(path.join(root, 'android/app/src/main/assets/ui/console-i18n.js'), 'utf8');
 function between(text, start, end) {
@@ -104,6 +105,27 @@ test('offline routing is retained without loading until the runtime is ready', (
   f.context.status.phase = 'running';
   f.context.sync();
   assert.equal(f.writes.at(-1), 'http://hermes.localhost:9123/models?tab=keys');
+});
+
+test('root settings query route is passed through to the embedded console', () => {
+  const f = shell();
+  f.context.sync('/?panel=settings');
+  assert.deepEqual(f.writes, ['http://hermes.localhost:9123/?panel=settings']);
+});
+
+test('model setup actions use the authenticated console settings view', () => {
+  const setup = between(modelSetup, "  document.addEventListener('DOMContentLoaded', function () {", '\n  });\n})();');
+  assert.equal((setup.match(/openConsole\('\/\?panel=settings'\);/g) || []).length, 3);
+  assert.match(setup, /const oauth = \$\('#ai-oauth'\)/);
+  assert.match(setup, /const models = \$\('#ai-models'\)/);
+  assert.match(setup, /const apiKey = \$\('#ai-apikey'\)/);
+  assert.doesNotMatch(setup, /openConsole\('\/(?:env|models)'\);/);
+});
+
+test('setup banner uses the authenticated console settings view', () => {
+  const setup = between(app, '  async function checkSetup() {', '\n  gw.stateListeners.add');
+  assert.match(setup, /showView\('console', '\/\?panel=settings'\)/);
+  assert.doesNotMatch(setup, /showView\('console', '\/(?:env|models)'\)/);
 });
 
 test('history messages from another origin or another window cannot retarget the console', () => {
