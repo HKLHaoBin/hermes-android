@@ -6,7 +6,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const source = fs.readFileSync(path.join(__dirname, '../android/app/src/main/assets/ui/app.js'), 'utf8').replace(/\r\n/g, '\n');
+const {webcrypto} = require('node:crypto');
+const source = fs.readFileSync(path.join(__dirname, '../android/app/src/main/assets/ui/app.js'), 'utf8').split(String.fromCharCode(13, 10)).join(String.fromCharCode(10));
 function between(start, end) {
   const a = source.indexOf(start);
   const b = source.indexOf(end, a + start.length);
@@ -21,8 +22,24 @@ function composer(rpc) {
   const calls = [];
   const removed = [];
   const errors = [];
+  const pendingEnvelopes = [];
   const ctx = {chat, ui, console, sessionOpenGeneration: 0,
-    gw: {open: true, request: async (method, params) => { calls.push({method, params}); return rpc(method, params, ctx); }},
+    atob: value => Buffer.from(value, 'base64').toString('binary'),
+    window: {crypto: webcrypto},
+    gw: {open: true, request: async (method, params) => {
+      calls.push({method, params});
+      if (method === 'attachment.preflight') {
+        pendingEnvelopes.push(...(params.attachments || []));
+        return {accepted: true, attachments: params.attachments || []};
+      }
+      const result = await rpc(method, params, ctx);
+      if (method === 'file.attach' || method === 'image.attach_bytes' || method === 'pdf.attach') {
+        const envelope = pendingEnvelopes.shift();
+        assert.ok(envelope, `missing preflight envelope for ${method}`);
+        return Object.assign({}, envelope, result || {});
+      }
+      return result;
+    }},
     ensureSession: async () => chat.sid,
     fileToBase64: async f => ({base64: 'bm90ZQ==', dataUrl: 'data:text/markdown;base64,bm90ZQ=='}),
     renderAttachments() {}, autosize() {}, updateSendButton() {}, toast() {},
@@ -54,7 +71,13 @@ function composer(rpc) {
     openSession: async sid => { chat.sid = sid; chat.storedId = sid; return true; },
   };
   vm.createContext(ctx);
-  vm.runInContext(between('  async function uploadAttachments(', '  function autosize()') + '\nthis.submit = submit;', ctx);
+  const composerSource = [
+    between('  async function attachmentEnvelope(', '  let status ='),
+    between('  async function uploadAttachments(', '  function queueUncertainSubmission('),
+    between('  function queueUncertainSubmission(', '  async function submit('),
+    between('  async function submit(', '  function autosize()'),
+  ].join(String.fromCharCode(10));
+  vm.runInContext(composerSource + String.fromCharCode(10) + 'this.submit = submit;', ctx);
   return {ctx, chat, ui, calls, removed, errors, file};
 }
 
@@ -69,7 +92,7 @@ test('uncertain active steer keeps running and the exact text/file draft, with n
   assert.equal(h.chat.running, true);
   assert.equal(h.ui.input.value, 'keep this');
   assert.deepEqual(h.chat.attachments, [h.file]);
-  assert.deepEqual(h.calls.map(c => c.method), ['file.attach', 'prompt.submit']);
+  assert.deepEqual(h.calls.map(c => c.method), ['attachment.preflight', 'file.attach', 'prompt.submit']);
   assert.equal(h.chat.queuedMessages.length, 1);
   assert.equal(h.chat.queuedMessages[0].delivery_uncertain, true);
   assert.ok(h.chat.queuedMessages[0].operation_token);
@@ -88,8 +111,8 @@ test('successful submission uploads captured files and preserves edits/new files
     return {status: 'streaming', stream_id: 'stream-2'};
   });
   await h.ctx.submit();
-  assert.deepEqual(h.calls.map(c => c.method), ['file.attach', 'prompt.submit']);
-  assert.equal(h.calls[1].params.attachments[0].path, '/ws/note.md');
+  assert.deepEqual(h.calls.map(c => c.method), ['attachment.preflight', 'file.attach', 'prompt.submit']);
+  assert.equal(h.calls[2].params.attachments[0].path, '/ws/note.md');
   assert.equal(h.ui.input.value, 'typed later');
   assert.deepEqual(h.chat.attachments, [newer]);
 });
