@@ -163,6 +163,9 @@ jobs:
       - name: Pinned WebUI authentication and security contracts
         run: HERMES_WEBUI_SOURCE=webui-source python3 scripts/test_android_webui_security.py
 
+      - name: Android run-journal retention compatibility regressions
+        run: HERMES_WEBUI_SOURCE=webui-source python3 scripts/test_android_run_journal_compat.py
+
       - name: Stage WebUI source allowlist
         run: |
           mkdir -p build/webui
