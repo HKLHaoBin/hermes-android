@@ -93,7 +93,12 @@ def patch_run_journal(stage):
         return
     try:
         link(claim, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
-        os.unlink(claim, dir_fd=dir_fd)''')
+        os.unlink(claim, dir_fd=dir_fd)
+    except (AttributeError, NotImplementedError):
+        logger.info(
+            "Run-journal prune claim restore deferred: os.link unsupported "
+            "(atomic no-clobber publication unavailable)"
+        )''')
 
 
 def patch_payload(stage):

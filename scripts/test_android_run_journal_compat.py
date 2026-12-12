@@ -190,6 +190,35 @@ class AndroidRunJournalCompatibilityTests(unittest.TestCase):
             self.assertEqual(claim.read_bytes(), b"claimed archive")
             self.assertTrue(any("restore deferred" in line for line in captured.output))
 
+    def test_unsupported_os_link_leaves_prune_claim_for_retry(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            path = self.stage(temp)
+            module = self.load(path)
+            fixture = Path(temp)
+            archive_dir = fixture / "archive"
+            archive_dir.mkdir()
+            canonical = archive_dir / "run.jsonl.gz"
+            claim = archive_dir / ".run.jsonl.gz.prune-claim.123"
+            canonical.write_bytes(b"new archive")
+            claim.write_bytes(b"claimed archive")
+            archive_fd = 102
+
+            class UnsupportedLinkOS(_DirFdFixtureOS):
+                def link(self, *args, **kwargs):
+                    raise NotImplementedError
+
+            module_os = UnsupportedLinkOS(os, fixture / "live", archive_dir, 101, archive_fd)
+            original_os = module.os
+            module.os = module_os
+            try:
+                with self.assertLogs(logging.getLogger(module.__name__), level="INFO") as captured:
+                    module._restore_prune_claim(claim.name, canonical.name, archive_fd)
+            finally:
+                module.os = original_os
+            self.assertEqual(canonical.read_bytes(), b"new archive")
+            self.assertEqual(claim.read_bytes(), b"claimed archive")
+            self.assertTrue(any("os.link unsupported" in line for line in captured.output))
+
     def test_os_link_not_implemented_keeps_live_file_and_existing_archive(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
             path = self.stage(temp)
