@@ -219,6 +219,47 @@ class AndroidRunJournalCompatibilityTests(unittest.TestCase):
             self.assertEqual(claim.read_bytes(), b"claimed archive")
             self.assertTrue(any("os.link unsupported" in line for line in captured.output))
 
+    def test_successful_os_link_does_not_swallow_unsupported_claim_cleanup(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
+            path = self.stage(temp)
+            module = self.load(path)
+            fixture = Path(temp)
+            archive_dir = fixture / "archive"
+            archive_dir.mkdir()
+            archive_fd = 102
+
+            for cleanup_error in (AttributeError, NotImplementedError):
+                with self.subTest(cleanup_error=cleanup_error.__name__):
+                    stem = f"run-{cleanup_error.__name__}"
+                    canonical = archive_dir / f"{stem}.jsonl.gz"
+                    claim = archive_dir / f".{stem}.jsonl.gz.prune-claim.123"
+                    claim_bytes = b"claimed archive"
+                    claim.write_bytes(claim_bytes)
+
+                    class LinkSucceedsCleanupFailsOS(_DirFdFixtureOS):
+                        def link(self, source, destination, **kwargs):
+                            self._real_os.link(
+                                self._resolve(source, kwargs["src_dir_fd"]),
+                                self._resolve(destination, kwargs["dst_dir_fd"]),
+                            )
+
+                        def unlink(self, name, *, dir_fd=None):
+                            raise cleanup_error("synthetic claim cleanup failure")
+
+                    module_os = LinkSucceedsCleanupFailsOS(
+                        os, fixture / "live", archive_dir, 101, archive_fd,
+                    )
+                    original_os = module.os
+                    module.os = module_os
+                    try:
+                        with self.assertRaises(cleanup_error):
+                            module._restore_prune_claim(claim.name, canonical.name, archive_fd)
+                    finally:
+                        module.os = original_os
+
+                    self.assertEqual(canonical.read_bytes(), claim_bytes)
+                    self.assertEqual(claim.read_bytes(), claim_bytes)
+
     def test_os_link_not_implemented_keeps_live_file_and_existing_archive(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temp:
             path = self.stage(temp)

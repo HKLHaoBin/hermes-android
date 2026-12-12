@@ -83,7 +83,14 @@ def patch_run_journal(stage):
     replace_once(stage / 'webui/api/run_journal.py',
         '''    try:
         os.link(claim, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
-        os.unlink(claim, dir_fd=dir_fd)''',
+        os.unlink(claim, dir_fd=dir_fd)
+    except FileExistsError:
+        try:
+            os.unlink(claim, dir_fd=dir_fd)
+        except OSError:
+            pass
+    except OSError:
+        logger.warning("Run-journal prune claim left in place (restore failed): %s", claim, exc_info=True)''',
         '''    link = getattr(os, "link", None)
     if not callable(link):
         logger.info(
@@ -93,12 +100,20 @@ def patch_run_journal(stage):
         return
     try:
         link(claim, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
-        os.unlink(claim, dir_fd=dir_fd)
     except (AttributeError, NotImplementedError):
         logger.info(
             "Run-journal prune claim restore deferred: os.link unsupported "
             "(atomic no-clobber publication unavailable)"
-        )''')
+        )
+    except FileExistsError:
+        try:
+            os.unlink(claim, dir_fd=dir_fd)
+        except OSError:
+            pass
+    except OSError:
+        logger.warning("Run-journal prune claim left in place (restore failed): %s", claim, exc_info=True)
+    else:
+        os.unlink(claim, dir_fd=dir_fd)''')
 
 
 def patch_payload(stage):
