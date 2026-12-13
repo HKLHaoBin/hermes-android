@@ -27,6 +27,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.sp
 import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.ModelInventoryState
 import io.github.hermesandroid.ui.ModelOption
 import io.github.hermesandroid.ui.SelectModelIntent
 import io.github.hermesandroid.ui.SetDefaultModelIntent
@@ -47,6 +48,7 @@ fun HermesModelControls(
     val session = state.session ?: return
     val current = state.models.currentModel
     val currentOption = state.models.availableModels.firstOrNull { it.ref == current }
+    val controlsAvailable = modelControlsAvailable(state.models)
     var expanded by remember(current, state.models.availableModels) { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val tokens = LocalHermesTokens.current
@@ -65,7 +67,7 @@ fun HermesModelControls(
                 label = currentOption?.displayName ?: current?.modelId ?: "Unavailable",
                 description = "Select the current session model",
                 tag = "hermes-model-picker",
-                enabled = state.models.availableModels.isNotEmpty(),
+                enabled = controlsAvailable && state.models.availableModels.isNotEmpty(),
                 onClick = { expanded = !expanded },
                 surface = surface,
                 modifier = Modifier.weight(1f),
@@ -74,7 +76,7 @@ fun HermesModelControls(
                 label = if (state.models.defaultModel == current) "Default" else "Use as default",
                 description = "Persist this model as the default model",
                 tag = "hermes-model-default",
-                enabled = current != null && state.models.defaultModel != current,
+                enabled = controlsAvailable && current != null && state.models.defaultModel != current,
                 onClick = {
                     val result = actions.setDefaultModel(
                         SetDefaultModelIntent(session.fence, nextOperationToken(), current!!),
@@ -85,7 +87,7 @@ fun HermesModelControls(
             )
         }
 
-        if (expanded) {
+        if (expanded && controlsAvailable) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -98,8 +100,8 @@ fun HermesModelControls(
                     ModelControlButton(
                         label = option.displayName,
                         description = "Select ${option.displayName}",
-                        tag = "hermes-model-${option.ref.modelId}",
-                        enabled = option.ref != current,
+                        tag = "hermes-model-${option.ref.providerId ?: "none"}-${option.ref.modelId}",
+                        enabled = controlsAvailable && option.ref != current,
                         onClick = {
                             val result = actions.selectModel(
                                 SelectModelIntent(session.fence, nextOperationToken(), option.ref),
@@ -114,7 +116,7 @@ fun HermesModelControls(
             }
         }
 
-        if (currentOption?.supportedThinkingLengths?.isNotEmpty() == true) {
+        if (controlsAvailable && currentOption?.supportedThinkingLengths?.isNotEmpty() == true) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -156,9 +158,14 @@ fun HermesModelControls(
 
 private fun ThinkingLength.label(): String = name.lowercase().replaceFirstChar { it.uppercase() }
 
+internal fun modelControlsAvailable(models: ModelInventoryState): Boolean =
+    !models.isLoading && models.error.isNullOrBlank()
+
 private fun actionError(result: HermesChatActionResult, rejected: String): String? = when (result) {
     HermesChatActionResult.APPLIED -> null
     HermesChatActionResult.DEFERRED -> "Provider unavailable: model controls are deferred."
+    HermesChatActionResult.PROVIDER_UNAVAILABLE -> "Provider unavailable: model control was rejected."
+    HermesChatActionResult.UNSUPPORTED -> "Unsupported model control: the provider rejected this value."
     HermesChatActionResult.STALE_SESSION -> "Session changed: model control was not applied."
     HermesChatActionResult.REJECTED -> rejected
 }

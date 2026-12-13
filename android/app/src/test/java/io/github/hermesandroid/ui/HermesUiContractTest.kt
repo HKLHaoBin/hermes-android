@@ -6,6 +6,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import io.github.hermesandroid.ui.chat.HermesChatActionDispatcher
+import io.github.hermesandroid.ui.chat.HermesChatActionResult
+import io.github.hermesandroid.ui.chat.modelControlsAvailable
 
 class HermesUiContractTest {
     @Test
@@ -171,6 +174,92 @@ class HermesUiContractTest {
                 readBackModel = ModelRef("different"),
             )
         }
+    }
+
+    @Test
+    fun modelControlFailuresRemainFailuresAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, FailingModelPort)
+
+        assertEquals(
+            HermesChatActionResult.PROVIDER_UNAVAILABLE,
+            dispatcher.selectModel(
+                SelectModelIntent(fence, "select-provider-down", ModelRef("model", "provider")),
+            ),
+        )
+        assertEquals(
+            HermesChatActionResult.UNSUPPORTED,
+            dispatcher.setThinkingLength(
+                SetThinkingLengthIntent(fence, "thinking-unsupported", ThinkingLength.LONG),
+            ),
+        )
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.setDefaultModel(
+                SetDefaultModelIntent(fence, "default-failed", ModelRef("model", "provider")),
+            ),
+        )
+    }
+
+    @Test
+    fun modelControlsDisableWhileInventoryLoadsOrReportsAnError() {
+        val model = ModelRef("same-id", "provider-a")
+        assertFalse(
+            modelControlsAvailable(
+                ModelInventoryState(
+                    availableModels = listOf(ModelOption(model)),
+                    currentModel = model,
+                    isLoading = true,
+                ),
+            ),
+        )
+        assertFalse(
+            modelControlsAvailable(
+                ModelInventoryState(
+                    availableModels = listOf(ModelOption(model)),
+                    currentModel = model,
+                    error = "provider unavailable",
+                ),
+            ),
+        )
+        assertTrue(
+            modelControlsAvailable(
+                ModelInventoryState(
+                    availableModels = listOf(ModelOption(model)),
+                    currentModel = model,
+                ),
+            ),
+        )
+    }
+
+    private object FailingModelPort : HermesFeaturePort {
+        override fun readSession(intent: ReadSessionIntent): SessionReadResult = error("unused")
+
+        override fun selectModel(intent: SelectModelIntent): ModelSelectionResult =
+            ModelSelectionFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.PROVIDER_UNAVAILABLE, "provider unavailable"),
+            )
+
+        override fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult =
+            DefaultModelFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.FAILED, "default rejected"),
+            )
+
+        override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult =
+            ThinkingLengthFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "thinking unsupported"),
+            )
+
+        override fun send(intent: SendMessageIntent): SendResult = error("unused")
+
+        override fun stop(intent: StopIntent): StopResult = error("unused")
     }
 
     @Test

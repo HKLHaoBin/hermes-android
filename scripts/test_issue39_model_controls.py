@@ -36,16 +36,32 @@ def main() -> int:
     for needle in (
         "fun selectModel", "fun setDefaultModel", "fun setThinkingLength",
         "repository.state.sessionFence != intent.fence", "featurePort.selectModel(intent)",
+        "repository.apply(result).toChatResult(result.error)",
+        "HermesChatActionResult.PROVIDER_UNAVAILABLE",
+        "HermesChatActionResult.UNSUPPORTED",
+        "error != null -> HermesChatActionResult.REJECTED",
     ):
         require(host, needle, "production action boundary")
     for needle in (
         "HermesModelControls", "hermes-model-picker", "hermes-model-default", "hermes-thinking-",
         "Provider unavailable: model controls are deferred.",
+        "Provider unavailable: model control was rejected.",
+        "Unsupported model control: the provider rejected this value.",
         "Session changed: model control was not applied.", "supportedThinkingLengths",
+        "enabled = controlsAvailable && state.models.availableModels.isNotEmpty()",
+        "enabled = controlsAvailable && current != null && state.models.defaultModel != current",
+        'tag = "hermes-model-${option.ref.providerId ?: "none"}-${option.ref.modelId}"',
+        "modelControlsAvailable(state.models)",
+        "internal fun modelControlsAvailable",
     ):
         require(controls, needle, "native model controls")
     require(shell, "modelControls: (@Composable", "shell extension point")
-    for needle in ("rejectedThinkingLengthPreservesTheLastAcceptedValue", "defaultModelResultRequiresProviderReadback"):
+    for needle in (
+        "rejectedThinkingLengthPreservesTheLastAcceptedValue",
+        "defaultModelResultRequiresProviderReadback",
+        "modelControlFailuresRemainFailuresAtTheComposeActionBoundary",
+        "modelControlsDisableWhileInventoryLoadsOrReportsAnError",
+    ):
         require(test, needle, "focused contract test")
     if "WebView" in controls or "HermesRuntime" in controls:
         raise AssertionError("model controls must not depend on runtime or WebView APIs")

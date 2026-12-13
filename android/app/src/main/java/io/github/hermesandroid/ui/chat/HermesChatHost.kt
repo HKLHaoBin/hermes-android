@@ -44,6 +44,8 @@ enum class HermesChatActionResult {
     DEFERRED,
     STALE_SESSION,
     REJECTED,
+    PROVIDER_UNAVAILABLE,
+    UNSUPPORTED,
 }
 
 /** Dispatches only typed intents; it has no transport, platform, or runtime behavior. */
@@ -54,13 +56,15 @@ class HermesChatActionDispatcher(
     fun send(intent: SendMessageIntent): HermesChatActionResult {
         if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
         if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
-        return repository.apply(featurePort.send(intent)).toChatResult()
+        val result = featurePort.send(intent)
+        return repository.apply(result).toChatResult(result.error)
     }
 
     fun stop(intent: StopIntent): HermesChatActionResult {
         if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
         if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
-        return repository.apply(featurePort.stop(intent)).toChatResult()
+        val result = featurePort.stop(intent)
+        return repository.apply(result).toChatResult(result.error)
     }
 
     fun selectModel(intent: SelectModelIntent): HermesChatActionResult =
@@ -79,10 +83,16 @@ class HermesChatActionDispatcher(
         if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
         if (repository.state.sessionFence != intent.fence) return HermesChatActionResult.STALE_SESSION
         if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
-        return repository.apply(call(featurePort)).toChatResult()
+        val result = call(featurePort)
+        return repository.apply(result).toChatResult(result.error)
     }
 
-    private fun ApplyResult.toChatResult(): HermesChatActionResult = when (this) {
+    private fun ApplyResult.toChatResult(error: io.github.hermesandroid.ui.HermesFeatureError?): HermesChatActionResult = when {
+        error?.code == io.github.hermesandroid.ui.HermesErrorCode.PROVIDER_UNAVAILABLE ->
+            HermesChatActionResult.PROVIDER_UNAVAILABLE
+        error?.code == io.github.hermesandroid.ui.HermesErrorCode.UNSUPPORTED ->
+            HermesChatActionResult.UNSUPPORTED
+        error != null -> HermesChatActionResult.REJECTED
         ApplyResult.APPLIED -> HermesChatActionResult.APPLIED
         ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION
         ApplyResult.REJECTED -> HermesChatActionResult.REJECTED
