@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "coordinate": "io.github.feice11:mochi-compose",
+  "version": "0.3.0",
+  "repository": "https://github.com/HKLHaoBin/mochi-compose.git",
+  "tag": "v0.3.0",
+  "tag_object": "50ac5871f827c3c98671cc44d9f4910d8af08025",
+  "commit": "3bd5fc278c352b39f8336f77cfae2333e8012bcf",
+  "license": "Apache-2.0",
+  "license_url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+  "artifact": {
+    "url": "https://repo1.maven.org/maven2/io/github/feice11/mochi-compose/0.3.0/mochi-compose-0.3.0.aar",
+    "size_bytes": 3920648,
+    "sha256": "8dd302477745ba7362a2b626011ccd1e5b472f3bf952a8ed8269e2d838529ec4"
+  },
+  "upstream_build": {
+    "kotlin": "2.3.0",
+    "compose_bom": "2025.04.01",
+    "compile_sdk": 36,
+    "min_sdk": 23,
+    "java": 17
+  },
+  "consumer_compatibility": {
+    "agp_min": "8.2.2",
+    "agp_max": "8.13.0",
+    "gradle_min": "7.6.3",
+    "gradle_max": "9.0.0"
+  }
+}
