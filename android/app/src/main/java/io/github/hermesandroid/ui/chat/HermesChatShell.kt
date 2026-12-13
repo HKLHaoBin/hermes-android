@@ -1,0 +1,453 @@
+package io.github.hermesandroid.ui.chat
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.weight
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.hermesandroid.ui.ConnectionStatus
+import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.MessageRole
+import io.github.hermesandroid.ui.MessageState
+import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.StopIntent
+import io.github.hermesandroid.ui.theme.HermesRadii
+import io.github.hermesandroid.ui.theme.HermesSpacing
+import io.github.hermesandroid.ui.theme.LocalHermesReducedTransparency
+import io.github.hermesandroid.ui.theme.LocalHermesTokens
+
+@Composable
+fun HermesChatShell(
+    state: HermesUiState,
+    actions: HermesChatActionDispatcher,
+    onOpenConsole: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalHermesTokens.current
+    val reducedTransparency = LocalHermesReducedTransparency.current
+    val shellAlpha by animateFloatAsState(
+        targetValue = 1f,
+        animationSpec = tokens.motion.fadeIn,
+        label = "hermes-chat-shell-appearance",
+    )
+    var draft by remember(state.composer.draftText) {
+        mutableStateOf(state.composer.draftText)
+    }
+    var actionError by remember { mutableStateOf<String?>(null) }
+    var operationSequence by remember { mutableStateOf(0L) }
+
+    val colors = tokens.colors
+    val surface = tokens.surfaces.surfaceFor(reducedTransparency)
+    val errorText = actionError
+        ?: state.composer.error
+        ?: state.lastError?.message
+        ?: state.connection.error
+    val session = state.session
+    val canStop = session != null && state.composer.activeOperationToken != null &&
+        (state.composer.isSending || session.running || session.status == SessionStatus.STOPPING)
+    val canSend = session != null && draft.isNotBlank()
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvas)
+            .alpha(shellAlpha)
+            .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium),
+        verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
+    ) {
+        ChatHeader(
+            title = session?.title?.takeIf { it.isNotBlank() } ?: "Hermes Chat",
+            connectionLabel = connectionLabel(state),
+            surface = surface,
+            onOpenConsole = onOpenConsole,
+        )
+
+        StatusBanner(
+            state = state,
+            surface = surface,
+        )
+
+        Transcript(
+            state = state,
+            surface = surface,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        )
+
+        if (!errorText.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(HermesRadii.Medium))
+                    .background(colors.accentContainer)
+                    .border(HermesSpacing.Hairline, colors.accent, RoundedCornerShape(HermesRadii.Medium))
+                    .semantics {
+                        contentDescription = "Chat error: $errorText"
+                    }
+                    .testTag("hermes-chat-error")
+                    .padding(HermesSpacing.Medium),
+            ) {
+                BasicText(
+                    text = errorText,
+                    style = TextStyle(color = colors.onAccentContainer, fontSize = 14.sp),
+                )
+            }
+        }
+
+        Composer(
+            draft = draft,
+            canSend = canSend,
+            canStop = canStop,
+            surface = surface,
+            onDraftChanged = {
+                draft = it
+                actionError = null
+            },
+            onSend = send@{
+                val currentSession = session ?: return@send
+                operationSequence += 1
+                val intent = SendMessageIntent(
+                    fence = currentSession.fence,
+                    operationToken = nextOperationToken("send", operationSequence),
+                    text = draft,
+                )
+                when (actions.send(intent)) {
+                    HermesChatActionResult.APPLIED -> draft = ""
+                    HermesChatActionResult.DEFERRED -> {
+                        actionError = "Send deferred: no live HermesFeaturePort is connected."
+                    }
+                    HermesChatActionResult.STALE_SESSION -> {
+                        actionError = "Send rejected because the session changed."
+                    }
+                    HermesChatActionResult.REJECTED -> {
+                        actionError = "Send rejected by the current session state."
+                    }
+                }
+            },
+            onStop = stop@{
+                val currentSession = session ?: return@stop
+                val target = state.composer.activeOperationToken ?: return@stop
+                operationSequence += 1
+                val intent = StopIntent(
+                    fence = currentSession.fence,
+                    operationToken = nextOperationToken("stop", operationSequence),
+                    targetOperationToken = target,
+                )
+                when (actions.stop(intent)) {
+                    HermesChatActionResult.APPLIED -> Unit
+                    HermesChatActionResult.DEFERRED -> {
+                        actionError = "Stop deferred: no live HermesFeaturePort is connected."
+                    }
+                    HermesChatActionResult.STALE_SESSION -> {
+                        actionError = "Stop rejected because the session changed."
+                    }
+                    HermesChatActionResult.REJECTED -> {
+                        actionError = "Stop rejected by the current session state."
+                    }
+                }
+            },
+        )
+    }
+}
+
+private fun nextOperationToken(prefix: String, sequence: Long): String = "compose-$prefix-$sequence"
+
+@Composable
+private fun ChatHeader(
+    title: String,
+    connectionLabel: String,
+    surface: Color,
+    onOpenConsole: () -> Unit,
+) {
+    val tokens = LocalHermesTokens.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            BasicText(
+                text = title,
+                style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
+            )
+            BasicText(
+                text = connectionLabel,
+                style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 14.sp),
+            )
+        }
+        ActionButton(
+            label = "Console",
+            description = "Open Hermes console",
+            tag = "hermes-chat-console",
+            enabled = true,
+            onClick = onOpenConsole,
+            surface = surface,
+        )
+    }
+}
+
+@Composable
+private fun StatusBanner(
+    state: HermesUiState,
+    surface: Color,
+) {
+    val tokens = LocalHermesTokens.current
+    val text = when {
+        state.session?.status == SessionStatus.LOADING -> "Loading session…"
+        state.connection.status == ConnectionStatus.CONNECTING -> "Connecting…"
+        state.connection.status == ConnectionStatus.ERROR -> "Connection error"
+        state.connection.status == ConnectionStatus.DEGRADED -> "Connection degraded"
+        state.connection.status == ConnectionStatus.DISCONNECTED -> "Disconnected"
+        state.session?.status == SessionStatus.ERROR -> "Session error"
+        else -> "Ready"
+    }
+    val statusColor = if (
+        state.connection.status == ConnectionStatus.ERROR ||
+        state.session?.status == SessionStatus.ERROR
+    ) tokens.colors.accentContainer else surface
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(HermesRadii.Medium))
+            .background(statusColor)
+            .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Medium))
+            .semantics { contentDescription = "Connection status: $text" }
+            .testTag("hermes-chat-connection-status")
+            .padding(horizontal = HermesSpacing.Medium, vertical = HermesSpacing.Small),
+    ) {
+        BasicText(
+            text = text,
+            style = TextStyle(color = tokens.colors.onSurface, fontSize = 14.sp),
+        )
+    }
+}
+
+@Composable
+private fun Transcript(
+    state: HermesUiState,
+    surface: Color,
+    modifier: Modifier,
+) {
+    val tokens = LocalHermesTokens.current
+    LazyColumn(
+        modifier = modifier
+            .clip(RoundedCornerShape(HermesRadii.Panel))
+            .background(surface)
+            .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Panel))
+            .semantics { contentDescription = "Hermes chat messages" }
+            .testTag("hermes-chat-messages"),
+        contentPadding = PaddingValues(HermesSpacing.Medium),
+        verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
+    ) {
+        if (state.messages.isEmpty()) {
+            item(key = "empty-transcript") {
+                BasicText(
+                    text = "No messages yet.",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = HermesSpacing.ExtraLarge)
+                        .semantics { contentDescription = "No chat messages" },
+                    style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 15.sp),
+                )
+            }
+        }
+        items(
+            items = state.messages,
+            key = { message -> message.id },
+        ) { message ->
+            MessageBubble(message = message)
+        }
+    }
+}
+
+@Composable
+private fun MessageBubble(message: MessageState) {
+    val tokens = LocalHermesTokens.current
+    val isUser = message.role == MessageRole.USER
+    val bubbleColor = if (isUser) tokens.colors.accentContainer else tokens.surfaces.surfaceFor(
+        LocalHermesReducedTransparency.current,
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
+    ) {
+        Box(
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .clip(RoundedCornerShape(HermesRadii.Medium))
+                .background(bubbleColor)
+                .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Medium))
+                .semantics {
+                    contentDescription = "${roleLabel(message.role)} message"
+                }
+                .testTag("hermes-chat-message-${message.id}")
+                .padding(HermesSpacing.Medium),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall)) {
+                BasicText(
+                    text = roleLabel(message.role),
+                    style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp),
+                )
+                BasicText(
+                    text = message.text,
+                    style = TextStyle(color = tokens.colors.onSurface, fontSize = 16.sp),
+                )
+                if (message.status.name != "COMPLETE") {
+                    BasicText(
+                        text = message.status.name.lowercase(),
+                        style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Composer(
+    draft: String,
+    canSend: Boolean,
+    canStop: Boolean,
+    surface: Color,
+    onDraftChanged: (String) -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val tokens = LocalHermesTokens.current
+    Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(HermesRadii.Panel))
+                .background(surface)
+                .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Panel))
+                .padding(HermesSpacing.Small),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 56.dp, max = 160.dp)
+                    .padding(horizontal = HermesSpacing.Small, vertical = HermesSpacing.Medium),
+            ) {
+                if (draft.isEmpty()) {
+                    BasicText(
+                        text = "Write a message…",
+                        style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 16.sp),
+                    )
+                }
+                BasicTextField(
+                    value = draft,
+                    onValueChange = onDraftChanged,
+                    modifier = Modifier.fillMaxSize(),
+                    textStyle = TextStyle(color = tokens.colors.onSurface, fontSize = 16.sp),
+                    maxLines = 8,
+                )
+            }
+            ActionButton(
+                label = "Send",
+                description = "Send message",
+                tag = "hermes-chat-send",
+                enabled = canSend,
+                onClick = onSend,
+                surface = surface,
+            )
+        }
+        ActionButton(
+            label = "Stop",
+            description = "Stop response",
+            tag = "hermes-chat-stop",
+            enabled = canStop,
+            onClick = onStop,
+            surface = surface,
+            modifier = Modifier.align(Alignment.End),
+        )
+    }
+}
+
+@Composable
+private fun ActionButton(
+    label: String,
+    description: String,
+    tag: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    surface: Color,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalHermesTokens.current
+    val buttonColor = if (enabled) tokens.colors.accent else surface
+    val contentColor = if (enabled) tokens.colors.onAccent else tokens.colors.onSurfaceVariant
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(HermesRadii.Capsule))
+            .background(buttonColor)
+            .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Capsule))
+            .semantics {
+                contentDescription = description
+                role = Role.Button
+            }
+            .testTag(tag)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = HermesSpacing.Medium, vertical = HermesSpacing.Small),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(
+            text = label,
+            style = TextStyle(color = contentColor, fontSize = 14.sp),
+        )
+    }
+}
+
+private fun connectionLabel(state: HermesUiState): String = when (state.connection.status) {
+    ConnectionStatus.CONNECTING -> "Connecting"
+    ConnectionStatus.CONNECTED -> "Connected"
+    ConnectionStatus.DEGRADED -> "Degraded"
+    ConnectionStatus.ERROR -> "Connection error"
+    ConnectionStatus.DISCONNECTED -> "Disconnected"
+}
+
+private fun roleLabel(role: MessageRole): String = when (role) {
+    MessageRole.USER -> "You"
+    MessageRole.ASSISTANT -> "Hermes"
+    MessageRole.SYSTEM -> "System"
+    MessageRole.TOOL -> "Tool"
+}

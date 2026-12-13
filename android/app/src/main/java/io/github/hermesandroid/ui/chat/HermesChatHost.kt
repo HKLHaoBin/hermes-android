@@ -1,0 +1,81 @@
+package io.github.hermesandroid.ui.chat
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.HermesFeaturePort
+import io.github.hermesandroid.ui.HermesUiRepository
+import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.StopIntent
+
+/** Injectable presentation input; it exposes only the typed UI contracts to the Compose shell. */
+interface HermesChatStateHolder {
+    val state: HermesUiState
+    val repository: HermesUiRepository?
+    val featurePort: HermesFeaturePort?
+}
+
+/** Explicit host used until a reviewed live HermesFeaturePort adapter is available. */
+class DeferredHermesChatHost : HermesChatStateHolder {
+    override val state: HermesUiState = HermesUiState(
+        connection = io.github.hermesandroid.ui.ConnectionState(
+            status = io.github.hermesandroid.ui.ConnectionStatus.DISCONNECTED,
+            error = "Native chat is deferred until a live HermesFeaturePort is wired.",
+        ),
+        lastError = io.github.hermesandroid.ui.HermesFeatureError(
+            code = io.github.hermesandroid.ui.HermesErrorCode.UNSUPPORTED,
+            message = "Native chat is deferred until a live HermesFeaturePort is wired.",
+        ),
+    )
+
+    override val repository: HermesUiRepository? = null
+    override val featurePort: HermesFeaturePort? = null
+}
+
+enum class HermesChatActionResult {
+    APPLIED,
+    DEFERRED,
+    STALE_SESSION,
+    REJECTED,
+}
+
+/** Dispatches only typed intents; it has no transport, platform, or runtime behavior. */
+class HermesChatActionDispatcher(
+    private val repository: HermesUiRepository?,
+    private val featurePort: HermesFeaturePort?,
+) {
+    fun send(intent: SendMessageIntent): HermesChatActionResult {
+        if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
+        if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
+        return repository.apply(featurePort.send(intent)).toChatResult()
+    }
+
+    fun stop(intent: StopIntent): HermesChatActionResult {
+        if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
+        if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
+        return repository.apply(featurePort.stop(intent)).toChatResult()
+    }
+
+    private fun ApplyResult.toChatResult(): HermesChatActionResult = when (this) {
+        ApplyResult.APPLIED -> HermesChatActionResult.APPLIED
+        ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION
+        ApplyResult.REJECTED -> HermesChatActionResult.REJECTED
+    }
+}
+
+@Composable
+fun HermesChatHost(
+    stateHolder: HermesChatStateHolder,
+    onOpenConsole: () -> Unit,
+) {
+    val state = stateHolder.state
+    val actions = remember(stateHolder.repository, stateHolder.featurePort) {
+        HermesChatActionDispatcher(stateHolder.repository, stateHolder.featurePort)
+    }
+    HermesChatShell(
+        state = state,
+        actions = actions,
+        onOpenConsole = onOpenConsole,
+    )
+}

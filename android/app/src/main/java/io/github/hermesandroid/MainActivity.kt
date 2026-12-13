@@ -22,6 +22,8 @@ import java.util.concurrent.Executors
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import android.view.View
+import android.widget.FrameLayout
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 
@@ -33,6 +35,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.setContent
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
@@ -41,9 +45,13 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.UUID
+import io.github.hermesandroid.ui.chat.DeferredHermesChatHost
+import io.github.hermesandroid.ui.chat.HermesChatHost
+import io.github.hermesandroid.ui.theme.HermesTheme
 
 class MainActivity : Activity() {
 
+    private lateinit var chatView: ComposeView
     private lateinit var web: WebView
     @Volatile private var loadedPort = 0
     @Volatile private var loadedShellPort = 0
@@ -77,6 +85,8 @@ class MainActivity : Activity() {
     private var dashboardScriptHandler: ScriptHandler? = null
     private val nativeBridge = Bridge()
     private val nativeCapabilityBoundary = NativeCapabilityBoundary.shared
+    private val chatHost = DeferredHermesChatHost()
+    private var consoleVisible = false
 
     private val runtimeListener: (HermesRuntime.Snapshot) -> Unit = { s ->
         runOnUiThread {
@@ -90,17 +100,30 @@ class MainActivity : Activity() {
         AgentJobCoordinator.initialize(this)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
+        chatView = ComposeView(this).apply {
+            setContent {
+                HermesTheme {
+                    HermesChatHost(
+                        stateHolder = chatHost,
+                        onOpenConsole = ::showConsoleRoute,
+                    )
+                }
+            }
+        }
         web = WebView(this)
         web.setBackgroundColor(Color.parseColor("#F5F4EF"))
         statusLabel = android.widget.TextView(this).apply {
             gravity = android.view.Gravity.CENTER
             textSize = 16f
             setPadding(24, 24, 24, 24)
+            visibility = View.GONE
         }
-        setContentView(android.widget.FrameLayout(this).apply {
+        setContentView(FrameLayout(this).apply {
+            addView(chatView, -1, -1)
             addView(web, -1, -1)
             addView(statusLabel, -1, -1)
         })
+        showChatRoute()
         requestNotificationPermission()
 
         with(web.settings) {
@@ -144,6 +167,9 @@ class MainActivity : Activity() {
                         pendingAgentJobId?.let { jobId ->
                             pendingAgentJobId = null
                             view.postDelayed({ dispatchAgentJob(jobId) }, 100L)
+                        }
+                        if (consoleVisible) {
+                            view.evaluateJavascript("window.hermesOpenConsole && window.hermesOpenConsole()", null)
                         }
                     }
                 }
@@ -427,6 +453,36 @@ class MainActivity : Activity() {
         return uri.scheme == "http" && uri.host == AssetServer.SHELL_HOST && uri.port == loadedPort
     }
 
+    private fun showChatRoute() {
+        consoleVisible = false
+        chatView.visibility = View.VISIBLE
+        web.visibility = View.GONE
+        statusLabel.visibility = View.GONE
+    }
+
+    private fun showConsoleRoute() {
+        consoleVisible = true
+        chatView.visibility = View.GONE
+        val snapshot = HermesRuntime.snapshot
+        if (snapshot.phase == HermesRuntime.Phase.RUNNING &&
+            cookieInstalled && loadedStart == snapshot.startedAt && loadedPort == snapshot.port
+        ) {
+            statusLabel.visibility = View.GONE
+            web.visibility = View.VISIBLE
+            openOfficialConsole()
+        } else {
+            statusLabel.visibility = View.VISIBLE
+            web.visibility = View.INVISIBLE
+            renderRuntime(snapshot)
+        }
+    }
+
+    private fun openOfficialConsole() {
+        if (::web.isInitialized && shellPageReady) {
+            web.evaluateJavascript("window.hermesOpenConsole && window.hermesOpenConsole()", null)
+        }
+    }
+
     private fun renderRuntime(s: HermesRuntime.Snapshot) {
         if (s.port != loadedPort || s.startedAt != loadedStart ||
             s.phase != HermesRuntime.Phase.RUNNING || s.webCookie.isEmpty()) cookieInstalled = false
@@ -440,8 +496,8 @@ class MainActivity : Activity() {
             loadedShellPort = 0
             loadedStart = 0L
             statusLabel.text = s.message.ifBlank { "正在准备手机端 Hermes…" }
-            statusLabel.visibility = android.view.View.VISIBLE
-            web.visibility = android.view.View.INVISIBLE
+            statusLabel.visibility = if (consoleVisible) View.VISIBLE else View.GONE
+            web.visibility = if (consoleVisible) View.INVISIBLE else View.GONE
             return
         }
         if (loadedPort == s.port && loadedStart == s.startedAt) return
@@ -453,8 +509,8 @@ class MainActivity : Activity() {
             loadedShellPort = 0
             loadedStart = 0L
             statusLabel.text = "当前系统 WebView 不支持安全桥接，请更新 Android System WebView。"
-            statusLabel.visibility = android.view.View.VISIBLE
-            web.visibility = android.view.View.INVISIBLE
+            statusLabel.visibility = if (consoleVisible) View.VISIBLE else View.GONE
+            web.visibility = if (consoleVisible) View.INVISIBLE else View.GONE
             return
         }
         loadedPort = s.port
@@ -478,7 +534,7 @@ class MainActivity : Activity() {
                 }
                 cookieInstalled = true
                 statusLabel.visibility = android.view.View.GONE
-                web.visibility = android.view.View.VISIBLE
+                web.visibility = if (consoleVisible) View.VISIBLE else View.GONE
                 web.loadUrl(shellUrl)
             }
         }
@@ -532,12 +588,16 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (!consoleVisible) {
+            moveTaskToBack(true)
+            return
+        }
         web.evaluateJavascript("(window.hermesBack && window.hermesBack()) ? 'handled' : ''") { result ->
             if (result?.contains("handled") == true) return@evaluateJavascript
             if (web.canGoBack()) {
                 web.goBack()
             } else {
-                moveTaskToBack(true)
+                showChatRoute()
             }
         }
     }
