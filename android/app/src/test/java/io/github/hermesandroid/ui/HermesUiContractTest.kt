@@ -215,6 +215,44 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun staleApplyWinsOverProviderErrorAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, ModelPortWithSelect { intent ->
+            repository.replaceSession("replacement")
+            ModelSelectionFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.PROVIDER_UNAVAILABLE, "provider unavailable"),
+            )
+        })
+
+        assertEquals(
+            HermesChatActionResult.STALE_SESSION,
+            dispatcher.selectModel(SelectModelIntent(fence, "stale-provider-error", ModelRef("model"))),
+        )
+    }
+
+    @Test
+    fun rejectedApplyWinsOverUnsupportedErrorAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, ModelPortWithSelect { intent ->
+            repository.begin(SelectModelIntent(intent.fence, "newer-operation", ModelRef("newer")))
+            ModelSelectionFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "unsupported model"),
+            )
+        })
+
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.selectModel(SelectModelIntent(fence, "rejected-unsupported", ModelRef("model"))),
+        )
+    }
+
+    @Test
     fun modelControlsDisableWhileInventoryLoadsOrReportsAnError() {
         val model = ModelRef("same-id", "provider-a")
         assertFalse(
@@ -284,6 +322,24 @@ class HermesUiContractTest {
         override fun send(intent: SendMessageIntent): SendResult = error("unused")
 
         override fun stop(intent: StopIntent): StopResult = error("unused")
+    }
+
+    private class ModelPortWithSelect(
+        private val select: (SelectModelIntent) -> ModelSelectionResult,
+    ) : HermesFeaturePort {
+        override fun readSession(intent: ReadSessionIntent): SessionReadResult = FailingModelPort.readSession(intent)
+
+        override fun selectModel(intent: SelectModelIntent): ModelSelectionResult = select(intent)
+
+        override fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult =
+            FailingModelPort.setDefaultModel(intent)
+
+        override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult =
+            FailingModelPort.setThinkingLength(intent)
+
+        override fun send(intent: SendMessageIntent): SendResult = FailingModelPort.send(intent)
+
+        override fun stop(intent: StopIntent): StopResult = FailingModelPort.stop(intent)
     }
 
     @Test

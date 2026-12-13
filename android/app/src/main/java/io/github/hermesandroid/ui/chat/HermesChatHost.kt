@@ -94,15 +94,15 @@ class HermesChatActionDispatcher(
         error: io.github.hermesandroid.ui.HermesFeatureError?,
         unsupportedSuccess: Boolean = false,
     ): HermesChatActionResult = when {
+        this == ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION
+        this == ApplyResult.REJECTED && unsupportedSuccess -> HermesChatActionResult.UNSUPPORTED
+        this == ApplyResult.REJECTED -> HermesChatActionResult.REJECTED
         error?.code == io.github.hermesandroid.ui.HermesErrorCode.PROVIDER_UNAVAILABLE ->
             HermesChatActionResult.PROVIDER_UNAVAILABLE
         error?.code == io.github.hermesandroid.ui.HermesErrorCode.UNSUPPORTED ->
             HermesChatActionResult.UNSUPPORTED
-        unsupportedSuccess && this == ApplyResult.REJECTED -> HermesChatActionResult.UNSUPPORTED
         error != null -> HermesChatActionResult.REJECTED
         this == ApplyResult.APPLIED -> HermesChatActionResult.APPLIED
-        this == ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION
-        this == ApplyResult.REJECTED -> HermesChatActionResult.REJECTED
     }
 }
 

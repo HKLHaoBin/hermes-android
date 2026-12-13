@@ -40,6 +40,9 @@ def main() -> int:
         "repository.state.sessionFence != intent.fence", "featurePort.selectModel(intent)",
         "repository.apply(result).toChatResult(result.error)",
         "unsupportedSuccess = result is io.github.hermesandroid.ui.ThinkingLengthSucceeded",
+        "this == ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION",
+        "this == ApplyResult.REJECTED && unsupportedSuccess -> HermesChatActionResult.UNSUPPORTED",
+        "this == ApplyResult.REJECTED -> HermesChatActionResult.REJECTED",
         "this == ApplyResult.APPLIED -> HermesChatActionResult.APPLIED",
         "HermesChatActionResult.PROVIDER_UNAVAILABLE",
         "HermesChatActionResult.UNSUPPORTED",
@@ -65,6 +68,8 @@ def main() -> int:
         "rejectedThinkingLengthPreservesTheLastAcceptedValue",
         "defaultModelResultRequiresProviderReadback",
         "modelControlFailuresRemainFailuresAtTheComposeActionBoundary",
+        "staleApplyWinsOverProviderErrorAtTheComposeActionBoundary",
+        "rejectedApplyWinsOverUnsupportedErrorAtTheComposeActionBoundary",
         "modelControlsDisableWhileInventoryLoadsOrReportsAnError",
         "modelControlTagsPreserveStructuredModelIdentity",
     ):
