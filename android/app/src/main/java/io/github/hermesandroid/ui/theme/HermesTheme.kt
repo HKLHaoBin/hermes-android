@@ -1,8 +1,10 @@
 package io.github.hermesandroid.ui.theme
 
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import ui.feice.mochi.anim.MochiMotion
 import ui.feice.mochi.theme.MochiColorScheme
 import ui.feice.mochi.theme.MochiGlass
 import ui.feice.mochi.theme.MochiGlassStyle
@@ -69,18 +71,45 @@ private fun HermesColorTokens.toMochiColorScheme(reducedTransparency: Boolean): 
     )
 }
 
-private fun HermesMotionTokens.toMochiMotionScheme(): MochiMotionScheme = MochiMotionScheme(
-    fastSpatial = control,
-    defaultSpatial = page,
-    slowSpatial = page,
-    fastEffects = fadeIn,
-    defaultEffects = fadeIn,
-    slowEffects = fadeOut,
-)
+private fun HermesMotionTokens.toMochiMotionScheme(): MochiMotionScheme {
+    val scheme = MochiMotionScheme(
+        fastSpatial = control,
+        defaultSpatial = page,
+        slowSpatial = page,
+        fastEffects = fadeIn,
+        defaultEffects = fadeIn,
+        slowEffects = fadeOut,
+    )
+    if (!reducedMotion) return scheme
+    val immediate = snap<Float>()
+    return scheme.copy(
+        menu = MochiMotion(
+            name = "Hermes reduced-motion menu",
+            openSpatial = immediate,
+            closeSpatial = immediate,
+            openEffects = immediate,
+            closeEffects = immediate,
+            contentAt = 0f,
+        ),
+    )
+}
 
 private fun HermesSurfaceTokens.toMochiMaterials(reducedTransparency: Boolean): MochiMaterials {
     if (reducedTransparency) {
-        return MochiMaterials(scrollEdge = null)
+        val opaqueMaterial = MochiGlass(
+            tint = glass.fallbackSurface,
+            adaptive = false,
+            fallback = glass.fallbackSurface,
+        )
+        val opaqueMenuMaterial = opaqueMaterial.copy(style = MochiGlassStyle.Thick)
+        return MochiMaterials(
+            bar = opaqueMaterial,
+            scrollEdge = null,
+            control = opaqueMaterial,
+            menu = opaqueMenuMaterial,
+            alert = opaqueMenuMaterial,
+            sheet = opaqueMaterial,
+        )
     }
     val glassMaterial = MochiGlass(
         style = MochiGlassStyle.Regular,

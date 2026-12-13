@@ -87,7 +87,17 @@ def main() -> int:
         "val opaqueContent = if (reducedTransparency) glass.fallbackContent else onSurface",
         "surface = opaqueSurface",
         "onSurface = opaqueContent",
-        "MochiMaterials(scrollEdge = null)",
+        "import ui.feice.mochi.anim.MochiMotion",
+        "val immediate = snap<Float>()",
+        "menu = MochiMotion(",
+        "openSpatial = immediate",
+        "val opaqueMaterial = MochiGlass(",
+        "tint = glass.fallbackSurface",
+        "fallback = glass.fallbackSurface",
+        "bar = opaqueMaterial",
+        "control = opaqueMaterial",
+        "menu = opaqueMenuMaterial",
+        "scrollEdge = null",
         "mochiGlassMaterials",
     ):
         require(theme_text, needle, "theme source")
