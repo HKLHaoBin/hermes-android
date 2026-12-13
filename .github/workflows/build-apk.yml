@@ -35,6 +35,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Issue #34 Compose/Mochi foundation source contracts
+        run: python3 scripts/test_issue34_mochi_foundation.py
+
       - name: Issue #5 offline toolchain foundation regressions
         run: |
           python3 -m py_compile scripts/toolchain_source_lock.py scripts/test_toolchain_source_lock.py scripts/toolchain_transaction_contract.py scripts/test_toolchain_transaction_contract.py

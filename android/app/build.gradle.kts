@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // CI passes these; local builds fall back to sane defaults.
@@ -12,7 +13,7 @@ val hasReleaseKey = keystoreFile?.exists() == true
 
 android {
     namespace = "io.github.hermesandroid"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "io.github.hkhaobin.hermeswebui"
@@ -73,6 +74,7 @@ android {
 
     buildFeatures {
         buildConfig = true
+        compose = true
     }
 
     androidResources {
@@ -90,5 +92,12 @@ android {
 }
 
 dependencies {
+    implementation(platform("androidx.compose:compose-bom:2025.04.01"))
+    implementation("androidx.compose.animation:animation-core")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.runtime:runtime")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("io.github.feice11:mochi-compose:0.3.0")
     implementation("androidx.webkit:webkit:1.12.1")
 }
