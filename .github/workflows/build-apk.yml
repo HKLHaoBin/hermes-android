@@ -87,6 +87,7 @@ jobs:
           python3 scripts/test_android_gateway_bridge.py
           node --test scripts/test_android_shell_transport.js
           node --test scripts/test_android_webview_contract.js
+          python3 scripts/test_issue37_official_dashboard.py
 
 
       - name: Issue #10 scheduler contract regressions
@@ -171,7 +172,7 @@ jobs:
           mkdir -p build/webui
           git -C webui-source archive HEAD LICENSE server.py api static mcp_server.py managed_agent_startup.py bootstrap.py scripts | tar -x -C build/webui
           test -f build/webui/static/index.html
-          python3 scripts/stage_android_terminal.py build/webui
+          python3 scripts/stage_android_webui.py build/webui
           python3 scripts/patch_android_webui_security.py build/webui
           git -C webui-source rev-parse HEAD > build/webui/ANDROID_WEBUI_REVISION
 
@@ -327,7 +328,6 @@ jobs:
             --tmpfs $T/tmp:mode=0777 \
             -v "$PWD/sim:$FINAL" --entrypoint /system/bin/sh "$IMAGE" "$FINAL/smoke.sh"
           test "$(grep -c SMOKE_OK build/logs/smoke.log)" = 2
-          test "$(grep -c TERMINAL_OK build/logs/smoke.log)" = 2
           test "$(grep -c ANDROID_IMPORT_OK build/logs/smoke.log)" = 2
           test "$(grep -c ANDROID_IMPORT_IMAGE_OK build/logs/smoke.log)" = 2
           test "$(grep -c ANDROID_RUNTIME_FIXES_OK build/logs/smoke.log)" = 2
