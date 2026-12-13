@@ -118,6 +118,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation(mochiDependency)
     implementation("androidx.webkit:webkit:1.12.1")
+    testImplementation("junit:junit:4.13.2")
 }
 
 val verifyMochiComposeArtifact = tasks.register("verifyMochiComposeArtifact") {

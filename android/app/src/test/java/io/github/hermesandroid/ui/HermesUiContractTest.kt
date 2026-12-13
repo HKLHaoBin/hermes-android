@@ -1,0 +1,336 @@
+package io.github.hermesandroid.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HermesUiContractTest {
+    @Test
+    fun sessionReplacementRejectsResultsFromThePreviousGeneration() {
+        val repository = InMemoryHermesUiRepository()
+        val firstFence = repository.replaceSession("first", title = "First")
+        val firstMessage = MessageState("first-message", MessageRole.ASSISTANT, "old session")
+        val oldRead = SessionReadSucceeded(
+            fence = firstFence,
+            operationToken = "read-first",
+            snapshot = SessionReadSnapshot(
+                session = SessionState(firstFence, title = "First", status = SessionStatus.READY),
+                messages = listOf(firstMessage),
+            ),
+        )
+        assertTrue(repository.begin(ReadSessionIntent(firstFence, "read-first")))
+
+        val secondFence = repository.replaceSession("second", title = "Second")
+
+        assertEquals(ApplyResult.STALE_SESSION, repository.apply(oldRead))
+        assertEquals(secondFence, repository.state.sessionFence)
+        assertTrue(repository.state.messages.isEmpty())
+        assertEquals("Second", repository.state.session?.title)
+    }
+
+    @Test
+    fun modelSelectionDefaultAndThinkingLengthRemainDistinct() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val current = ModelRef("current", "provider-a")
+        val default = ModelRef("default", "provider-a")
+        val selected = ModelRef("selected", "provider-b")
+        val replacementDefault = ModelRef("replacement-default", "provider-c")
+
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SessionReadSucceeded(
+                    fence,
+                    "read",
+                    SessionReadSnapshot(
+                        SessionState(fence, status = SessionStatus.READY),
+                        models = ModelInventoryState(
+                            availableModels = listOf(ModelOption(ModelRef("available"))),
+                            currentModel = current,
+                            defaultModel = default,
+                            thinkingLength = ThinkingLength.LONG,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(repository.begin(SelectModelIntent(fence, "select", selected)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ModelSelectionSucceeded(fence, "select", selected)),
+        )
+        assertEquals(selected, repository.state.models.currentModel)
+        assertEquals(default, repository.state.models.defaultModel)
+        assertEquals(ThinkingLength.LONG, repository.state.models.thinkingLength)
+
+        assertTrue(repository.begin(SetDefaultModelIntent(fence, "default", replacementDefault)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(DefaultModelSucceeded(fence, "default", replacementDefault)),
+        )
+        assertEquals(selected, repository.state.models.currentModel)
+        assertEquals(replacementDefault, repository.state.models.defaultModel)
+        assertEquals(ThinkingLength.LONG, repository.state.models.thinkingLength)
+
+        assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.SHORT)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ThinkingLengthSucceeded(fence, "thinking", ThinkingLength.SHORT)),
+        )
+        assertEquals(selected, repository.state.models.currentModel)
+        assertEquals(replacementDefault, repository.state.models.defaultModel)
+        assertEquals(ThinkingLength.SHORT, repository.state.models.thinkingLength)
+    }
+
+    @Test
+    fun operationTokensFenceConcurrentSendResults() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val first = SendMessageIntent(fence, "send-one", "first")
+        val second = SendMessageIntent(fence, "send-two", "second")
+        assertTrue(repository.begin(first))
+        assertTrue(repository.begin(second))
+
+        val stale = SendSucceeded(
+            fence,
+            "send-one",
+            MessageState("one", MessageRole.ASSISTANT, "late"),
+        )
+        assertEquals(ApplyResult.REJECTED, repository.apply(stale))
+        assertTrue(repository.state.composer.isSending)
+        assertEquals("send-two", repository.state.composer.activeOperationToken)
+        assertTrue(repository.state.messages.isEmpty())
+
+        val current = SendSucceeded(
+            fence,
+            "send-two",
+            MessageState("two", MessageRole.ASSISTANT, "current"),
+        )
+        assertEquals(ApplyResult.APPLIED, repository.apply(current))
+        assertFalse(repository.state.composer.isSending)
+        assertNull(repository.state.composer.activeOperationToken)
+        assertEquals(listOf("two"), repository.state.messages.map { it.id })
+    }
+
+    @Test
+    fun attachmentBindingIsSessionAndOperationScopedWithoutUploadBehavior() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val binding = AttachmentOperationBinding(
+            sessionId = fence.sessionId,
+            operationToken = "send",
+            attachmentId = "attachment-ref",
+        )
+        val send = SendMessageIntent(fence, binding.operationToken, "with attachment", binding)
+        assertTrue(repository.begin(send))
+        assertEquals(binding, repository.state.composer.attachmentOperation)
+
+        val result = SendSucceeded(
+            fence,
+            binding.operationToken,
+            MessageState(
+                id = "reply",
+                role = MessageRole.ASSISTANT,
+                text = "done",
+                attachmentBindings = listOf(binding),
+            ),
+        )
+        assertEquals(ApplyResult.APPLIED, repository.apply(result))
+        assertEquals(binding, repository.state.messages.single().attachmentBindings.single())
+        assertNull(repository.state.composer.attachmentOperation)
+    }
+
+    @Test
+    fun unconfirmedStopPreservesRunningPresentationState() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SessionReadSucceeded(
+                    fence,
+                    "read",
+                    SessionReadSnapshot(
+                        SessionState(fence, status = SessionStatus.RUNNING, running = true),
+                        messages = listOf(
+                            MessageState("stream", MessageRole.ASSISTANT, "partial", MessageStatus.STREAMING),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val send = SendMessageIntent(fence, "send", "in progress")
+        assertTrue(repository.begin(send))
+        val before = repository.state
+        assertTrue(repository.begin(StopIntent(fence, "stop")))
+        assertEquals(ApplyResult.APPLIED, repository.apply(StopSucceeded(fence, "stop", stopped = false)))
+        assertEquals(before, repository.state)
+    }
+
+    @Test
+    fun lateSendResultIsRejectedWhenNoOperationIsActive() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val result = SendSucceeded(fence, "late", MessageState("reply", MessageRole.ASSISTANT, "late"))
+        assertEquals(ApplyResult.REJECTED, repository.apply(result))
+        assertTrue(repository.state.messages.isEmpty())
+    }
+
+    @Test
+    fun staleStopAfterNewSendCannotMutateSuccessor() {
+        val fence = SessionFence("session", 0)
+        val repository = InMemoryHermesUiRepository(
+            HermesUiState(
+                session = SessionState(fence, status = SessionStatus.RUNNING, running = true),
+                messages = listOf(MessageState("stream", MessageRole.ASSISTANT, "partial", MessageStatus.STREAMING)),
+            ),
+        )
+        assertTrue(repository.begin(SendMessageIntent(fence, "old", "old")))
+        assertTrue(repository.begin(StopIntent(fence, "stop", targetOperationToken = "old")))
+        assertTrue(repository.begin(SendMessageIntent(fence, "new", "new")))
+        assertEquals(ApplyResult.REJECTED, repository.apply(StopSucceeded(fence, "stop", stopped = true)))
+        assertEquals("new", repository.state.composer.activeOperationToken)
+        assertEquals(MessageStatus.STREAMING, repository.state.messages.single().status)
+    }
+
+    @Test
+    fun successfulStopReleasesTargetedSendForReuse() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(SendMessageIntent(fence, "send", "first")))
+        assertTrue(repository.begin(StopIntent(fence, "stop", targetOperationToken = "send")))
+        assertEquals(ApplyResult.APPLIED, repository.apply(StopSucceeded(fence, "stop", stopped = true)))
+        assertTrue(repository.begin(SendMessageIntent(fence, "send", "second")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(SendSucceeded(fence, "send", MessageState("reply", MessageRole.ASSISTANT, "done"))),
+        )
+        assertEquals(listOf("reply"), repository.state.messages.map { it.id })
+    }
+
+    @Test
+    fun staleNonSendResultAfterNewerOperationIsRejected() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(SelectModelIntent(fence, "old", ModelRef("old"))))
+        assertTrue(repository.begin(SelectModelIntent(fence, "new", ModelRef("new"))))
+        assertEquals(
+            ApplyResult.REJECTED,
+            repository.apply(ModelSelectionSucceeded(fence, "old", ModelRef("old"))),
+        )
+    }
+
+    @Test
+    fun duplicateActiveTokenForOneOperationKindIsRejected() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(SelectModelIntent(fence, "same", ModelRef("first"))))
+        assertFalse(repository.begin(SelectModelIntent(fence, "same", ModelRef("second"))))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ModelSelectionSucceeded(fence, "same", ModelRef("first"))),
+        )
+    }
+
+    @Test
+    fun sessionReadPreservesNewerIndependentPresentationState() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val selected = ModelRef("selected")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertTrue(repository.begin(SendMessageIntent(fence, "send", "prompt")))
+        assertTrue(repository.begin(SelectModelIntent(fence, "model", selected)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(SendSucceeded(fence, "send", MessageState("reply", MessageRole.ASSISTANT, "current"))),
+        )
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ModelSelectionSucceeded(fence, "model", selected)),
+        )
+        val staleRead = SessionReadSucceeded(
+            fence,
+            "read",
+            SessionReadSnapshot(
+                SessionState(fence, status = SessionStatus.RUNNING, running = true),
+                messages = listOf(MessageState("stale", MessageRole.ASSISTANT, "old")),
+                models = ModelInventoryState(currentModel = ModelRef("stale")),
+            ),
+        )
+        assertEquals(ApplyResult.APPLIED, repository.apply(staleRead))
+        assertEquals("reply", repository.state.messages.single().id)
+        assertEquals(selected, repository.state.models.currentModel)
+        assertEquals(SessionStatus.READY, repository.state.session?.status)
+        assertFalse(repository.state.session?.running ?: true)
+    }
+
+    @Test
+    fun staleReadFailurePreservesNewerErrorWhileCurrentFailureApplies() {
+        val currentRepository = InMemoryHermesUiRepository()
+        val currentFence = currentRepository.replaceSession("current")
+        val currentError = HermesFeatureError(HermesErrorCode.FAILED, "current read failed")
+        assertTrue(currentRepository.begin(ReadSessionIntent(currentFence, "read")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            currentRepository.apply(SessionReadFailed(currentFence, "read", currentError)),
+        )
+        assertEquals(currentError, currentRepository.state.lastError)
+
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val newerError = HermesFeatureError(HermesErrorCode.FAILED, "newer operation failed")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertTrue(repository.begin(SelectModelIntent(fence, "model", ModelRef("model"))))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ModelSelectionFailed(fence, "model", newerError)),
+        )
+        val before = repository.state
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SessionReadFailed(
+                    fence,
+                    "read",
+                    HermesFeatureError(HermesErrorCode.FAILED, "obsolete read failed"),
+                ),
+            ),
+        )
+        assertEquals(before, repository.state)
+    }
+
+    @Test
+    fun sendResultRejectsSameSessionWrongOperationAttachment() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(SendMessageIntent(fence, "current", "send")))
+        val wrongBinding = AttachmentOperationBinding(fence.sessionId, "other")
+        assertThrows(IllegalArgumentException::class.java) {
+            SendSucceeded(
+                fence,
+                "current",
+                MessageState("reply", MessageRole.ASSISTANT, "done", attachmentBindings = listOf(wrongBinding)),
+            )
+        }
+    }
+
+    @Test
+    fun currentOperationAttachmentBindingIsAccepted() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val binding = AttachmentOperationBinding(fence.sessionId, "current")
+        assertTrue(repository.begin(SendMessageIntent(fence, "current", "send", binding)))
+        val result = SendSucceeded(
+            fence,
+            "current",
+            MessageState("reply", MessageRole.ASSISTANT, "done", attachmentBindings = listOf(binding)),
+        )
+        assertEquals(ApplyResult.APPLIED, repository.apply(result))
+    }
+}
