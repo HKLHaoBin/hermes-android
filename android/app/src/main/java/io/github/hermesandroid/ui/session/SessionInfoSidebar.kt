@@ -1,5 +1,6 @@
 package io.github.hermesandroid.ui.session
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -95,6 +96,7 @@ internal enum class SidebarValueState {
     UNKNOWN,
     AVAILABLE,
     UNAVAILABLE,
+    DEGRADED,
     ERROR,
 }
 
@@ -154,13 +156,14 @@ private fun connectionRow(status: ConnectionStatus, error: String?): SessionInfo
     val state = when (status) {
         ConnectionStatus.CONNECTING -> SidebarValueState.LOADING
         ConnectionStatus.CONNECTED -> SidebarValueState.AVAILABLE
-        ConnectionStatus.DEGRADED -> SidebarValueState.ERROR
+        ConnectionStatus.DEGRADED -> SidebarValueState.DEGRADED
         ConnectionStatus.ERROR -> SidebarValueState.ERROR
         ConnectionStatus.DISCONNECTED -> SidebarValueState.UNAVAILABLE
     }
     val value = when (state) {
         SidebarValueState.LOADING -> "Connecting"
         SidebarValueState.AVAILABLE -> "Connected"
+        SidebarValueState.DEGRADED -> "Degraded"
         SidebarValueState.ERROR -> error?.takeIf { it.isNotBlank() } ?: "Error"
         SidebarValueState.UNAVAILABLE -> "Disconnected"
         SidebarValueState.UNKNOWN -> "Unknown"
@@ -297,6 +300,7 @@ private fun WideSidebarSurface(
     onDismissRequest: () -> Unit,
 ) {
     val tokens = LocalHermesTokens.current
+    BackHandler(enabled = true, onBack = onDismissRequest)
     Row(
         modifier = Modifier
             .fillMaxSize()

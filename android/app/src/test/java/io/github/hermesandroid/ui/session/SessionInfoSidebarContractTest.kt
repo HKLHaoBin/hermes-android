@@ -54,6 +54,19 @@ class SessionInfoSidebarContractTest {
     }
 
     @Test
+    fun degradedConnectionRemainsDistinctFromError() {
+        val projection = projectSessionInfoSidebar(
+            HermesUiState(
+                connection = ConnectionState(ConnectionStatus.DEGRADED),
+                session = SessionState(SessionFence("degraded", 0), status = SessionStatus.READY),
+            ),
+        )
+
+        assertEquals("Degraded", row(projection, "Connection").value)
+        assertEquals(SidebarValueState.DEGRADED, row(projection, "Connection").state)
+    }
+
+    @Test
     fun loadingStateNeverReportsZeroContext() {
         val fence = SessionFence("loading", 0)
         val state = HermesUiState(

@@ -75,6 +75,11 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
             connection,
             r"ConnectionStatus\.ERROR\s*->\s*SidebarValueState\.ERROR",
         )
+        self.assertRegex(
+            connection,
+            r"ConnectionStatus\.DEGRADED\s*->\s*SidebarValueState\.DEGRADED",
+        )
+        self.assertRegex(connection, r"SidebarValueState\.DEGRADED\s*->\s*\"Degraded\"")
         self.assertRegex(connection, r"SidebarValueState\.ERROR\s*->\s*error\?\.takeIf.*\?\: \"Error\"")
         self.assertRegex(
             self.sidebar,
@@ -82,6 +87,16 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
             msg="model identity must visibly preserve provider and model id",
         )
         self.assertEqual(self.sidebar.count("let(::modelIdentity)"), 2)
+
+    def test_wide_sidebar_dismisses_system_back_without_changing_compact_dialog(self) -> None:
+        wide = self.sidebar[self.sidebar.index("private fun WideSidebarSurface"):]
+        wide = wide[:wide.index("private fun SidebarPanel")]
+        self.assertIn("BackHandler(enabled = true, onBack = onDismissRequest)", wide)
+        self.assertIn("onDismissRequest: () -> Unit", wide)
+        compact = self.sidebar[self.sidebar.index("private fun CompactSidebarSurface"):]
+        compact = compact[:compact.index("private fun WideSidebarSurface")]
+        self.assertIn("Dialog(", self.sidebar[self.sidebar.index("fun HermesSessionInfoSidebarHost"):])
+        self.assertIn("dismissOnBackPress = true", compact if "dismissOnBackPress" in compact else self.sidebar)
 
     def test_responsive_and_accessibility_contract_is_explicit(self) -> None:
         for phrase in (
