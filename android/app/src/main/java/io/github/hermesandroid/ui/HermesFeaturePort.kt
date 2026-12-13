@@ -1,0 +1,409 @@
+package io.github.hermesandroid.ui
+
+/** Stable, typed error information exposed to the presentation layer. */
+enum class HermesErrorCode {
+    INVALID_REQUEST,
+    NOT_FOUND,
+    CONFLICT,
+    STALE_RESULT,
+    UNSUPPORTED,
+    FAILED,
+}
+
+data class HermesFeatureError(
+    val code: HermesErrorCode,
+    val message: String,
+)
+
+/** Every feature operation is tied to the session generation that admitted it. */
+sealed interface HermesFeatureIntent {
+    val fence: SessionFence
+    val operationToken: String
+
+    val sessionId: String get() = fence.sessionId
+
+    fun requireOperationToken() {
+        require(operationToken.isNotBlank()) { "operationToken must not be blank" }
+    }
+}
+
+data class ReadSessionIntent(
+    override val fence: SessionFence,
+    override val operationToken: String,
+) : HermesFeatureIntent {
+    init {
+        requireOperationToken()
+    }
+}
+
+data class SelectModelIntent(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val model: ModelRef,
+) : HermesFeatureIntent {
+    init {
+        requireOperationToken()
+    }
+}
+
+data class SetDefaultModelIntent(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val model: ModelRef,
+) : HermesFeatureIntent {
+    init {
+        requireOperationToken()
+    }
+}
+
+data class SetThinkingLengthIntent(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val thinkingLength: ThinkingLength,
+) : HermesFeatureIntent {
+    init {
+        requireOperationToken()
+    }
+}
+
+data class SendMessageIntent(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val text: String,
+    val attachmentOperation: AttachmentOperationBinding? = null,
+) : HermesFeatureIntent {
+    init {
+        requireOperationToken()
+        require(text.isNotBlank()) { "message text must not be blank" }
+        attachmentOperation?.let { binding ->
+            require(binding.sessionId == fence.sessionId) {
+                "attachment session binding does not match the intent session"
+            }
+            require(binding.operationToken == operationToken) {
+                "attachment operation binding does not match the intent token"
+            }
+        }
+    }
+}
+
+data class StopIntent(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val targetOperationToken: String? = null,
+) : HermesFeatureIntent {
+    init {
+        requireOperationToken()
+        require(targetOperationToken == null || targetOperationToken.isNotBlank()) {
+            "targetOperationToken must not be blank when present"
+        }
+    }
+}
+
+data class SessionReadSnapshot(
+    val session: SessionState,
+    val messages: List<MessageState> = emptyList(),
+    val models: ModelInventoryState = ModelInventoryState(),
+    val contextUsage: ContextUsageState = ContextUsageState(),
+    val workspace: WorkspaceState = WorkspaceState(),
+    val terminal: TerminalState = TerminalState(),
+    val composer: ComposerState = ComposerState(),
+) {
+    init {
+        messages.forEach { message ->
+            message.attachmentBindings.forEach { binding ->
+                require(binding.sessionId == session.sessionId) {
+                    "message attachment session binding does not match the snapshot session"
+                }
+            }
+        }
+        composer.attachmentOperation?.let { binding ->
+            require(binding.sessionId == session.sessionId) {
+                "composer attachment session binding does not match the snapshot session"
+            }
+        }
+    }
+}
+
+sealed interface HermesFeatureResult {
+    val fence: SessionFence
+    val operationToken: String
+    val error: HermesFeatureError?
+}
+
+sealed interface SessionReadResult : HermesFeatureResult
+
+data class SessionReadSucceeded(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val snapshot: SessionReadSnapshot,
+) : SessionReadResult {
+    override val error: HermesFeatureError? = null
+
+    init {
+        require(snapshot.session.fence == fence) {
+            "session read snapshot fence must match the result fence"
+        }
+    }
+}
+
+data class SessionReadFailed(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    override val error: HermesFeatureError,
+) : SessionReadResult
+
+sealed interface ModelSelectionResult : HermesFeatureResult
+
+data class ModelSelectionSucceeded(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val model: ModelRef,
+) : ModelSelectionResult {
+    override val error: HermesFeatureError? = null
+}
+
+data class ModelSelectionFailed(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    override val error: HermesFeatureError,
+) : ModelSelectionResult
+
+sealed interface DefaultModelResult : HermesFeatureResult
+
+data class DefaultModelSucceeded(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val model: ModelRef,
+) : DefaultModelResult {
+    override val error: HermesFeatureError? = null
+}
+
+data class DefaultModelFailed(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    override val error: HermesFeatureError,
+) : DefaultModelResult
+
+sealed interface ThinkingLengthResult : HermesFeatureResult
+
+data class ThinkingLengthSucceeded(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val thinkingLength: ThinkingLength,
+) : ThinkingLengthResult {
+    override val error: HermesFeatureError? = null
+}
+
+data class ThinkingLengthFailed(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    override val error: HermesFeatureError,
+) : ThinkingLengthResult
+
+sealed interface SendResult : HermesFeatureResult
+
+data class SendSucceeded(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val message: MessageState,
+) : SendResult {
+    override val error: HermesFeatureError? = null
+
+    init {
+        require(message.attachmentBindings.all { it.sessionId == fence.sessionId }) {
+            "sent message attachment session binding does not match the result session"
+        }
+    }
+}
+
+data class SendFailed(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    override val error: HermesFeatureError,
+) : SendResult
+
+sealed interface StopResult : HermesFeatureResult
+
+data class StopSucceeded(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    val stopped: Boolean,
+) : StopResult {
+    override val error: HermesFeatureError? = null
+}
+
+data class StopFailed(
+    override val fence: SessionFence,
+    override val operationToken: String,
+    override val error: HermesFeatureError,
+) : StopResult
+
+/** Runtime adapter boundary. It contains no Android, WebView, credential, or transport API. */
+interface HermesFeaturePort {
+    fun readSession(intent: ReadSessionIntent): SessionReadResult
+    fun selectModel(intent: SelectModelIntent): ModelSelectionResult
+    fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult
+    fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult
+    fun send(intent: SendMessageIntent): SendResult
+    fun stop(intent: StopIntent): StopResult
+}
+
+enum class ApplyResult {
+    APPLIED,
+    STALE_SESSION,
+    REJECTED,
+}
+
+/** State holder boundary for a ViewModel or another presentation owner. */
+interface HermesUiRepository {
+    val state: HermesUiState
+
+    /** Replaces the session and returns a new generation fence. */
+    fun replaceSession(
+        sessionId: String,
+        title: String = "",
+        profileId: String? = null,
+    ): SessionFence
+
+    /** Records a send operation before its result arrives. */
+    fun begin(intent: HermesFeatureIntent): Boolean
+
+    /** Applies only a result belonging to the current session generation. */
+    fun apply(result: HermesFeatureResult): ApplyResult
+}
+
+/** In-memory repository for contract tests and for adapters during integration. */
+class InMemoryHermesUiRepository(
+    initialState: HermesUiState = HermesUiState(),
+) : HermesUiRepository {
+    private var nextGeneration = initialState.session?.generation ?: -1L
+    private var currentState = initialState
+
+    override val state: HermesUiState
+        get() = currentState
+
+    override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
+        require(sessionId.isNotBlank()) { "sessionId must not be blank" }
+        val fence = SessionFence(sessionId, ++nextGeneration)
+        currentState = currentState.copy(
+            session = SessionState(
+                fence = fence,
+                title = title,
+                profileId = profileId,
+                status = SessionStatus.LOADING,
+            ),
+            messages = emptyList(),
+            contextUsage = ContextUsageState(),
+            workspace = WorkspaceState(),
+            terminal = TerminalState(),
+            composer = ComposerState(),
+            lastError = null,
+        )
+        return fence
+    }
+
+    override fun begin(intent: HermesFeatureIntent): Boolean {
+        if (!isCurrent(intent.fence)) return false
+        if (intent is SendMessageIntent) {
+            currentState = currentState.copy(
+                composer = currentState.composer.copy(
+                    isSending = true,
+                    activeOperationToken = intent.operationToken,
+                    attachmentOperation = intent.attachmentOperation,
+                    error = null,
+                ),
+                lastError = null,
+            )
+        }
+        return true
+    }
+
+    override fun apply(result: HermesFeatureResult): ApplyResult {
+        if (!isCurrent(result.fence)) return ApplyResult.STALE_SESSION
+        if (result is SendResult && !matchesActiveSend(result.operationToken)) {
+            return ApplyResult.REJECTED
+        }
+
+        currentState = when (result) {
+            is SessionReadSucceeded -> currentState.copy(
+                connection = currentState.connection,
+                session = result.snapshot.session,
+                messages = result.snapshot.messages,
+                models = result.snapshot.models,
+                contextUsage = result.snapshot.contextUsage,
+                workspace = result.snapshot.workspace,
+                terminal = result.snapshot.terminal,
+                composer = result.snapshot.composer,
+                lastError = null,
+            )
+            is SessionReadFailed -> currentState.copy(lastError = result.error)
+            is ModelSelectionSucceeded -> currentState.copy(
+                models = currentState.models.copy(currentModel = result.model),
+                lastError = null,
+            )
+            is ModelSelectionFailed -> currentState.copy(lastError = result.error)
+            is DefaultModelSucceeded -> currentState.copy(
+                models = currentState.models.copy(defaultModel = result.model),
+                lastError = null,
+            )
+            is DefaultModelFailed -> currentState.copy(lastError = result.error)
+            is ThinkingLengthSucceeded -> currentState.copy(
+                models = currentState.models.copy(thinkingLength = result.thinkingLength),
+                lastError = null,
+            )
+            is ThinkingLengthFailed -> currentState.copy(lastError = result.error)
+            is SendSucceeded -> currentState.copy(
+                messages = currentState.messages + result.message,
+                session = currentState.session?.copy(
+                    status = SessionStatus.READY,
+                    running = false,
+                ),
+                composer = currentState.composer.copy(
+                    isSending = false,
+                    activeOperationToken = null,
+                    attachmentOperation = null,
+                    error = null,
+                ),
+                lastError = null,
+            )
+            is SendFailed -> currentState.copy(
+                composer = currentState.composer.copy(
+                    isSending = false,
+                    activeOperationToken = null,
+                    attachmentOperation = null,
+                    error = result.error.message,
+                ),
+                lastError = result.error,
+            )
+            is StopSucceeded -> currentState.copy(
+                session = currentState.session?.copy(
+                    status = SessionStatus.READY,
+                    running = false,
+                ),
+                composer = currentState.composer.copy(
+                    isSending = false,
+                    activeOperationToken = null,
+                    attachmentOperation = null,
+                ),
+                messages = currentState.messages.map { message ->
+                    if (message.status == MessageStatus.STREAMING) {
+                        message.copy(status = MessageStatus.STOPPED)
+                    } else {
+                        message
+                    }
+                },
+                lastError = null,
+            )
+            is StopFailed -> currentState.copy(lastError = result.error)
+        }
+        return ApplyResult.APPLIED
+    }
+
+    private fun isCurrent(fence: SessionFence): Boolean = currentState.session?.fence == fence
+
+    private fun matchesActiveSend(operationToken: String): Boolean {
+        val active = currentState.composer.activeOperationToken
+        return active == null || active == operationToken
+    }
+
+}
