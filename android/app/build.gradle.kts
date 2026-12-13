@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -10,6 +12,22 @@ val appVersionName = System.getenv("HERMES_ANDROID_VERSION_NAME") ?: "0.1.0-dev"
 
 val keystoreFile = System.getenv("HERMES_ANDROID_KEYSTORE")?.let { file(it) }
 val hasReleaseKey = keystoreFile?.exists() == true
+
+val mochiDependency = "io.github.feice11:mochi-compose:0.3.0"
+val mochiLockFile = rootProject.file("mochi-compose.lock.json")
+val mochiLockText = mochiLockFile.readText()
+
+fun lockedMochiValue(name: String): String =
+    Regex("\\\"$name\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"")
+        .find(mochiLockText)?.groupValues?.get(1)
+        ?: error("Mochi lock is missing $name")
+
+val lockedMochiCoordinate = lockedMochiValue("coordinate")
+val lockedMochiVersion = lockedMochiValue("version")
+val lockedMochiSha256 = lockedMochiValue("sha256")
+check("$lockedMochiCoordinate:$lockedMochiVersion" == mochiDependency) {
+    "Mochi dependency does not match mochi-compose.lock.json"
+}
 
 android {
     namespace = "io.github.hermesandroid"
@@ -98,6 +116,38 @@ dependencies {
     implementation("androidx.compose.runtime:runtime")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("io.github.feice11:mochi-compose:0.3.0")
+    implementation(mochiDependency)
     implementation("androidx.webkit:webkit:1.12.1")
+}
+
+val verifyMochiComposeArtifact = tasks.register("verifyMochiComposeArtifact") {
+    group = "verification"
+    description = "Verify the resolved Mochi Compose AAR against the reviewed lock digest."
+    val runtimeClasspath = configurations.named("releaseRuntimeClasspath")
+    inputs.file(mochiLockFile)
+    inputs.files(runtimeClasspath)
+    doLast {
+        val matchingArtifacts = runtimeClasspath.get().resolvedConfiguration.resolvedArtifacts.filter { artifact ->
+            val id = artifact.moduleVersion.id
+            "${id.group}:${id.name}:${id.version}" == mochiDependency
+        }
+        check(matchingArtifacts.size == 1) {
+            "Expected exactly one resolved Mochi AAR for $mochiDependency, found ${matchingArtifacts.size}"
+        }
+        val artifact = matchingArtifacts.single().file
+        check(artifact.name.endsWith(".aar")) { "Resolved Mochi artifact is not an AAR: ${artifact.name}" }
+        val digest = MessageDigest.getInstance("SHA-256").digest(artifact.readBytes())
+            .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        check(digest == lockedMochiSha256) {
+            "Mochi AAR SHA-256 mismatch: expected $lockedMochiSha256, got $digest"
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(verifyMochiComposeArtifact)
+}
+
+tasks.named("check") {
+    dependsOn(verifyMochiComposeArtifact)
 }

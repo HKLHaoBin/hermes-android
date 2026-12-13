@@ -28,7 +28,7 @@ fun HermesTheme(
         motion = HermesMotionTokens.standard(reducedMotion),
     )
     MochiTheme(
-        colors = colors.toMochiColorScheme(),
+        colors = colors.toMochiColorScheme(reducedTransparency),
         motionScheme = tokens.motion.toMochiMotionScheme(),
         materials = tokens.surfaces.toMochiMaterials(reducedTransparency),
     ) {
@@ -40,12 +40,14 @@ fun HermesTheme(
     }
 }
 
-private fun HermesColorTokens.toMochiColorScheme(): MochiColorScheme {
+private fun HermesColorTokens.toMochiColorScheme(reducedTransparency: Boolean): MochiColorScheme {
     val generated = if (this == HermesColorTokens.Dark) {
         darkColorScheme(keyColor = accent)
     } else {
         lightColorScheme(keyColor = accent)
     }
+    val opaqueSurface = if (reducedTransparency) glass.fallbackSurface else surface
+    val opaqueContent = if (reducedTransparency) glass.fallbackContent else onSurface
     return generated.copy(
         primary = accent,
         onPrimary = onAccent,
@@ -53,17 +55,17 @@ private fun HermesColorTokens.toMochiColorScheme(): MochiColorScheme {
         onPrimaryContainer = onAccentContainer,
         background = canvas,
         onBackground = onCanvas,
-        surface = surface,
-        onSurface = onSurface,
+        surface = opaqueSurface,
+        onSurface = opaqueContent,
         surfaceVariant = surfaceVariant,
         onSurfaceVariant = onSurfaceVariant,
         surfaceTint = accent,
         outline = outline,
-        surfaceContainerLowest = canvas,
-        surfaceContainerLow = surface,
-        surfaceContainer = surface,
-        surfaceContainerHigh = surfaceVariant,
-        surfaceContainerHighest = surfaceVariant,
+        surfaceContainerLowest = opaqueSurface,
+        surfaceContainerLow = opaqueSurface,
+        surfaceContainer = opaqueSurface,
+        surfaceContainerHigh = opaqueSurface,
+        surfaceContainerHighest = opaqueSurface,
     )
 }
 

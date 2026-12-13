@@ -57,7 +57,17 @@ def main() -> int:
     require(app_gradle, "compileSdk = 36", "app Android configuration")
     require(app_gradle, "compose = true", "app Compose configuration")
     require(app_gradle, 'implementation(platform("androidx.compose:compose-bom:2025.04.01"))', "Compose BOM")
-    require(app_gradle, 'implementation("io.github.feice11:mochi-compose:0.3.0")', "Mochi dependency")
+    require(app_gradle, 'val mochiDependency = "io.github.feice11:mochi-compose:0.3.0"', "Mochi dependency")
+    require(app_gradle, "val mochiLockFile = rootProject.file(\"mochi-compose.lock.json\")", "Mochi lock input")
+    require(app_gradle, "MessageDigest.getInstance(\"SHA-256\")", "Mochi digest enforcement")
+    require(app_gradle, 'configurations.named("releaseRuntimeClasspath")', "Mochi resolved configuration")
+    require(app_gradle, "resolvedConfiguration.resolvedArtifacts", "Mochi resolved artifact check")
+    require(app_gradle, "implementation(mochiDependency)", "Mochi dependency wiring")
+    require(app_gradle, "artifact.readBytes()", "Mochi artifact digest input")
+    require(app_gradle, "digest == lockedMochiSha256", "Mochi digest comparison")
+    require(app_gradle, 'tasks.named("check")', "Mochi verification lifecycle")
+    require(app_gradle, 'tasks.named("preBuild")', "Mochi build enforcement lifecycle")
+    require(app_gradle, "dependsOn(verifyMochiComposeArtifact)", "Mochi verification lifecycle")
     require(app_gradle, 'implementation("androidx.compose.animation:animation-core")', "Compose animation dependency")
 
     theme_text = "\n".join(path.read_text(encoding="utf-8") for path in sorted(THEME_DIR.glob("*.kt")))
@@ -72,6 +82,11 @@ def main() -> int:
         "HermesMotionTokens",
         "LocalHermesReducedTransparency",
         "reducedTransparency: Boolean",
+        "colors.toMochiColorScheme(reducedTransparency)",
+        "val opaqueSurface = if (reducedTransparency) glass.fallbackSurface else surface",
+        "val opaqueContent = if (reducedTransparency) glass.fallbackContent else onSurface",
+        "surface = opaqueSurface",
+        "onSurface = opaqueContent",
         "MochiMaterials(scrollEdge = null)",
         "mochiGlassMaterials",
     ):
