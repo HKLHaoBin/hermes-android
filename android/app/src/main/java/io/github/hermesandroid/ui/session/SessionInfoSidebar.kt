@@ -1,0 +1,423 @@
+package io.github.hermesandroid.ui.session
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import io.github.hermesandroid.ui.ConnectionStatus
+import io.github.hermesandroid.ui.ContextUsageState
+import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.ModelInventoryState
+import io.github.hermesandroid.ui.ModelRef
+import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.TerminalStatus
+import io.github.hermesandroid.ui.theme.HermesRadii
+import io.github.hermesandroid.ui.theme.HermesSpacing
+import io.github.hermesandroid.ui.theme.LocalHermesReducedTransparency
+import io.github.hermesandroid.ui.theme.LocalHermesTokens
+import kotlin.math.roundToInt
+
+/**
+ * Issue #38 integration hook. The future Compose chat root owns [isOpen] and
+ * passes its canonical HermesUiState unchanged; this host performs no reads or
+ * writes outside the supplied snapshot.
+ *
+ * Compact widths use a modal right sheet. Wide layouts use an in-place right
+ * panel so the chat root can reserve its width when it composes this host.
+ */
+@Composable
+fun HermesSessionInfoSidebarHost(
+    state: HermesUiState,
+    isOpen: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!isOpen) return
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        if (maxWidth < SessionInfoSidebarBreakpoint) {
+            Dialog(
+                onDismissRequest = onDismissRequest,
+                properties = DialogProperties(
+                    dismissOnBackPress = true,
+                    dismissOnClickOutside = true,
+                    usePlatformDefaultWidth = false,
+                ),
+            ) {
+                CompactSidebarSurface(
+                    projection = projectSessionInfoSidebar(state),
+                    onDismissRequest = onDismissRequest,
+                )
+            }
+        } else {
+            WideSidebarSurface(
+                projection = projectSessionInfoSidebar(state),
+                onDismissRequest = onDismissRequest,
+            )
+        }
+    }
+}
+
+internal val SessionInfoSidebarBreakpoint = 600.dp
+
+internal enum class SidebarValueState {
+    LOADING,
+    UNKNOWN,
+    AVAILABLE,
+    UNAVAILABLE,
+    DEGRADED,
+    ERROR,
+}
+
+internal data class SessionInfoSidebarRow(
+    val label: String,
+    val value: String,
+    val state: SidebarValueState,
+) {
+    val semanticsLabel: String get() = "$label: $value"
+}
+
+internal data class SessionInfoSidebarProjection(
+    val heading: String,
+    val sessionIdentity: String,
+    val rows: List<SessionInfoSidebarRow>,
+)
+
+/** Pure read-only projection from the canonical #35 state contract. */
+internal fun projectSessionInfoSidebar(state: HermesUiState): SessionInfoSidebarProjection {
+    val session = state.session
+    val sessionLoading = session?.status == SessionStatus.LOADING
+    val sessionError = session?.status == SessionStatus.ERROR
+    val sessionState = when {
+        sessionLoading -> SidebarValueState.LOADING
+        sessionError -> SidebarValueState.ERROR
+        session == null -> SidebarValueState.UNAVAILABLE
+        session.status == SessionStatus.UNKNOWN -> SidebarValueState.UNKNOWN
+        else -> SidebarValueState.AVAILABLE
+    }
+    val sessionValue = when (sessionState) {
+        SidebarValueState.LOADING -> "Loading"
+        SidebarValueState.ERROR -> "Unavailable"
+        SidebarValueState.UNAVAILABLE -> "No active session"
+        SidebarValueState.UNKNOWN -> "Unknown"
+        SidebarValueState.AVAILABLE -> session?.title?.takeIf { it.isNotBlank() } ?: "Untitled session"
+    }
+    val identity = session?.let { "${it.sessionId} · generation ${it.generation}" } ?: "No active session"
+
+    return SessionInfoSidebarProjection(
+        heading = "Session information",
+        sessionIdentity = identity,
+        rows = listOf(
+            SessionInfoSidebarRow("Session", sessionValue, sessionState),
+            connectionRow(state.connection.status, state.connection.error),
+            contextRow(state.contextUsage, sessionLoading, session == null),
+            modelRow("Current model", state.models, sessionLoading, session == null) { it.currentModel?.let(::modelIdentity) },
+            modelRow("Default model", state.models, sessionLoading, session == null) { it.defaultModel?.let(::modelIdentity) },
+            availableModelsRow(state.models, sessionLoading, session == null),
+            thinkingRow(state.models, sessionLoading, session == null),
+            workspaceRow(state, sessionLoading, session == null),
+            terminalRow(state, sessionLoading, session == null),
+        ),
+    )
+}
+
+private fun connectionRow(status: ConnectionStatus, error: String?): SessionInfoSidebarRow {
+    val state = when (status) {
+        ConnectionStatus.CONNECTING -> SidebarValueState.LOADING
+        ConnectionStatus.CONNECTED -> SidebarValueState.AVAILABLE
+        ConnectionStatus.DEGRADED -> SidebarValueState.DEGRADED
+        ConnectionStatus.ERROR -> SidebarValueState.ERROR
+        ConnectionStatus.DISCONNECTED -> SidebarValueState.UNAVAILABLE
+    }
+    val value = when (state) {
+        SidebarValueState.LOADING -> "Connecting"
+        SidebarValueState.AVAILABLE -> "Connected"
+        SidebarValueState.DEGRADED -> "Degraded"
+        SidebarValueState.ERROR -> error?.takeIf { it.isNotBlank() } ?: "Error"
+        SidebarValueState.UNAVAILABLE -> "Disconnected"
+        SidebarValueState.UNKNOWN -> "Unknown"
+    }
+    return SessionInfoSidebarRow("Connection", value, state)
+}
+
+private fun modelIdentity(model: ModelRef): String =
+    model.providerId?.let { provider -> "$provider/${model.modelId}" } ?: model.modelId
+
+private fun contextRow(
+    context: ContextUsageState,
+    sessionLoading: Boolean,
+    noSession: Boolean,
+): SessionInfoSidebarRow {
+    if (sessionLoading) return SessionInfoSidebarRow("Context usage", "Loading", SidebarValueState.LOADING)
+    if (noSession) return SessionInfoSidebarRow("Context usage", "Unavailable", SidebarValueState.UNAVAILABLE)
+
+    val maximum = context.maximumTokens
+    if (maximum == null || maximum <= 0L) {
+        return SessionInfoSidebarRow("Context usage", "Unknown", SidebarValueState.UNKNOWN)
+    }
+    val used = context.usedTokens.coerceAtLeast(0L)
+    val percentage = (used.toDouble() / maximum.toDouble()).coerceIn(0.0, 1.0)
+    return SessionInfoSidebarRow(
+        label = "Context usage",
+        value = "$used / $maximum tokens (${(percentage * 100).roundToInt()}%)",
+        state = SidebarValueState.AVAILABLE,
+    )
+}
+
+private fun modelRow(
+    label: String,
+    models: ModelInventoryState,
+    sessionLoading: Boolean,
+    noSession: Boolean,
+    value: (ModelInventoryState) -> String?,
+): SessionInfoSidebarRow {
+    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow(label, "Loading", SidebarValueState.LOADING)
+    if (models.error != null) return SessionInfoSidebarRow(label, models.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow(label, "Unavailable", SidebarValueState.UNAVAILABLE)
+    return value(models)?.let { SessionInfoSidebarRow(label, it, SidebarValueState.AVAILABLE) }
+        ?: SessionInfoSidebarRow(label, "Unknown", SidebarValueState.UNKNOWN)
+}
+
+private fun availableModelsRow(
+    models: ModelInventoryState,
+    sessionLoading: Boolean,
+    noSession: Boolean,
+): SessionInfoSidebarRow {
+    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow("Available models", "Loading", SidebarValueState.LOADING)
+    if (models.error != null) return SessionInfoSidebarRow("Available models", models.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow("Available models", "Unavailable", SidebarValueState.UNAVAILABLE)
+    if (models.availableModels.isEmpty()) return SessionInfoSidebarRow("Available models", "Unknown", SidebarValueState.UNKNOWN)
+    return SessionInfoSidebarRow(
+        "Available models",
+        models.availableModels.joinToString { it.displayName },
+        SidebarValueState.AVAILABLE,
+    )
+}
+
+private fun thinkingRow(
+    models: ModelInventoryState,
+    sessionLoading: Boolean,
+    noSession: Boolean,
+): SessionInfoSidebarRow {
+    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow("Thinking length", "Loading", SidebarValueState.LOADING)
+    if (models.error != null) return SessionInfoSidebarRow("Thinking length", models.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow("Thinking length", "Unavailable", SidebarValueState.UNAVAILABLE)
+    return SessionInfoSidebarRow("Thinking length", models.thinkingLength.name.lowercase(), SidebarValueState.AVAILABLE)
+}
+
+private fun workspaceRow(
+    state: HermesUiState,
+    sessionLoading: Boolean,
+    noSession: Boolean,
+): SessionInfoSidebarRow {
+    if (sessionLoading || state.workspace.isLoading) return SessionInfoSidebarRow("Workspace", "Loading", SidebarValueState.LOADING)
+    if (state.workspace.error != null) return SessionInfoSidebarRow("Workspace", state.workspace.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow("Workspace", "Unavailable", SidebarValueState.UNAVAILABLE)
+    val path = state.workspace.path?.takeIf { it.isNotBlank() }
+    return path?.let { SessionInfoSidebarRow("Workspace", it, SidebarValueState.AVAILABLE) }
+        ?: SessionInfoSidebarRow("Workspace", "Unknown", SidebarValueState.UNKNOWN)
+}
+
+private fun terminalRow(
+    state: HermesUiState,
+    sessionLoading: Boolean,
+    noSession: Boolean,
+): SessionInfoSidebarRow {
+    if (sessionLoading) return SessionInfoSidebarRow("Terminal", "Loading", SidebarValueState.LOADING)
+    if (state.terminal.error != null) return SessionInfoSidebarRow("Terminal", state.terminal.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow("Terminal", "Unavailable", SidebarValueState.UNAVAILABLE)
+    return when (state.terminal.status) {
+        TerminalStatus.UNAVAILABLE -> SessionInfoSidebarRow("Terminal", "Unavailable", SidebarValueState.UNAVAILABLE)
+        TerminalStatus.IDLE -> SessionInfoSidebarRow("Terminal", "Idle", SidebarValueState.AVAILABLE)
+        TerminalStatus.RUNNING -> SessionInfoSidebarRow("Terminal", "Running", SidebarValueState.AVAILABLE)
+        TerminalStatus.EXITED -> SessionInfoSidebarRow("Terminal", "Exited", SidebarValueState.AVAILABLE)
+        TerminalStatus.ERROR -> SessionInfoSidebarRow("Terminal", "Error", SidebarValueState.ERROR)
+    }
+}
+
+@Composable
+private fun CompactSidebarSurface(
+    projection: SessionInfoSidebarProjection,
+    onDismissRequest: () -> Unit,
+) {
+    val tokens = LocalHermesTokens.current
+    val scrim = Color.Black.copy(alpha = 0.38f)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(scrim)
+            .clickable(onClick = onDismissRequest),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        SidebarPanel(
+            projection = projection,
+            onDismissRequest = onDismissRequest,
+            modifier = Modifier
+                .fillMaxHeight()
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 420.dp)
+                .background(tokens.surfaces.surfaceFor(LocalHermesReducedTransparency.current))
+                .clickable(onClick = {})
+                .testTag("hermes-session-info-sidebar-compact"),
+        )
+    }
+}
+
+@Composable
+private fun WideSidebarSurface(
+    projection: SessionInfoSidebarProjection,
+    onDismissRequest: () -> Unit,
+) {
+    val tokens = LocalHermesTokens.current
+    BackHandler(enabled = true, onBack = onDismissRequest)
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Transparent),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Spacer(modifier = Modifier.weight(1f))
+        SidebarPanel(
+            projection = projection,
+            onDismissRequest = onDismissRequest,
+            modifier = Modifier
+                .fillMaxHeight()
+                .widthIn(min = 280.dp, max = 380.dp)
+                .background(tokens.surfaces.surfaceFor(LocalHermesReducedTransparency.current))
+                .testTag("hermes-session-info-sidebar-wide"),
+        )
+    }
+}
+
+@Composable
+private fun SidebarPanel(
+    projection: SessionInfoSidebarProjection,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier,
+) {
+    val tokens = LocalHermesTokens.current
+    Column(
+        modifier = modifier
+            .border(HermesSpacing.Hairline, tokens.colors.outline)
+            .padding(HermesSpacing.Large)
+            .verticalScroll(rememberScrollState())
+            .semantics { contentDescription = projection.heading },
+        verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
+        ) {
+            BasicText(
+                text = projection.heading,
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { heading() },
+                style = androidx.compose.ui.text.TextStyle(color = tokens.colors.onSurface, fontSize = 22.sp),
+            )
+            SidebarActionButton(
+                label = "Close",
+                description = "Close session information",
+                tag = "hermes-session-info-sidebar-close",
+                onClick = onDismissRequest,
+            )
+        }
+        BasicText(
+            text = projection.sessionIdentity,
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { contentDescription = "Session identity: ${projection.sessionIdentity}" },
+            style = androidx.compose.ui.text.TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
+        )
+        projection.rows.forEach { row ->
+            SidebarMetadataRow(row)
+        }
+        Spacer(modifier = Modifier.heightIn(min = HermesSpacing.Small))
+    }
+}
+
+@Composable
+private fun SidebarMetadataRow(row: SessionInfoSidebarRow) {
+    val tokens = LocalHermesTokens.current
+    val surface = tokens.surfaces.surfaceFor(LocalHermesReducedTransparency.current)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(HermesRadii.Medium))
+            .background(surface)
+            .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Medium))
+            .semantics { contentDescription = row.semanticsLabel }
+            .testTag("hermes-session-info-row-${row.label.lowercase().replace(' ', '-')}")
+            .padding(HermesSpacing.Medium),
+        verticalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall),
+    ) {
+        BasicText(
+            text = row.label,
+            style = androidx.compose.ui.text.TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp),
+        )
+        BasicText(
+            text = row.value,
+            style = androidx.compose.ui.text.TextStyle(color = tokens.colors.onSurface, fontSize = 15.sp),
+        )
+    }
+}
+
+@Composable
+private fun SidebarActionButton(
+    label: String,
+    description: String,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    val tokens = LocalHermesTokens.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(HermesRadii.Capsule))
+            .background(tokens.colors.accent)
+            .semantics {
+                contentDescription = description
+                role = Role.Button
+            }
+            .testTag(tag)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = HermesSpacing.Medium, vertical = HermesSpacing.Small),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(
+            text = label,
+            style = androidx.compose.ui.text.TextStyle(color = tokens.colors.onAccent, fontSize = 14.sp),
+        )
+    }
+}
