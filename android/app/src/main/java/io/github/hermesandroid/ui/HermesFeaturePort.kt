@@ -362,7 +362,11 @@ class InMemoryHermesUiRepository(
 
         currentState = when (result) {
             is SessionReadSucceeded -> mergeSessionRead(result.snapshot, activeOperations[OperationKind.READ]!!.sequence)
-            is SessionReadFailed -> currentState.copy(lastError = result.error)
+            is SessionReadFailed -> if (hasNewerOperation(activeOperations[OperationKind.READ]!!.sequence)) {
+                currentState
+            } else {
+                currentState.copy(lastError = result.error)
+            }
             is ModelSelectionSucceeded -> currentState.copy(
                 models = currentState.models.copy(currentModel = result.model),
                 lastError = null,
@@ -467,6 +471,9 @@ class InMemoryHermesUiRepository(
             lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,
         )
     }
+
+    private fun hasNewerOperation(readSequence: Long): Boolean =
+        lastOperationSequence.any { (kind, sequence) -> kind != OperationKind.READ && sequence > readSequence }
 
     private fun isCurrent(fence: SessionFence): Boolean = currentState.session?.fence == fence
 

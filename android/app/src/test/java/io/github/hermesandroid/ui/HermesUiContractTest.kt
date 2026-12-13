@@ -256,6 +256,41 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun staleReadFailurePreservesNewerErrorWhileCurrentFailureApplies() {
+        val currentRepository = InMemoryHermesUiRepository()
+        val currentFence = currentRepository.replaceSession("current")
+        val currentError = HermesFeatureError(HermesErrorCode.FAILED, "current read failed")
+        assertTrue(currentRepository.begin(ReadSessionIntent(currentFence, "read")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            currentRepository.apply(SessionReadFailed(currentFence, "read", currentError)),
+        )
+        assertEquals(currentError, currentRepository.state.lastError)
+
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val newerError = HermesFeatureError(HermesErrorCode.FAILED, "newer operation failed")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertTrue(repository.begin(SelectModelIntent(fence, "model", ModelRef("model"))))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ModelSelectionFailed(fence, "model", newerError)),
+        )
+        val before = repository.state
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SessionReadFailed(
+                    fence,
+                    "read",
+                    HermesFeatureError(HermesErrorCode.FAILED, "obsolete read failed"),
+                ),
+            ),
+        )
+        assertEquals(before, repository.state)
+    }
+
+    @Test
     fun sendResultRejectsSameSessionWrongOperationAttachment() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
