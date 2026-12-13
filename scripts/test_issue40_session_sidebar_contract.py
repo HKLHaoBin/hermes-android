@@ -6,6 +6,7 @@ Android, WebView, HTTP, a runtime, an APK, CI, ADB, an emulator, or a device.
 from __future__ import annotations
 
 import unittest
+import re
 from pathlib import Path
 
 
@@ -30,6 +31,57 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
         ):
             with self.subTest(symbol=symbol):
                 self.assertIn(symbol, self.sidebar)
+
+    def test_host_routes_open_state_to_compact_dialog_or_wide_panel(self) -> None:
+        host = self.sidebar[self.sidebar.index("fun HermesSessionInfoSidebarHost"):]
+        host = host[:host.index("internal val SessionInfoSidebarBreakpoint")]
+        self.assertRegex(host, r"if \(!isOpen\) return")
+        self.assertRegex(host, r"BoxWithConstraints\(modifier = modifier\.fillMaxSize\(\)\)")
+        self.assertRegex(host, r"if \(maxWidth < SessionInfoSidebarBreakpoint\)")
+        self.assertEqual(host.count("projectSessionInfoSidebar(state)"), 2)
+        self.assertIn("Dialog(", host)
+        self.assertIn("onDismissRequest = onDismissRequest", host)
+        self.assertIn("CompactSidebarSurface(", host)
+        self.assertIn("WideSidebarSurface(", host)
+
+    def test_projection_uses_canonical_rows_and_guards_context_before_percentage(self) -> None:
+        projection = self.sidebar[
+            self.sidebar.index("internal fun projectSessionInfoSidebar"):
+        ]
+        projection = projection[:projection.index("private fun connectionRow")]
+        for phrase in (
+            'SessionInfoSidebarRow("Session"',
+            "connectionRow(state.connection.status, state.connection.error)",
+            "contextRow(state.contextUsage, sessionLoading, session == null)",
+            'modelRow("Current model"',
+            'modelRow("Default model"',
+            "availableModelsRow(state.models, sessionLoading, session == null)",
+            "thinkingRow(state.models, sessionLoading, session == null)",
+            "workspaceRow(state, sessionLoading, session == null)",
+            "terminalRow(state, sessionLoading, session == null)",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, projection)
+        context = self.sidebar[self.sidebar.index("private fun contextRow"):]
+        context = context[:context.index("private fun modelRow")]
+        self.assertLess(context.index("if (sessionLoading)"), context.index("val maximum"))
+        self.assertLess(context.index("if (maximum == null || maximum <= 0L)"), context.index("val percentage"))
+        self.assertIn("coerceIn(0.0, 1.0)", context)
+
+    def test_findings_are_structurally_guarded(self) -> None:
+        connection = self.sidebar[self.sidebar.index("private fun connectionRow"):]
+        connection = connection[:connection.index("private fun modelIdentity")]
+        self.assertRegex(
+            connection,
+            r"ConnectionStatus\.ERROR\s*->\s*SidebarValueState\.ERROR",
+        )
+        self.assertRegex(connection, r"SidebarValueState\.ERROR\s*->\s*error\?\.takeIf.*\?\: \"Error\"")
+        self.assertRegex(
+            self.sidebar,
+            r"(?s:private fun modelIdentity\(model: ModelRef\).*?model\.providerId.*?model\.modelId)",
+            msg="model identity must visibly preserve provider and model id",
+        )
+        self.assertEqual(self.sidebar.count("let(::modelIdentity)"), 2)
 
     def test_responsive_and_accessibility_contract_is_explicit(self) -> None:
         for phrase in (

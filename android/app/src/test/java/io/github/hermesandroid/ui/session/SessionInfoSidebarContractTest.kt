@@ -32,6 +32,28 @@ class SessionInfoSidebarContractTest {
     }
 
     @Test
+    fun providerQualifiedModelIdentityAndConnectionErrorRemainCanonical() {
+        val projection = projectSessionInfoSidebar(
+            HermesUiState(
+                connection = ConnectionState(ConnectionStatus.ERROR),
+                session = SessionState(SessionFence("identity", 0), status = SessionStatus.READY),
+                models = ModelInventoryState(
+                    currentModel = ModelRef("same-name", "provider-a"),
+                    defaultModel = ModelRef("same-name", "provider-b"),
+                ),
+            ),
+        )
+
+        assertEquals("Error", row(projection, "Connection").value)
+        assertEquals("provider-a/same-name", row(projection, "Current model").value)
+        assertEquals("provider-b/same-name", row(projection, "Default model").value)
+        assertEquals(
+            "Current model: provider-a/same-name",
+            row(projection, "Current model").semanticsLabel,
+        )
+    }
+
+    @Test
     fun loadingStateNeverReportsZeroContext() {
         val fence = SessionFence("loading", 0)
         val state = HermesUiState(

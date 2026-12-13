@@ -38,6 +38,7 @@ import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.ContextUsageState
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.ModelInventoryState
+import io.github.hermesandroid.ui.ModelRef
 import io.github.hermesandroid.ui.SessionStatus
 import io.github.hermesandroid.ui.TerminalStatus
 import io.github.hermesandroid.ui.theme.HermesRadii
@@ -139,8 +140,8 @@ internal fun projectSessionInfoSidebar(state: HermesUiState): SessionInfoSidebar
             SessionInfoSidebarRow("Session", sessionValue, sessionState),
             connectionRow(state.connection.status, state.connection.error),
             contextRow(state.contextUsage, sessionLoading, session == null),
-            modelRow("Current model", state.models, sessionLoading, session == null) { it.currentModel?.modelId },
-            modelRow("Default model", state.models, sessionLoading, session == null) { it.defaultModel?.modelId },
+            modelRow("Current model", state.models, sessionLoading, session == null) { it.currentModel?.let(::modelIdentity) },
+            modelRow("Default model", state.models, sessionLoading, session == null) { it.defaultModel?.let(::modelIdentity) },
             availableModelsRow(state.models, sessionLoading, session == null),
             thinkingRow(state.models, sessionLoading, session == null),
             workspaceRow(state, sessionLoading, session == null),
@@ -160,12 +161,15 @@ private fun connectionRow(status: ConnectionStatus, error: String?): SessionInfo
     val value = when (state) {
         SidebarValueState.LOADING -> "Connecting"
         SidebarValueState.AVAILABLE -> "Connected"
-        SidebarValueState.ERROR -> error?.takeIf { it.isNotBlank() } ?: "Degraded"
+        SidebarValueState.ERROR -> error?.takeIf { it.isNotBlank() } ?: "Error"
         SidebarValueState.UNAVAILABLE -> "Disconnected"
         SidebarValueState.UNKNOWN -> "Unknown"
     }
     return SessionInfoSidebarRow("Connection", value, state)
 }
+
+private fun modelIdentity(model: ModelRef): String =
+    model.providerId?.let { provider -> "$provider/${model.modelId}" } ?: model.modelId
 
 private fun contextRow(
     context: ContextUsageState,
