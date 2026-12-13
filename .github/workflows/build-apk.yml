@@ -87,6 +87,7 @@ jobs:
           python3 scripts/test_android_gateway_bridge.py
           node --test scripts/test_android_shell_transport.js
           node --test scripts/test_android_webview_contract.js
+          python3 scripts/test_issue37_official_dashboard.py
 
 
       - name: Issue #10 scheduler contract regressions
