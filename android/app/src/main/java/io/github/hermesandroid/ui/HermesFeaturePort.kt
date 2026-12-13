@@ -120,6 +120,11 @@ data class SessionReadSnapshot(
             require(binding.sessionId == session.sessionId) {
                 "composer attachment session binding does not match the snapshot session"
             }
+            composer.activeOperationToken?.let { activeToken ->
+                require(binding.operationToken == activeToken) {
+                    "composer attachment operation binding does not match the active operation"
+                }
+            }
         }
     }
 }
@@ -212,6 +217,9 @@ data class SendSucceeded(
     init {
         require(message.attachmentBindings.all { it.sessionId == fence.sessionId }) {
             "sent message attachment session binding does not match the result session"
+        }
+        require(message.attachmentBindings.all { it.operationToken == operationToken }) {
+            "sent message attachment operation binding does not match the result operation"
         }
     }
 }
@@ -377,22 +385,22 @@ class InMemoryHermesUiRepository(
             )
             is StopSucceeded -> currentState.copy(
                 session = currentState.session?.copy(
-                    status = SessionStatus.READY,
-                    running = false,
+                    status = if (result.stopped) SessionStatus.READY else currentState.session.status,
+                    running = if (result.stopped) false else currentState.session.running,
                 ),
                 composer = currentState.composer.copy(
-                    isSending = false,
-                    activeOperationToken = null,
-                    attachmentOperation = null,
+                    isSending = if (result.stopped) false else currentState.composer.isSending,
+                    activeOperationToken = if (result.stopped) null else currentState.composer.activeOperationToken,
+                    attachmentOperation = if (result.stopped) null else currentState.composer.attachmentOperation,
                 ),
-                messages = currentState.messages.map { message ->
+                messages = if (result.stopped) currentState.messages.map { message ->
                     if (message.status == MessageStatus.STREAMING) {
                         message.copy(status = MessageStatus.STOPPED)
                     } else {
                         message
                     }
-                },
-                lastError = null,
+                } else currentState.messages,
+                lastError = if (result.stopped) null else currentState.lastError,
             )
             is StopFailed -> currentState.copy(lastError = result.error)
         }
@@ -403,7 +411,7 @@ class InMemoryHermesUiRepository(
 
     private fun matchesActiveSend(operationToken: String): Boolean {
         val active = currentState.composer.activeOperationToken
-        return active == null || active == operationToken
+        return active != null && active == operationToken
     }
 
 }
