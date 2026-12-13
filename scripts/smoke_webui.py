@@ -38,13 +38,8 @@ for path, expected in [('/', b'Hermes'), ('/api/sessions', b'sessions')]:
             page = body.decode()
 print('SMOKE_OK')
 
-assert re.search(r'<div class="composer-left">(?:(?!</div>).)*<button[^>]*id="androidComposerTerminal"[^>]*onclick="cmdTerminal\(\)"', page, re.S), 'Terminal entry missing from composer toolbar'
-
-assets = re.findall(r'(static/vendor/android-terminal/[^"\s]+)', page)
-assert len(assets) == 4, 'Expected four local terminal assets'
-for asset in assets:
-    with opener.open(root + '/' + asset, timeout=10) as response:
-        assert response.status == 200 and len(response.read()) > 300, asset
+assert 'androidComposerTerminal' not in page, 'Android terminal injection unexpectedly present'
+assert 'cdn.jsdelivr.net/npm/xterm' not in page, 'Dashboard still references terminal CDN assets'
 
 csrf_match = re.search(r'csrfToken:"([^"]+)"', page)
 assert csrf_match is not None, 'Authenticated WebUI did not supply a CSRF token'
@@ -63,33 +58,6 @@ def post(path, body, auth=True, token=True):
 
 
 session = post('session/new', {'worktree': False})['session']['session_id']
-params = {'session_id': session}
-for auth, token, status in [(False, False, 401), (True, False, 403)]:
-    try:
-        post('terminal/start', params, auth, token)
-    except HTTPError as error:
-        assert error.code == status, error.code
-    else:
-        raise AssertionError('Untrusted terminal start allowed')
-assert post('terminal/start', params)['running']
-try:
-    req = Request(root + f'/api/terminal/output?session_id={session}', headers={'Cookie': cookie})
-    with opener.open(req, timeout=40) as response:
-        assert response.headers.get_content_type() == 'text/event-stream'
-        post('terminal/input', params | {'data': 'hermes --version; printf "ANDROID_TERM_%s\\n" "$?"\r'})
-        received = ''
-        for _ in range(150):
-            line = response.readline().decode()
-            if not line:
-                break
-            if line.startswith('data: '):
-                received += json.loads(line[6:]).get('text', '')
-                if re.search(r'^ANDROID_TERM_0\r?$', received, re.M):
-                    break
-        assert re.search(r'^ANDROID_TERM_0\r?$', received, re.M), repr(received[-1200:])
-finally:
-    post('terminal/close', params)
-print('TERMINAL_OK')
 
 # Exercise the actual authenticated multipart route and saved bytes, not a
 # mocked receipt. The test ZIP is generated here; no user conversations/keys.

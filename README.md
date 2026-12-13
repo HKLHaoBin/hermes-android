@@ -64,7 +64,7 @@ Android 容器不等于 WebView 或红米 K70 / HyperOS 真机验收。Release �
 - `android/`：原生 WebView、运行服务与运行时安装器。
 - `scripts/relocate_payload.py`：校验并重定位官方运行时。
 - `scripts/android_runtime_fixes.py`：构建期 Android 运行时兼容补丁。
-- `scripts/stage_android_terminal.py`：固定终端资源与 Android WebUI staging 入口。
+- `scripts/stage_android_webui.py`：固定官方 WebUI 与 Android import staging 入口。
 - `scripts/stage_android_import.py`、`android_import.js`、`android_import_api.py`：立即导入与校验回执。
 - `scripts/smoke_webui.py`、`smoke_runtime_fixes.py`：打包运行时的实际回归。
 - `docs/`：项目网站。
