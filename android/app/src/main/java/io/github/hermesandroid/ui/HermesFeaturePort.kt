@@ -273,7 +273,7 @@ interface HermesUiRepository {
         profileId: String? = null,
     ): SessionFence
 
-    /** Records a send operation before its result arrives. */
+    /** Records an operation before its result arrives. */
     fun begin(intent: HermesFeatureIntent): Boolean
 
     /** Applies only a result belonging to the current session generation. */
@@ -285,10 +285,13 @@ class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
 ) : HermesUiRepository {
     private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
+    private data class OperationOwner(val token: String, val sequence: Long)
 
     private var nextGeneration = initialState.session?.generation ?: -1L
     private var currentState = initialState
-    private var activeOperations = emptyMap<OperationKind, String>()
+    private var nextOperationSequence = 0L
+    private var activeOperations = emptyMap<OperationKind, OperationOwner>()
+    private var lastOperationSequence = emptyMap<OperationKind, Long>()
     private var stopTargetOperationToken: String? = null
 
     override val state: HermesUiState
@@ -297,7 +300,9 @@ class InMemoryHermesUiRepository(
     override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val fence = SessionFence(sessionId, ++nextGeneration)
+        nextOperationSequence = 0L
         activeOperations = emptyMap()
+        lastOperationSequence = emptyMap()
         stopTargetOperationToken = null
         currentState = currentState.copy(
             session = SessionState(
@@ -326,12 +331,15 @@ class InMemoryHermesUiRepository(
             is SendMessageIntent -> OperationKind.SEND
             is StopIntent -> OperationKind.STOP
         }
+        if (activeOperations[kind]?.token == intent.operationToken) return false
         if (intent is StopIntent) {
             val currentSend = currentState.composer.activeOperationToken
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
             stopTargetOperationToken = intent.targetOperationToken ?: currentSend
         }
-        activeOperations += kind to intent.operationToken
+        val owner = OperationOwner(intent.operationToken, ++nextOperationSequence)
+        activeOperations += kind to owner
+        lastOperationSequence += kind to owner.sequence
         if (intent is SendMessageIntent) {
             currentState = currentState.copy(
                 composer = currentState.composer.copy(
@@ -353,17 +361,7 @@ class InMemoryHermesUiRepository(
         }
 
         currentState = when (result) {
-            is SessionReadSucceeded -> currentState.copy(
-                connection = currentState.connection,
-                session = result.snapshot.session,
-                messages = result.snapshot.messages,
-                models = result.snapshot.models,
-                contextUsage = result.snapshot.contextUsage,
-                workspace = result.snapshot.workspace,
-                terminal = result.snapshot.terminal,
-                composer = result.snapshot.composer,
-                lastError = null,
-            )
+            is SessionReadSucceeded -> mergeSessionRead(result.snapshot, activeOperations[OperationKind.READ]!!.sequence)
             is SessionReadFailed -> currentState.copy(lastError = result.error)
             is ModelSelectionSucceeded -> currentState.copy(
                 models = currentState.models.copy(currentModel = result.model),
@@ -432,7 +430,7 @@ class InMemoryHermesUiRepository(
     }
 
     private fun owns(result: HermesFeatureResult): Boolean {
-        if (activeOperations[resultKind(result)] != result.operationToken) return false
+        if (activeOperations[resultKind(result)]?.token != result.operationToken) return false
         if (result is SendResult && !matchesActiveSend(result.operationToken)) return false
         return result !is StopResult || stopTargetOperationToken == currentState.composer.activeOperationToken
     }
@@ -444,6 +442,30 @@ class InMemoryHermesUiRepository(
         is ThinkingLengthResult -> OperationKind.THINKING
         is SendResult -> OperationKind.SEND
         is StopResult -> OperationKind.STOP
+    }
+
+    private fun mergeSessionRead(snapshot: SessionReadSnapshot, readSequence: Long): HermesUiState {
+        fun newer(kind: OperationKind) = (lastOperationSequence[kind] ?: -1L) > readSequence
+        val newerConversation = newer(OperationKind.SEND) || newer(OperationKind.STOP)
+        val currentSession = currentState.session
+        return currentState.copy(
+            connection = currentState.connection,
+            session = snapshot.session.copy(
+                status = if (newerConversation) currentSession?.status ?: snapshot.session.status else snapshot.session.status,
+                running = if (newerConversation) currentSession?.running ?: snapshot.session.running else snapshot.session.running,
+            ),
+            messages = if (newerConversation) currentState.messages else snapshot.messages,
+            models = snapshot.models.copy(
+                currentModel = if (newer(OperationKind.MODEL)) currentState.models.currentModel else snapshot.models.currentModel,
+                defaultModel = if (newer(OperationKind.DEFAULT)) currentState.models.defaultModel else snapshot.models.defaultModel,
+                thinkingLength = if (newer(OperationKind.THINKING)) currentState.models.thinkingLength else snapshot.models.thinkingLength,
+            ),
+            contextUsage = snapshot.contextUsage,
+            workspace = snapshot.workspace,
+            terminal = snapshot.terminal,
+            composer = if (newerConversation) currentState.composer else snapshot.composer,
+            lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,
+        )
     }
 
     private fun isCurrent(fence: SessionFence): Boolean = currentState.session?.fence == fence

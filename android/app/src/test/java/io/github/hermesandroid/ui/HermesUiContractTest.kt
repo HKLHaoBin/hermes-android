@@ -212,6 +212,50 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun duplicateActiveTokenForOneOperationKindIsRejected() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(SelectModelIntent(fence, "same", ModelRef("first"))))
+        assertFalse(repository.begin(SelectModelIntent(fence, "same", ModelRef("second"))))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ModelSelectionSucceeded(fence, "same", ModelRef("first"))),
+        )
+    }
+
+    @Test
+    fun sessionReadPreservesNewerIndependentPresentationState() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val selected = ModelRef("selected")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertTrue(repository.begin(SendMessageIntent(fence, "send", "prompt")))
+        assertTrue(repository.begin(SelectModelIntent(fence, "model", selected)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(SendSucceeded(fence, "send", MessageState("reply", MessageRole.ASSISTANT, "current"))),
+        )
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ModelSelectionSucceeded(fence, "model", selected)),
+        )
+        val staleRead = SessionReadSucceeded(
+            fence,
+            "read",
+            SessionReadSnapshot(
+                SessionState(fence, status = SessionStatus.RUNNING, running = true),
+                messages = listOf(MessageState("stale", MessageRole.ASSISTANT, "old")),
+                models = ModelInventoryState(currentModel = ModelRef("stale")),
+            ),
+        )
+        assertEquals(ApplyResult.APPLIED, repository.apply(staleRead))
+        assertEquals("reply", repository.state.messages.single().id)
+        assertEquals(selected, repository.state.models.currentModel)
+        assertEquals(SessionStatus.READY, repository.state.session?.status)
+        assertFalse(repository.state.session?.running ?: true)
+    }
+
+    @Test
     fun sendResultRejectsSameSessionWrongOperationAttachment() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
