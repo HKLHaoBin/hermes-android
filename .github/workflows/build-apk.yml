@@ -327,7 +327,6 @@ jobs:
             --tmpfs $T/tmp:mode=0777 \
             -v "$PWD/sim:$FINAL" --entrypoint /system/bin/sh "$IMAGE" "$FINAL/smoke.sh"
           test "$(grep -c SMOKE_OK build/logs/smoke.log)" = 2
-          test "$(grep -c TERMINAL_OK build/logs/smoke.log)" = 2
           test "$(grep -c ANDROID_IMPORT_OK build/logs/smoke.log)" = 2
           test "$(grep -c ANDROID_IMPORT_IMAGE_OK build/logs/smoke.log)" = 2
           test "$(grep -c ANDROID_RUNTIME_FIXES_OK build/logs/smoke.log)" = 2

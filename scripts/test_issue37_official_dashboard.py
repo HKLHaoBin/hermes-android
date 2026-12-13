@@ -49,6 +49,10 @@ class OfficialDashboardContracts(unittest.TestCase):
     def test_removed_terminal_staging_has_no_network_or_second_endpoint(self):
         workflow = (ROOT / ".github/workflows/build-apk.yml").read_text()
         self.assertNotIn("stage_android_terminal.py", workflow)
+        self.assertNotIn("grep -c TERMINAL_OK build/logs/smoke.log", workflow)
+        for marker in ("SMOKE_OK", "ANDROID_IMPORT_OK", "ANDROID_IMPORT_IMAGE_OK",
+                       "ANDROID_RUNTIME_FIXES_OK", "ANDROID_RUNTIME_CAPABILITIES_OK"):
+            self.assertIn(f"grep -c {marker} build/logs/smoke.log", workflow)
         self.assertNotIn("cdn.jsdelivr.net/npm/xterm", workflow)
         self.assertFalse((ROOT / "scripts/stage_android_terminal.py").exists())
         staging = (ROOT / "scripts/stage_android_webui.py").read_text()
