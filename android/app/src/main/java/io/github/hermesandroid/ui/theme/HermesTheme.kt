@@ -8,9 +8,7 @@ import ui.feice.mochi.theme.MochiGlass
 import ui.feice.mochi.theme.MochiGlassStyle
 import ui.feice.mochi.theme.MochiMaterials
 import ui.feice.mochi.theme.MochiMotionScheme
-import ui.feice.mochi.theme.MochiScrollEdge
 import ui.feice.mochi.theme.MochiTheme
-import ui.feice.mochi.theme.MochiTopBarStyle
 import ui.feice.mochi.theme.darkColorScheme
 import ui.feice.mochi.theme.lightColorScheme
 import ui.feice.mochi.theme.mochiGlassMaterials
@@ -80,7 +78,7 @@ private fun HermesMotionTokens.toMochiMotionScheme(): MochiMotionScheme = MochiM
 
 private fun HermesSurfaceTokens.toMochiMaterials(reducedTransparency: Boolean): MochiMaterials {
     if (reducedTransparency) {
-        return MochiMaterials(scrollEdge = MochiScrollEdge.of(MochiTopBarStyle.SolidFade))
+        return MochiMaterials(scrollEdge = null)
     }
     val glassMaterial = MochiGlass(
         style = MochiGlassStyle.Regular,

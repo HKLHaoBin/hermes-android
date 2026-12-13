@@ -72,7 +72,7 @@ def main() -> int:
         "HermesMotionTokens",
         "LocalHermesReducedTransparency",
         "reducedTransparency: Boolean",
-        "MochiTopBarStyle.SolidFade",
+        "MochiMaterials(scrollEdge = null)",
         "mochiGlassMaterials",
     ):
         require(theme_text, needle, "theme source")
