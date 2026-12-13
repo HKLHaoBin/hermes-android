@@ -100,7 +100,7 @@ fun HermesModelControls(
                     ModelControlButton(
                         label = option.displayName,
                         description = "Select ${option.displayName}",
-                        tag = "hermes-model-${option.ref.providerId ?: "none"}-${option.ref.modelId}",
+                        tag = modelControlTag(option.ref),
                         enabled = controlsAvailable && option.ref != current,
                         onClick = {
                             val result = actions.selectModel(
@@ -160,6 +160,17 @@ private fun ThinkingLength.label(): String = name.lowercase().replaceFirstChar {
 
 internal fun modelControlsAvailable(models: ModelInventoryState): Boolean =
     !models.isLoading && models.error.isNullOrBlank()
+
+internal fun modelControlTag(model: io.github.hermesandroid.ui.ModelRef): String = buildString {
+    append("hermes-model|provider-length=")
+    append(model.providerId?.length ?: -1)
+    append(":provider=")
+    append(model.providerId ?: "")
+    append("|model-length=")
+    append(model.modelId.length)
+    append(":model=")
+    append(model.modelId)
+}
 
 private fun actionError(result: HermesChatActionResult, rejected: String): String? = when (result) {
     HermesChatActionResult.APPLIED -> null

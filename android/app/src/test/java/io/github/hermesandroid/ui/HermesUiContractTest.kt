@@ -8,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import io.github.hermesandroid.ui.chat.HermesChatActionDispatcher
 import io.github.hermesandroid.ui.chat.HermesChatActionResult
+import io.github.hermesandroid.ui.chat.modelControlTag
 import io.github.hermesandroid.ui.chat.modelControlsAvailable
 
 class HermesUiContractTest {
@@ -62,6 +63,10 @@ class HermesUiContractTest {
                                     current,
                                     supportedThinkingLengths = ThinkingLength.entries.toSet(),
                                 ),
+                                ModelOption(
+                                    selected,
+                                    supportedThinkingLengths = ThinkingLength.entries.toSet(),
+                                ),
                             ),
                             currentModel = current,
                             defaultModel = default,
@@ -83,7 +88,14 @@ class HermesUiContractTest {
         assertTrue(repository.begin(SetDefaultModelIntent(fence, "default", replacementDefault)))
         assertEquals(
             ApplyResult.APPLIED,
-            repository.apply(DefaultModelSucceeded(fence, "default", replacementDefault)),
+            repository.apply(
+                DefaultModelSucceeded(
+                    fence,
+                    "default",
+                    replacementDefault,
+                    readBackModel = replacementDefault,
+                ),
+            ),
         )
         assertEquals(selected, repository.state.models.currentModel)
         assertEquals(replacementDefault, repository.state.models.defaultModel)
@@ -156,7 +168,7 @@ class HermesUiContractTest {
         )
         assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.LONG)))
         assertEquals(
-            ApplyResult.APPLIED,
+            ApplyResult.REJECTED,
             repository.apply(ThinkingLengthSucceeded(fence, "thinking", ThinkingLength.LONG)),
         )
         assertEquals(ThinkingLength.AUTO, repository.state.models.thinkingLength)
@@ -233,6 +245,18 @@ class HermesUiContractTest {
         )
     }
 
+    @Test
+    fun modelControlTagsPreserveStructuredModelIdentity() {
+        val nullProvider = modelControlTag(ModelRef("a-b"))
+        val namedProvider = modelControlTag(ModelRef("b", "a"))
+        val otherNamedProvider = modelControlTag(ModelRef("b", "ab"))
+
+        assertFalse(nullProvider == namedProvider)
+        assertFalse(namedProvider == otherNamedProvider)
+        assertTrue(nullProvider.contains("provider-length=-1"))
+        assertTrue(namedProvider.contains("provider-length=1"))
+    }
+
     private object FailingModelPort : HermesFeaturePort {
         override fun readSession(intent: ReadSessionIntent): SessionReadResult = error("unused")
 
@@ -251,10 +275,10 @@ class HermesUiContractTest {
             )
 
         override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult =
-            ThinkingLengthFailed(
+            ThinkingLengthSucceeded(
                 intent.fence,
                 intent.operationToken,
-                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "thinking unsupported"),
+                ThinkingLength.LONG,
             )
 
         override fun send(intent: SendMessageIntent): SendResult = error("unused")

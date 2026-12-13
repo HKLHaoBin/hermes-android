@@ -29,14 +29,18 @@ def main() -> int:
         require(state, needle, "typed model state")
     for needle in (
         "SelectModelIntent", "SetDefaultModelIntent", "SetThinkingLengthIntent", "readBackModel",
+        "val readBackModel: ModelRef,",
         "PROVIDER_UNAVAILABLE", "HermesErrorCode.UNSUPPORTED",
         "The selected model does not support this thinking length.",
+        "return if (unsupportedThinkingResult) ApplyResult.REJECTED else ApplyResult.APPLIED",
     ):
         require(port, needle, "typed model port")
     for needle in (
         "fun selectModel", "fun setDefaultModel", "fun setThinkingLength",
         "repository.state.sessionFence != intent.fence", "featurePort.selectModel(intent)",
         "repository.apply(result).toChatResult(result.error)",
+        "unsupportedSuccess = result is io.github.hermesandroid.ui.ThinkingLengthSucceeded",
+        "this == ApplyResult.APPLIED -> HermesChatActionResult.APPLIED",
         "HermesChatActionResult.PROVIDER_UNAVAILABLE",
         "HermesChatActionResult.UNSUPPORTED",
         "error != null -> HermesChatActionResult.REJECTED",
@@ -50,7 +54,8 @@ def main() -> int:
         "Session changed: model control was not applied.", "supportedThinkingLengths",
         "enabled = controlsAvailable && state.models.availableModels.isNotEmpty()",
         "enabled = controlsAvailable && current != null && state.models.defaultModel != current",
-        'tag = "hermes-model-${option.ref.providerId ?: "none"}-${option.ref.modelId}"',
+        "tag = modelControlTag(option.ref)",
+        "provider-length=",
         "modelControlsAvailable(state.models)",
         "internal fun modelControlsAvailable",
     ):
@@ -61,6 +66,7 @@ def main() -> int:
         "defaultModelResultRequiresProviderReadback",
         "modelControlFailuresRemainFailuresAtTheComposeActionBoundary",
         "modelControlsDisableWhileInventoryLoadsOrReportsAnError",
+        "modelControlTagsPreserveStructuredModelIdentity",
     ):
         require(test, needle, "focused contract test")
     if "WebView" in controls or "HermesRuntime" in controls:

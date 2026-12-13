@@ -180,7 +180,7 @@ data class DefaultModelSucceeded(
     override val fence: SessionFence,
     override val operationToken: String,
     val model: ModelRef,
-    val readBackModel: ModelRef = model,
+    val readBackModel: ModelRef,
 ) : DefaultModelResult {
     init {
         require(readBackModel == model) { "default model result must match its read-back value" }
@@ -366,6 +366,8 @@ class InMemoryHermesUiRepository(
         if (!owns(result)) {
             return ApplyResult.REJECTED
         }
+        val unsupportedThinkingResult = result is ThinkingLengthSucceeded &&
+            !isThinkingLengthSupported(result)
 
         currentState = when (result) {
             is SessionReadSucceeded -> mergeSessionRead(result.snapshot, activeOperations[OperationKind.READ]!!.sequence)
@@ -459,7 +461,7 @@ class InMemoryHermesUiRepository(
         }
         activeOperations -= resultKind(result)
         if (result is StopResult) stopTargetOperationToken = null
-        return ApplyResult.APPLIED
+        return if (unsupportedThinkingResult) ApplyResult.REJECTED else ApplyResult.APPLIED
     }
 
     private fun owns(result: HermesFeatureResult): Boolean {
@@ -476,6 +478,12 @@ class InMemoryHermesUiRepository(
         is SendResult -> OperationKind.SEND
         is StopResult -> OperationKind.STOP
     }
+
+    private fun isThinkingLengthSupported(result: ThinkingLengthSucceeded): Boolean =
+        currentState.models.availableModels
+            .firstOrNull { it.ref == currentState.models.currentModel }
+            ?.supportedThinkingLengths
+            ?.contains(result.thinkingLength) == true
 
     private fun mergeSessionRead(snapshot: SessionReadSnapshot, readSequence: Long): HermesUiState {
         fun newer(kind: OperationKind) = (lastOperationSequence[kind] ?: -1L) > readSequence
