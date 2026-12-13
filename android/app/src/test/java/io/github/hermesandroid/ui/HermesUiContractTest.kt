@@ -40,6 +40,7 @@ class HermesUiContractTest {
         val selected = ModelRef("selected", "provider-b")
         val replacementDefault = ModelRef("replacement-default", "provider-c")
 
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
         assertEquals(
             ApplyResult.APPLIED,
             repository.apply(
@@ -58,6 +59,7 @@ class HermesUiContractTest {
                 ),
             ),
         )
+        assertTrue(repository.begin(SelectModelIntent(fence, "select", selected)))
         assertEquals(
             ApplyResult.APPLIED,
             repository.apply(ModelSelectionSucceeded(fence, "select", selected)),
@@ -66,6 +68,7 @@ class HermesUiContractTest {
         assertEquals(default, repository.state.models.defaultModel)
         assertEquals(ThinkingLength.LONG, repository.state.models.thinkingLength)
 
+        assertTrue(repository.begin(SetDefaultModelIntent(fence, "default", replacementDefault)))
         assertEquals(
             ApplyResult.APPLIED,
             repository.apply(DefaultModelSucceeded(fence, "default", replacementDefault)),
@@ -74,6 +77,7 @@ class HermesUiContractTest {
         assertEquals(replacementDefault, repository.state.models.defaultModel)
         assertEquals(ThinkingLength.LONG, repository.state.models.thinkingLength)
 
+        assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.SHORT)))
         assertEquals(
             ApplyResult.APPLIED,
             repository.apply(ThinkingLengthSucceeded(fence, "thinking", ThinkingLength.SHORT)),
@@ -145,6 +149,7 @@ class HermesUiContractTest {
     fun unconfirmedStopPreservesRunningPresentationState() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
         assertEquals(
             ApplyResult.APPLIED,
             repository.apply(
@@ -163,6 +168,7 @@ class HermesUiContractTest {
         val send = SendMessageIntent(fence, "send", "in progress")
         assertTrue(repository.begin(send))
         val before = repository.state
+        assertTrue(repository.begin(StopIntent(fence, "stop")))
         assertEquals(ApplyResult.APPLIED, repository.apply(StopSucceeded(fence, "stop", stopped = false)))
         assertEquals(before, repository.state)
     }
@@ -174,6 +180,35 @@ class HermesUiContractTest {
         val result = SendSucceeded(fence, "late", MessageState("reply", MessageRole.ASSISTANT, "late"))
         assertEquals(ApplyResult.REJECTED, repository.apply(result))
         assertTrue(repository.state.messages.isEmpty())
+    }
+
+    @Test
+    fun staleStopAfterNewSendCannotMutateSuccessor() {
+        val fence = SessionFence("session", 0)
+        val repository = InMemoryHermesUiRepository(
+            HermesUiState(
+                session = SessionState(fence, status = SessionStatus.RUNNING, running = true),
+                messages = listOf(MessageState("stream", MessageRole.ASSISTANT, "partial", MessageStatus.STREAMING)),
+            ),
+        )
+        assertTrue(repository.begin(SendMessageIntent(fence, "old", "old")))
+        assertTrue(repository.begin(StopIntent(fence, "stop", targetOperationToken = "old")))
+        assertTrue(repository.begin(SendMessageIntent(fence, "new", "new")))
+        assertEquals(ApplyResult.REJECTED, repository.apply(StopSucceeded(fence, "stop", stopped = true)))
+        assertEquals("new", repository.state.composer.activeOperationToken)
+        assertEquals(MessageStatus.STREAMING, repository.state.messages.single().status)
+    }
+
+    @Test
+    fun staleNonSendResultAfterNewerOperationIsRejected() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(SelectModelIntent(fence, "old", ModelRef("old"))))
+        assertTrue(repository.begin(SelectModelIntent(fence, "new", ModelRef("new"))))
+        assertEquals(
+            ApplyResult.REJECTED,
+            repository.apply(ModelSelectionSucceeded(fence, "old", ModelRef("old"))),
+        )
     }
 
     @Test

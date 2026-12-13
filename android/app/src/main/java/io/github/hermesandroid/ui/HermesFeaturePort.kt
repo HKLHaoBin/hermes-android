@@ -284,8 +284,12 @@ interface HermesUiRepository {
 class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
 ) : HermesUiRepository {
+    private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
+
     private var nextGeneration = initialState.session?.generation ?: -1L
     private var currentState = initialState
+    private var activeOperations = emptyMap<OperationKind, String>()
+    private var stopTargetOperationToken: String? = null
 
     override val state: HermesUiState
         get() = currentState
@@ -293,6 +297,8 @@ class InMemoryHermesUiRepository(
     override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val fence = SessionFence(sessionId, ++nextGeneration)
+        activeOperations = emptyMap()
+        stopTargetOperationToken = null
         currentState = currentState.copy(
             session = SessionState(
                 fence = fence,
@@ -312,6 +318,20 @@ class InMemoryHermesUiRepository(
 
     override fun begin(intent: HermesFeatureIntent): Boolean {
         if (!isCurrent(intent.fence)) return false
+        val kind = when (intent) {
+            is ReadSessionIntent -> OperationKind.READ
+            is SelectModelIntent -> OperationKind.MODEL
+            is SetDefaultModelIntent -> OperationKind.DEFAULT
+            is SetThinkingLengthIntent -> OperationKind.THINKING
+            is SendMessageIntent -> OperationKind.SEND
+            is StopIntent -> OperationKind.STOP
+        }
+        if (intent is StopIntent) {
+            val currentSend = currentState.composer.activeOperationToken
+            if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
+            stopTargetOperationToken = intent.targetOperationToken ?: currentSend
+        }
+        activeOperations += kind to intent.operationToken
         if (intent is SendMessageIntent) {
             currentState = currentState.copy(
                 composer = currentState.composer.copy(
@@ -328,7 +348,7 @@ class InMemoryHermesUiRepository(
 
     override fun apply(result: HermesFeatureResult): ApplyResult {
         if (!isCurrent(result.fence)) return ApplyResult.STALE_SESSION
-        if (result is SendResult && !matchesActiveSend(result.operationToken)) {
+        if (!owns(result)) {
             return ApplyResult.REJECTED
         }
 
@@ -384,10 +404,12 @@ class InMemoryHermesUiRepository(
                 lastError = result.error,
             )
             is StopSucceeded -> currentState.copy(
-                session = currentState.session?.copy(
-                    status = if (result.stopped) SessionStatus.READY else currentState.session.status,
-                    running = if (result.stopped) false else currentState.session.running,
-                ),
+                session = currentState.session?.let { session ->
+                    session.copy(
+                        status = if (result.stopped) SessionStatus.READY else session.status,
+                        running = if (result.stopped) false else session.running,
+                    )
+                },
                 composer = currentState.composer.copy(
                     isSending = if (result.stopped) false else currentState.composer.isSending,
                     activeOperationToken = if (result.stopped) null else currentState.composer.activeOperationToken,
@@ -404,7 +426,24 @@ class InMemoryHermesUiRepository(
             )
             is StopFailed -> currentState.copy(lastError = result.error)
         }
+        activeOperations -= resultKind(result)
+        if (result is StopResult) stopTargetOperationToken = null
         return ApplyResult.APPLIED
+    }
+
+    private fun owns(result: HermesFeatureResult): Boolean {
+        if (activeOperations[resultKind(result)] != result.operationToken) return false
+        if (result is SendResult && !matchesActiveSend(result.operationToken)) return false
+        return result !is StopResult || stopTargetOperationToken == currentState.composer.activeOperationToken
+    }
+
+    private fun resultKind(result: HermesFeatureResult): OperationKind = when (result) {
+        is SessionReadResult -> OperationKind.READ
+        is ModelSelectionResult -> OperationKind.MODEL
+        is DefaultModelResult -> OperationKind.DEFAULT
+        is ThinkingLengthResult -> OperationKind.THINKING
+        is SendResult -> OperationKind.SEND
+        is StopResult -> OperationKind.STOP
     }
 
     private fun isCurrent(fence: SessionFence): Boolean = currentState.session?.fence == fence
