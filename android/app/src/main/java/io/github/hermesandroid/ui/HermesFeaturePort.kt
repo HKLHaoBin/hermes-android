@@ -428,6 +428,13 @@ class InMemoryHermesUiRepository(
             )
             is StopFailed -> currentState.copy(lastError = result.error)
         }
+        if (result is StopSucceeded && result.stopped) {
+            stopTargetOperationToken?.let { target ->
+                if (activeOperations[OperationKind.SEND]?.token == target) {
+                    activeOperations -= OperationKind.SEND
+                }
+            }
+        }
         activeOperations -= resultKind(result)
         if (result is StopResult) stopTargetOperationToken = null
         return ApplyResult.APPLIED

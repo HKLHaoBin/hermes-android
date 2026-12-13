@@ -200,6 +200,21 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun successfulStopReleasesTargetedSendForReuse() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(SendMessageIntent(fence, "send", "first")))
+        assertTrue(repository.begin(StopIntent(fence, "stop", targetOperationToken = "send")))
+        assertEquals(ApplyResult.APPLIED, repository.apply(StopSucceeded(fence, "stop", stopped = true)))
+        assertTrue(repository.begin(SendMessageIntent(fence, "send", "second")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(SendSucceeded(fence, "send", MessageState("reply", MessageRole.ASSISTANT, "done"))),
+        )
+        assertEquals(listOf("reply"), repository.state.messages.map { it.id })
+    }
+
+    @Test
     fun staleNonSendResultAfterNewerOperationIsRejected() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
