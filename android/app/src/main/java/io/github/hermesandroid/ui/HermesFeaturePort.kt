@@ -7,6 +7,7 @@ enum class HermesErrorCode {
     CONFLICT,
     STALE_RESULT,
     UNSUPPORTED,
+    PROVIDER_UNAVAILABLE,
     FAILED,
 }
 
@@ -179,7 +180,13 @@ data class DefaultModelSucceeded(
     override val fence: SessionFence,
     override val operationToken: String,
     val model: ModelRef,
+    val readBackModel: ModelRef = model,
 ) : DefaultModelResult {
+    init {
+        require(readBackModel == model) { "default model result must match its read-back value" }
+    }
+
+    /** A successful result is only valid after the provider persisted and read back [model]. */
     override val error: HermesFeatureError? = null
 }
 
@@ -373,14 +380,29 @@ class InMemoryHermesUiRepository(
             )
             is ModelSelectionFailed -> currentState.copy(lastError = result.error)
             is DefaultModelSucceeded -> currentState.copy(
-                models = currentState.models.copy(defaultModel = result.model),
+                models = currentState.models.copy(defaultModel = result.readBackModel),
                 lastError = null,
             )
             is DefaultModelFailed -> currentState.copy(lastError = result.error)
-            is ThinkingLengthSucceeded -> currentState.copy(
-                models = currentState.models.copy(thinkingLength = result.thinkingLength),
-                lastError = null,
-            )
+            is ThinkingLengthSucceeded -> {
+                val supported = currentState.models.availableModels
+                    .firstOrNull { it.ref == currentState.models.currentModel }
+                    ?.supportedThinkingLengths
+                    ?.contains(result.thinkingLength) == true
+                if (supported) {
+                    currentState.copy(
+                        models = currentState.models.copy(thinkingLength = result.thinkingLength),
+                        lastError = null,
+                    )
+                } else {
+                    currentState.copy(
+                        lastError = HermesFeatureError(
+                            HermesErrorCode.UNSUPPORTED,
+                            "The selected model does not support this thinking length.",
+                        ),
+                    )
+                }
+            }
             is ThinkingLengthFailed -> currentState.copy(lastError = result.error)
             is SendSucceeded -> currentState.copy(
                 messages = currentState.messages + result.message,

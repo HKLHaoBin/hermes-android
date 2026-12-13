@@ -105,10 +105,14 @@ data class ModelRef(
 data class ModelOption(
     val ref: ModelRef,
     val displayName: String = ref.modelId,
-    val supportsThinking: Boolean = true,
+    /** Empty means that this model does not expose a thinking-length control. */
+    val supportedThinkingLengths: Set<ThinkingLength> = emptySet(),
 ) {
     init {
         require(displayName.isNotBlank()) { "displayName must not be blank" }
+        require(supportedThinkingLengths.all { it in ThinkingLength.entries }) {
+            "supported thinking lengths must be known values"
+        }
     }
 }
 

@@ -3,11 +3,17 @@ package io.github.hermesandroid.ui.chat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.HermesFeatureIntent
+import io.github.hermesandroid.ui.HermesFeatureResult
 import io.github.hermesandroid.ui.HermesFeaturePort
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.SetDefaultModelIntent
+import io.github.hermesandroid.ui.SelectModelIntent
+import io.github.hermesandroid.ui.SetThinkingLengthIntent
 import io.github.hermesandroid.ui.StopIntent
+
 
 /** Injectable presentation input; it exposes only the typed UI contracts to the Compose shell. */
 interface HermesChatStateHolder {
@@ -57,6 +63,25 @@ class HermesChatActionDispatcher(
         return repository.apply(featurePort.stop(intent)).toChatResult()
     }
 
+    fun selectModel(intent: SelectModelIntent): HermesChatActionResult =
+        dispatch(intent) { featurePort -> featurePort.selectModel(intent) }
+
+    fun setDefaultModel(intent: SetDefaultModelIntent): HermesChatActionResult =
+        dispatch(intent) { featurePort -> featurePort.setDefaultModel(intent) }
+
+    fun setThinkingLength(intent: SetThinkingLengthIntent): HermesChatActionResult =
+        dispatch(intent) { featurePort -> featurePort.setThinkingLength(intent) }
+
+    private fun dispatch(
+        intent: HermesFeatureIntent,
+        call: (HermesFeaturePort) -> HermesFeatureResult,
+    ): HermesChatActionResult {
+        if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
+        if (repository.state.sessionFence != intent.fence) return HermesChatActionResult.STALE_SESSION
+        if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
+        return repository.apply(call(featurePort)).toChatResult()
+    }
+
     private fun ApplyResult.toChatResult(): HermesChatActionResult = when (this) {
         ApplyResult.APPLIED -> HermesChatActionResult.APPLIED
         ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION
@@ -77,5 +102,13 @@ fun HermesChatHost(
         state = state,
         actions = actions,
         onOpenConsole = onOpenConsole,
+        modelControls = { surface, nextOperationToken ->
+            HermesModelControls(
+                state = state,
+                actions = actions,
+                surface = surface,
+                nextOperationToken = nextOperationToken,
+            )
+        },
     )
 }

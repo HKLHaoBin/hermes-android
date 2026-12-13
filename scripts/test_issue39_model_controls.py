@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Focused production-source contracts for Issue #39 model controls."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+JAVA = ROOT / "android/app/src/main/java/io/github/hermesandroid"
+UI = JAVA / "ui"
+CHAT = UI / "chat"
+
+
+def require(text: str, needle: str, label: str) -> None:
+    if needle not in text:
+        raise AssertionError(f"{label}: missing {needle!r}")
+
+
+def main() -> int:
+    state = (UI / "HermesUiState.kt").read_text(encoding="utf-8")
+    port = (UI / "HermesFeaturePort.kt").read_text(encoding="utf-8")
+    host = (CHAT / "HermesChatHost.kt").read_text(encoding="utf-8")
+    controls = (CHAT / "HermesModelControls.kt").read_text(encoding="utf-8")
+    shell = (CHAT / "HermesChatShell.kt").read_text(encoding="utf-8")
+    test = (ROOT / "android/app/src/test/java/io/github/hermesandroid/ui/HermesUiContractTest.kt").read_text(encoding="utf-8")
+
+    for needle in ("availableModels", "currentModel", "defaultModel", "supportedThinkingLengths", "thinkingLength"):
+        require(state, needle, "typed model state")
+    for needle in (
+        "SelectModelIntent", "SetDefaultModelIntent", "SetThinkingLengthIntent", "readBackModel",
+        "PROVIDER_UNAVAILABLE", "HermesErrorCode.UNSUPPORTED",
+        "The selected model does not support this thinking length.",
+    ):
+        require(port, needle, "typed model port")
+    for needle in (
+        "fun selectModel", "fun setDefaultModel", "fun setThinkingLength",
+        "repository.state.sessionFence != intent.fence", "featurePort.selectModel(intent)",
+    ):
+        require(host, needle, "production action boundary")
+    for needle in (
+        "HermesModelControls", "hermes-model-picker", "hermes-model-default", "hermes-thinking-",
+        "Provider unavailable: model controls are deferred.",
+        "Session changed: model control was not applied.", "supportedThinkingLengths",
+    ):
+        require(controls, needle, "native model controls")
+    require(shell, "modelControls: (@Composable", "shell extension point")
+    for needle in ("rejectedThinkingLengthPreservesTheLastAcceptedValue", "defaultModelResultRequiresProviderReadback"):
+        require(test, needle, "focused contract test")
+    if "WebView" in controls or "HermesRuntime" in controls:
+        raise AssertionError("model controls must not depend on runtime or WebView APIs")
+
+    print("ISSUE39_STATIC_OK model_controls=typed session_fenced thinking_capabilities=advertised")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

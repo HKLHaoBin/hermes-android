@@ -57,6 +57,7 @@ fun HermesChatShell(
     state: HermesUiState,
     actions: HermesChatActionDispatcher,
     onOpenConsole: () -> Unit,
+    modelControls: (@Composable (Color, () -> String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalHermesTokens.current
@@ -97,6 +98,11 @@ fun HermesChatShell(
             surface = surface,
             onOpenConsole = onOpenConsole,
         )
+
+        modelControls?.invoke(surface) {
+            operationSequence += 1
+            nextOperationToken("model", operationSequence)
+        }
 
         StatusBanner(
             state = state,

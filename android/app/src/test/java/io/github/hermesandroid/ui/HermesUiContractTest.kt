@@ -50,7 +50,16 @@ class HermesUiContractTest {
                     SessionReadSnapshot(
                         SessionState(fence, status = SessionStatus.READY),
                         models = ModelInventoryState(
-                            availableModels = listOf(ModelOption(ModelRef("available"))),
+                            availableModels = listOf(
+                                ModelOption(
+                                    ModelRef("available"),
+                                    supportedThinkingLengths = ThinkingLength.entries.toSet(),
+                                ),
+                                ModelOption(
+                                    current,
+                                    supportedThinkingLengths = ThinkingLength.entries.toSet(),
+                                ),
+                            ),
                             currentModel = current,
                             defaultModel = default,
                             thinkingLength = ThinkingLength.LONG,
@@ -115,6 +124,53 @@ class HermesUiContractTest {
         assertFalse(repository.state.composer.isSending)
         assertNull(repository.state.composer.activeOperationToken)
         assertEquals(listOf("two"), repository.state.messages.map { it.id })
+    }
+
+    @Test
+    fun rejectedThinkingLengthPreservesTheLastAcceptedValue() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val model = ModelRef("reasoning")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SessionReadSucceeded(
+                    fence,
+                    "read",
+                    SessionReadSnapshot(
+                        SessionState(fence, status = SessionStatus.READY),
+                        models = ModelInventoryState(
+                            availableModels = listOf(
+                                ModelOption(model, supportedThinkingLengths = setOf(ThinkingLength.AUTO)),
+                            ),
+                            currentModel = model,
+                            thinkingLength = ThinkingLength.AUTO,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.LONG)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ThinkingLengthSucceeded(fence, "thinking", ThinkingLength.LONG)),
+        )
+        assertEquals(ThinkingLength.AUTO, repository.state.models.thinkingLength)
+        assertEquals(HermesErrorCode.UNSUPPORTED, repository.state.lastError?.code)
+    }
+
+    @Test
+    fun defaultModelResultRequiresProviderReadback() {
+        val fence = SessionFence("session", 0)
+        assertThrows(IllegalArgumentException::class.java) {
+            DefaultModelSucceeded(
+                fence = fence,
+                operationToken = "default",
+                model = ModelRef("requested"),
+                readBackModel = ModelRef("different"),
+            )
+        }
     }
 
     @Test
