@@ -149,7 +149,7 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
         self.assertIn("sent message must carry every confirmed attachment binding", self.port)
         self.assertIn("sent attachment bindings must carry confirmed receipt references", self.port)
         self.assertIn("zero-attachment send cannot carry attachment delivery", self.port)
-        self.assertIn("currentState.composer.attachmentOperations.isEmpty()", self.port)
+        self.assertIn("val clearPreparedAttachments = result.message.attachmentBindings.isEmpty()", self.port)
         self.assertIn("attachmentOperation = currentState.composer.attachmentOperation", self.port)
 
 

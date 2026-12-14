@@ -448,14 +448,13 @@ class InMemoryHermesUiRepository(
             )
             is ThinkingLengthFailed -> currentState.copy(lastError = result.error)
             is SendSucceeded -> {
-                val clearPreparedAttachments = currentState.composer.attachmentOperations.isEmpty() &&
-                    (result.message.attachmentBindings.isEmpty() ||
-                        confirmedAttachmentDeliveryMatches(
-                            result.message,
-                            result.attachmentDelivery,
-                            result.fence,
-                            result.operationToken,
-                        ))
+                val clearPreparedAttachments = result.message.attachmentBindings.isEmpty() ||
+                    confirmedAttachmentDeliveryMatches(
+                        result.message,
+                        result.attachmentDelivery,
+                        result.fence,
+                        result.operationToken,
+                    )
                 currentState.copy(
                     messages = currentState.messages + result.message,
                     session = currentState.session?.copy(
