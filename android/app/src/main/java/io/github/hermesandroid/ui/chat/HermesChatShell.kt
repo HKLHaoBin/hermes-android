@@ -26,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +42,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hermesandroid.ui.ConnectionStatus
+import io.github.hermesandroid.ui.ComposerAttachmentState
+import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.MessageRole
 import io.github.hermesandroid.ui.MessageState
@@ -51,6 +54,7 @@ import io.github.hermesandroid.ui.theme.HermesRadii
 import io.github.hermesandroid.ui.theme.HermesSpacing
 import io.github.hermesandroid.ui.theme.LocalHermesReducedTransparency
 import io.github.hermesandroid.ui.theme.LocalHermesTokens
+import java.util.UUID
 
 @Composable
 fun HermesChatShell(
@@ -59,6 +63,7 @@ fun HermesChatShell(
     onOpenConsole: () -> Unit,
     modelControls: (@Composable (Color, () -> String) -> Unit)? = null,
     modifier: Modifier = Modifier,
+    attachmentHost: HermesChatAttachmentHost? = null,
 ) {
     val tokens = LocalHermesTokens.current
     val reducedTransparency = LocalHermesReducedTransparency.current
@@ -67,22 +72,30 @@ fun HermesChatShell(
         animationSpec = tokens.motion.fadeIn,
         label = "hermes-chat-shell-appearance",
     )
-    var draft by remember(state.composer.draftText) {
-        mutableStateOf(state.composer.draftText)
-    }
+    var localDraft by remember(state.sessionFence) { mutableStateOf<String?>(null) }
+    val composer = actions.composerFor(state)
+    val draft = localDraft ?: composer.draftText
     var actionError by remember { mutableStateOf<String?>(null) }
     var operationSequence by remember { mutableStateOf(0L) }
+    val session = state.session
+    val latestState by rememberUpdatedState(state)
+    val latestActions by rememberUpdatedState(actions)
+    val latestHost by rememberUpdatedState(attachmentHost)
+    var attachmentOperation by remember(session?.fence) { mutableStateOf<AttachmentOperation?>(null) }
+    val attachmentCoordinator = remember(session?.fence) { HermesComposerAttachmentCoordinator() }
+    val attachmentState = attachmentCoordinator.project(composer.attachments)
 
     val colors = tokens.colors
     val surface = tokens.surfaces.surfaceFor(reducedTransparency)
-    val errorText = actionError
-        ?: state.composer.error
+    val errorText = attachmentCoordinator.pickNotice ?: actionError
+        ?: composer.error
         ?: state.lastError?.message
         ?: state.connection.error
-    val session = state.session
     val canStop = session != null && state.composer.activeOperationToken != null &&
         (state.composer.isSending || session.running || session.status == SessionStatus.STOPPING)
-    val canSend = session != null && draft.isNotBlank()
+    val canSend = session != null && draft.isNotBlank() &&
+        attachmentCoordinator.canSend(composer, attachmentOperation) &&
+        (attachmentState.isEmpty() || attachmentHost?.adapter != null)
 
     Column(
         modifier = modifier
@@ -143,19 +156,36 @@ fun HermesChatShell(
             canStop = canStop,
             surface = surface,
             onDraftChanged = {
-                draft = it
+                localDraft = it
                 actionError = null
             },
             onSend = send@{
                 val currentSession = session ?: return@send
+                val current = latestActions.composerFor(latestState)
+                val text = localDraft ?: current.draftText
+                if (text.isBlank() || latestState.sessionFence != currentSession.fence ||
+                    !attachmentCoordinator.canSend(current, attachmentOperation)
+                ) return@send
                 operationSequence += 1
+                localDraft = text
+                val request = attachmentOperation?.let { attachmentCoordinator.request(it, text) }
                 val intent = SendMessageIntent(
                     fence = currentSession.fence,
-                    operationToken = nextOperationToken("send", operationSequence),
-                    text = draft,
+                    operationToken = request?.draft?.operation?.operationToken ?: nextOperationToken("send", operationSequence),
+                    text = text,
+                    attachmentSendRequest = request,
                 )
-                when (actions.send(intent)) {
-                    HermesChatActionResult.APPLIED -> draft = ""
+                val outcome = latestActions.sendDraft(intent, latestHost?.adapter, attachmentCoordinator)
+                when (outcome.action) {
+                    HermesChatActionResult.APPLIED -> {
+                        if (outcome.clearDraft) {
+                            localDraft = ""
+                            attachmentOperation = null
+                            actionError = null
+                        } else {
+                            actionError = "Draft retained: delivery or draft clearance could not be verified."
+                        }
+                    }
                     HermesChatActionResult.DEFERRED -> {
                         actionError = "Send deferred: no live HermesFeaturePort is connected."
                     }
@@ -199,6 +229,28 @@ fun HermesChatShell(
                     HermesChatActionResult.REJECTED -> {
                         actionError = "Stop rejected by the current session state."
                     }
+                }
+            },
+            attachmentState = attachmentState,
+            canRemove = attachmentCoordinator::canRemove,
+            onRemove = attachmentCoordinator::remove,
+            canPick = session != null && attachmentCoordinator.canPick(composer, session.fence),
+            onPickAttachment = pick@{
+                val currentSession = session ?: return@pick
+                val host = attachmentHost ?: return@pick
+                if (host.adapter == null || !actions.isCurrent(currentSession.fence)) return@pick
+                val current = latestActions.composerFor(latestState)
+                if (!attachmentCoordinator.canPick(current, currentSession.fence)) return@pick
+                val operation = attachmentCoordinator.retryOperation(current, currentSession.fence)
+                    ?: attachmentOperation
+                    ?: AttachmentOperation(currentSession.sessionId, "compose-attachment-${UUID.randomUUID()}")
+                attachmentOperation = operation
+                host.requestContentUri selected@{ uri ->
+                    if (latestState.sessionFence != currentSession.fence || !latestActions.isCurrent(currentSession.fence) ||
+                        attachmentOperation != operation || latestActions.composerFor(latestState) != current
+                    ) return@selected
+                    val adapter = latestHost?.adapter ?: return@selected
+                    attachmentCoordinator.select(adapter, operation, uri, current)
                 }
             },
         )
@@ -367,9 +419,29 @@ private fun Composer(
     onDraftChanged: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    attachmentState: List<ComposerAttachmentState>,
+    canRemove: (ComposerAttachmentState) -> Boolean,
+    onRemove: (ComposerAttachmentState) -> Unit,
+    canPick: Boolean,
+    onPickAttachment: () -> Unit,
 ) {
     val tokens = LocalHermesTokens.current
     Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
+        attachmentState.forEach { attachment ->
+            BasicText(
+                text = "${attachment.filename}: ${attachment.status.name.lowercase()}" +
+                    (attachment.failureCode?.let { " ($it)" } ?: ""),
+                modifier = Modifier.testTag("hermes-chat-attachment-${attachment.selectionId}"),
+                style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
+            )
+            if (canRemove(attachment)) {
+                ActionButton(
+                    label = "Remove", description = "Remove failed pick ${attachment.filename}",
+                    tag = "hermes-chat-remove-${attachment.selectionId}", enabled = true,
+                    onClick = { onRemove(attachment) }, surface = surface,
+                )
+            }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -400,6 +472,14 @@ private fun Composer(
                     maxLines = 8,
                 )
             }
+            ActionButton(
+                label = "📎",
+                description = "Add attachment",
+                tag = "hermes-chat-attachment",
+                enabled = canPick,
+                onClick = onPickAttachment,
+                surface = surface,
+            )
             ActionButton(
                 label = "Send",
                 description = "Send message",

@@ -382,7 +382,7 @@ class InMemoryHermesUiRepository(
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null
             currentState = currentState.copy(
-                composer = currentState.composer.copy(
+                composer = currentState.composer.withAttachmentDraft(intent.attachmentSendRequest?.draft).copy(
                     isSending = true,
                     activeOperationToken = intent.operationToken,
                     attachmentOperation = if (replacesAttachmentState) {
@@ -471,7 +471,7 @@ class InMemoryHermesUiRepository(
                         status = SessionStatus.READY,
                         running = false,
                     ),
-                    composer = currentState.composer.copy(
+                    composer = currentState.composer.afterAttachmentSend(result, shouldClearPreparedAttachments).copy(
                         isSending = false,
                         activeOperationToken = null,
                         attachmentOperation = if (shouldClearPreparedAttachments) {
@@ -490,7 +490,7 @@ class InMemoryHermesUiRepository(
                 )
             }
             is SendFailed -> currentState.copy(
-                composer = currentState.composer.copy(
+                composer = currentState.composer.afterAttachmentSend(result).copy(
                     isSending = false,
                     activeOperationToken = null,
                     attachmentOperation = currentState.composer.attachmentOperation,
