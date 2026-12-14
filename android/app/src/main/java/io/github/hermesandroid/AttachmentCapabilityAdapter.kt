@@ -332,7 +332,7 @@ data class AttachmentDraft(
 }
 
 /** Complete attachment input for the single send boundary. */
-data class AttachmentSendRequest(
+class AttachmentSendRequest(
     val draft: AttachmentDraft,
     prepared: List<PreparedAttachment>,
 ) {
