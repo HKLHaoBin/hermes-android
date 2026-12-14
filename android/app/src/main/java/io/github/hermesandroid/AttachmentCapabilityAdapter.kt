@@ -330,6 +330,24 @@ data class AttachmentDraft(
     }
 }
 
+/** Complete attachment input for the single send boundary. */
+data class AttachmentSendRequest(
+    val draft: AttachmentDraft,
+    prepared: List<PreparedAttachment>,
+) {
+    val prepared: List<PreparedAttachment> = Collections.unmodifiableList(prepared.toList())
+
+    init {
+        require(draft.attachments.isNotEmpty()) { "attachment send requires attachments" }
+        require(this.prepared.size == draft.attachments.size) {
+            "attachment send prepared count mismatch"
+        }
+        require(this.prepared.map { it.envelope } == draft.attachments) {
+            "attachment send prepared envelope mismatch"
+        }
+    }
+}
+
 enum class AttachmentFailureCode(val value: String) {
     INVALID_REQUEST("invalid_request"),
     UNSUPPORTED_URI("unsupported_uri"),
@@ -682,10 +700,8 @@ class InMemoryAttachmentDeliveryStore : AttachmentDeliveryStore {
 interface AttachmentCapabilityAdapter {
     fun prepare(operation: AttachmentOperation, uri: Uri): AttachmentPreparationResult
 
-    fun deliver(
-        draft: AttachmentDraft,
-        prepared: List<PreparedAttachment>,
-    ): AttachmentDeliveryResult
+    /** The sole attachment send operation; it submits at most one turn. */
+    fun send(request: AttachmentSendRequest): AttachmentDeliveryResult
 }
 
 /**
@@ -704,10 +720,9 @@ class AndroidAttachmentCapabilityAdapter(
         uri: Uri,
     ): AttachmentPreparationResult = source.prepare(operation, uri)
 
-    override fun deliver(
-        draft: AttachmentDraft,
-        prepared: List<PreparedAttachment>,
-    ): AttachmentDeliveryResult {
+    override fun send(request: AttachmentSendRequest): AttachmentDeliveryResult {
+        val draft = request.draft
+        val prepared = request.prepared
         val identities = draft.attachments.map { it.identity }
         val validationError = validatePrepared(draft, prepared)
         if (validationError != null) {

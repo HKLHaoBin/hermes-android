@@ -1,5 +1,10 @@
 package io.github.hermesandroid.ui
 
+import io.github.hermesandroid.AttachmentDeliveryResult
+import io.github.hermesandroid.AttachmentDeliveryState
+import io.github.hermesandroid.AttachmentOperation
+import io.github.hermesandroid.AttachmentSendRequest
+
 /** Stable, typed error information exposed to the presentation layer. */
 enum class HermesErrorCode {
     INVALID_REQUEST,
@@ -71,6 +76,8 @@ data class SendMessageIntent(
     override val operationToken: String,
     val text: String,
     val attachmentOperation: AttachmentOperationBinding? = null,
+    /** Prepared bytes are retained until this send-boundary call. */
+    val attachmentSendRequest: AttachmentSendRequest? = null,
 ) : HermesFeatureIntent {
     init {
         requireOperationToken()
@@ -81,6 +88,14 @@ data class SendMessageIntent(
             }
             require(binding.operationToken == operationToken) {
                 "attachment operation binding does not match the intent token"
+            }
+        }
+        attachmentSendRequest?.let { request ->
+            require(request.draft.operation == AttachmentOperation(fence.sessionId, operationToken)) {
+                "attachment send request operation does not match the intent"
+            }
+            require(request.draft.text == text) {
+                "attachment send request text does not match the intent"
             }
         }
     }
@@ -117,6 +132,16 @@ data class SessionReadSnapshot(
             }
         }
         composer.attachmentOperation?.let { binding ->
+            require(binding.sessionId == session.sessionId) {
+                "composer attachment session binding does not match the snapshot session"
+            }
+            composer.activeOperationToken?.let { activeToken ->
+                require(binding.operationToken == activeToken) {
+                    "composer attachment operation binding does not match the active operation"
+                }
+            }
+        }
+        composer.attachmentOperations.forEach { binding ->
             require(binding.sessionId == session.sessionId) {
                 "composer attachment session binding does not match the snapshot session"
             }
@@ -211,6 +236,7 @@ data class SendSucceeded(
     override val fence: SessionFence,
     override val operationToken: String,
     val message: MessageState,
+    val attachmentDelivery: AttachmentDeliveryResult? = null,
 ) : SendResult {
     override val error: HermesFeatureError? = null
 
@@ -221,6 +247,31 @@ data class SendSucceeded(
         require(message.attachmentBindings.all { it.operationToken == operationToken }) {
             "sent message attachment operation binding does not match the result operation"
         }
+        attachmentDelivery?.let { delivery ->
+            require(delivery.operation == AttachmentOperation(fence.sessionId, operationToken)) {
+                "sent attachment delivery operation does not match the result"
+            }
+            require(delivery.state == AttachmentDeliveryState.CONFIRMED) {
+                "send success requires confirmed attachment delivery"
+            }
+            require(message.attachmentBindings.size == delivery.identities.size) {
+                "sent message must carry every confirmed attachment binding"
+            }
+            require(delivery.identities.all { identity ->
+                val receipt = delivery.uploadReceipts.firstOrNull { it.identity == identity }
+                message.attachmentBindings.any { binding ->
+                    binding.sessionId == fence.sessionId &&
+                        binding.operationToken == operationToken &&
+                        binding.attachmentId == identity.attachmentId &&
+                        binding.remoteReference == receipt?.remoteReference
+                }
+            }) {
+                "sent attachment bindings must carry confirmed receipt references"
+            }
+        }
+        require(message.attachmentBindings.none { it.remoteReference != null } || attachmentDelivery != null) {
+            "remote attachment references require confirmed delivery"
+        }
     }
 }
 
@@ -228,7 +279,19 @@ data class SendFailed(
     override val fence: SessionFence,
     override val operationToken: String,
     override val error: HermesFeatureError,
-) : SendResult
+    val attachmentDelivery: AttachmentDeliveryResult? = null,
+) : SendResult {
+    init {
+        attachmentDelivery?.let { delivery ->
+            require(delivery.operation == AttachmentOperation(fence.sessionId, operationToken)) {
+                "failed attachment delivery operation does not match the result"
+            }
+            require(delivery.state != AttachmentDeliveryState.CONFIRMED) {
+                "failed send cannot carry confirmed attachment delivery"
+            }
+        }
+    }
+}
 
 sealed interface StopResult : HermesFeatureResult
 
@@ -346,6 +409,13 @@ class InMemoryHermesUiRepository(
                     isSending = true,
                     activeOperationToken = intent.operationToken,
                     attachmentOperation = intent.attachmentOperation,
+                    attachmentOperations = intent.attachmentSendRequest?.prepared?.map { prepared ->
+                        AttachmentOperationBinding(
+                            sessionId = intent.fence.sessionId,
+                            operationToken = intent.operationToken,
+                            attachmentId = prepared.envelope.identity.attachmentId,
+                        )
+                    } ?: emptyList(),
                     error = null,
                 ),
                 lastError = null,
@@ -392,6 +462,7 @@ class InMemoryHermesUiRepository(
                     isSending = false,
                     activeOperationToken = null,
                     attachmentOperation = null,
+                    attachmentOperations = emptyList(),
                     error = null,
                 ),
                 lastError = null,
@@ -401,6 +472,7 @@ class InMemoryHermesUiRepository(
                     isSending = false,
                     activeOperationToken = null,
                     attachmentOperation = null,
+                    attachmentOperations = currentState.composer.attachmentOperations,
                     error = result.error.message,
                 ),
                 lastError = result.error,
@@ -416,6 +488,7 @@ class InMemoryHermesUiRepository(
                     isSending = if (result.stopped) false else currentState.composer.isSending,
                     activeOperationToken = if (result.stopped) null else currentState.composer.activeOperationToken,
                     attachmentOperation = if (result.stopped) null else currentState.composer.attachmentOperation,
+                    attachmentOperations = currentState.composer.attachmentOperations,
                 ),
                 messages = if (result.stopped) currentState.messages.map { message ->
                     if (message.status == MessageStatus.STREAMING) {

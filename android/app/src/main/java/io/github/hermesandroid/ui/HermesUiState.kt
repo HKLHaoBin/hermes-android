@@ -62,17 +62,24 @@ enum class MessageStatus {
     STOPPED,
 }
 
-/** A future attachment reference only. This contract deliberately has no upload API. */
+/** A confirmed attachment reference published only after the send boundary. */
 data class AttachmentOperationBinding(
     val sessionId: String,
     val operationToken: String,
     val attachmentId: String? = null,
+    val remoteReference: String? = null,
 ) {
     init {
         require(sessionId.isNotBlank()) { "attachment sessionId must not be blank" }
         require(operationToken.isNotBlank()) { "attachment operationToken must not be blank" }
         require(attachmentId == null || attachmentId.isNotBlank()) {
             "attachmentId must not be blank when present"
+        }
+        require(remoteReference == null || remoteReference.isNotBlank()) {
+            "remoteReference must not be blank when present"
+        }
+        require(remoteReference == null || attachmentId != null) {
+            "remoteReference requires attachmentId"
         }
     }
 }
@@ -179,14 +186,31 @@ data class TerminalState(
     val error: String? = null,
 )
 
-/** Composer state includes only the binding needed by a future attachment operation. */
+/** Composer state retains the current send operation and every prepared attachment. */
 data class ComposerState(
     val draftText: String = "",
     val isSending: Boolean = false,
     val activeOperationToken: String? = null,
     val attachmentOperation: AttachmentOperationBinding? = null,
+    val attachmentOperations: List<AttachmentOperationBinding> = emptyList(),
     val error: String? = null,
-)
+) {
+    init {
+        attachmentOperations.forEach { binding ->
+            require(binding.sessionId.isNotBlank()) {
+                "composer attachment sessionId must not be blank"
+            }
+            require(binding.operationToken.isNotBlank()) {
+                "composer attachment operationToken must not be blank"
+            }
+        }
+        attachmentOperation?.let { primary ->
+            require(attachmentOperations.isEmpty() || attachmentOperations.contains(primary)) {
+                "primary composer attachment must belong to attachmentOperations"
+            }
+        }
+    }
+}
 
 /** Immutable presentation snapshot consumed by a future Compose/ViewModel layer. */
 data class HermesUiState(
