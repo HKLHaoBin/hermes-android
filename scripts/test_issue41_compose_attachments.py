@@ -154,6 +154,19 @@ draft_text = COORD[COORD.index("fun draftText("):COORD.index("var pickNotice")]
 for needle in ("justCleared", "retryBatch(composer)", "return composer.draftText", "editedText ?: composer.draftText"):
     require(draft_text, needle, "only recover eligible text after implicit clearance")
 require(picker, "if (editedText == null || justCleared) editedText = draftText(composer)", "retain displayed retry text")
+require(draft_text, "boundBatch(composer)", "display preserved text independently of retry permission")
+require(draft_text, "!in clearedOperations", "do not recover a cleared operation")
+for needle in ("retryOf == null", "item.status == ComposerAttachmentStatus.READY", "it.conflict === item",
+               "retained == null", "it.conflict ?: it.item"):
+    require(picker, needle, "only a live local conflict can be removed")
+require(admission, "hasAttachmentCustody() && attachmentOwner.coordinator.operation != null", "no plain conflict admission")
+disposition = UI_TEST[UI_TEST.index("fun distinctPreservedDraft"):UI_TEST.index("fun clearanceAllowsAnotherReleasedDraft")]
+for needle in ("AttachmentDeliveryResult.Uncertain", "AttachmentDeliveryResult.Unsupported", "AttachmentDraftRetention.PRESERVED",
+               "live === owner", "assertEquals(edit ?: draft.text, live.draftText(current))", "assertFalse(live.canSend(current, batch))",
+               "localReadyConflictNeedsExplicitRemoval", "assertFalse(repo.begin(plain))", "picks.remove(conflicts.first().copy())",
+               "assertEquals(batch, picks.retryOperation(recreated, pickFence))", "assertTrue(picks.canDispatch(recreated, draft, picks.files()))",
+               "assertFalse(picks.canDispatch(recreated, draft, draft.attachments))"):
+    require(disposition, needle, "recover the retained draft without replay or merging local files")
 restored = UI_TEST[UI_TEST.index("fun clearanceAllowsAnotherReleasedDraft"):UI_TEST.index("fun readAdmittedDuringAttachmentRetry")]
 for needle in ('listOf(null, "", "my edit")', 'assertEquals("", picks.draftText(failed))',
                'assertEquals("restored", picks.draftText(current))', "picks.add(replacement, current)",

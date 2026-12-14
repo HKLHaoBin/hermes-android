@@ -88,7 +88,13 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         val source: String,
         val prepared: T? = null,
         val retryOf: ComposerAttachmentState? = null,
-    )
+    ) {
+        // Stable removal handle for a local file only. Keep the prepared file until explicit removal.
+        val conflict = if (retryOf == null && prepared != null && item.status == ComposerAttachmentStatus.READY) {
+            item.copy(selectionId = "local-${item.selectionId}", status = ComposerAttachmentStatus.FAILED,
+                failureCode = "remove to retry restored draft")
+        } else null
+    }
 
     private var selections by mutableStateOf(emptyList<Selection<T>>())
     private var retained by mutableStateOf<ComposerState?>(null)
@@ -110,6 +116,12 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
             if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText
             val retry = retryBatch(composer)
             if (retry != null && (operation == null || operation == retry)) return composer.draftText
+            // Showing a retained outcome does not grant permission to submit it again.
+            if (composer.attachments.all {
+                    it.status == ComposerAttachmentStatus.UNCERTAIN || it.status == ComposerAttachmentStatus.UNSUPPORTED ||
+                        it.status == ComposerAttachmentStatus.CONFIRMED
+                } && boundBatch(composer)?.let { it !in clearedOperations } == true
+            ) return composer.draftText
         }
         return editedText ?: composer.draftText
     }
@@ -166,10 +178,14 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
                 it.status != ComposerAttachmentStatus.FAILED || it.remoteReference != null ||
                     it.failureCode != AttachmentFailureCode.DRAFT_SAVE_FAILED.value
             }) return null
+        return boundBatch(composer, requireUnuploaded = true)
+    }
+
+    private fun boundBatch(composer: ComposerState, requireUnuploaded: Boolean = false): AttachmentOperation? {
         val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
         val ids = composer.attachments.mapNotNull { it.attachmentId }.toSet()
         if (ids.size != composer.attachments.size || bindings.size != ids.size ||
-            bindings.any { it.remoteReference != null } || bindings.map { it.attachmentId }.toSet() != ids) return null
+            (requireUnuploaded && bindings.any { it.remoteReference != null }) || bindings.map { it.attachmentId }.toSet() != ids) return null
         return bindings.map { AttachmentOperation(it.sessionId, it.operationToken) }.distinct().singleOrNull()
     }
 
@@ -184,6 +200,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         if (held != null && retryBatch(held) == null && held.attachmentOperations.toSet() == composer.attachmentOperations.toSet()) {
             return selections.map { it.item }
         }
+        val local = operation
+        if (held == null && local != null && !composer.isSending && composer.activeOperationToken == null &&
+            retryBatch(composer)?.let { it.sessionId == local.sessionId && it != local } == true
+        ) return composer.attachments + selections.map { it.conflict ?: it.item }
         return (unresolved(composer) + selections.map { it.item }).distinct()
     }
 
@@ -198,10 +218,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         (fresh(effective(composer)) || retryOperation(composer, fence) != null)
 
     fun canRemove(item: ComposerAttachmentState): Boolean = item.status == ComposerAttachmentStatus.FAILED &&
-        selections.any { it.item === item && it.prepared == null }
+        selections.any { (it.item === item && it.prepared == null) || (retained == null && it.conflict === item) }
 
     fun remove(item: ComposerAttachmentState) {
-        if (canRemove(item)) selections = selections.filterNot { it.item === item }
+        if (canRemove(item)) selections = selections.filterNot { it.item === item || it.conflict === item }
     }
 
     fun pick(

@@ -387,9 +387,10 @@ class InMemoryHermesUiRepository(
             is StopIntent -> OperationKind.STOP
         }
         if (activeOperations[kind]?.token == intent.operationToken) return false
-        // A restored retry owns its attachments even before the first picker callback.
+        // A conflicting local pick masks retryOperation, but cannot release repository custody.
         if (intent is SendMessageIntent && intent.attachmentOperation == null && intent.attachmentSendRequest == null &&
-            attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null
+            (attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null ||
+                (hasAttachmentCustody() && attachmentOwner.coordinator.operation != null))
         ) return false
         if (intent is StopIntent) {
             val currentSend = currentState.composer.activeOperationToken

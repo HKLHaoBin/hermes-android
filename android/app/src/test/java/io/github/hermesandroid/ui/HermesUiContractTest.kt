@@ -1227,6 +1227,118 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun distinctPreservedDraftIsVisibleAfterClearanceButCannotReplay() {
+        val item = file("one")
+        val ids = listOf(item.identity)
+        val draft = AttachmentDraft(batch, "preserved text", listOf(item))
+        val receipts = ids.map { AttachmentUploadReceipt(batch, it, "ref", it.size, it.sha256) }
+        val session = SessionState(pickFence)
+        val old = batch.copy(operationToken = "cleared")
+        val previous = item.copy(operation = old, identity = item.identity.copy(operation = old))
+        val sent = AttachmentDraft(old, "sent", listOf(previous))
+        val oldIds = listOf(previous.identity)
+        val cleared = sent.sendResult(pickFence, AttachmentDeliveryResult.Confirmed(old, oldIds,
+            oldIds.map { AttachmentUploadReceipt(old, it, "old-ref", it.size, it.sha256) },
+            AttachmentTurnReference(old, oldIds, "old-turn"), AttachmentDraftRetention.CLEARED))
+        for (delivery in listOf(
+            AttachmentDeliveryResult.Uncertain(batch, ids, AttachmentFailureCode.TURN_UNCERTAIN),
+            AttachmentDeliveryResult.Unsupported(batch, ids, AttachmentFailureCode.CAPABILITY_UNSUPPORTED),
+            AttachmentDeliveryResult.Confirmed(batch, ids, receipts, AttachmentTurnReference(batch, ids, "turn"),
+                AttachmentDraftRetention.PRESERVED),
+        )) {
+            val restored = applyDraft(draft, draft.sendResult(pickFence, delivery))
+            val admitted = ComposerState(attachmentOperations = listOf(
+                AttachmentOperationBinding(old.sessionId, old.operationToken, previous.identity.attachmentId),
+            )).withAttachmentDraft(sent)
+            val repo = InMemoryHermesUiRepository(HermesUiState(session = session, composer = admitted))
+            assertTrue(repo.begin(SendMessageIntent(pickFence, old.operationToken, sent.text)))
+            assertEquals(ApplyResult.APPLIED, repo.apply(cleared))
+            val owner = repo.attachmentOwner.coordinator
+            owner.finish(cleared, cleared.clearsDraft(sent))
+            assertEquals("", owner.draftText(admitted))
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, "restore")))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "restore",
+                SessionReadSnapshot(session, composer = restored))))
+            for (edit in listOf(null, "edited", "")) {
+                if (edit != null) owner.editedText = edit
+                val actions = HermesChatActionDispatcher(repo, FailingModelPort)
+                val live = requireNotNull(actions.attachmentsFor(pickFence))
+                assertTrue(live === owner)
+                val current = actions.composerFor(repo.state)
+                assertEquals(edit ?: draft.text, live.draftText(current))
+                assertEquals(restored.attachments, live.project(current))
+                assertFalse(live.canRemove(live.project(current).single()))
+                assertFalse(live.canPick(current, pickFence))
+                assertFalse(live.canSend(current, batch))
+                assertEquals(HermesChatActionResult.REJECTED, actions.send(SendMessageIntent(pickFence, "plain", draft.text)))
+            }
+            assertTrue(repo.state.messages.isEmpty())
+        }
+    }
+
+    @Test
+    fun localReadyConflictNeedsExplicitRemovalBeforeExactReleasedRetry() {
+        val draft = AttachmentDraft(batch, "restored", listOf(file("one"), file("two")))
+        val ids = draft.attachments.map { it.identity }
+        val failed = applyDraft(draft, draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, ids,
+            AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN)))
+        val session = SessionState(pickFence)
+        val repo = InMemoryHermesUiRepository(HermesUiState(session = session))
+        assertTrue(repo.begin(ReadSessionIntent(pickFence, "delayed")))
+        val local = batch.copy(operationToken = "local")
+        val owner = repo.attachmentOwner.coordinator
+        owner.pick(local, "content://picker/local", "local", repo.state.composer) { Pick.Failed("read") }
+        // Use the actual selection rules with envelopes instead of constructing Android Uri values.
+        val picks = Picks()
+        val files = draft.attachments.map { it.copy(operation = local, identity = it.identity.copy(operation = local)) }
+        files.forEach { picks.add(it, repo.state.composer) }
+        val (stale, prepared) = requireNotNull(picks.request("local text"))
+        assertTrue(picks.project(repo.state.composer).none { picks.canRemove(it) })
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "delayed",
+            SessionReadSnapshot(session, composer = failed))))
+        val actions = HermesChatActionDispatcher(repo, FailingModelPort)
+        val current = actions.composerFor(repo.state)
+        assertEquals(failed, current)
+        assertTrue(actions.attachmentsFor(pickFence) === owner)
+        assertNull(owner.retryOperation(current, pickFence))
+        val plain = SendMessageIntent(pickFence, "plain", draft.text)
+        assertFalse(repo.begin(plain))
+        assertEquals(HermesChatActionResult.REJECTED, actions.send(plain))
+        owner.remove(owner.project(current).single { owner.canRemove(it) })
+        assertEquals(batch, owner.retryOperation(current, pickFence))
+        assertEquals(files, picks.files())
+        assertEquals(draft.text, picks.draftText(current))
+        assertFalse(picks.canDispatch(current, stale, prepared))
+        assertFalse(picks.canDispatch(current, null, null))
+        assertFalse(picks.canPick(current, pickFence))
+        val rows = picks.project(current)
+        assertEquals(failed.attachments, rows.filterNot { picks.canRemove(it) })
+        val conflicts = rows.filter { picks.canRemove(it) }
+        assertEquals(files.size, conflicts.size)
+        picks.remove(conflicts.first().copy())
+        picks.remove(failed.attachments.first())
+        assertEquals(files, picks.files())
+        picks.remove(conflicts.first())
+        val recreated = HermesChatActionDispatcher(repo, FailingModelPort).composerFor(repo.state)
+        assertFalse(picks.canPick(recreated, pickFence))
+        picks.remove(picks.project(recreated).single { picks.canRemove(it) })
+        assertEquals(failed.attachments, picks.project(recreated))
+        assertEquals(batch, picks.retryOperation(recreated, pickFence))
+        assertFalse(picks.canDispatch(recreated, null, null))
+        picks.add(draft.attachments.first(), recreated)
+        assertFalse(picks.canSend(recreated, batch))
+        picks.add(draft.attachments.last(), recreated)
+        assertTrue(picks.project(recreated).none { picks.canRemove(it) })
+        assertTrue(picks.canDispatch(recreated, draft, picks.files()))
+        val success = draft.sendResult(pickFence, AttachmentDeliveryResult.Confirmed(batch, ids,
+            ids.map { AttachmentUploadReceipt(batch, it, "ref-${it.attachmentId}", it.size, it.sha256) },
+            AttachmentTurnReference(batch, ids, "turn"), AttachmentDraftRetention.CLEARED))
+        picks.finish(success, success.clearsDraft(draft))
+        assertFalse(picks.canDispatch(recreated, draft, draft.attachments))
+        assertTrue(picks.project(recreated).isEmpty())
+    }
+
+    @Test
     fun clearanceAllowsAnotherReleasedDraftButNeverOverridesAnExplicitEdit() {
         val item = file("one")
         val original = AttachmentDraft(batch, "sent", listOf(item))
