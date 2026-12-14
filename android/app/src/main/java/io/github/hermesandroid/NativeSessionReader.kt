@@ -47,8 +47,8 @@ internal class NativeSessionReader(
     private val cookieValue = cookie.substringAfter('=', "")
 
     @WorkerThread
-    fun listSessions(): NativeSessionListResult = read({ NativeSessionListResult.Failed(it) }) {
-        val root = get("/api/sessions")
+    fun listSessions(): NativeSessionListResult = read({ NativeSessionListResult.Failed(it) }) { request ->
+        val root = get("/api/sessions", request)
         val seen = mutableSetOf<String>()
         val rows = root.array("sessions").map { item ->
             val row = item.record()
@@ -66,10 +66,10 @@ internal class NativeSessionReader(
     @WorkerThread
     fun readSession(intent: ReadSessionIntent): SessionReadResult = read({ error ->
         SessionReadFailed(intent.fence, intent.operationToken, error)
-    }) {
+    }) { request ->
         val id = validId(intent.sessionId)
         val encoded = URLEncoder.encode(id, "UTF-8")
-        val root = get("/api/session?session_id=$encoded&messages=1")
+        val root = get("/api/session?session_id=$encoded&messages=1", request)
         val session = if ("session" in root) {
             require("messages" !in root)
             if ("session_id" in root || "id" in root) match(root.identity(), id)
@@ -103,21 +103,42 @@ internal class NativeSessionReader(
         SessionReadSucceeded(intent.fence, intent.operationToken, SessionReadSnapshot(state, messages))
     }
 
-    private fun <T> read(failed: (HermesFeatureError) -> T, project: () -> T): T = try {
-        require(admitted.phase == HermesRuntime.Phase.RUNNING && admitted.port in 1..65535)
-        require(admitted.startedAt > 0 && admitted.runtimeJobId.isNotBlank())
-        require(cookie.startsWith("hermes_session=") && cookieValue.isNotEmpty())
-        require(admitted.token.isNotEmpty() && admitted.token.all { it in '!'..'~' })
-        require(cookie.all { it in '!'..'~' })
-        requireCurrent()
-        val result = project()
-        requireCurrent()
-        result
+    private fun <T> read(failed: (HermesFeatureError) -> T, project: (Request) -> T): T = try {
+        val request = Request(requestTimeoutMillis)
+        val task = network.submit<T> {
+            request.remaining()
+            requireAdmitted()
+            requireCurrent()
+            val result = project(request)
+            requireCurrent()
+            request.remaining()
+            result
+        }
+        try {
+            task.get(request.remaining(), TimeUnit.NANOSECONDS).also { request.remaining() }
+        } catch (failure: ExecutionException) {
+            // Preserve StaleSession from both runtime fences and session identity checks.
+            throw (failure.cause ?: failure)
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        } finally {
+            // Never interrupt a socket operation or disconnect on the waiting thread.
+            if (task.cancel(false)) request.cancel()
+        }
     } catch (_: StaleSession) {
         failed(HermesFeatureError(HermesErrorCode.STALE_RESULT, "Session or runtime changed"))
     } catch (_: Exception) {
         // Neither HTTP errors nor parser/transport exceptions are presentation data.
         failed(HermesFeatureError(HermesErrorCode.FAILED, "Session data unavailable"))
+    }
+
+    private fun requireAdmitted() {
+        require(admitted.phase == HermesRuntime.Phase.RUNNING && admitted.port in 1..65535)
+        require(admitted.startedAt > 0 && admitted.runtimeJobId.isNotBlank())
+        require(cookie.startsWith("hermes_session=") && cookieValue.isNotEmpty())
+        require(admitted.token.isNotEmpty() && admitted.token.all { it in '!'..'~' })
+        require(cookie.all { it in '!'..'~' })
     }
 
     private class StaleSession : Exception()
@@ -174,22 +195,12 @@ internal class NativeSessionReader(
             (pending != null && pending != "") || nonterminal
     }
 
-    private fun get(path: String): Map<*, *> {
-        val request = Request(requestTimeoutMillis)
-        val task = network.submit<ByteArray> { fetch(path, request) }
-        val bytes = try {
-            task.get(request.remaining(), TimeUnit.NANOSECONDS).also { request.remaining() }
-        } catch (failure: ExecutionException) {
-            // Preserve StaleSession from the pre-header generation fence.
-            throw (failure.cause ?: failure)
-        } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw interrupted
-        } finally {
-            // Never interrupt a socket operation or disconnect on the waiting thread.
-            if (task.cancel(false)) request.cancel()
-        }
-        return SessionJson(bytes.decodeToString(throwOnInvalidSequence = true)).parse().record()
+    private fun get(path: String, request: Request): Map<*, *> {
+        val bytes = fetch(path, request)
+        request.remaining()
+        val root = SessionJson(bytes.decodeToString(throwOnInvalidSequence = true)).parse().record()
+        request.remaining()
+        return root
     }
 
     private class Request(timeoutMillis: Long) {

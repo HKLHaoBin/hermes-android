@@ -83,10 +83,10 @@ class NativeSessionSourceTests(unittest.TestCase):
         self.assertIn("!it.bodyOpened && it.closed", FIXTURES)
 
     def test_single_deadline_includes_blocking_headers_and_body(self):
-        caller = READER.split('private fun get(path:', 1)[1].split('private class Request', 1)[0]
-        ordered = ['val request = Request(requestTimeoutMillis)', 'network.submit<ByteArray> { fetch(path, request) }',
+        caller = READER.split('private fun <T> read(', 1)[1].split('private fun requireAdmitted', 1)[0]
+        ordered = ['val request = Request(requestTimeoutMillis)', 'network.submit<T> {', 'val result = project(request)',
                    'task.get(request.remaining(), TimeUnit.NANOSECONDS).also { request.remaining() }',
-                   'if (task.cancel(false)) request.cancel()', 'SessionJson(bytes']
+                   'if (task.cancel(false)) request.cancel()']
         positions = [caller.index(marker) for marker in ordered]
         self.assertEqual(positions, sorted(positions))
         self.assertNotIn('disconnect()', caller)
@@ -99,6 +99,29 @@ class NativeSessionSourceTests(unittest.TestCase):
         self.assertRegex(fetch, r'input.read\(buffer\)\s+request.remaining\(\)')
         self.assertIn('slowHeadersAndDisconnectCannotHoldEitherCallerPastTheDeadline', FIXTURES)
         self.assertIn('disconnecting.await(1, TimeUnit.SECONDS)', FIXTURES)
+
+    def test_both_projections_share_the_single_timed_worker(self):
+        self.assertEqual(READER.count('Request(requestTimeoutMillis)'), 1)
+        self.assertEqual(READER.count('network.submit'), 1)
+        self.assertEqual(READER.count('task.get('), 1)
+        self.assertIn('throw (failure.cause ?: failure)', READER)
+        self.assertRegex(READER, r'network.submit<T> \{[^{}]*val result = project\(request\)[^{}]*\sresult\s*\}')
+        for method, success in [('listSessions', 'NativeSessionListResult.Loaded'),
+                                ('readSession', 'SessionReadSucceeded')]:
+            body = READER.split(f'fun {method}(', 1)[1].split('\n    }\n', 1)[0]
+            self.assertRegex(body, r'= read\(\{[^}]+\}\) \{ request ->')
+            self.assertRegex(body, r'val root = get\("/api/[^"\n]+", request\)')
+            self.assertLess(body.index('val root = get('), body.index(success + '('))
+        get = READER.split('private fun get(path:', 1)[1].split('private class Request', 1)[0]
+        self.assertRegex(get, r'val bytes = fetch\(path, request\)\s+request.remaining\(\)\s+val root = SessionJson\(bytes')
+        self.assertRegex(get, r'\.parse\(\)\.record\(\)\s+request.remaining\(\)\s+return root')
+        self.assertNotIn('requireCurrent()', get)  # The fixture blocks the post-projection fence.
+        self.assertNotIn('submit', get)
+        regression = FIXTURES.split('fun blockedProjectionCannotHoldEitherCallerOrReturnLateSuccess()', 1)[1].split('@Test', 1)[0]
+        for marker in ('for (listing in listOf(true, false))', 'reply?.closed == true', 'slow.listSessions()',
+                       'assertFailure(slow)', 'assertEquals(0L, projecting.count)', 'assertEquals(1L, exited.count)',
+                       'assertTrue(elapsed in 400L..3_000L)', 'release.countDown()'):
+            self.assertIn(marker, regression)
 
     def test_list_field_precedence_and_real_empty_array(self):
         listing = BRIDGE.split('elif method == "session.list":', 1)[1].split('elif method ==', 1)[0]
@@ -162,7 +185,7 @@ class NativeSessionSourceTests(unittest.TestCase):
         for field in ('port', 'startedAt', 'runtimeJobId', 'pid', 'payloadId', 'token', 'webCookie'):
             self.assertIn(f'val {field}:', runtime)
             self.assertIn(f'live.{field} != admitted.{field}', READER)
-        self.assertRegex(READER, r'requireCurrent\(\)\s+val result = project\(\)\s+requireCurrent\(\)\s+result')
+        self.assertRegex(READER, r'requireCurrent\(\)\s+val result = project\(request\)\s+requireCurrent\(\)\s+request.remaining\(\)\s+result')
         self.assertIn('fencesBothResultsEvenIfTheRuntimeChangesAtDisconnect', FIXTURES)
         self.assertIn('doesNotOpenOnUnavailableOrReplacedRuntime', FIXTURES)
 

@@ -213,6 +213,40 @@ class NativeSessionReaderTest {
     }
 
     @Test
+    fun blockedProjectionCannotHoldEitherCallerOrReturnLateSuccess() {
+        for (listing in listOf(true, false)) {
+            val projecting = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val exited = CountDownLatch(1)
+            val bytes = (if (listing) ROWS else HISTORY).toByteArray()
+            var reply: Reply? = null
+            val slow = NativeSessionReader(admitted, {
+                // Stall the final projection fence after decoding and mapping a valid response.
+                if (reply?.closed == true) {
+                    projecting.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    exited.countDown()
+                }
+                live
+            }, requestTimeoutMillis = 500L) { url -> Reply(url, bytes, 200).also { reply = it } }
+            try {
+                val start = System.nanoTime()
+                val error = if (listing) {
+                    (slow.listSessions() as NativeSessionListResult.Failed).error
+                } else assertFailure(slow).error
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                assertEquals(HermesErrorCode.FAILED, error.code)
+                assertEquals(0L, projecting.count)
+                assertEquals(1L, exited.count)
+                assertTrue(elapsed in 400L..3_000L)
+            } finally {
+                release.countDown()
+            }
+            assertTrue(exited.await(1, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun doesNotOpenOnUnavailableOrReplacedRuntime() {
         for (bad in listOf(
             admitted.copy(phase = HermesRuntime.Phase.STOPPED), admitted.copy(port = 65536),
