@@ -176,6 +176,7 @@ private fun readFrames(input: InputStream, current: () -> Boolean, deliver: (Str
     val data = StringBuilder()
     var name: String? = null
     var frameBytes = 0
+    var firstLine = true
     var afterCR = false
     var nextFrame = false
     var remaining = 16 * 1024 * 1024
@@ -204,8 +205,11 @@ private fun readFrames(input: InputStream, current: () -> Boolean, deliver: (Str
                 line.write(byte)
                 continue
             }
-            val field = line.toByteArray().decodeToString(throwOnInvalidSequence = true)
+            val decoded = line.toByteArray().decodeToString(throwOnInvalidSequence = true)
             line.reset()
+            // Strip one stream signature only after counting and strictly decoding the complete line.
+            val field = if (firstLine) decoded.removePrefix("\uFEFF") else decoded
+            firstLine = false
             require('\r' !in field && '\u0000' !in field)
             when {
                 field.isEmpty() -> {
@@ -220,6 +224,7 @@ private fun readFrames(input: InputStream, current: () -> Boolean, deliver: (Str
                     nextFrame = true
                 }
                 field.startsWith(":") || field.startsWith("id:") -> Unit // no resume cursor
+                field == "retry" || field.startsWith("retry:") -> Unit // single subscription, no reconnect
                 field.startsWith("event:") -> {
                     require(name == null)
                     name = field.substringAfter(':').removePrefix(" ")

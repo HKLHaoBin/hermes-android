@@ -119,6 +119,24 @@ class NativeTurnStreamSourceTests(unittest.TestCase):
                      'decodeToString(throwOnInvalidSequence = true)', 'field.isEmpty()', 'nextFrame = true')
         self.assertIn('@Test fun crLfAndSplitCrLfDispatchExactlyOnce()', self.fixtures)
 
+    def test_bom_is_consumed_only_on_the_first_strictly_decoded_line(self):
+        frames = self.code.split('private fun readFrames(', 1)[1].split('private class ReplyEvents', 1)[0]
+        self.ordered(frames, 'var firstLine = true', 'while (current())', 'remaining -= count',
+                     '++frameBytes <= MAX_FRAME', 'line.size() < MAX_LINE', 'line.write(byte)',
+                     'val decoded = line.toByteArray().decodeToString(throwOnInvalidSequence = true)',
+                     r'val field = if (firstLine) decoded.removePrefix("\uFEFF") else decoded',
+                     'firstLine = false', 'field.isEmpty()')
+        self.assertEqual(frames.count('firstLine = true'), 1)
+        self.assertIn('@Test fun onlyOneStreamLeadingBomIsConsumed()', self.fixtures)
+
+    def test_retry_is_metadata_not_an_action(self):
+        frames = self.code.split('private fun readFrames(', 1)[1].split('private class ReplyEvents', 1)[0]
+        self.assertIn('field == "retry" || field.startsWith("retry:") -> Unit', frames)
+        self.assertNotRegex(frames, r'\b(?:sleep|delay|toIntOrNull|toLong|toLongOrNull|subscribe|openConnection)\(')
+        self.ordered(self.fixtures, '@Test fun retryMetadataDoesNotDispatchOrResubscribe()',
+                     'for (split in listOf(1, 8192))', 'val updates = f.run()', 'assertEquals(1, f.connections.get())',
+                     'listOf(MessageStatus.STREAMING, MessageStatus.COMPLETE)', 'MessageStatus.FAILED')
+
     def test_jvm_fixtures_reach_the_subscription(self):
         self.ordered(self.fixtures, "NativeTurn.pending(", "NativeTurnStream(", "object : HttpURLConnection(address)",
                      "subscription.subscribe(initial)", "updates.add(it)")

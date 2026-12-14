@@ -203,6 +203,38 @@ class NativeTurnStreamTest {
     }
 
     @Test
+    fun onlyOneStreamLeadingBomIsConsumed() {
+        val bom = "\uFEFF"
+        val answer = "a${bom}b"
+        for (split in listOf(1, 8192)) {
+            val updates = fixture(bom + token(answer) + end, split).run()
+            assertEquals(listOf(MessageStatus.STREAMING, MessageStatus.COMPLETE), updates.map { it.assistant.status })
+            assertEquals(listOf(answer, answer), updates.map { it.assistant.text })
+            for (prefix in listOf(bom + bom, "\n" + bom, ": ping\r\n" + bom)) {
+                assertEquals(MessageStatus.FAILED, fixture(prefix + end, split).run().single().assistant.status)
+            }
+        }
+        val truncated = bom.encodeToByteArray().copyOf(2) + end.encodeToByteArray()
+        assertEquals(MessageStatus.FAILED, Fixture(Body(truncated, 1)).run().single().assistant.status)
+    }
+
+    @Test
+    fun retryMetadataDoesNotDispatchOrResubscribe() {
+        val before = "retry: 3000\r\n\r\n"
+        val within = token("ok").replace("data:", "retry: ${"9".repeat(40)}\rdata:")
+        for (split in listOf(1, 8192)) {
+            val f = fixture(before + within + "retry\nretry: ignored\n\n" + end + token("late"), split)
+            val updates = f.run()
+            assertEquals(1, f.connections.get())
+            assertEquals(listOf(MessageStatus.STREAMING, MessageStatus.COMPLETE), updates.map { it.assistant.status })
+            assertTrue(updates.all { it.assistant.text == "ok" })
+        }
+        for (bad in listOf(before, before + end.dropLast(1), before + event("token"), "retrying: 1\n" + end)) {
+            assertEquals(MessageStatus.FAILED, fixture(bad, 1).run().single().assistant.status)
+        }
+    }
+
+    @Test
     fun snapshotsAndSideChannels() {
         val nested = "\"session\":{\"session_id\":\"session\",\"messages\":[{\"role\":\"assistant\",${text("final")}}]}"
         val side = listOf("tool", "interim_assistant", "reasoning", "metering").joinToString("") { event(it, text("skip")) }
