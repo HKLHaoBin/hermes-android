@@ -103,7 +103,7 @@ def main() -> int:
         require(theme_text, needle, "theme source")
 
     for needle in (
-        "class MainActivity : Activity()",
+        "class MainActivity : ComponentActivity()",
         "private lateinit var web: WebView",
         "setContentView(",
         "AssetServer",
