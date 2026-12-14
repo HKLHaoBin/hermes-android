@@ -145,6 +145,25 @@ for needle in ("held.attachments != composer.attachments", "held.draftText != co
 require(applied, "delivered.attachments.isEmpty()\n                ) attachmentOwner.coordinator.recordClearance(result)",
         "record only applied clearance")
 require(PORT, "newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer)", "protect repository custody")
+merge = PORT[PORT.index("private fun mergeSessionRead("):PORT.index("private fun hasNewerOperation(")]
+for needle in ("activeOperations[OperationKind.SEND]?.let", "matchesActiveSend(send.token) && hasAttachmentCustody()",
+               "composer = if (activeAttachmentSend || newerConversation", "workspace = snapshot.workspace"):
+    require(merge, needle, "keep owned attachment admission without suppressing the read")
+retry = UI_TEST[UI_TEST.index("fun readAdmittedDuringAttachmentRetry"):UI_TEST.index("fun latestPickerWins")]
+for needle in ('repo.begin(ReadSessionIntent(pickFence, "during-retry"))', "if (readFirst)",
+               "assertEquals(uploading, repo.state.composer)", "assertTrue(owner.isClearedFailure(failed))",
+               "if (!readFirst) applyRead()", "actions.send(SendMessageIntent(", "owner.pick(next,"):
+    require(retry, needle, "both retry/read completion orders")
+composer = SHELL[SHELL.index("private fun Composer("):SHELL.index("private fun ActionButton(")]
+region, controls = composer.split("\n        Row(", 1)
+for needle in ("minOf(120.dp, maxHeight / 4)", "LazyColumn(", ".heightIn(max = listLimit)",
+               "items(attachmentState) { attachment ->", "attachment.filename.take(96)", "maxLines = 2",
+               "TextOverflow.Ellipsis", "attachment.status.name.lowercase()", "if (canRemove(attachment))",
+               "hermes-chat-attachment-${attachment.selectionId}", "hermes-chat-remove-${attachment.selectionId}",
+               "onClick = { onRemove(attachment) }"):
+    require(region, needle, "bounded scrolling attachment rows with removal")
+for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
+    require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
 require(dispatch, "coordinator.editedText = request.draft.text", "retain admitted attachment draft")
 for needle in ("sameSessionReadsCannotLoseReleasedBatchOrReplayUncertainRetry", "consecutivePublicTextSendsRespectExplicitEditsAndPendingPicks",

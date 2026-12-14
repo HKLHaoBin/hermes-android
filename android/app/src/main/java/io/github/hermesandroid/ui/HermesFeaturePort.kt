@@ -572,6 +572,10 @@ class InMemoryHermesUiRepository(
     private fun mergeSessionRead(snapshot: SessionReadSnapshot, readSequence: Long): HermesUiState {
         fun newer(kind: OperationKind) = (lastOperationSequence[kind] ?: -1L) > readSequence
         val newerConversation = newer(OperationKind.SEND) || newer(OperationKind.STOP)
+        // A read can start after admission but before the send records its disposition.
+        val activeAttachmentSend = activeOperations[OperationKind.SEND]?.let { send ->
+            matchesActiveSend(send.token) && hasAttachmentCustody()
+        } == true
         val currentSession = currentState.session
         return currentState.copy(
             connection = currentState.connection,
@@ -589,7 +593,7 @@ class InMemoryHermesUiRepository(
             workspace = snapshot.workspace,
             terminal = snapshot.terminal,
             // A stale failed batch cannot replace a later draft, including an in-flight plain send.
-            composer = if (newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer)) {
+            composer = if (activeAttachmentSend || newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer)) {
                 currentState.composer
             } else snapshot.composer,
             lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,

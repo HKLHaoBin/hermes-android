@@ -471,23 +471,38 @@ private fun Composer(
 ) {
     val tokens = LocalHermesTokens.current
     Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
-        attachmentState.forEach { attachment ->
-            BasicText(
-                text = "${attachment.filename}: ${attachment.status.name.lowercase()}" +
-                    (attachment.failureCode?.let { " ($it)" } ?: ""),
-                modifier = Modifier.testTag("hermes-chat-attachment-${attachment.selectionId}"),
-                style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
-            )
-            if (canRemove(attachment)) {
-                ActionButton(
-                    label = "Remove", description = "Remove failed pick ${attachment.filename}",
-                    tag = "hermes-chat-remove-${attachment.selectionId}", enabled = true,
-                    onClick = { onRemove(attachment) }, surface = surface,
-                )
+        if (attachmentState.isNotEmpty()) {
+            BoxWithConstraints {
+                val listLimit = minOf(120.dp, maxHeight / 4)
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = listLimit)
+                        .testTag("hermes-chat-attachments"),
+                    verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
+                ) {
+                    items(attachmentState) { attachment ->
+                        val name = attachment.filename.take(96).dropLastWhile { it.isHighSurrogate() }
+                        val reason = attachment.failureCode?.let { " (${it.take(64)})" }.orEmpty()
+                        BasicText(
+                            text = "${attachment.status.name.lowercase()}$reason: $name",
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("hermes-chat-attachment-${attachment.selectionId}"),
+                            style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
+                        )
+                        if (canRemove(attachment)) {
+                            ActionButton(
+                                label = "Remove", description = "Remove failed pick $name",
+                                tag = "hermes-chat-remove-${attachment.selectionId}", enabled = true,
+                                onClick = { onRemove(attachment) }, surface = surface,
+                            )
+                        }
+                    }
+                }
             }
         }
         Row(
             modifier = Modifier
+                .weight(1f, fill = false)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(HermesRadii.Panel))
                 .background(surface)

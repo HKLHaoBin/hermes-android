@@ -1222,6 +1222,61 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun readAdmittedDuringAttachmentRetryCannotRestoreReleasedFailureInEitherOrder() {
+        val draft = AttachmentDraft(batch, "submitted", listOf(file("one"), file("two")))
+        val ids = draft.attachments.map { it.identity }
+        val failure = draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, ids,
+            AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN))
+        val failed = applyDraft(draft, failure)
+        val receipts = ids.map { AttachmentUploadReceipt(batch, it, "ref-${it.attachmentId}", it.size, it.sha256) }
+        val success = draft.sendResult(pickFence, AttachmentDeliveryResult.Confirmed(batch, ids, receipts,
+            AttachmentTurnReference(batch, ids, "turn"), AttachmentDraftRetention.CLEARED))
+        val session = SessionState(pickFence)
+        for (readFirst in listOf(true, false)) {
+            // Use the production admission projection without constructing Android Uri objects on the JVM.
+            val picks = Picks().apply { draft.attachments.forEach { add(it, failed) } }
+            assertTrue(picks.canDispatch(failed, draft, picks.files()))
+            val repo = InMemoryHermesUiRepository(HermesUiState(session = session,
+                composer = failed.withAttachmentDraft(draft)))
+            val owner = repo.attachmentOwner.coordinator
+            owner.editedText = draft.text
+            assertTrue(repo.begin(SendMessageIntent(pickFence, batch.operationToken, draft.text)))
+            val uploading = repo.state.composer
+            assertTrue(uploading.isSending && uploading.attachments.size == ids.size)
+            assertTrue(uploading.attachments.all { it.status == ComposerAttachmentStatus.UPLOADING })
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, "during-retry")))
+            val snapshot = SessionReadSnapshot(session.copy(title = "refreshed"), composer = failed.copy())
+            fun applyRead() {
+                assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "during-retry", snapshot)))
+                assertEquals("refreshed", repo.state.session?.title)
+            }
+            if (readFirst) {
+                applyRead()
+                assertEquals(uploading, repo.state.composer)
+                assertFalse(owner.canPick(repo.state.composer, pickFence))
+            }
+            assertFalse(owner.isClearedFailure(failed))
+            assertEquals(ApplyResult.APPLIED, repo.apply(success))
+            assertTrue(owner.isClearedFailure(failed))
+            if (!readFirst) applyRead()
+            assertEquals(ComposerState(), repo.state.composer)
+            owner.finish(success, success.clearsDraft(draft))
+            assertTrue(owner.project(repo.state.composer).isEmpty())
+            val actions = HermesChatActionDispatcher(repo, object : HermesFeaturePort by FailingModelPort {
+                override fun send(intent: SendMessageIntent): SendResult = SendSucceeded(
+                    pickFence, intent.operationToken, MessageState("plain", MessageRole.USER, intent.text))
+            })
+            assertEquals(HermesChatActionResult.APPLIED, actions.send(SendMessageIntent(pickFence, "plain", "next")))
+            assertEquals("next", repo.state.messages.last().text)
+            val next = batch.copy(operationToken = "new-batch")
+            assertTrue(owner.canPick(repo.state.composer, pickFence))
+            owner.pick(next, "content://picker/new", "new", repo.state.composer) { Pick.Failed("read") }
+            assertEquals(next, owner.operation)
+            assertTrue(owner.canRemove(owner.project(repo.state.composer).single()))
+        }
+    }
+
+    @Test
     fun latestPickerWinsInBothCallbackOrdersWithinOneBatch() {
         for (oldFirst in listOf(true, false)) {
             val picks = Picks().apply { add(file("existing")) }
