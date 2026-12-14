@@ -126,6 +126,31 @@ class AndroidAttachmentAdapterContractTests(unittest.TestCase):
         self.assertIn("draftRetention = AttachmentDraftRetention.PRESERVED", self.source[confirmed_record:persisted])
         self.assertIn("if (persisted !is AttachmentDeliveryResult.Confirmed) return persisted", self.source)
         self.assertIn("draftRetention = if (record.draftRetention == AttachmentDraftRetention.CLEARED)", self.source)
+        retention_update = self.source.index("deliveryStore.markConfirmedDraftRetentionCleared(confirmedRecord)")
+        self.assertGreater(retention_update, clear)
+        confirmed_flow = self.source[
+            self.source.index("val persisted = remember(confirmedRecord, claimToken)"):
+            self.source.index("    private fun validatePrepared")
+        ]
+        self.assertIn("val draftCleared = try {", confirmed_flow)
+        self.assertIn("if (!draftCleared) return persisted", confirmed_flow)
+        self.assertIn("val retentionUpdated = try {", confirmed_flow)
+        self.assertIn("if (!retentionUpdated) return persisted", confirmed_flow)
+        self.assertIn("draftRetention = AttachmentDraftRetention.CLEARED", confirmed_flow)
+        self.assertLess(
+            confirmed_flow.index("if (!draftCleared) return persisted"),
+            confirmed_flow.index("deliveryStore.markConfirmedDraftRetentionCleared(confirmedRecord)"),
+        )
+        self.assertIn(
+            "fun markConfirmedDraftRetentionCleared(record: AttachmentDeliveryRecord): Boolean",
+            self.source,
+        )
+        self.assertIn(
+            "@Synchronized\n    override fun markConfirmedDraftRetentionCleared",
+            self.source,
+        )
+        self.assertIn("existing.draftRetention != AttachmentDraftRetention.PRESERVED", self.source)
+        self.assertIn("sameTurnReference(existing.turnReference, record.turnReference)", self.source)
 
         runtime = FakeAttachmentRuntime(capability="rejected")
         draft = FakeDraft(FakeIdentity("sid", "op", "a" * 64), "keep me")
