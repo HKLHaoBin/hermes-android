@@ -1,0 +1,85 @@
+"""Source guards for #70. Behavioral exercises are JVM fixtures, not Python replicas."""
+
+import re
+import unittest
+from pathlib import Path
+
+
+SRC = Path(__file__).resolve().parents[1] / "android/app/src"
+PACKAGE = Path("java/io/github/hermesandroid")
+
+
+def kotlin(tree, filename):
+    source = (SRC / tree / PACKAGE / filename).read_text(encoding="utf-8")
+    return " ".join(re.sub(r"(?m)^\s*//[^\n]*|/\*.*?\*/", "", source, flags=re.S).split())
+
+
+class NativeTurnStreamSourceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.code = kotlin("main", "NativeTurnStream.kt")
+        cls.fixtures = kotlin("test", "NativeTurnStreamTest.kt")
+        cls.receive = cls.code.split("private fun receive(", 1)[1].split("private companion object", 1)[0]
+
+    def ordered(self, source, *markers):
+        pos = 0
+        for marker in markers:
+            found = source.find(marker, pos)
+            self.assertNotEqual(found, -1, marker)
+            pos = found + len(marker)
+
+    def test_worker_uses_only_the_owned_loopback_stream(self):
+        self.ordered(self.code, "internal class NativeTurnStream(", "it.openConnection(Proxy.NO_PROXY)",
+                     "fun subscribe(", "initial.owner == owner && initial.running", "readers.execute { receive(initial, onTurn) }")
+        self.ordered(self.receive, "if (!current()) return", 'val base = "http://127.0.0.1:${admitted.port}"',
+                     'URLEncoder.encode(streamId, "UTF-8")', 'open(URL("$base/api/chat/stream?stream_id=$encoded"))',
+                     "active.set(connection)", 'connection.requestMethod = "GET"', "instanceFollowRedirects = false",
+                     'setRequestProperty("Accept", "text/event-stream")', 'setRequestProperty("Cookie", cookie)',
+                     'setRequestProperty("X-Hermes-Session-Token", admitted.token)', "if (!current()) return",
+                     "connection.responseCode == HttpURLConnection.HTTP_OK", 'equals("text/event-stream", true)',
+                     "connection.inputStream.use", "readFrames(input, ::current)")
+        self.assertEqual(self.code.count("/api/"), 1)
+        self.assertEqual(self.code.count("openConnection("), 1)
+        self.assertNotRegex(self.code, r"Last-Event-ID|replay=|\b(?:Log|println|WebView|MainActivity|SendSucceeded)\b")
+
+    def test_ownership_and_cleanup(self):
+        self.ordered(self.code, "override fun close()", "closed = true", "cleanup.execute { disconnect() }",
+                     "active.getAndSet(null)?.disconnect()", "!owns(owner, streamId)")
+        for field in ("startedAt", "runtimeJobId", "pid", "port", "payloadId", "webCookie", "token"):
+            self.assertIn(f"live.{field} == admitted.{field}", self.code)
+        self.ordered(self.receive, "!turn.running || !current()", "turn = turn.reduce(owner, event)",
+                     "if (!current()) return@synchronized false", "onTurn(turn)",
+                     "decoder.decode(name, data, turn.assistant.text.length)", "publish(event)",
+                     "publish(NativeTurnEvent.Failed)", "finally { closed = true disconnect() }")
+        self.assertEqual(self.code.count("onTurn(turn)"), 1)
+        self.assertIn("checkIdentity(body)", self.code)
+        self.assertIn("checkIdentity(session)", self.code)
+        for key in ("session_id", "stream_id", "run_id", "operation_token", "stream_owner"):
+            self.assertIn(f'"{key}"', self.code)
+
+    def test_limits_before_buffering_and_reduction(self):
+        self.ordered(self.code, "val count = input.read(chunk)", "count > 0 && count <= remaining",
+                     "++frameBytes <= MAX_FRAME", "line.size() < MAX_LINE", "line.write(byte)",
+                     "decodeToString(throwOnInvalidSequence = true)", "field.isEmpty()", "--frames >= 0",
+                     "deliver(requireNotNull(name), data.toString())")
+        self.ordered(self.code, "FrameJson(data).parse()", '"recovery_control" in body',
+                     '"token" ->', "MAX_TEXT - length", "NativeTurnEvent.Delta(ordinal++, text)",
+                     'if (name == "stream_end") NativeTurnEvent.Completed(fallback) else', "NativeTurnEvent.Done(fallback)")
+        self.assertEqual(self.code.count("NativeTurnEvent.Completed("), 1)
+        self.assertIn("text.length <= MAX_TEXT", self.code)
+        self.assertIn("depth <= 32 && remaining-- > 0", self.code)
+        self.assertIn("key !in fields", self.code)
+        self.assertNotRegex(self.code, r"\b(?:readLine|readText|readBytes|readLines)\(")
+
+    def test_jvm_fixtures_reach_the_subscription(self):
+        self.ordered(self.fixtures, "NativeTurn.pending(", "NativeTurnStream(", "object : HttpURLConnection(address)",
+                     "subscription.subscribe(initial)", "updates.add(it)")
+        for case in ("splitMultilineThroughFixedRoute", "snapshotsAndSideChannels", "terminalFailureAndCancellationWin",
+                     "earlyEofAndMalformedInput", "boundedInputAndTransport", "wrongOwnerAndExplicitConflicts",
+                     "replacementAndRuntimeChangeFenceBufferedEvents", "disposalDuringRead"):
+            self.assertIn(f"@Test fun {case}()", self.fixtures)
+        self.assertNotRegex(self.fixtures, r"@Ignore|\.reduce\(|fun (?:decode|readFrames)\(")
+
+
+if __name__ == "__main__":
+    unittest.main()
