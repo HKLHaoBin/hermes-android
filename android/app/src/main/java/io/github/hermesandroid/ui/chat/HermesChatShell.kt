@@ -90,8 +90,8 @@ fun HermesChatShell(
     val latestActions by rememberUpdatedState(actions)
     val latestHost by rememberUpdatedState(attachmentHost)
     // Only the outstanding picker callback belongs to this composition, not completed picks.
-    var pendingPick by remember(attachmentCoordinator) { mutableStateOf<AttachmentOperation?>(null) }
-    DisposableEffect(attachmentCoordinator) { onDispose { pendingPick = null } }
+    val pendingPick = remember(attachmentCoordinator) { PendingAttachmentPick() }
+    DisposableEffect(attachmentCoordinator) { onDispose { pendingPick.cancel() } }
     val attachmentState = attachmentCoordinator.project(composer)
 
     val colors = tokens.colors
@@ -183,7 +183,7 @@ fun HermesChatShell(
                 when (outcome.action) {
                     HermesChatActionResult.APPLIED -> {
                         if (outcome.clearDraft) {
-                            pendingPick = null
+                            pendingPick.cancel()
                             actionError = null
                         } else {
                             actionError = "Draft retained: delivery or draft clearance could not be verified."
@@ -247,15 +247,14 @@ fun HermesChatShell(
                 val operation = attachmentCoordinator.retryOperation(current, currentSession.fence)
                     ?: attachmentCoordinator.operation
                     ?: AttachmentOperation(currentSession.sessionId, "compose-attachment-${UUID.randomUUID()}")
-                pendingPick = operation
+                val request = pendingPick.begin(operation)
                 host.requestContentUri selected@{ uri ->
                     if (latestState.sessionFence != currentSession.fence || !latestActions.isCurrent(currentSession.fence) ||
                         latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator ||
-                        pendingPick != operation || latestActions.composerFor(latestState) != current
+                        latestActions.composerFor(latestState) != current || !pendingPick.consume(request)
                     ) return@selected
-                    pendingPick = null
                     val adapter = latestHost?.adapter ?: return@selected
-                    attachmentCoordinator.select(adapter, operation, uri, current)
+                    attachmentCoordinator.select(adapter, request.operation, uri, current)
                 }
             },
         )

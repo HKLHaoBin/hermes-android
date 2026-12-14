@@ -19,6 +19,7 @@ import io.github.hermesandroid.ui.chat.HermesChatActionDispatcher
 import io.github.hermesandroid.ui.chat.HermesChatActionResult
 import io.github.hermesandroid.ui.chat.HermesComposerAttachmentCoordinator
 import io.github.hermesandroid.ui.chat.ComposerAttachmentSelections
+import io.github.hermesandroid.ui.chat.PendingAttachmentPick
 import io.github.hermesandroid.ui.chat.Pick
 import io.github.hermesandroid.ui.chat.clearsDraft
 import io.github.hermesandroid.ui.chat.modelControlTag
@@ -1145,7 +1146,10 @@ class HermesUiContractTest {
             val cleared = applyDraft(retry, success, failed)
             picks.finish(success, success.clearsDraft(retry))
             assertNull(picks.retryOperation(refresh, pickFence))
-            assertFalse(picks.canPick(refresh, pickFence))
+            assertFalse(picks.canSend(refresh, batch))
+            assertTrue(picks.project(refresh).isEmpty())
+            assertTrue(picks.canPick(refresh, pickFence))
+            assertTrue(picks.canDispatch(refresh, null, null))
             picks.pick(batch, "content://picker/alias", "a", refresh) { error("confirmed replay") }
             assertTrue(picks.canSend(cleared, null))
             val fresh = HermesComposerAttachmentCoordinator()
@@ -1153,6 +1157,86 @@ class HermesUiContractTest {
             assertEquals("", picks.draftText(failed))
             assertTrue(fresh.project(cleared).isEmpty())
             assertTrue(fresh.canSend(cleared, null))
+            val next = batch.copy(operationToken = "new-batch")
+            val file = files.first()
+            picks.add(file.copy(operation = next, identity = file.identity.copy(operation = next)), refresh)
+            assertEquals(next, picks.operation)
+            assertTrue(picks.canSend(refresh, next))
+        }
+    }
+
+    @Test
+    fun clearedRetryRejectsStaleCustodyButAllowsPlainSendAndNewPick() {
+        val draft = AttachmentDraft(batch, "submitted", listOf(file("a"), file("b")))
+        val ids = draft.attachments.map { it.identity }
+        val failure = draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, ids,
+            AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN))
+        val failed = applyDraft(draft, failure)
+        val session = SessionState(pickFence)
+        val admitted = failed.withAttachmentDraft(draft)
+        val repo = InMemoryHermesUiRepository(HermesUiState(session = session, composer = admitted))
+        val receipts = ids.map { AttachmentUploadReceipt(batch, it, "ref-${it.attachmentId}", it.size, it.sha256) }
+        val success = draft.sendResult(pickFence, AttachmentDeliveryResult.Confirmed(batch, ids, receipts,
+            AttachmentTurnReference(batch, ids, "turn"), AttachmentDraftRetention.CLEARED))
+        assertTrue(repo.begin(SendMessageIntent(pickFence, batch.operationToken, draft.text)))
+        assertEquals(ApplyResult.APPLIED, repo.apply(success))
+        val owner = repo.attachmentOwner.coordinator
+        fun read(token: String, composer: ComposerState): ComposerState {
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, token)))
+            val snapshot = SessionReadSnapshot(session.copy(title = token), composer = composer)
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, token, snapshot)))
+            assertEquals(token, repo.state.session?.title)
+            return repo.state.composer
+        }
+        assertEquals(ComposerState(), read("stale", failed.copy()))
+        owner.finish(success, success.clearsDraft(draft))
+        owner.editedText = "next"
+        val actions = HermesChatActionDispatcher(repo, object : HermesFeaturePort by FailingModelPort {
+            override fun send(intent: SendMessageIntent): SendResult {
+                assertTrue(read("during", failed).isSending)
+                return SendSucceeded(pickFence, intent.operationToken, MessageState("plain", MessageRole.USER, intent.text))
+            }
+        })
+        assertEquals("next", owner.draftText(read("again", failed)))
+        assertEquals(HermesChatActionResult.APPLIED, actions.send(SendMessageIntent(pickFence, "plain", "next")))
+        assertEquals("next", repo.state.messages.single().text)
+        val clean = read("after", failed)
+        assertTrue(owner.canPick(clean, pickFence))
+        val next = batch.copy(operationToken = "next-batch")
+        owner.pick(next, "content://picker/new", "new", clean) { Pick.Failed("read") }
+        assertEquals("new", owner.project(clean).single().filename)
+        owner.remove(owner.project(clean).single())
+        val mixed = failed.copy(attachmentOperations = listOf(failed.attachmentOperations.first(),
+            failed.attachmentOperations.last().copy(operationToken = next.operationToken)))
+        assertEquals(mixed, read("mixed", mixed))
+        assertFalse(owner.canPick(mixed, pickFence))
+        assertFalse(owner.canSend(mixed, null))
+        val partial = failed.copy(attachments = failed.attachments.take(1), attachmentOperations = failed.attachmentOperations.take(1))
+        assertFalse(owner.canPick(read("partial", partial), pickFence))
+        val other = failed.copy(draftText = "other", attachmentOperations = failed.attachmentOperations.map {
+            it.copy(operationToken = next.operationToken)
+        })
+        assertEquals(other, read("other", other))
+        assertEquals(other, read("late", failed))
+        assertEquals(next, owner.retryOperation(repo.state.composer, pickFence))
+    }
+
+    @Test
+    fun latestPickerWinsInBothCallbackOrdersWithinOneBatch() {
+        for (oldFirst in listOf(true, false)) {
+            val picks = Picks().apply { add(file("existing")) }
+            val pending = PendingAttachmentPick()
+            val old = pending.begin(requireNotNull(picks.operation))
+            val latest = pending.begin(requireNotNull(picks.operation))
+            if (oldFirst) assertFalse(pending.consume(old))
+            assertTrue(pending.consume(latest))
+            picks.add(file("latest"))
+            assertFalse(pending.consume(old))
+            assertFalse(pending.consume(latest))
+            assertEquals(listOf("existing", "latest"), picks.files().map { it.filename })
+            val canceled = pending.begin(batch)
+            pending.cancel()
+            assertFalse(pending.consume(canceled))
         }
     }
 

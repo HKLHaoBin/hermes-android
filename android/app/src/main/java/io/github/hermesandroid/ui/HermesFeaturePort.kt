@@ -478,13 +478,17 @@ class InMemoryHermesUiRepository(
                 val shouldClearPreparedAttachments = clearPreparedAttachments &&
                     !retainUnconfirmedAttachmentState &&
                     !retainMismatchedAttachmentState
+                val delivered = currentState.composer.afterAttachmentSend(result, shouldClearPreparedAttachments)
+                if (shouldClearPreparedAttachments && currentState.composer.attachments.isNotEmpty() &&
+                    delivered.attachments.isEmpty()
+                ) attachmentOwner.coordinator.recordClearance(result)
                 currentState.copy(
                     messages = currentState.messages + result.message,
                     session = currentState.session?.copy(
                         status = SessionStatus.READY,
                         running = false,
                     ),
-                    composer = currentState.composer.afterAttachmentSend(result, shouldClearPreparedAttachments).copy(
+                    composer = delivered.copy(
                         isSending = false,
                         activeOperationToken = null,
                         attachmentOperation = if (shouldClearPreparedAttachments) {
@@ -584,7 +588,10 @@ class InMemoryHermesUiRepository(
             contextUsage = snapshot.contextUsage,
             workspace = snapshot.workspace,
             terminal = snapshot.terminal,
-            composer = if (newerConversation) currentState.composer else snapshot.composer,
+            // A stale failed batch cannot replace a later draft, including an in-flight plain send.
+            composer = if (newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer)) {
+                currentState.composer
+            } else snapshot.composer,
             lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,
         )
     }

@@ -109,36 +109,52 @@ for needle in ("attachmentCoordinator.project(composer)", "hermes-chat-attachmen
                "val draft = attachmentCoordinator.draftText(composer)", "attachmentCoordinator.editedText = it",
                "val text = attachmentCoordinator.draftText(current)",
                "val attachmentCoordinator = actions.attachmentsFor(state.sessionFence)", "rememberUpdatedState(state)",
-               "onDispose { pendingPick = null }", "attachmentCoordinator.request(text)",
+               "onDispose { pendingPick.cancel() }", "attachmentCoordinator.request(text)",
                "actions.composerFor(state)", "attachmentCoordinator.canSend(current, attachmentCoordinator.operation)",
                "attachmentCoordinator.retryOperation(current, currentSession.fence)", "attachmentCoordinator.canPick(",
                "onRemove = attachmentCoordinator::remove", "if (canRemove(attachment))", "onClick = { onRemove(attachment) }",
                "attachmentSendRequest = request", "latestActions.sendDraft(", "if (outcome.clearDraft)"):
     require(SHELL, needle, "Compose attachment wiring")
+require(SHELL, "remember(attachmentCoordinator) { PendingAttachmentPick() }", "composition-owned picker")
+require(SHELL, "val request = pendingPick.begin(operation)\n                host.requestContentUri", "per-launch identity")
+require(COORD, "Request(operation).also { pending = it }", "fresh request within a batch")
+require(COORD, "if (pending !== request) return false\n        pending = null\n        return true", "only consume latest")
+require(COORD, "fun cancel() { pending = null }", "invalidate outstanding picker")
 callback = SHELL[SHELL.index("host.requestContentUri"):SHELL.index("private fun nextOperationToken")]
+require(callback, "attachmentCoordinator.select(adapter, request.operation, uri, current)", "request-owned operation")
 for guard in ("latestState.sessionFence != currentSession.fence", "!latestActions.isCurrent(currentSession.fence)",
               "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator",
-              "pendingPick != operation", "latestActions.composerFor(latestState) != current"):
+              "!pendingPick.consume(request)", "latestActions.composerFor(latestState) != current"):
     if callback.index(guard) > callback.index("attachmentCoordinator.select("):
         raise AssertionError("revalidate the picker fence before reading the URI")
 send = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
 require(COORD, "editedText ?: composer.draftText", "empty edit survives recreation")
 require(batch, "draft.text != draftText(composer)", "reject stale text with retained files")
 require(dispatch, "if (request != null || clearDraft) coordinator.finish(result, clearDraft)", "plain and attachment clearance")
-require(COORD, 'if (clearDraft) {\n            operation?.let { clearedOperations.add(it) }\n'
+require(COORD, 'if (clearDraft) {\n            if (result is SendSucceeded) recordClearance(result)\n'
                '            release()\n            editedText = ""\n            justCleared = true', "clear edits only when confirmed")
 for needle in ("held.attachments != composer.attachments", "held.draftText != composer.draftText",
                "held.attachmentOperations != composer.attachmentOperations", "return held.copy(isSending = read.isSending)",
                "retryBatch(effective(composer))", "operation in clearedOperations", "takeUnless { it in clearedOperations }",
-               "clearedOperations.add(it)", "retained = null", "justCleared || editedText == null || editedText == text"):
+               "clearedOperations[delivery.operation] = delivery.identities.map { it.attachmentId }.toSet()",
+               "val batch = releasedBatch(read) ?: return false", "delivery.draftRetention == AttachmentDraftRetention.CLEARED",
+               "clearedOperations[batch] == read.attachments.mapNotNull { it.attachmentId }.toSet()",
+               "if (isClearedFailure(read)) return retained ?: ComposerState()", "fresh(effective(composer))",
+               "retained = null", "justCleared || editedText == null || editedText == text"):
     require(COORD, needle, "session owner disposition survives later reads")
+require(applied, "delivered.attachments.isEmpty()\n                ) attachmentOwner.coordinator.recordClearance(result)",
+        "record only applied clearance")
+require(PORT, "newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer)", "protect repository custody")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
 require(dispatch, "coordinator.editedText = request.draft.text", "retain admitted attachment draft")
 for needle in ("sameSessionReadsCannotLoseReleasedBatchOrReplayUncertainRetry", "consecutivePublicTextSendsRespectExplicitEditsAndPendingPicks",
+               "clearedRetryRejectsStaleCustodyButAllowsPlainSendAndNewPick", "latestPickerWinsInBothCallbackOrdersWithinOneBatch",
+               'assertEquals(ComposerState(), read("stale", failed.copy()))', 'actions.send(SendMessageIntent(pickFence, "plain", "next"))',
+               "assertTrue(picks.canSend(refresh, next))", "if (oldFirst) assertFalse(pending.consume(old))", "assertTrue(pending.consume(latest))",
                'read("old", failed.copy())', "assertTrue(picks.canDispatch(empty, draft, picks.files()))",
                "assertFalse(picks.canDispatch(stale, draft, picks.files()))", 'error("confirmed replay")'):
     require(UI_TEST, needle, "owner read and dispatcher regressions")
-if "firstOrNull" in send or "localDraft" in SHELL or send.index("if (outcome.clearDraft)") > send.index("pendingPick = null"):
+if "firstOrNull" in send or "localDraft" in SHELL or send.index("if (outcome.clearDraft)") > send.index("pendingPick.cancel()"):
     raise AssertionError("do not drop selections or clear based on APPLIED alone")
 for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",
                "preSendCustodySurvivesDispatcherRecreationButNotOwnerOrGenerationChange",

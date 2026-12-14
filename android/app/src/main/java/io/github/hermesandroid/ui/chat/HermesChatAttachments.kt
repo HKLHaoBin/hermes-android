@@ -59,6 +59,22 @@ internal class HermesComposerAttachmentCoordinator : ComposerAttachmentSelection
     fun request(text: String): AttachmentSendRequest? = readyBatch(text, ::AttachmentSendRequest)
 }
 
+/** Each launch has its own identity even when it extends the same batch. */
+internal class PendingAttachmentPick {
+    class Request(val operation: AttachmentOperation)
+    private var pending: Request? = null
+
+    fun begin(operation: AttachmentOperation) = Request(operation).also { pending = it }
+
+    fun consume(request: Request): Boolean {
+        if (pending !== request) return false
+        pending = null
+        return true
+    }
+
+    fun cancel() { pending = null }
+}
+
 internal sealed interface Pick<out T> {
     class Ready<T>(val attachment: T) : Pick<T>
     class Failed(val code: String) : Pick<Nothing>
@@ -77,7 +93,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     private var selections by mutableStateOf(emptyList<Selection<T>>())
     private var retained by mutableStateOf<ComposerState?>(null)
     // Operation tombstones live only as long as this session owner, never retaining bytes.
-    private val clearedOperations = mutableSetOf<AttachmentOperation>()
+    private val clearedOperations = mutableMapOf<AttachmentOperation, Set<String>>()
     private var localText by mutableStateOf<String?>(null)
     private var justCleared = false
     var editedText: String?
@@ -103,8 +119,23 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         return build(AttachmentDraft(batch, text, prepared.map(envelopeOf)), prepared)
     }
 
+    // Called only for an applied clearance. Store identity, not draft text, URIs or prepared files.
+    fun recordClearance(result: SendSucceeded) {
+        val delivery = result.attachmentDelivery as? AttachmentDeliveryResult.Confirmed ?: return
+        if (delivery.draftRetention == AttachmentDraftRetention.CLEARED) {
+            clearedOperations[delivery.operation] = delivery.identities.map { it.attachmentId }.toSet()
+        }
+    }
+
+    fun isClearedFailure(read: ComposerState): Boolean {
+        if (clearedOperations.isEmpty() || read.isSending || read.activeOperationToken != null) return false
+        val batch = releasedBatch(read) ?: return false
+        return clearedOperations[batch] == read.attachments.mapNotNull { it.attachmentId }.toSet()
+    }
+
     // A later read can omit the whole composer. Never fill in a partial or conflicting batch.
     private fun effective(read: ComposerState): ComposerState {
+        if (isClearedFailure(read)) return retained ?: ComposerState()
         val held = retained ?: return read
         if (read.attachments.isEmpty() && read.attachmentOperations.isEmpty() && read.attachmentOperation == null &&
             (read.draftText.isEmpty() || read.draftText == held.draftText)
@@ -118,6 +149,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         if (held != null && (held.attachments != composer.attachments || held.draftText != composer.draftText ||
                 held.attachmentOperations != composer.attachmentOperations || held.attachmentOperation != composer.attachmentOperation)
         ) return null
+        return releasedBatch(composer)?.takeUnless { it in clearedOperations }
+    }
+
+    private fun releasedBatch(composer: ComposerState): AttachmentOperation? {
         if (composer.attachments.isEmpty() || composer.attachments.any {
                 it.status != ComposerAttachmentStatus.FAILED || it.remoteReference != null ||
                     it.failureCode != AttachmentFailureCode.DRAFT_SAVE_FAILED.value
@@ -127,7 +162,6 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         if (ids.size != composer.attachments.size || bindings.size != ids.size ||
             bindings.any { it.remoteReference != null } || bindings.map { it.attachmentId }.toSet() != ids) return null
         return bindings.map { AttachmentOperation(it.sessionId, it.operationToken) }.distinct().singleOrNull()
-            ?.takeUnless { it in clearedOperations }
     }
 
     private fun unresolved(composer: ComposerState): List<ComposerAttachmentState> {
@@ -152,7 +186,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         selections.all { it.retryOf == null && (it.prepared == null || it.item.status == ComposerAttachmentStatus.READY) }
 
     fun canPick(composer: ComposerState, fence: SessionFence): Boolean = !composer.isSending &&
-        (fresh(composer) || retryOperation(composer, fence) != null)
+        (fresh(effective(composer)) || retryOperation(composer, fence) != null)
 
     fun canRemove(item: ComposerAttachmentState): Boolean = item.status == ComposerAttachmentStatus.FAILED &&
         selections.any { it.item === item && it.prepared == null }
@@ -213,6 +247,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
 
     /** Never fall back to plain text when any visible or repository-owned item is missing. */
     fun canSend(read: ComposerState, operation: AttachmentOperation?): Boolean {
+        if (operation != null && operation in clearedOperations) return false
         val composer = effective(read)
         if (this.retained != null && retryBatch(composer) == null) return false
         if (unresolved(composer).isNotEmpty() || composer.isSending) return false
@@ -249,7 +284,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
 
     fun finish(result: SendResult, clearDraft: Boolean) {
         if (clearDraft) {
-            operation?.let { clearedOperations.add(it) }
+            if (result is SendSucceeded) recordClearance(result)
             release()
             editedText = ""
             justCleared = true
