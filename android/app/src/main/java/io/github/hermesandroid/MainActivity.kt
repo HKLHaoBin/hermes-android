@@ -2,7 +2,6 @@ package io.github.hermesandroid
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -35,8 +34,12 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.activity.addCallback
+import androidx.activity.setViewTreeOnBackPressedDispatcherOwner
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.setContent
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
@@ -49,7 +52,7 @@ import io.github.hermesandroid.ui.chat.DeferredHermesChatHost
 import io.github.hermesandroid.ui.chat.HermesChatHost
 import io.github.hermesandroid.ui.theme.HermesTheme
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
 
     private lateinit var chatView: ComposeView
     private lateinit var web: WebView
@@ -88,6 +91,12 @@ class MainActivity : Activity() {
     private val chatHost = DeferredHermesChatHost()
     private var consoleVisible = false
 
+    // GONE keeps the chat composition alive. Keep its BackHandlers off the console's path.
+    private val chatBackOwner = object : OnBackPressedDispatcherOwner {
+        override val lifecycle get() = this@MainActivity.lifecycle
+        override val onBackPressedDispatcher = OnBackPressedDispatcher { moveTaskToBack(true) }
+    }
+
     private val runtimeListener: (HermesRuntime.Snapshot) -> Unit = { s ->
         runOnUiThread {
             if (!isFinishing && !isDestroyed) renderRuntime(HermesRuntime.snapshot)
@@ -101,6 +110,7 @@ class MainActivity : Activity() {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
         chatView = ComposeView(this).apply {
+            setViewTreeOnBackPressedDispatcherOwner(chatBackOwner)
             setContent {
                 HermesTheme {
                     HermesChatHost(
@@ -124,6 +134,13 @@ class MainActivity : Activity() {
             addView(statusLabel, -1, -1)
         })
         showChatRoute()
+        onBackPressedDispatcher.addCallback(this) {
+            if (consoleVisible) {
+                handleConsoleBack()
+            } else {
+                chatBackOwner.onBackPressedDispatcher.onBackPressed()
+            }
+        }
         requestNotificationPermission()
 
         with(web.settings) {
@@ -586,13 +603,9 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (!consoleVisible) {
-            moveTaskToBack(true)
-            return
-        }
+    private fun handleConsoleBack() {
         web.evaluateJavascript("(window.hermesBack && window.hermesBack()) ? 'handled' : ''") { result ->
+            if (!consoleVisible || isFinishing || isDestroyed) return@evaluateJavascript
             if (result?.contains("handled") == true) return@evaluateJavascript
             if (web.canGoBack()) {
                 web.goBack()
