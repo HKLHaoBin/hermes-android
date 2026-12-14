@@ -142,7 +142,7 @@ class HermesUiContractTest {
     }
 
     @Test
-    fun unsupportedThinkingLengthPreservesTheLastAcceptedValue() {
+    fun providerUnsupportedThinkingLengthPreservesTheLastAcceptedValue() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
         val model = ModelRef("reasoning")
@@ -169,10 +169,47 @@ class HermesUiContractTest {
         assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.LONG)))
         assertEquals(
             ApplyResult.UNSUPPORTED,
-            repository.apply(ThinkingLengthSucceeded(fence, "thinking", ThinkingLength.LONG)),
+            repository.apply(
+                ThinkingLengthFailed(
+                    fence,
+                    "thinking",
+                    HermesFeatureError(HermesErrorCode.UNSUPPORTED, "provider rejected thinking length"),
+                ),
+            ),
         )
         assertEquals(ThinkingLength.AUTO, repository.state.models.thinkingLength)
         assertEquals(HermesErrorCode.UNSUPPORTED, repository.state.lastError?.code)
+    }
+
+    @Test
+    fun providerSuccessThinkingLengthIsAcceptedWithoutLocalCapabilityMetadata() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val model = ModelRef("reasoning")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SessionReadSucceeded(
+                    fence,
+                    "read",
+                    SessionReadSnapshot(
+                        SessionState(fence, status = SessionStatus.READY),
+                        models = ModelInventoryState(
+                            currentModel = model,
+                            thinkingLength = ThinkingLength.AUTO,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.LONG)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ThinkingLengthSucceeded(fence, "thinking", ThinkingLength.LONG)),
+        )
+        assertEquals(ThinkingLength.LONG, repository.state.models.thinkingLength)
+        assertNull(repository.state.lastError)
     }
 
     @Test
@@ -330,10 +367,10 @@ class HermesUiContractTest {
             )
 
         override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult =
-            ThinkingLengthSucceeded(
+            ThinkingLengthFailed(
                 intent.fence,
                 intent.operationToken,
-                ThinkingLength.LONG,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "provider rejected thinking length"),
             )
 
         override fun send(intent: SendMessageIntent): SendResult = error("unused")

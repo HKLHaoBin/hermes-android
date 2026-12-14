@@ -367,9 +367,6 @@ class InMemoryHermesUiRepository(
         if (!owns(result)) {
             return ApplyResult.REJECTED
         }
-        val unsupportedThinkingResult = result is ThinkingLengthSucceeded &&
-            !isThinkingLengthSupported(result)
-
         currentState = when (result) {
             is SessionReadSucceeded -> mergeSessionRead(result.snapshot, activeOperations[OperationKind.READ]!!.sequence)
             is SessionReadFailed -> if (hasNewerOperation(activeOperations[OperationKind.READ]!!.sequence)) {
@@ -387,25 +384,10 @@ class InMemoryHermesUiRepository(
                 lastError = null,
             )
             is DefaultModelFailed -> currentState.copy(lastError = result.error)
-            is ThinkingLengthSucceeded -> {
-                val supported = currentState.models.availableModels
-                    .firstOrNull { it.ref == currentState.models.currentModel }
-                    ?.supportedThinkingLengths
-                    ?.contains(result.thinkingLength) == true
-                if (supported) {
-                    currentState.copy(
-                        models = currentState.models.copy(thinkingLength = result.thinkingLength),
-                        lastError = null,
-                    )
-                } else {
-                    currentState.copy(
-                        lastError = HermesFeatureError(
-                            HermesErrorCode.UNSUPPORTED,
-                            "The selected model does not support this thinking length.",
-                        ),
-                    )
-                }
-            }
+            is ThinkingLengthSucceeded -> currentState.copy(
+                models = currentState.models.copy(thinkingLength = result.thinkingLength),
+                lastError = null,
+            )
             is ThinkingLengthFailed -> currentState.copy(lastError = result.error)
             is SendSucceeded -> currentState.copy(
                 messages = currentState.messages + result.message,
@@ -462,7 +444,9 @@ class InMemoryHermesUiRepository(
         }
         activeOperations -= resultKind(result)
         if (result is StopResult) stopTargetOperationToken = null
-        return if (unsupportedThinkingResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED
+        val providerUnsupportedResult = result is ThinkingLengthFailed &&
+            result.error.code == HermesErrorCode.UNSUPPORTED
+        return if (providerUnsupportedResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED
     }
 
     private fun owns(result: HermesFeatureResult): Boolean {
@@ -479,12 +463,6 @@ class InMemoryHermesUiRepository(
         is SendResult -> OperationKind.SEND
         is StopResult -> OperationKind.STOP
     }
-
-    private fun isThinkingLengthSupported(result: ThinkingLengthSucceeded): Boolean =
-        currentState.models.availableModels
-            .firstOrNull { it.ref == currentState.models.currentModel }
-            ?.supportedThinkingLengths
-            ?.contains(result.thinkingLength) == true
 
     private fun mergeSessionRead(snapshot: SessionReadSnapshot, readSequence: Long): HermesUiState {
         fun newer(kind: OperationKind) = (lastOperationSequence[kind] ?: -1L) > readSequence

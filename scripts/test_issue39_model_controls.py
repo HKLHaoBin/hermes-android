@@ -31,11 +31,12 @@ def main() -> int:
         "SelectModelIntent", "SetDefaultModelIntent", "SetThinkingLengthIntent", "readBackModel",
         "val readBackModel: ModelRef,",
         "PROVIDER_UNAVAILABLE", "HermesErrorCode.UNSUPPORTED",
-        "The selected model does not support this thinking length.",
+        "ThinkingLengthFailed",
         "if (!owns(result)) {",
         "return ApplyResult.REJECTED",
-        "val unsupportedThinkingResult = result is ThinkingLengthSucceeded &&",
-        "return if (unsupportedThinkingResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED",
+        "models = currentState.models.copy(thinkingLength = result.thinkingLength)",
+        "val providerUnsupportedResult = result is ThinkingLengthFailed &&",
+        "return if (providerUnsupportedResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED",
     ):
         require(port, needle, "typed model port")
     for needle in (
@@ -67,7 +68,8 @@ def main() -> int:
         require(controls, needle, "native model controls")
     require(shell, "modelControls: (@Composable", "shell extension point")
     for needle in (
-        "unsupportedThinkingLengthPreservesTheLastAcceptedValue",
+        "providerUnsupportedThinkingLengthPreservesTheLastAcceptedValue",
+        "providerSuccessThinkingLengthIsAcceptedWithoutLocalCapabilityMetadata",
         "defaultModelResultRequiresProviderReadback",
         "modelControlFailuresRemainFailuresAtTheComposeActionBoundary",
         "staleApplyWinsOverProviderErrorAtTheComposeActionBoundary",
