@@ -678,6 +678,14 @@ interface AttachmentDeliveryStore {
     /** Completes the claim owned by claimToken and releases the operation fence. */
     fun save(record: AttachmentDeliveryRecord, claimToken: String)
 
+    /**
+     * Atomically updates only draftRetention on the exact durable CONFIRMED
+     * record matching record's operation, identities, receipts and turn
+     * reference. Returns false and leaves the durable record unchanged when
+     * the exact confirmed record is missing or does not match.
+     */
+    fun markConfirmedDraftRetentionCleared(record: AttachmentDeliveryRecord): Boolean
+
     /** Releases an owner claim only before any remote side effect has started. */
     fun release(operation: AttachmentOperation, identities: List<AttachmentIdentity>, claimToken: String): Boolean
 
@@ -728,6 +736,33 @@ class InMemoryAttachmentDeliveryStore : AttachmentDeliveryStore {
         require(claims[operationKey] == claimToken) { "delivery claim is not owned by caller" }
         records[operationKey] = record
         claims.remove(operationKey)
+    }
+
+    @Synchronized
+    override fun markConfirmedDraftRetentionCleared(record: AttachmentDeliveryRecord): Boolean {
+        if (record.state != AttachmentDeliveryState.CONFIRMED ||
+            record.draftRetention != AttachmentDraftRetention.PRESERVED
+        ) return false
+        val operationKey = key(record.operation, record.identities)
+        val existing = records[operationKey] ?: return false
+        if (existing.state != AttachmentDeliveryState.CONFIRMED ||
+            existing.failureCode != null ||
+            existing.operation != record.operation ||
+            existing.identities != record.identities ||
+            existing.uploadReceipts != record.uploadReceipts ||
+            !sameTurnReference(existing.turnReference, record.turnReference) ||
+            existing.draftRetention != AttachmentDraftRetention.PRESERVED
+        ) return false
+        records[operationKey] = AttachmentDeliveryRecord(
+            operation = existing.operation,
+            identities = existing.identities,
+            state = existing.state,
+            failureCode = existing.failureCode,
+            uploadReceipts = existing.uploadReceipts,
+            turnReference = existing.turnReference,
+            draftRetention = AttachmentDraftRetention.CLEARED,
+        )
+        return true
     }
 
     @Synchronized
@@ -915,17 +950,24 @@ class AndroidAttachmentCapabilityAdapter(
                 )
                 val persisted = remember(confirmedRecord, claimToken)
                 if (persisted !is AttachmentDeliveryResult.Confirmed) return persisted
-                val draftRetention = try {
-                    if (draftStore.clearIfMatches(draft)) AttachmentDraftRetention.CLEARED else AttachmentDraftRetention.PRESERVED
+                val draftCleared = try {
+                    draftStore.clearIfMatches(draft)
                 } catch (_: Exception) {
-                    AttachmentDraftRetention.PRESERVED
+                    false
                 }
+                if (!draftCleared) return persisted
+                val retentionUpdated = try {
+                    deliveryStore.markConfirmedDraftRetentionCleared(confirmedRecord)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!retentionUpdated) return persisted
                 return AttachmentDeliveryResult.Confirmed(
                     operation = confirmedRecord.operation,
                     identities = confirmedRecord.identities,
                     uploadReceipts = confirmedRecord.uploadReceipts,
                     turnReference = requireNotNull(confirmedRecord.turnReference),
-                    draftRetention = draftRetention,
+                    draftRetention = AttachmentDraftRetention.CLEARED,
                 )
             }
         }
@@ -1060,6 +1102,15 @@ private fun sameIdentityKeys(
     left: List<AttachmentIdentity>,
     right: List<AttachmentIdentity>,
 ): Boolean = left.map { it.key }.toSet() == right.map { it.key }.toSet()
+
+private fun sameTurnReference(
+    left: AttachmentTurnReference?,
+    right: AttachmentTurnReference?,
+): Boolean = left != null && right != null &&
+    left.operation == right.operation &&
+    left.identities == right.identities &&
+    left.turnId == right.turnId &&
+    left.streamId == right.streamId
 
 private fun sha256Hex(bytes: ByteArray): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(bytes)

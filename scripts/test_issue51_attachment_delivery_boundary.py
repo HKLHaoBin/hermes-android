@@ -21,8 +21,9 @@ class StoreBoundaryModel:
     """Model only the production AttachmentDeliveryStore claim protocol."""
 
     def __init__(self):
-        self.records: dict[tuple[str, str, tuple[str, ...]], str] = {}
+        self.records: dict[tuple[str, str, tuple[str, ...]], object] = {}
         self.claims: dict[tuple[str, str, tuple[str, ...]], str] = {}
+        self.retention_update_error = None
 
     @staticmethod
     def key(session_id, operation_token, identities):
@@ -41,6 +42,38 @@ class StoreBoundaryModel:
             raise ValueError("claim is not owned")
         self.records[key] = record
         del self.claims[key]
+
+    def load(self, key):
+        return self.records.get(key)
+
+    def mark_confirmed_draft_retention_cleared(self, key, record):
+        if self.retention_update_error is not None:
+            raise self.retention_update_error
+        existing = self.records.get(key)
+        if not isinstance(existing, dict) or existing != record:
+            return False
+        if (
+            existing.get("state") != "CONFIRMED"
+            or existing.get("failureCode") is not None
+            or existing.get("draftRetention") != "PRESERVED"
+        ):
+            return False
+        updated = dict(existing)
+        updated["draftRetention"] = "CLEARED"
+        self.records[key] = updated
+        return True
+
+    def complete_confirmed_delivery(self, key, record, draft_cleared):
+        persisted = self.records.get(key)
+        if not isinstance(persisted, dict) or persisted.get("state") != "CONFIRMED":
+            return "UNCERTAIN", "UNKNOWN"
+        if not draft_cleared:
+            return "CONFIRMED", persisted.get("draftRetention", "PRESERVED")
+        try:
+            updated = self.mark_confirmed_draft_retention_cleared(key, record)
+        except Exception:
+            updated = False
+        return "CONFIRMED", "CLEARED" if updated else "PRESERVED"
 
     def release(self, key, token):
         if self.claims.get(key) != token:
@@ -199,6 +232,65 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
             store.save(key, "adapter-b", "confirmed")
         store.save(key, "adapter-a", "uncertain")
         self.assertEqual("existing", store.claim(key, "adapter-b"))
+
+    def test_confirmed_retention_update_is_durable_and_fail_closed(self):
+        self.assertIn(
+            "fun markConfirmedDraftRetentionCleared(record: AttachmentDeliveryRecord): Boolean",
+            self.adapter,
+        )
+        self.assertIn(
+            "@Synchronized\n    override fun markConfirmedDraftRetentionCleared",
+            self.adapter,
+        )
+        self.assertIn("deliveryStore.markConfirmedDraftRetentionCleared(confirmedRecord)", self.adapter)
+        self.assertIn("if (!draftCleared) return persisted", self.adapter)
+        self.assertIn("if (!retentionUpdated) return persisted", self.adapter)
+        self.assertIn("sameTurnReference(existing.turnReference, record.turnReference)", self.adapter)
+        self.assertIn("existing.draftRetention != AttachmentDraftRetention.PRESERVED", self.adapter)
+
+        store = StoreBoundaryModel()
+        key = store.key("session", "operation", ("attachment",))
+        record = {
+            "operation": "operation",
+            "identities": ("attachment",),
+            "state": "CONFIRMED",
+            "failureCode": None,
+            "uploadReceipts": ("receipt",),
+            "turnReference": "turn",
+            "draftRetention": "PRESERVED",
+        }
+        self.assertEqual("acquired", store.claim(key, "adapter-a"))
+        store.save(key, "adapter-a", record)
+
+        self.assertEqual(
+            ("CONFIRMED", "PRESERVED"),
+            store.complete_confirmed_delivery(key, record, draft_cleared=False),
+        )
+        self.assertEqual("PRESERVED", store.load(key)["draftRetention"])
+
+        store.retention_update_error = RuntimeError("retention update failed")
+        self.assertEqual(
+            ("CONFIRMED", "PRESERVED"),
+            store.complete_confirmed_delivery(key, record, draft_cleared=True),
+        )
+        self.assertEqual("PRESERVED", store.load(key)["draftRetention"])
+        store.retention_update_error = None
+
+        mismatched = dict(record)
+        mismatched["turnReference"] = "different-turn"
+        self.assertEqual(
+            ("CONFIRMED", "PRESERVED"),
+            store.complete_confirmed_delivery(key, mismatched, draft_cleared=True),
+        )
+        self.assertEqual("PRESERVED", store.load(key)["draftRetention"])
+
+        self.assertEqual(
+            ("CONFIRMED", "CLEARED"),
+            store.complete_confirmed_delivery(key, record, draft_cleared=True),
+        )
+        self.assertEqual("CLEARED", store.load(key)["draftRetention"])
+        self.assertEqual("existing", store.claim(key, "adapter-b"))
+        self.assertEqual("CLEARED", store.load(key)["draftRetention"])
 
     def test_state_carries_multiple_operation_bindings_without_fabricating_reference(self):
         self.assertIn("val attachmentOperations: List<AttachmentOperationBinding>", self.state)
