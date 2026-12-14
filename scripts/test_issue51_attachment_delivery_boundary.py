@@ -97,6 +97,20 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
 
         self.assertIn("ContentUriAttachmentSource", self.adapter)
 
+    def test_send_request_snapshots_prepared_in_a_plain_class(self):
+        start = self.adapter.index("class AttachmentSendRequest(")
+        request = self.adapter[self.adapter.rindex("\n", 0, start) + 1:self.adapter.index("\n}", start)]
+        self.assertTrue(request.startswith("class AttachmentSendRequest("))
+        self.assertIn("    val draft: AttachmentDraft,", request)
+        self.assertIn("\n    prepared: List<PreparedAttachment>,", request)
+        self.assertIn(
+            "val prepared: List<PreparedAttachment> = Collections.unmodifiableList(prepared.toList())",
+            request,
+        )
+        self.assertIn("require(draft.attachments.isNotEmpty())", request)
+        self.assertIn("require(this.prepared.size == draft.attachments.size)", request)
+        self.assertIn("require(this.prepared.map { it.envelope } == draft.attachments)", request)
+
     def test_single_and_multiple_attachment_send_submit_once_with_receipts(self):
         send = self.adapter[self.adapter.index("private fun sendClaimed"):self.adapter.index("    private fun validatePrepared")]
         self.assertIn("fun send(request: AttachmentSendRequest)", self.adapter)
