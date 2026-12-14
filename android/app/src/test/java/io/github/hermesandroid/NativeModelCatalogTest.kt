@@ -101,6 +101,41 @@ class NativeModelCatalogTest {
     }
 
     @Test
+    fun unpairedSurrogatesRejectTheWholeCatalogEvenForMatchingDefaults() {
+        val invalid = ModelInventoryState(error = "Invalid model catalog.")
+        for (bad in listOf("\uD800", "\uDC00", "x\uD800y", "x\uDC00y", "\uD800\uD800\uDC00")) {
+            val matching = mapOf(
+                "active_provider" to "a",
+                "default_model" to bad,
+                "groups" to listOf(group("a", model(bad))),
+            )
+            assertEquals(invalid, NativeModelCatalog.project(matching))
+            assertEquals(invalid, NativeModelCatalog.project(shared + ("active_provider" to bad)))
+            assertEquals(invalid, NativeModelCatalog.project(shared + ("default_model" to bad)))
+            for (badGroup in listOf(group(bad, model("x")), group("a", model(bad)), group("a", model("x", bad)))) {
+                val groups = listOf(group("ok", model("first")), badGroup)
+                assertEquals(invalid, NativeModelCatalog.project(mapOf("groups" to groups)))
+            }
+        }
+    }
+
+    @Test
+    fun validSurrogatePairsPreserveOpaqueIdentityAndLabel() {
+        val pair = "\uD83D\uDE80"
+        val provider = "p$pair"
+        val id = "x".repeat(510) + pair
+        val label = "$pair Model"
+        val catalog = mapOf(
+            "active_provider" to provider,
+            "default_model" to id,
+            "groups" to listOf(group(provider, model(id, label))),
+        )
+        val ref = ModelRef(id, provider)
+        val expected = ModelInventoryState(availableModels = listOf(ModelOption(ref, label)), defaultModel = ref)
+        assertEquals(expected, NativeModelCatalog.project(catalog))
+    }
+
+    @Test
     fun duplicateIdentityRejectsTheWholeCatalogEvenAcrossGroups() {
         val first = model("x", "First")
         val second = model("x", "Second")

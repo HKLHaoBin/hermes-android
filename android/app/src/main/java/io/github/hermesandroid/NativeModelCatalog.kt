@@ -59,7 +59,16 @@ internal object NativeModelCatalog {
 
     private fun text(value: Any?, limit: Int): String? {
         if (value !is String || value.length !in 1..limit) return null
-        if (value.isBlank() || value.any { it.isISOControl() }) return null
+        if (value.isBlank()) return null
+        var index = 0
+        while (index < value.length) {
+            val char = value[index++]
+            if (char.isISOControl() || char.isLowSurrogate()) return null
+            if (char.isHighSurrogate()) {
+                if (index == value.length || !value[index].isLowSurrogate()) return null
+                index++
+            }
+        }
         return value
     }
 }
