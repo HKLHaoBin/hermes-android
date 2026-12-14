@@ -1375,7 +1375,8 @@ class HermesUiContractTest {
             assertFalse(picks.canDispatch(current, original, prepared))
             assertTrue(picks.canDispatch(current, draft, prepared))
 
-            val later = ComposerState(draftText = "later")
+            // A later attachment-bearing read can still invalidate this prepared request.
+            val later = latest.copy(draftText = "later")
             assertTrue(repo.begin(ReadSessionIntent(pickFence, "later")))
             assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "later", snapshot.copy(composer = later))))
             assertEquals(later, repo.state.composer)
@@ -1497,6 +1498,63 @@ class HermesUiContractTest {
             assertNull(actions.attachmentsFor(pickFence))
             assertEquals(ComposerState(), repo.state.composer)
         }
+    }
+
+    @Test
+    fun delayedTextOnlyEchoCannotReleaseARestoredBatchAfterTwoEdits() {
+        val files = listOf(file("one"), file("two"))
+        val draft = AttachmentDraft(batch, "submitted", files)
+        val failure = draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, files.map { it.identity },
+            AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN))
+        val failed = applyDraft(draft, failure)
+        val session = SessionState(pickFence)
+        val repo = InMemoryHermesUiRepository(HermesUiState(session = session))
+        val actions = HermesChatActionDispatcher(repo, FailingModelPort)
+        val owner = requireNotNull(actions.attachmentsFor(pickFence))
+        fun complete(token: String, composer: ComposerState) {
+            val snapshot = SessionReadSnapshot(session.copy(title = token), composer = composer)
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, token, snapshot)))
+            assertEquals(token, repo.state.session?.title)
+        }
+        assertTrue(repo.begin(ReadSessionIntent(pickFence, "restore")))
+        complete("restore", failed)
+        owner.editedText = "first edit"
+        assertTrue(repo.begin(ReadSessionIntent(pickFence, "delayed")))
+        val echo = ComposerState(draftText = owner.draftText(repo.state.composer))
+        assertEquals("first edit", echo.draftText)
+        owner.editedText = "latest edit"
+        complete("delayed", echo)
+        fun assertOwned() {
+            val current = actions.composerFor(repo.state)
+            assertEquals(failed, current)
+            assertEquals(failed.attachments, owner.project(current))
+            assertEquals("latest edit", owner.draftText(current))
+            assertNull(owner.operation)
+            assertEquals(batch, owner.retryOperation(current, pickFence))
+            assertTrue(owner.canPick(current, pickFence))
+            assertFalse(owner.canDispatch(current, null, null))
+            val plain = SendMessageIntent(pickFence, "plain", owner.draftText(current))
+            assertFalse(repo.begin(plain))
+            assertEquals(HermesChatActionResult.REJECTED, actions.send(plain))
+        }
+        assertOwned()
+        assertTrue(repo.begin(ReadSessionIntent(pickFence, "busy")))
+        complete("busy", echo.copy(isSending = true))
+        assertEquals(failed.attachments, owner.project(repo.state.composer))
+        assertFalse(owner.canPick(repo.state.composer, pickFence))
+        assertTrue(repo.begin(ReadSessionIntent(pickFence, "again")))
+        complete("again", echo)
+        assertOwned()
+
+        // Exercise the same selection logic with envelopes, without Android URI stubs.
+        val picks = Picks().apply { editedText = owner.draftText(repo.state.composer) }
+        picks.add(files.first(), repo.state.composer)
+        assertFalse(picks.canSend(echo, batch))
+        assertEquals(batch, picks.retryOperation(echo, pickFence))
+        picks.add(files.last(), echo)
+        val retry = draft.copy(text = "latest edit")
+        assertFalse(picks.canDispatch(echo, draft, picks.files()))
+        assertTrue(picks.canDispatch(echo, retry, picks.files()))
     }
 
     @Test

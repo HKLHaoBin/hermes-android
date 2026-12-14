@@ -186,9 +186,24 @@ require(merge, "lastAttachmentDispositionSequence > readSequence", "protect only
 require(merge, "omittedAttachmentDraft", "retain repository custody before first re-pick")
 require(merge, "lastPlainClearanceSequence > readSequence", "ignore reads that predate plain clearance")
 require(UI_TEST, 'assertEquals(restoredPlain, read("cleared-failure", failed))', "stale failure cannot overwrite a new plain draft")
-for needle in ("incoming.attachments.isEmpty()", "incoming.attachmentOperations.isEmpty()",
-               "incoming.attachmentOperation == null", "incoming.draftText.isBlank()", "incoming.draftText == current.draftText"):
-    require(merge, needle, "distinguish omitted composer from conflicting or replacement state")
+omission = merge[merge.index("val omittedAttachmentDraft"):merge.index("return currentState.copy(")]
+effective = COORD[COORD.index("private fun effective("):COORD.index("private fun retryBatch(")]
+for region, source in ((omission, "incoming"), (effective, "read")):
+    for field in ("attachments.isEmpty()", "attachmentOperations.isEmpty()", "attachmentOperation == null"):
+        require(region, f"{source}.{field}", "never fill partial or conflicting attachment metadata")
+    if "draftText" in region or "editedText" in region:
+        raise AssertionError("text echoes cannot authorize attachment clearance")
+require(omission, "hasAttachmentCustody() && current.attachments.isNotEmpty()", "preserve only an owned batch")
+require(merge, "else if (omittedAttachmentDraft)", "handle omission after active and stale reads")
+echo = UI_TEST[UI_TEST.index("fun delayedTextOnlyEchoCannotRelease"):UI_TEST.index("fun admittedPlainDraftAfterClearance")]
+steps = ('complete("restore", failed)', 'owner.editedText = "first edit"', 'ReadSessionIntent(pickFence, "delayed")',
+         'assertEquals("first edit", echo.draftText)', 'owner.editedText = "latest edit"', 'complete("delayed", echo)',
+         'assertEquals(failed.attachments, owner.project(current))', 'assertEquals("latest edit", owner.draftText(current))',
+         'assertNull(owner.operation)', 'assertTrue(owner.canPick(current, pickFence))', 'assertFalse(repo.begin(plain))',
+         'actions.send(plain)', 'complete("again", echo)', 'assertTrue(picks.canDispatch(echo, retry, picks.files()))')
+for step in steps:
+    require(echo, step, "delayed first edit cannot drop files or admit a plain send")
+    echo = echo.split(step, 1)[1]
 require(admission[:admission.index("val owner = OperationOwner")],
         "attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null",
         "reject plain admission before recording ownership")
@@ -209,7 +224,8 @@ for needle in ('original.copy(text = "edited")', "original.attachments.reversed(
                "assertEquals(snapshot.workspace, repo.state.workspace)", "assertEquals(latest, current)",
                "assertTrue(picks.canPick(current, pickFence))", "assertFalse(picks.canSend(current, batch))",
                "assertFalse(picks.canDispatch(current, original, prepared))", "assertTrue(picks.canDispatch(current, draft, prepared))",
-               "assertEquals(later, repo.state.composer)"):
+               'val later = latest.copy(draftText = "later")', "assertEquals(later, repo.state.composer)",
+               "assertFalse(picks.canDispatch(repo.state.composer, draft, prepared))"):
     require(overlap, needle, "released retry fails again before stale read returns")
 retry = UI_TEST[UI_TEST.index("fun readAdmittedDuringAttachmentRetry"):UI_TEST.index("fun latestPickerWins")]
 for needle in ('repo.begin(ReadSessionIntent(pickFence, "during-retry"))', "if (readFirst)",

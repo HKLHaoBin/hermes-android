@@ -142,13 +142,13 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         return clearedOperations[batch] == read.attachments.mapNotNull { it.attachmentId }.toSet()
     }
 
-    // A later read can omit the whole composer. Never fill in a partial or conflicting batch.
+    // Text alone cannot retire retained files. Never fill in a partial or conflicting batch.
     private fun effective(read: ComposerState): ComposerState {
         if (isClearedFailure(read)) return retained ?: ComposerState()
         val held = retained ?: return read
-        if (read.attachments.isEmpty() && read.attachmentOperations.isEmpty() && read.attachmentOperation == null &&
-            (read.draftText.isEmpty() || read.draftText == held.draftText)
-        ) return held.copy(isSending = read.isSending)
+        if (read.attachments.isEmpty() && read.attachmentOperations.isEmpty() && read.attachmentOperation == null) {
+            return held.copy(isSending = read.isSending)
+        }
         return read
     }
 

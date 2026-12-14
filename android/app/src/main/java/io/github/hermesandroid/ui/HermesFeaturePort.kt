@@ -594,16 +594,11 @@ class InMemoryHermesUiRepository(
             matchesActiveSend(send.token) && hasAttachmentCustody()
         } == true
         val currentSession = currentState.session
-        // History-only reads can omit the composer. Keep the entire idle batch together;
-        // never splice its bindings into partial metadata or a different draft.
+        // A text-only read may echo any earlier edit. It cannot clear an owned batch.
         val current = currentState.composer
         val incoming = snapshot.composer
         val omittedAttachmentDraft = hasAttachmentCustody() && current.attachments.isNotEmpty() &&
-            !current.isSending && current.activeOperationToken == null &&
-            !incoming.isSending && incoming.activeOperationToken == null &&
-            incoming.attachments.isEmpty() && incoming.attachmentOperations.isEmpty() && incoming.attachmentOperation == null &&
-            (incoming.draftText.isBlank() || incoming.draftText == current.draftText ||
-                incoming.draftText == attachmentOwner.coordinator.editedText)
+            incoming.attachments.isEmpty() && incoming.attachmentOperations.isEmpty() && incoming.attachmentOperation == null
         return currentState.copy(
             connection = currentState.connection,
             session = snapshot.session.copy(
@@ -621,10 +616,13 @@ class InMemoryHermesUiRepository(
             terminal = snapshot.terminal,
             // A stale failed batch cannot replace a later draft, including an in-flight plain send.
             composer = if (activeAttachmentSend || newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer) ||
-                lastAttachmentDispositionSequence > readSequence || lastPlainClearanceSequence > readSequence || omittedAttachmentDraft
+                lastAttachmentDispositionSequence > readSequence || lastPlainClearanceSequence > readSequence
             ) {
-                currentState.composer
-            } else snapshot.composer,
+                current
+            } else if (omittedAttachmentDraft) {
+                // Refresh send availability without replacing the submitted text or ordered bindings.
+                current.copy(isSending = incoming.isSending, activeOperationToken = incoming.activeOperationToken)
+            } else incoming,
             lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,
         )
     }
