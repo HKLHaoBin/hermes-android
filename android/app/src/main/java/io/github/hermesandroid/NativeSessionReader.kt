@@ -70,12 +70,7 @@ internal class NativeSessionReader(
         val id = validId(intent.sessionId)
         val encoded = URLEncoder.encode(id, "UTF-8")
         val root = get("/api/session?session_id=$encoded&messages=1", request)
-        val session = if ("session" in root) {
-            require("messages" !in root)
-            if ("session_id" in root || "id" in root) match(root.identity(), id)
-            root["session"].record()
-        } else root
-        match(session.identity(), id)
+        val session = selectedSession(root, id)
         val messages = session.array("messages").mapIndexedNotNull { index, item ->
             val message = item.record()
             if ("session_id" in message) match(message["session_id"] as String, id)
@@ -101,6 +96,43 @@ internal class NativeSessionReader(
             running = running,
         )
         SessionReadSucceeded(intent.fence, intent.operationToken, SessionReadSnapshot(state, messages))
+    }
+
+    @WorkerThread
+    internal fun readModelInventory(intent: ReadSessionIntent): NativeModelReadResult = read({ error ->
+        NativeModelReadResult.Failed(intent.fence, intent.operationToken, error)
+    }) { request ->
+        val id = validId(intent.sessionId)
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        val root = get("/api/session?session_id=$encoded&messages=0", request)
+        val session = selectedSession(root, id)
+        val current = NativeModelReader.selection(
+            session.text("model"), session.text("model_provider"), session.text("provider"),
+        )
+
+        // Do not even open the second connection after a runtime replacement.
+        requireCurrent()
+        val catalog = get("/api/models", request)
+        if ("session_id" in catalog) match(catalog.identity(), id)
+        val inventory = NativeModelCatalog.project(catalog)
+        require(inventory.error == null)
+        // The mapper only sets a default from these exact options. Check every projected string.
+        for (option in inventory.availableModels) {
+            safe(option.ref.modelId)
+            safe(requireNotNull(option.ref.providerId))
+            safe(option.displayName)
+        }
+        NativeModelReadResult.Loaded(intent.fence, intent.operationToken, inventory.copy(currentModel = current))
+    }
+
+    private fun selectedSession(root: Map<*, *>, id: String): Map<*, *> {
+        val session = if ("session" in root) {
+            require("messages" !in root)
+            if ("session_id" in root || "id" in root) match(root.identity(), id)
+            root["session"].record()
+        } else root
+        match(session.identity(), id)
+        return session
     }
 
     private fun <T> read(failed: (HermesFeatureError) -> T, project: (Request) -> T): T = try {
@@ -295,7 +327,7 @@ private fun Any?.record(): Map<*, *> {
 
 private fun Map<*, *>.array(key: String): List<*> = this[key] as List<*>
 
-/** Strict, bounded JSON for the two reads. Android JSONObject accepts ambiguous keys and
+/** Strict, bounded JSON for the guarded reads. Android JSONObject accepts ambiguous keys and
  * non-JSON syntax, and the local JVM test classpath has no JSON implementation. */
 private class SessionJson(private val source: String) {
     private var pos = 0
