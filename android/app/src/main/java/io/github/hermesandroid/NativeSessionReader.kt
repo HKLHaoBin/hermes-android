@@ -17,6 +17,13 @@ import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class NativeSessionRow(val sessionId: String, val title: String, val preview: String)
 
@@ -33,6 +40,7 @@ internal sealed interface NativeSessionListResult {
 internal class NativeSessionReader(
     private val admitted: HermesRuntime.Snapshot = HermesRuntime.snapshot,
     private val runtime: () -> HermesRuntime.Snapshot = { HermesRuntime.snapshot },
+    private val requestTimeoutMillis: Long = 20_000L,
     private val open: (URL) -> HttpURLConnection = { it.openConnection(Proxy.NO_PROXY) as HttpURLConnection },
 ) {
     private val cookie = admitted.webCookie.substringBefore(';')
@@ -167,9 +175,52 @@ internal class NativeSessionReader(
     }
 
     private fun get(path: String): Map<*, *> {
+        val request = Request(requestTimeoutMillis)
+        val task = network.submit<ByteArray> { fetch(path, request) }
+        val bytes = try {
+            task.get(request.remaining(), TimeUnit.NANOSECONDS).also { request.remaining() }
+        } catch (failure: ExecutionException) {
+            // Preserve StaleSession from the pre-header generation fence.
+            throw (failure.cause ?: failure)
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        } finally {
+            // Never interrupt a socket operation or disconnect on the waiting thread.
+            if (task.cancel(false)) request.cancel()
+        }
+        return SessionJson(bytes.decodeToString(throwOnInvalidSequence = true)).parse().record()
+    }
+
+    private class Request(timeoutMillis: Long) {
+        private val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        val active = AtomicReference<HttpURLConnection?>()
+        @Volatile private var cancelled = false
+
+        fun remaining(): Long = (deadline - System.nanoTime()).also { check(!cancelled && it > 0) }
+
+        fun disconnect() {
+            val connection = active.getAndSet(null) ?: return
+            connection.disconnect()
+        }
+
+        fun cancel() {
+            cancelled = true
+            if (active.get() == null) return
+            try {
+                cleanup.submit { disconnect() }
+            } catch (_: RejectedExecutionException) {
+                // Saturated cleanup pool: fetch still owns its finally block.
+            }
+        }
+    }
+
+    private fun fetch(path: String, request: Request): ByteArray {
+        request.remaining()
         val base = "http://127.0.0.1:${admitted.port}"
         val connection = open(URL(base + path))
-        val bytes = try {
+        request.active.set(connection)
+        return try {
             connection.requestMethod = "GET"
             connection.useCaches = false
             connection.instanceFollowRedirects = false
@@ -181,25 +232,26 @@ internal class NativeSessionReader(
             connection.setRequestProperty("Referer", "$base/")
             connection.setRequestProperty("X-Hermes-Session-Token", admitted.token)
             requireCurrent()
+            request.remaining()
             check(connection.responseCode == HttpURLConnection.HTTP_OK)
+            request.remaining()
             check(connection.contentType?.substringBefore(';')?.trim().equals("application/json", ignoreCase = true))
-            readBounded(connection)
+            readBounded(connection, request)
         } finally {
-            connection.disconnect()
+            request.disconnect()
         }
-        return SessionJson(bytes.decodeToString(throwOnInvalidSequence = true)).parse().record()
     }
 
-    private fun readBounded(connection: HttpURLConnection): ByteArray {
+    private fun readBounded(connection: HttpURLConnection, request: Request): ByteArray {
         val length = connection.getHeaderField("Content-Length")?.toLong()
         require(length == null || length in 1L..MAX_BYTES.toLong())
         val output = ByteArrayOutputStream()
-        val start = System.nanoTime()
+        request.remaining()
         connection.inputStream.use { input ->
             val buffer = ByteArray(8192)
             while (true) {
                 val count = input.read(buffer)
-                check(System.nanoTime() - start < 20_000_000_000L)
+                request.remaining()
                 if (count == -1) break
                 require(count > 0 && output.size() + count <= MAX_BYTES)
                 output.write(buffer, 0, count)
@@ -211,6 +263,15 @@ internal class NativeSessionReader(
 
     private companion object {
         const val MAX_BYTES = 2 * 1024 * 1024
+
+        // Shared across readers. Stuck sockets cannot grow either pool or its backlog.
+        val network = workers("session-read")
+        val cleanup = workers("session-disconnect")
+
+        fun workers(name: String) = ThreadPoolExecutor(
+            2, 2, 30L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(2),
+            ThreadFactory { task -> Thread(task, name).apply { isDaemon = true } },
+        ).apply { allowCoreThreadTimeOut(true) }
     }
 }
 

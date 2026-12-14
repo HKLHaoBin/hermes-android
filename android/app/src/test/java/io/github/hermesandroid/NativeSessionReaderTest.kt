@@ -17,6 +17,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** In-memory HTTP fixtures; no service, socket or Android framework calls. */
 class NativeSessionReaderTest {
@@ -28,7 +30,7 @@ class NativeSessionReaderTest {
     private val intent = ReadSessionIntent(SessionFence("sid-1", 7L), "read-one")
     private val requests = mutableListOf<Reply>()
 
-    private class Reply(url: URL, val body: ByteArray, val code: Int) : HttpURLConnection(url) {
+    private open class Reply(url: URL, val body: ByteArray, val code: Int) : HttpURLConnection(url) {
         var mediaType = "application/json; charset=utf-8"
         var length: String? = null
         var bodyOpened = false
@@ -170,6 +172,44 @@ class NativeSessionReaderTest {
         assertFailure(broken)
         val failed = broken.listSessions() as NativeSessionListResult.Failed
         assertFalse(failed.toString().contains("fixture-"))
+    }
+
+    @Test
+    fun slowHeadersAndDisconnectCannotHoldEitherCallerPastTheDeadline() {
+        for (listing in listOf(true, false)) {
+            val headers = CountDownLatch(1)
+            val disconnecting = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val bytes = (if (listing) ROWS else HISTORY).toByteArray()
+            val slow = NativeSessionReader(admitted, { live }, requestTimeoutMillis = 500L) { url ->
+                object : Reply(url, bytes, 200) {
+                    override fun getResponseCode(): Int {
+                        headers.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                        return super.getResponseCode()
+                    }
+
+                    override fun disconnect() {
+                        disconnecting.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                        super.disconnect()
+                    }
+                }
+            }
+            try {
+                val start = System.nanoTime()
+                val error = if (listing) {
+                    (slow.listSessions() as NativeSessionListResult.Failed).error
+                } else assertFailure(slow).error
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                assertEquals(HermesErrorCode.FAILED, error.code)
+                assertEquals(0L, headers.count)
+                assertTrue(elapsed in 400L..3_000L)
+                assertTrue(disconnecting.await(1, TimeUnit.SECONDS))
+            } finally {
+                release.countDown()
+            }
+        }
     }
 
     @Test

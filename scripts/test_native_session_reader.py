@@ -77,10 +77,28 @@ class NativeSessionSourceTests(unittest.TestCase):
                        'length == output.size().toLong()', 'throwOnInvalidSequence = true'):
             self.assertIn(marker, READER)
         self.assertLess(READER.index("responseCode == HttpURLConnection.HTTP_OK"),
-                        READER.index("readBounded(connection)"))
+                        READER.index("readBounded(connection, request)"))
         self.assertIn("deniesAuthenticationRedirectAndTransportFailuresWithoutBodyOrDiagnostics", FIXTURES)
         self.assertIn("302, 401, 403", FIXTURES)
         self.assertIn("!it.bodyOpened && it.closed", FIXTURES)
+
+    def test_single_deadline_includes_blocking_headers_and_body(self):
+        caller = READER.split('private fun get(path:', 1)[1].split('private class Request', 1)[0]
+        ordered = ['val request = Request(requestTimeoutMillis)', 'network.submit<ByteArray> { fetch(path, request) }',
+                   'task.get(request.remaining(), TimeUnit.NANOSECONDS).also { request.remaining() }',
+                   'if (task.cancel(false)) request.cancel()', 'SessionJson(bytes']
+        positions = [caller.index(marker) for marker in ordered]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn('disconnect()', caller)
+        self.assertIn('deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)', READER)
+        self.assertIn('deadline - System.nanoTime()', READER)
+        self.assertIn('cleanup.submit { disconnect() }', READER)
+        self.assertIn('ArrayBlockingQueue<Runnable>(2)', READER)
+        fetch = READER.split('private fun fetch(', 1)[1].split('private companion object', 1)[0]
+        self.assertRegex(fetch, r'request.remaining\(\)\s+check\(connection.responseCode == HttpURLConnection.HTTP_OK\)')
+        self.assertRegex(fetch, r'input.read\(buffer\)\s+request.remaining\(\)')
+        self.assertIn('slowHeadersAndDisconnectCannotHoldEitherCallerPastTheDeadline', FIXTURES)
+        self.assertIn('disconnecting.await(1, TimeUnit.SECONDS)', FIXTURES)
 
     def test_list_field_precedence_and_real_empty_array(self):
         listing = BRIDGE.split('elif method == "session.list":', 1)[1].split('elif method ==', 1)[0]
