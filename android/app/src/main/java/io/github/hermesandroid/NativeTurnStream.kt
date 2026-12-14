@@ -66,8 +66,9 @@ internal class NativeTurnStream(
         }
     }
 
-    private fun disconnect() {
-        active.getAndSet(null)?.disconnect()
+    private fun disconnect(opening: HttpURLConnection? = null) {
+        // An abort before the socket exists can be a no-op. Only the reader owns this fallback.
+        (active.getAndSet(null) ?: opening)?.disconnect()
     }
 
     private fun current(): Boolean {
@@ -81,6 +82,7 @@ internal class NativeTurnStream(
 
     @WorkerThread
     private fun receive(initial: NativeTurn, onTurn: (NativeTurn) -> Unit) {
+        var opening: HttpURLConnection? = null
         var turn = initial
         fun publish(event: NativeTurnEvent): Boolean = synchronized(this) {
             if (!turn.running || !current()) return@synchronized false
@@ -117,11 +119,19 @@ internal class NativeTurnStream(
             connection.setRequestProperty("X-Hermes-Session-Token", admitted.token)
             connection.setRequestProperty("Origin", base)
             connection.setRequestProperty("Referer", "$base/")
-            if (!current()) return
+            synchronized(this) {
+                if (!current()) return
+                opening = connection
+            }
             check(connection.responseCode == HttpURLConnection.HTTP_OK)
+            if (!current()) return
             check(connection.contentType?.substringBefore(';')?.trim().equals("text/event-stream", true))
+            if (!current()) return
             val decoder = ReplyEvents(owner, streamId)
             connection.inputStream.use { input ->
+                if (!current()) return
+                // Once the body is open, an abort can actually release it. Keep single-close semantics.
+                opening = null
                 readFrames(input, ::current) { name, data ->
                     val event = decoder.decode(name, data, turn.assistant.text.length)
                     event == null || publish(event)
@@ -131,7 +141,7 @@ internal class NativeTurnStream(
             publish(NativeTurnEvent.Failed)
         } finally {
             closed = true
-            disconnect()
+            disconnect(opening)
         }
     }
 

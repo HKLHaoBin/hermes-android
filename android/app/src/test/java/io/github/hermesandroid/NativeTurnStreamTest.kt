@@ -44,6 +44,9 @@ class NativeTurnStreamTest {
         val disconnected = CountDownLatch(1)
         val connections = AtomicInteger()
         val closes = AtomicInteger()
+        val bodyRequests = AtomicInteger()
+        var beforeStatus: () -> Unit = {}
+        var beforeType: () -> Unit = {}
         val updates = mutableListOf<NativeTurn>()
         var live = admitted
         var activeOwner = owner
@@ -59,12 +62,19 @@ class NativeTurnStreamTest {
                 override fun connect() = error("Unexpected network access")
                 override fun usingProxy() = false
                 override fun getResponseCode(): Int {
+                    beforeStatus()
                     authenticated = getRequestProperty("Cookie") == admitted.webCookie.substringBefore(';') &&
                         getRequestProperty("X-Hermes-Session-Token") == admitted.token
                     return this@Fixture.status
                 }
-                override fun getContentType() = mime
-                override fun getInputStream() = body
+                override fun getContentType(): String {
+                    beforeType()
+                    return mime
+                }
+                override fun getInputStream(): InputStream {
+                    bodyRequests.incrementAndGet()
+                    return body
+                }
                 override fun disconnect() {
                     closes.incrementAndGet()
                     release()
@@ -245,6 +255,43 @@ class NativeTurnStreamTest {
             }
             assertEquals("first", updates.single().assistant.text)
             assertTrue(updates.single().running)
+        }
+    }
+
+    @Test
+    fun closeDuringHandshakeStillDisconnectsAfterRejection() {
+        for (rejectStatus in listOf(true, false)) {
+            val entered = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val cleanup = CountDownLatch(2)
+            val threads = mutableListOf<Thread>()
+            val f = Fixture(end.byteInputStream(), status = if (rejectStatus) 403 else 200, mime = "text/plain",
+                release = {
+                    threads.add(Thread.currentThread())
+                    cleanup.countDown()
+                })
+            val pause = {
+                entered.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+            }
+            if (rejectStatus) f.beforeStatus = pause else f.beforeType = pause
+            f.subscription.subscribe(initial) { f.updates.add(it) }
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                f.subscription.close()
+                // The abort runs before the fake establishes the response, so cannot release it.
+                assertTrue(f.disconnected.await(3, TimeUnit.SECONDS))
+                assertNotSame(Thread.currentThread(), threads.single())
+                assertNotSame(f.worker, threads.single())
+            } finally {
+                resume.countDown()
+            }
+            assertTrue(cleanup.await(3, TimeUnit.SECONDS))
+            assertTrue(threads.last() === f.worker)
+            assertEquals(1, f.connections.get())
+            assertEquals(2, f.closes.get())
+            assertEquals(0, f.bodyRequests.get())
+            assertTrue(f.updates.isEmpty())
         }
     }
 

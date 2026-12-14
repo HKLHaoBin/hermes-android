@@ -44,18 +44,32 @@ class NativeTurnStreamSourceTests(unittest.TestCase):
 
     def test_ownership_and_cleanup(self):
         self.ordered(self.code, "override fun close()", "closed = true", "cleanup.execute { disconnect() }",
-                     "active.getAndSet(null)?.disconnect()", "!owns(owner, streamId)")
+                     "private fun disconnect(opening: HttpURLConnection? = null)",
+                     "(active.getAndSet(null) ?: opening)?.disconnect()", "!owns(owner, streamId)")
         for field in ("startedAt", "runtimeJobId", "pid", "port", "payloadId", "webCookie", "token"):
             self.assertIn(f"live.{field} == admitted.{field}", self.code)
         self.ordered(self.receive, "!turn.running || !current()", "turn = turn.reduce(owner, event)",
                      "if (!current()) return@synchronized false", "onTurn(turn)",
                      "decoder.decode(name, data, turn.assistant.text.length)", "publish(event)",
-                     "publish(NativeTurnEvent.Failed)", "finally { closed = true disconnect() }")
+                     "publish(NativeTurnEvent.Failed)", "finally { closed = true disconnect(opening) }")
         self.assertEqual(self.code.count("onTurn(turn)"), 1)
         self.assertIn("checkIdentity(body)", self.code)
         self.assertIn("checkIdentity(session)", self.code)
         for key in ("session_id", "stream_id", "run_id", "operation_token", "stream_owner"):
             self.assertIn(f'"{key}"', self.code)
+
+    def test_reader_retains_handshake_cleanup(self):
+        self.ordered(self.receive, 'var opening: HttpURLConnection? = null', 'val connection = open(',
+                     'active.set(connection)', 'synchronized(this) { if (!current()) return opening = connection }',
+                     'check(connection.responseCode == HttpURLConnection.HTTP_OK)', 'if (!current()) return',
+                     'check(connection.contentType?', 'if (!current()) return', 'connection.inputStream.use { input ->',
+                     'if (!current()) return opening = null', 'readFrames(input, ::current)',
+                     'finally { closed = true disconnect(opening) }')
+        self.assertEqual(self.receive.count('opening = null'), 1)
+        self.ordered(self.fixtures, '@Test fun closeDuringHandshakeStillDisconnectsAfterRejection()',
+                     'f.beforeStatus = pause else f.beforeType = pause', 'f.subscription.close()',
+                     'f.disconnected.await(', 'resume.countDown()', 'cleanup.await(', 'threads.last() === f.worker',
+                     'assertEquals(0, f.bodyRequests.get())', 'assertTrue(f.updates.isEmpty())')
 
     def test_limits_before_buffering_and_reduction(self):
         self.ordered(self.code, "val count = input.read(chunk)", "count > 0 && count <= remaining",
