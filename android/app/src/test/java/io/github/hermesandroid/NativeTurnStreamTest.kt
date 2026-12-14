@@ -113,6 +113,55 @@ class NativeTurnStreamTest {
     }
 
     @Test
+    fun emptyDoneUsesOnlyFinalVisibleAssistant() {
+        val answer = "{\"role\":\"assistant\",\"content\":\"final\"}"
+        fun done(rows: String) = event("done", text("") + ",\"session\":{\"id\":\"session\",\"messages\":[$rows]}")
+        val updates = fixture(done(answer) + end).run()
+        assertEquals(listOf(MessageStatus.STREAMING, MessageStatus.COMPLETE), updates.map { it.assistant.status })
+        assertEquals(listOf("final", "final"), updates.map { it.assistant.text })
+        assertEquals("part", fixture(token("part") + done(answer) + end).run().last().assistant.text)
+        for (tail in listOf("\"role\":\"user\"", "\"role\":\"assistant\",\"display_kind\":\"hidden\"",
+            "\"role\":\"assistant\",\"session_id\":\"other\"")) {
+            val rejected = fixture(done("$answer,{$tail,${text("skip")}}") + end).run().single()
+            assertEquals(MessageStatus.FAILED, rejected.assistant.status)
+            assertEquals("", rejected.assistant.text)
+        }
+    }
+
+    @Test
+    fun saturatedReadersFailOnlyCurrentOwner() {
+        val reading = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val busy = List(2) {
+            Fixture(object : ByteArrayInputStream(end.encodeToByteArray()) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    reading.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    return super.read(buffer, offset, length)
+                }
+            })
+        }
+        val queued = List(2) { fixture(end) }
+        try {
+            busy.forEach { it.subscription.subscribe(initial) {} }
+            assertTrue(reading.await(3, TimeUnit.SECONDS))
+            queued.forEach { it.subscription.subscribe(initial) {} }
+            val rejected = fixture(end)
+            rejected.subscription.subscribe(initial) { rejected.updates.add(it) }
+            assertEquals(MessageStatus.FAILED, rejected.updates.single().assistant.status)
+            assertEquals(0, rejected.connections.get())
+            val stale = fixture(end)
+            stale.activeOwner = owner.copy(operationToken = "replaced")
+            stale.subscription.subscribe(initial) { stale.updates.add(it) }
+            assertTrue(stale.updates.isEmpty())
+            assertEquals(0, stale.connections.get())
+        } finally {
+            release.countDown()
+        }
+        (busy + queued).forEach { assertTrue(it.disconnected.await(3, TimeUnit.SECONDS)) }
+    }
+
+    @Test
     fun snapshotsAndSideChannels() {
         val nested = "\"session\":{\"session_id\":\"session\",\"messages\":[{\"role\":\"assistant\",${text("final")}}]}"
         val side = listOf("tool", "interim_assistant", "reasoning", "metering").joinToString("") { event(it, text("skip")) }

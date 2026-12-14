@@ -19,7 +19,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /** One fresh subscription. The admission owner binds the opaque local key to the server ID.
- * owns and onTurn run synchronously on the reader thread; the host must fence any further UI post.
+ * owns and onTurn run on the reader, except synchronous scheduling failure (no I/O).
+ * The host must fence any further UI post.
  * Closing retires observation, never the remote run. */
 internal class NativeTurnStream(
     private val owner: NativeTurnOwner,
@@ -38,7 +39,19 @@ internal class NativeTurnStream(
         check(!started && !closed)
         require(initial.owner == owner && initial.running && initial.assistant.text.isEmpty())
         started = true
-        readers.execute { receive(initial, onTurn) }
+        try {
+            readers.execute { receive(initial, onTurn) }
+        } catch (_: RejectedExecutionException) {
+            try {
+                if (!current()) return
+                val failed = initial.reduce(owner, NativeTurnEvent.Failed)
+                if (current()) onTurn(failed)
+            } catch (_: Exception) {
+                // As on the reader, never retry a failing observer.
+            } finally {
+                closed = true
+            }
+        }
     }
 
     @Synchronized
@@ -224,7 +237,7 @@ private class ReplyEvents(private val owner: NativeTurnOwner, private val stream
                     return NativeTurnEvent.Interrupted
                 }
                 require(states.all { it == "complete" || it == "completed" || it == "success" })
-                val fallback = snapshot(body, session, length)
+                val fallback = snapshot(body, session, length, name == "done")
                 if (name == "stream_end") NativeTurnEvent.Completed(fallback) else {
                     sawDone = true
                     NativeTurnEvent.Done(fallback)
@@ -247,9 +260,10 @@ private class ReplyEvents(private val owner: NativeTurnOwner, private val stream
         if ("stream_owner" in fields) require(fields["stream_owner"] == owner.streamOwner)
     }
 
-    private fun snapshot(body: Map<*, *>, session: Map<*, *>?, length: Int): String {
+    private fun snapshot(body: Map<*, *>, session: Map<*, *>?, length: Int, done: Boolean): String {
         val explicit = listOf("text", "final_response", "response", "answer").filter { it in body }
-            .map { body[it] as String }.distinct()
+            .map { (body[it] as String).also { value -> require(value.length <= MAX_TEXT) } }
+            .filterNot { done && length == 0 && it.isBlank() }.distinct()
         require(explicit.size <= 1)
         val text = explicit.firstOrNull() ?: if (length == 0 && session != null) {
             // Never scan backwards into an earlier turn or stringify tool/structured content.

@@ -71,6 +71,22 @@ class NativeTurnStreamSourceTests(unittest.TestCase):
         self.assertIn("key !in fields", self.code)
         self.assertNotRegex(self.code, r"\b(?:readLine|readText|readBytes|readLines)\(")
 
+    def test_empty_done_falls_back_only_to_the_checked_tail(self):
+        self.ordered(self.code, 'snapshot(body, session, length, name == "done")', 'value.length <= MAX_TEXT',
+                     'filterNot { done && length == 0 && it.isBlank() }', 'require(explicit.size <= 1)',
+                     'if (length == 0 && session != null)', '(session["messages"] as List<*>).last()',
+                     'checkIdentity(last)', 'last["role"] == "assistant" && last["display_kind"] != "hidden"',
+                     'require(text.length <= MAX_TEXT)')
+        self.assertIn('@Test fun emptyDoneUsesOnlyFinalVisibleAssistant()', self.fixtures)
+
+    def test_rejection_is_fenced_without_caller_io(self):
+        subscribe = self.code.split('@Synchronized fun subscribe(', 1)[1].split('override fun close()', 1)[0]
+        self.ordered(subscribe, 'readers.execute { receive(initial, onTurn) }', 'catch (_: RejectedExecutionException)',
+                     'if (!current()) return', 'initial.reduce(owner, NativeTurnEvent.Failed)',
+                     'if (current()) onTurn(failed)', 'finally { closed = true }')
+        self.assertEqual(subscribe.count('receive('), 1)
+        self.assertIn('@Test fun saturatedReadersFailOnlyCurrentOwner()', self.fixtures)
+
     def test_jvm_fixtures_reach_the_subscription(self):
         self.ordered(self.fixtures, "NativeTurn.pending(", "NativeTurnStream(", "object : HttpURLConnection(address)",
                      "subscription.subscribe(initial)", "updates.add(it)")
