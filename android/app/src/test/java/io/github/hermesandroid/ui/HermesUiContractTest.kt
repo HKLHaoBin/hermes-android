@@ -1219,6 +1219,54 @@ class HermesUiContractTest {
         assertEquals(other, read("other", other))
         assertEquals(other, read("late", failed))
         assertEquals(next, owner.retryOperation(repo.state.composer, pickFence))
+        assertEquals(other.draftText, owner.draftText(repo.state.composer))
+    }
+
+    @Test
+    fun clearanceAllowsAnotherReleasedDraftButNeverOverridesAnExplicitEdit() {
+        val item = file("one")
+        val original = AttachmentDraft(batch, "sent", listOf(item))
+        val ids = listOf(item.identity)
+        val rejected = original.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, ids,
+            AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN))
+        val failed = applyDraft(original, rejected)
+        val receipts = ids.map { AttachmentUploadReceipt(batch, it, "ref", it.size, it.sha256) }
+        val success = original.sendResult(pickFence, AttachmentDeliveryResult.Confirmed(batch, ids, receipts,
+            AttachmentTurnReference(batch, ids, "turn"), AttachmentDraftRetention.CLEARED))
+        val session = SessionState(pickFence)
+        val repo = InMemoryHermesUiRepository(HermesUiState(session = session, composer = failed.withAttachmentDraft(original)))
+        assertTrue(repo.begin(SendMessageIntent(pickFence, batch.operationToken, original.text)))
+        assertEquals(ApplyResult.APPLIED, repo.apply(success))
+
+        // Identical bytes under a different operation are not the cleared draft.
+        val next = batch.copy(operationToken = "recovered")
+        val replacement = item.copy(operation = next, identity = item.identity.copy(operation = next))
+        val recovered = failed.copy(draftText = "restored", attachmentOperations = failed.attachmentOperations.map {
+            it.copy(operationToken = next.operationToken)
+        })
+        assertTrue(repo.begin(ReadSessionIntent(pickFence, "restore")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "restore",
+            SessionReadSnapshot(session, composer = recovered))))
+        val current = repo.state.composer
+        for (edit in listOf(null, "", "my edit")) {
+            val picks = Picks()
+            picks.finish(success, success.clearsDraft(original))
+            assertEquals("", picks.draftText(failed))
+            assertNull(picks.retryOperation(failed, pickFence))
+            assertEquals("", picks.draftText(current.copy(attachmentOperations = emptyList())))
+            assertEquals("restored", picks.draftText(current))
+            if (edit != null) picks.editedText = edit
+            val expected = edit ?: recovered.draftText
+            assertEquals(expected, picks.draftText(current))
+            assertFalse(picks.canSend(current, next))
+            picks.add(replacement, current)
+            assertEquals(expected, picks.draftText(ComposerState()))
+            assertEquals(expected, picks.draftText(current))
+            assertTrue(picks.canSend(current, next))
+            val retry = AttachmentDraft(next, recovered.draftText, listOf(replacement))
+            assertEquals(edit == null, picks.canDispatch(current, retry, picks.files()))
+            if (expected.isNotBlank()) assertTrue(picks.canDispatch(current, retry.copy(text = expected), picks.files()))
+        }
     }
 
     @Test

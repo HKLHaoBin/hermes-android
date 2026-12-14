@@ -95,7 +95,8 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     // Operation tombstones live only as long as this session owner, never retaining bytes.
     private val clearedOperations = mutableMapOf<AttachmentOperation, Set<String>>()
     private var localText by mutableStateOf<String?>(null)
-    private var justCleared = false
+    // An explicit empty edit changes this flag even when localText is already empty.
+    private var justCleared by mutableStateOf(false)
     var editedText: String?
         get() = localText
         set(value) {
@@ -103,7 +104,14 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
             localText = value
         }
     fun acceptsText(text: String) = justCleared || editedText == null || editedText == text
-    fun draftText(composer: ComposerState) = editedText ?: composer.draftText
+    fun draftText(composer: ComposerState): String {
+        // An implicit clearance hides stale text, not a different released batch.
+        if (justCleared && !composer.isSending && composer.activeOperationToken == null) {
+            val retry = retryBatch(composer)
+            if (retry != null && (operation == null || operation == retry)) return composer.draftText
+        }
+        return editedText ?: composer.draftText
+    }
 
     var pickNotice by mutableStateOf<String?>(null)
         private set
@@ -210,7 +218,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return
         if (retained == null && bindings.isNotEmpty()) {
             retained = composer.copy(attachments = composer.attachments.toList(), attachmentOperations = composer.attachmentOperations.toList())
-            if (editedText == null) editedText = composer.draftText
+            if (editedText == null || justCleared) editedText = draftText(composer)
         }
         pickNotice = null
         val pending = ComposerAttachmentState(

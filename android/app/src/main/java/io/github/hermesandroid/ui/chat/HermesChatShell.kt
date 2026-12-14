@@ -103,6 +103,7 @@ fun HermesChatShell(
     val canStop = session != null && state.composer.activeOperationToken != null &&
         (state.composer.isSending || session.running || session.status == SessionStatus.STOPPING)
     val canSend = session != null && draft.isNotBlank() &&
+        actions.attachmentsFor(session.fence) === attachmentCoordinator &&
         attachmentCoordinator.canSend(composer, attachmentCoordinator.operation) &&
         (attachmentState.isEmpty() || attachmentHost?.adapter != null)
 

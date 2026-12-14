@@ -139,6 +139,26 @@ for guard in ("latestState.sessionFence != currentSession.fence", "!latestAction
     if callback.index(guard) > callback.index("attachmentCoordinator.select("):
         raise AssertionError("revalidate the picker fence before reading the URI")
 send = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
+send_gate = SHELL[SHELL.index("val canSend = "):SHELL.index("val chatContent:")]
+require(" ".join(send_gate.split()),
+        "val canSend = session != null && draft.isNotBlank() && "
+        "actions.attachmentsFor(session.fence) === attachmentCoordinator && "
+        "attachmentCoordinator.canSend(composer, attachmentCoordinator.operation) && "
+        "(attachmentState.isEmpty() || attachmentHost?.adapter != null)", "fallback coordinator cannot enable Send")
+require(SHELL, "canSend = canSend,", "pass Send availability to composer")
+require(SHELL, 'tag = "hermes-chat-send",\n                enabled = canSend,', "gate the Send control")
+require(send[:send.index("attachmentCoordinator.request(text)")],
+        "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator", "reject stale owner before Send")
+require(COORD, "private var justCleared by mutableStateOf(false)", "observe explicit empty edits after clearance")
+draft_text = COORD[COORD.index("fun draftText("):COORD.index("var pickNotice")]
+for needle in ("justCleared", "retryBatch(composer)", "return composer.draftText", "editedText ?: composer.draftText"):
+    require(draft_text, needle, "only recover eligible text after implicit clearance")
+require(picker, "if (editedText == null || justCleared) editedText = draftText(composer)", "retain displayed retry text")
+restored = UI_TEST[UI_TEST.index("fun clearanceAllowsAnotherReleasedDraft"):UI_TEST.index("fun readAdmittedDuringAttachmentRetry")]
+for needle in ('listOf(null, "", "my edit")', 'assertEquals("", picks.draftText(failed))',
+               'assertEquals("restored", picks.draftText(current))', "picks.add(replacement, current)",
+               "assertEquals(expected, picks.draftText(ComposerState()))", "picks.canDispatch(current, retry, picks.files())"):
+    require(restored, needle, "clearance versus explicit edit across recovery and re-pick")
 require(COORD, "editedText ?: composer.draftText", "empty edit survives recreation")
 require(batch, "draft.text != draftText(composer)", "reject stale text with retained files")
 require(dispatch, "if (request != null || clearDraft) coordinator.finish(result, clearDraft)", "plain and attachment clearance")
