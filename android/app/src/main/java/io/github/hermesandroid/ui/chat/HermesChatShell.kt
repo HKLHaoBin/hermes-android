@@ -6,7 +6,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -38,6 +40,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hermesandroid.ui.ConnectionStatus
@@ -47,6 +50,8 @@ import io.github.hermesandroid.ui.MessageState
 import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SessionStatus
 import io.github.hermesandroid.ui.StopIntent
+import io.github.hermesandroid.ui.session.HermesSessionInfoSidebarHost
+import io.github.hermesandroid.ui.session.SessionInfoSidebarBreakpoint
 import io.github.hermesandroid.ui.theme.HermesRadii
 import io.github.hermesandroid.ui.theme.HermesSpacing
 import io.github.hermesandroid.ui.theme.LocalHermesReducedTransparency
@@ -72,6 +77,7 @@ fun HermesChatShell(
     }
     var actionError by remember { mutableStateOf<String?>(null) }
     var operationSequence by remember { mutableStateOf(0L) }
+    var sessionInfoOpen by remember(state.sessionFence) { mutableStateOf(false) }
 
     val colors = tokens.colors
     val surface = tokens.surfaces.surfaceFor(reducedTransparency)
@@ -84,18 +90,12 @@ fun HermesChatShell(
         (state.composer.isSending || session.running || session.status == SessionStatus.STOPPING)
     val canSend = session != null && draft.isNotBlank()
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.canvas)
-            .alpha(shellAlpha)
-            .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium),
-        verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
-    ) {
+    val chatContent: @Composable ColumnScope.() -> Unit = {
         ChatHeader(
             title = session?.title?.takeIf { it.isNotBlank() } ?: "Hermes Chat",
             connectionLabel = connectionLabel(state),
             surface = surface,
+            onOpenSessionInfo = { sessionInfoOpen = true },
             onOpenConsole = onOpenConsole,
         )
 
@@ -203,6 +203,30 @@ fun HermesChatShell(
             },
         )
     }
+
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize().background(colors.canvas).alpha(shellAlpha),
+    ) {
+        // Only inset the chat: the host needs the full width to choose its own layout.
+        val sidebarSpace = if (sessionInfoOpen && maxWidth >= SessionInfoSidebarBreakpoint) {
+            380.dp // WideSidebarSurface's maximum panel width.
+        } else {
+            0.dp
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(end = sidebarSpace)
+                .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
+            content = chatContent,
+        )
+        HermesSessionInfoSidebarHost(
+            state = state,
+            isOpen = sessionInfoOpen,
+            onDismissRequest = { sessionInfoOpen = false },
+        )
+    }
 }
 
 private fun nextOperationToken(prefix: String, sequence: Long): String = "compose-$prefix-$sequence"
@@ -212,6 +236,7 @@ private fun ChatHeader(
     title: String,
     connectionLabel: String,
     surface: Color,
+    onOpenSessionInfo: () -> Unit,
     onOpenConsole: () -> Unit,
 ) {
     val tokens = LocalHermesTokens.current
@@ -223,6 +248,8 @@ private fun ChatHeader(
         Column(modifier = Modifier.weight(1f)) {
             BasicText(
                 text = title,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
             )
             BasicText(
@@ -230,14 +257,27 @@ private fun ChatHeader(
                 style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 14.sp),
             )
         }
-        ActionButton(
-            label = "Console",
-            description = "Open Hermes console",
-            tag = "hermes-chat-console",
-            enabled = true,
-            onClick = onOpenConsole,
-            surface = surface,
-        )
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
+        ) {
+            ActionButton(
+                label = "Info",
+                description = "Open session information",
+                tag = "hermes-chat-session-info",
+                enabled = true,
+                onClick = onOpenSessionInfo,
+                surface = surface,
+            )
+            ActionButton(
+                label = "Console",
+                description = "Open Hermes console",
+                tag = "hermes-chat-console",
+                enabled = true,
+                onClick = onOpenConsole,
+                surface = surface,
+            )
+        }
     }
 }
 

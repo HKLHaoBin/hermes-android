@@ -99,8 +99,9 @@ def main() -> int:
         raise AssertionError("production entry must not install the contract-test repository")
     if re.search(r"connection\s*=\s*ConnectionState\([^)]*CONNECTED", host, re.DOTALL):
         raise AssertionError("deferred host must not present a fake connected state")
-    if re.search(r"(model picker|sidebar|attachment picker|attachment upload|upload transport)", chat_source, re.IGNORECASE):
-        raise AssertionError("Issue #39/#40/#41 features must remain outside the chat shell")
+    require(shell, "HermesSessionInfoSidebarHost(", "session information host connection")
+    if re.search(r"(model picker|attachment picker|attachment upload|upload transport)", chat_source, re.IGNORECASE):
+        raise AssertionError("Issue #39/#41 features must remain outside the chat shell")
 
     print("ISSUE38_STATIC_OK native_compose_chat_shell=deferred console_route=preserved")
     return 0
