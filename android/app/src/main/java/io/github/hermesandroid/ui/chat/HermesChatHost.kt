@@ -84,18 +84,14 @@ class HermesChatActionDispatcher(
         if (repository.state.sessionFence != intent.fence) return HermesChatActionResult.STALE_SESSION
         if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
         val result = call(featurePort)
-        return repository.apply(result).toChatResult(
-            error = result.error,
-            unsupportedSuccess = result is io.github.hermesandroid.ui.ThinkingLengthSucceeded,
-        )
+        return repository.apply(result).toChatResult(result.error)
     }
 
     private fun ApplyResult.toChatResult(
         error: io.github.hermesandroid.ui.HermesFeatureError?,
-        unsupportedSuccess: Boolean = false,
     ): HermesChatActionResult = when {
+        this == ApplyResult.UNSUPPORTED -> HermesChatActionResult.UNSUPPORTED
         this == ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION
-        this == ApplyResult.REJECTED && unsupportedSuccess -> HermesChatActionResult.UNSUPPORTED
         this == ApplyResult.REJECTED -> HermesChatActionResult.REJECTED
         error?.code == io.github.hermesandroid.ui.HermesErrorCode.PROVIDER_UNAVAILABLE ->
             HermesChatActionResult.PROVIDER_UNAVAILABLE

@@ -142,7 +142,7 @@ class HermesUiContractTest {
     }
 
     @Test
-    fun rejectedThinkingLengthPreservesTheLastAcceptedValue() {
+    fun unsupportedThinkingLengthPreservesTheLastAcceptedValue() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
         val model = ModelRef("reasoning")
@@ -168,7 +168,7 @@ class HermesUiContractTest {
         )
         assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.LONG)))
         assertEquals(
-            ApplyResult.REJECTED,
+            ApplyResult.UNSUPPORTED,
             repository.apply(ThinkingLengthSucceeded(fence, "thinking", ThinkingLength.LONG)),
         )
         assertEquals(ThinkingLength.AUTO, repository.state.models.thinkingLength)
@@ -249,6 +249,23 @@ class HermesUiContractTest {
         assertEquals(
             HermesChatActionResult.REJECTED,
             dispatcher.selectModel(SelectModelIntent(fence, "rejected-unsupported", ModelRef("model"))),
+        )
+    }
+
+    @Test
+    fun staleThinkingLengthResultRemainsRejectedAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, ModelPortWithThinking { intent ->
+            repository.begin(SetThinkingLengthIntent(intent.fence, "newer-operation", ThinkingLength.SHORT))
+            ThinkingLengthSucceeded(intent.fence, intent.operationToken, ThinkingLength.LONG)
+        })
+
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.setThinkingLength(
+                SetThinkingLengthIntent(fence, "replaced-operation", ThinkingLength.LONG),
+            ),
         )
     }
 
@@ -336,6 +353,23 @@ class HermesUiContractTest {
 
         override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult =
             FailingModelPort.setThinkingLength(intent)
+
+        override fun send(intent: SendMessageIntent): SendResult = FailingModelPort.send(intent)
+
+        override fun stop(intent: StopIntent): StopResult = FailingModelPort.stop(intent)
+    }
+
+    private class ModelPortWithThinking(
+        private val setThinking: (SetThinkingLengthIntent) -> ThinkingLengthResult,
+    ) : HermesFeaturePort {
+        override fun readSession(intent: ReadSessionIntent): SessionReadResult = FailingModelPort.readSession(intent)
+
+        override fun selectModel(intent: SelectModelIntent): ModelSelectionResult = FailingModelPort.selectModel(intent)
+
+        override fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult =
+            FailingModelPort.setDefaultModel(intent)
+
+        override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult = setThinking(intent)
 
         override fun send(intent: SendMessageIntent): SendResult = FailingModelPort.send(intent)
 

@@ -265,6 +265,7 @@ interface HermesFeaturePort {
 
 enum class ApplyResult {
     APPLIED,
+    UNSUPPORTED,
     STALE_SESSION,
     REJECTED,
 }
@@ -461,7 +462,7 @@ class InMemoryHermesUiRepository(
         }
         activeOperations -= resultKind(result)
         if (result is StopResult) stopTargetOperationToken = null
-        return if (unsupportedThinkingResult) ApplyResult.REJECTED else ApplyResult.APPLIED
+        return if (unsupportedThinkingResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED
     }
 
     private fun owns(result: HermesFeatureResult): Boolean {

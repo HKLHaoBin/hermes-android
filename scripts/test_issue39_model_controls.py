@@ -32,16 +32,18 @@ def main() -> int:
         "val readBackModel: ModelRef,",
         "PROVIDER_UNAVAILABLE", "HermesErrorCode.UNSUPPORTED",
         "The selected model does not support this thinking length.",
-        "return if (unsupportedThinkingResult) ApplyResult.REJECTED else ApplyResult.APPLIED",
+        "if (!owns(result)) {",
+        "return ApplyResult.REJECTED",
+        "val unsupportedThinkingResult = result is ThinkingLengthSucceeded &&",
+        "return if (unsupportedThinkingResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED",
     ):
         require(port, needle, "typed model port")
     for needle in (
         "fun selectModel", "fun setDefaultModel", "fun setThinkingLength",
         "repository.state.sessionFence != intent.fence", "featurePort.selectModel(intent)",
         "repository.apply(result).toChatResult(result.error)",
-        "unsupportedSuccess = result is io.github.hermesandroid.ui.ThinkingLengthSucceeded",
+        "this == ApplyResult.UNSUPPORTED -> HermesChatActionResult.UNSUPPORTED",
         "this == ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION",
-        "this == ApplyResult.REJECTED && unsupportedSuccess -> HermesChatActionResult.UNSUPPORTED",
         "this == ApplyResult.REJECTED -> HermesChatActionResult.REJECTED",
         "this == ApplyResult.APPLIED -> HermesChatActionResult.APPLIED",
         "HermesChatActionResult.PROVIDER_UNAVAILABLE",
@@ -56,7 +58,7 @@ def main() -> int:
         "Unsupported model control: the provider rejected this value.",
         "Session changed: model control was not applied.", "supportedThinkingLengths",
         "enabled = controlsAvailable && state.models.availableModels.isNotEmpty()",
-        "enabled = controlsAvailable && current != null && state.models.defaultModel != current",
+        "enabled = controlsAvailable && currentOption != null && state.models.defaultModel != current",
         "tag = modelControlTag(option.ref)",
         "provider-length=",
         "modelControlsAvailable(state.models)",
@@ -65,11 +67,12 @@ def main() -> int:
         require(controls, needle, "native model controls")
     require(shell, "modelControls: (@Composable", "shell extension point")
     for needle in (
-        "rejectedThinkingLengthPreservesTheLastAcceptedValue",
+        "unsupportedThinkingLengthPreservesTheLastAcceptedValue",
         "defaultModelResultRequiresProviderReadback",
         "modelControlFailuresRemainFailuresAtTheComposeActionBoundary",
         "staleApplyWinsOverProviderErrorAtTheComposeActionBoundary",
         "rejectedApplyWinsOverUnsupportedErrorAtTheComposeActionBoundary",
+        "staleThinkingLengthResultRemainsRejectedAtTheComposeActionBoundary",
         "modelControlsDisableWhileInventoryLoadsOrReportsAnError",
         "modelControlTagsPreserveStructuredModelIdentity",
     ):

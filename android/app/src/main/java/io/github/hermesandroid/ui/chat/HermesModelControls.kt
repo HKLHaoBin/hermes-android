@@ -76,7 +76,7 @@ fun HermesModelControls(
                 label = if (state.models.defaultModel == current) "Default" else "Use as default",
                 description = "Persist this model as the default model",
                 tag = "hermes-model-default",
-                enabled = controlsAvailable && current != null && state.models.defaultModel != current,
+                enabled = controlsAvailable && currentOption != null && state.models.defaultModel != current,
                 onClick = {
                     val result = actions.setDefaultModel(
                         SetDefaultModelIntent(session.fence, nextOperationToken(), current!!),
