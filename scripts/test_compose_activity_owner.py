@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Source-only checks for the Compose root and route-specific Back dispatch (#58)."""
+
+import unittest
+from pathlib import Path
+
+
+APP = Path(__file__).resolve().parents[1] / "android/app"
+ACTIVITY = (APP / "src/main/java/io/github/hermesandroid/MainActivity.kt").read_text(encoding="utf-8")
+GRADLE = (APP / "build.gradle.kts").read_text(encoding="utf-8")
+
+
+def method(name: str) -> str:
+    start = ACTIVITY.index(f"fun {name}(")
+    return " ".join(ACTIVITY[start:ACTIVITY.index("\n    }", start)].split())
+
+
+class ComposeActivityOwnerTest(unittest.TestCase):
+    def test_component_activity_installs_owners_on_the_hybrid_root(self):
+        self.assertIn(
+            'implementation("androidx.activity:activity-compose:1.10.1")',
+            [line.strip() for line in GRADLE.splitlines()],
+        )
+        self.assertIn("import androidx.activity.ComponentActivity", ACTIVITY)
+        self.assertIn("class MainActivity : ComponentActivity()", ACTIVITY)
+        create = method("onCreate")
+        self.assertLess(create.index("super.onCreate(savedInstanceState)"), create.index("chatView = ComposeView(this)"))
+        self.assertIn("setContentView(FrameLayout(this).apply { addView(chatView, -1, -1) addView(web, -1, -1)", create)
+
+    def test_chat_handlers_share_a_scoped_dispatcher_with_a_background_fallback(self):
+        self.assertIn(
+            "private val chatBackOwner = object : OnBackPressedDispatcherOwner { "
+            "override val lifecycle get() = this@MainActivity.lifecycle "
+            "override val onBackPressedDispatcher = OnBackPressedDispatcher { moveTaskToBack(true) }",
+            " ".join(ACTIVITY.split()),
+        )
+        self.assertEqual(ACTIVITY.count("moveTaskToBack("), 1)
+        self.assertIn(
+            "chatView = ComposeView(this).apply { setViewTreeOnBackPressedDispatcherOwner(chatBackOwner) "
+            "setContent { HermesTheme { HermesChatHost(",
+            method("onCreate"),
+        )
+
+    def test_activity_routes_back_exclusively_to_the_visible_surface(self):
+        self.assertNotRegex(ACTIVITY, r"override\s+fun\s+onBackPressed\s*\(")
+        self.assertIn("consoleVisible = false chatView.visibility = View.VISIBLE", method("showChatRoute"))
+        self.assertIn("consoleVisible = true chatView.visibility = View.GONE", method("showConsoleRoute"))
+        self.assertIn(
+            "onBackPressedDispatcher.addCallback(this) { if (consoleVisible) { handleConsoleBack() } "
+            "else { chatBackOwner.onBackPressedDispatcher.onBackPressed() } }",
+            method("onCreate"),
+        )
+
+    def test_console_tries_shell_then_history_then_chat(self):
+        console = method("handleConsoleBack")
+        self.assertIn(
+            'web.evaluateJavascript("(window.hermesBack && window.hermesBack()) ? \'handled\' : \'\'") { result -> '
+            'if (!consoleVisible || isFinishing || isDestroyed) return@evaluateJavascript '
+            'if (result?.contains("handled") == true) return@evaluateJavascript '
+            'if (web.canGoBack()) { web.goBack() } else { showChatRoute() }',
+            console,
+        )
+        self.assertNotIn("chatBackOwner", console)
+
+
+if __name__ == "__main__":
+    unittest.main()
