@@ -89,13 +89,26 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
         self.assertIn('require(draft.attachments.isNotEmpty()) { "attachment send requires attachments" }', self.adapter)
         self.assertIn("val attachmentSendRequest: AttachmentSendRequest? = null", self.port)
         self.assertIn("fun send(intent: SendMessageIntent): SendResult", self.port)
-        self.assertIn("zero-attachment send cannot carry attachment delivery", self.port)
+        apply = self.port[self.port.index("override fun apply(result: HermesFeatureResult)"):self.port.index("currentState = when (result)")]
+        self.assertIn("if (result is SendSucceeded && !isSafeAttachmentSendSuccess(result))", apply)
+        self.assertIn("return ApplyResult.REJECTED", apply)
+        safe_success = self.port[self.port.index("private fun isSafeAttachmentSendSuccess"):]
+        self.assertIn("if (result.message.attachmentBindings.isEmpty())", safe_success)
+        self.assertIn("result.attachmentDelivery == null", safe_success)
+        self.assertIn("confirmedAttachmentDeliveryMatches(", safe_success)
 
     def test_confirmed_attachment_success_clears_prepared_state_only_after_matching_delivery(self):
         self.assertIn("val clearPreparedAttachments = result.message.attachmentBindings.isEmpty() ||", self.port)
         self.assertIn("confirmedAttachmentDeliveryMatches(", self.port)
-        self.assertIn("attachmentOperation = if (clearPreparedAttachments)", self.port)
-        self.assertIn("attachmentOperations = if (clearPreparedAttachments)", self.port)
+        self.assertIn("val shouldClearPreparedAttachments = clearPreparedAttachments &&", self.port)
+        self.assertIn("attachmentOperation = if (shouldClearPreparedAttachments)", self.port)
+        self.assertIn("attachmentOperations = if (shouldClearPreparedAttachments)", self.port)
+        self.assertIn("currentState.composer.attachmentOperation", self.port)
+        self.assertIn("currentState.composer.attachmentOperations", self.port)
+        self.assertLess(
+            self.port.index("val shouldClearPreparedAttachments"),
+            self.port.index("attachmentOperation = if (shouldClearPreparedAttachments)"),
+        )
         self.assertIn("AttachmentDeliveryState.CONFIRMED", self.port)
         self.assertIn("remoteReference == binding.remoteReference", self.port)
 
@@ -116,8 +129,23 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
         self.assertIn("return ApplyResult.STALE_SESSION", self.port)
         self.assertIn("if (!owns(result))", self.port)
         self.assertIn("attachment send request operation does not match the intent", self.port)
-        self.assertIn("sent attachment delivery operation does not match the result", self.port)
-        self.assertIn("remote attachment references require confirmed delivery", self.port)
+        apply = self.port[self.port.index("override fun apply(result: HermesFeatureResult)"):self.port.index("currentState = when (result)")]
+        self.assertIn("if (result is SendSucceeded && !isSafeAttachmentSendSuccess(result))", apply)
+        self.assertIn("return ApplyResult.REJECTED", apply)
+        matches = self.port[
+            self.port.index("private fun confirmedAttachmentDeliveryMatches"):
+            self.port.index("private fun isSafeAttachmentSendSuccess")
+        ]
+        for invariant in (
+            "delivery.operation != AttachmentOperation(fence.sessionId, operationToken)",
+            "delivery.identities.size != message.attachmentBindings.size",
+            "delivery.uploadReceipts.size != delivery.identities.size",
+            "delivery.identities.map { it.key }.distinct().size",
+            "delivery.uploadReceipts.map { it.identity.key }.distinct().size",
+            "binding.attachmentId.isNullOrBlank() || binding.remoteReference.isNullOrBlank()",
+            "receipt.remoteReference == binding.remoteReference",
+        ):
+            self.assertIn(invariant, matches)
 
     def test_duplicate_custody_and_draft_uncertainty_are_fail_closed(self):
         self.assertIn("AttachmentFailureCode.DUPLICATE_IDENTITY", self.adapter)
@@ -160,11 +188,14 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
     def test_state_carries_multiple_operation_bindings_without_fabricating_reference(self):
         self.assertIn("val attachmentOperations: List<AttachmentOperationBinding>", self.state)
         self.assertIn("remoteReference requires attachmentId", self.state)
-        self.assertIn("sent message must carry every confirmed attachment binding", self.port)
-        self.assertIn("sent attachment bindings must carry confirmed receipt references", self.port)
-        self.assertIn("zero-attachment send cannot carry attachment delivery", self.port)
-        self.assertIn("val clearPreparedAttachments = result.message.attachmentBindings.isEmpty()", self.port)
+        self.assertIn("val clearPreparedAttachments = result.message.attachmentBindings.isEmpty() ||", self.port)
+        self.assertIn("val shouldClearPreparedAttachments = clearPreparedAttachments &&", self.port)
+        self.assertIn("if (result is SendSucceeded && !isSafeAttachmentSendSuccess(result))", self.port)
+        self.assertIn("return ApplyResult.REJECTED", self.port)
+        self.assertIn("private fun confirmedAttachmentDeliveryMatches", self.port)
+        self.assertIn("private fun isSafeAttachmentSendSuccess", self.port)
         self.assertIn("attachmentOperation = currentState.composer.attachmentOperation", self.port)
+        self.assertIn("attachmentOperations = currentState.composer.attachmentOperations", self.port)
 
 
 if __name__ == "__main__":

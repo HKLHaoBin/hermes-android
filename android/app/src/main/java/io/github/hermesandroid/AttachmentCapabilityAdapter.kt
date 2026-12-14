@@ -832,7 +832,19 @@ class AndroidAttachmentCapabilityAdapter(
         try {
             draftStore.save(draft)
         } catch (_: Exception) {
-            deliveryStore.release(draft.operation, identities, claimToken)
+            val released = try {
+                deliveryStore.release(draft.operation, identities, claimToken)
+            } catch (_: Exception) {
+                false
+            }
+            if (!released) {
+                return AttachmentDeliveryResult.Uncertain(
+                    operation = draft.operation,
+                    identities = identities,
+                    code = AttachmentFailureCode.DELIVERY_STATE_UNAVAILABLE,
+                    draftRetention = AttachmentDraftRetention.UNKNOWN,
+                )
+            }
             return AttachmentDeliveryResult.Rejected(
                 operation = draft.operation,
                 identities = identities,

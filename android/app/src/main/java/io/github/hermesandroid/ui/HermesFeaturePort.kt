@@ -135,20 +135,10 @@ data class SessionReadSnapshot(
             require(binding.sessionId == session.sessionId) {
                 "composer attachment session binding does not match the snapshot session"
             }
-            composer.activeOperationToken?.let { activeToken ->
-                require(binding.operationToken == activeToken) {
-                    "composer attachment operation binding does not match the active operation"
-                }
-            }
         }
         composer.attachmentOperations.forEach { binding ->
             require(binding.sessionId == session.sessionId) {
                 "composer attachment session binding does not match the snapshot session"
-            }
-            composer.activeOperationToken?.let { activeToken ->
-                require(binding.operationToken == activeToken) {
-                    "composer attachment operation binding does not match the active operation"
-                }
             }
         }
     }
@@ -246,26 +236,6 @@ data class SendSucceeded(
         }
         require(message.attachmentBindings.all { it.operationToken == operationToken }) {
             "sent message attachment operation binding does not match the result operation"
-        }
-        attachmentDelivery?.let { delivery ->
-            require(delivery.operation == AttachmentOperation(fence.sessionId, operationToken)) {
-                "sent attachment delivery operation does not match the result"
-            }
-            require(delivery.state == AttachmentDeliveryState.CONFIRMED) {
-                "send success requires confirmed attachment delivery"
-            }
-        }
-        if (message.attachmentBindings.isNotEmpty()) {
-            require(confirmedAttachmentDeliveryMatches(message, attachmentDelivery, fence, operationToken)) {
-                "sent message must carry every confirmed attachment binding; sent attachment bindings must carry confirmed receipt references"
-            }
-        } else {
-            require(attachmentDelivery == null) {
-                "zero-attachment send cannot carry attachment delivery"
-            }
-        }
-        require(message.attachmentBindings.none { it.remoteReference != null } || attachmentDelivery != null) {
-            "remote attachment references require confirmed delivery"
         }
     }
 }
@@ -399,18 +369,28 @@ class InMemoryHermesUiRepository(
         activeOperations += kind to owner
         lastOperationSequence += kind to owner.sequence
         if (intent is SendMessageIntent) {
+            val replacesAttachmentState = intent.attachmentOperation != null ||
+                intent.attachmentSendRequest != null
             currentState = currentState.copy(
                 composer = currentState.composer.copy(
                     isSending = true,
                     activeOperationToken = intent.operationToken,
-                    attachmentOperation = intent.attachmentOperation,
-                    attachmentOperations = intent.attachmentSendRequest?.prepared?.map { prepared ->
-                        AttachmentOperationBinding(
-                            sessionId = intent.fence.sessionId,
-                            operationToken = intent.operationToken,
-                            attachmentId = prepared.envelope.identity.attachmentId,
-                        )
-                    } ?: emptyList(),
+                    attachmentOperation = if (replacesAttachmentState) {
+                        intent.attachmentOperation
+                    } else {
+                        currentState.composer.attachmentOperation
+                    },
+                    attachmentOperations = if (replacesAttachmentState) {
+                        intent.attachmentSendRequest?.prepared?.map { prepared ->
+                            AttachmentOperationBinding(
+                                sessionId = intent.fence.sessionId,
+                                operationToken = intent.operationToken,
+                                attachmentId = prepared.envelope.identity.attachmentId,
+                            )
+                        } ?: emptyList()
+                    } else {
+                        currentState.composer.attachmentOperations
+                    },
                     error = null,
                 ),
                 lastError = null,
@@ -422,6 +402,9 @@ class InMemoryHermesUiRepository(
     override fun apply(result: HermesFeatureResult): ApplyResult {
         if (!isCurrent(result.fence)) return ApplyResult.STALE_SESSION
         if (!owns(result)) {
+            return ApplyResult.REJECTED
+        }
+        if (result is SendSucceeded && !isSafeAttachmentSendSuccess(result)) {
             return ApplyResult.REJECTED
         }
 
@@ -455,6 +438,11 @@ class InMemoryHermesUiRepository(
                         result.fence,
                         result.operationToken,
                     )
+                val retainUnconfirmedAttachmentState = result.message.attachmentBindings.isEmpty() &&
+                    currentState.composer.attachmentOperation == null &&
+                    currentState.composer.attachmentOperations.isEmpty()
+                val shouldClearPreparedAttachments = clearPreparedAttachments &&
+                    !retainUnconfirmedAttachmentState
                 currentState.copy(
                     messages = currentState.messages + result.message,
                     session = currentState.session?.copy(
@@ -464,12 +452,12 @@ class InMemoryHermesUiRepository(
                     composer = currentState.composer.copy(
                         isSending = false,
                         activeOperationToken = null,
-                        attachmentOperation = if (clearPreparedAttachments) {
+                        attachmentOperation = if (shouldClearPreparedAttachments) {
                             null
                         } else {
                             currentState.composer.attachmentOperation
                         },
-                        attachmentOperations = if (clearPreparedAttachments) {
+                        attachmentOperations = if (shouldClearPreparedAttachments) {
                             emptyList()
                         } else {
                             currentState.composer.attachmentOperations
@@ -608,3 +596,15 @@ private fun confirmedAttachmentDeliveryMatches(
             receipt.remoteReference == binding.remoteReference
     }
 }
+
+private fun isSafeAttachmentSendSuccess(result: SendSucceeded): Boolean =
+    if (result.message.attachmentBindings.isEmpty()) {
+        result.attachmentDelivery == null
+    } else {
+        confirmedAttachmentDeliveryMatches(
+            result.message,
+            result.attachmentDelivery,
+            result.fence,
+            result.operationToken,
+        )
+    }
