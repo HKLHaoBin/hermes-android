@@ -126,6 +126,8 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
     def test_duplicate_custody_and_draft_uncertainty_are_fail_closed(self):
         self.assertIn("AttachmentFailureCode.DUPLICATE_IDENTITY", self.adapter)
         self.assertIn("if (existing != null) return recordResult(existing)", self.adapter)
+        self.assertIn("synchronized(sendClaimLock)", self.adapter)
+        self.assertIn("private fun sendLocked(request: AttachmentSendRequest)", self.adapter)
         self.assertIn("AttachmentFailureCode.UPLOAD_UNCERTAIN", self.adapter)
         self.assertIn("AttachmentFailureCode.TURN_UNCERTAIN", self.adapter)
         self.assertIn("draftStore.save(draft)", self.adapter)
@@ -146,6 +148,9 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
         self.assertIn("remoteReference requires attachmentId", self.state)
         self.assertIn("sent message must carry every confirmed attachment binding", self.port)
         self.assertIn("sent attachment bindings must carry confirmed receipt references", self.port)
+        self.assertIn("zero-attachment send cannot carry attachment delivery", self.port)
+        self.assertIn("currentState.composer.attachmentOperations.isEmpty()", self.port)
+        self.assertIn("attachmentOperation = currentState.composer.attachmentOperation", self.port)
 
 
 if __name__ == "__main__":

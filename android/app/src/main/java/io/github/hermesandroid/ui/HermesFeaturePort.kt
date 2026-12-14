@@ -254,19 +254,14 @@ data class SendSucceeded(
             require(delivery.state == AttachmentDeliveryState.CONFIRMED) {
                 "send success requires confirmed attachment delivery"
             }
-            require(message.attachmentBindings.size == delivery.identities.size) {
-                "sent message must carry every confirmed attachment binding"
+        }
+        if (message.attachmentBindings.isNotEmpty()) {
+            require(confirmedAttachmentDeliveryMatches(message, attachmentDelivery, fence, operationToken)) {
+                "sent message must carry every confirmed attachment binding; sent attachment bindings must carry confirmed receipt references"
             }
-            require(delivery.identities.all { identity ->
-                val receipt = delivery.uploadReceipts.firstOrNull { it.identity == identity }
-                message.attachmentBindings.any { binding ->
-                    binding.sessionId == fence.sessionId &&
-                        binding.operationToken == operationToken &&
-                        binding.attachmentId == identity.attachmentId &&
-                        binding.remoteReference == receipt?.remoteReference
-                }
-            }) {
-                "sent attachment bindings must carry confirmed receipt references"
+        } else {
+            require(attachmentDelivery == null) {
+                "zero-attachment send cannot carry attachment delivery"
             }
         }
         require(message.attachmentBindings.none { it.remoteReference != null } || attachmentDelivery != null) {
@@ -452,26 +447,44 @@ class InMemoryHermesUiRepository(
                 lastError = null,
             )
             is ThinkingLengthFailed -> currentState.copy(lastError = result.error)
-            is SendSucceeded -> currentState.copy(
-                messages = currentState.messages + result.message,
-                session = currentState.session?.copy(
-                    status = SessionStatus.READY,
-                    running = false,
-                ),
-                composer = currentState.composer.copy(
-                    isSending = false,
-                    activeOperationToken = null,
-                    attachmentOperation = null,
-                    attachmentOperations = emptyList(),
-                    error = null,
-                ),
-                lastError = null,
-            )
+            is SendSucceeded -> {
+                val clearPreparedAttachments = currentState.composer.attachmentOperations.isEmpty() &&
+                    (result.message.attachmentBindings.isEmpty() ||
+                        confirmedAttachmentDeliveryMatches(
+                            result.message,
+                            result.attachmentDelivery,
+                            result.fence,
+                            result.operationToken,
+                        ))
+                currentState.copy(
+                    messages = currentState.messages + result.message,
+                    session = currentState.session?.copy(
+                        status = SessionStatus.READY,
+                        running = false,
+                    ),
+                    composer = currentState.composer.copy(
+                        isSending = false,
+                        activeOperationToken = null,
+                        attachmentOperation = if (clearPreparedAttachments) {
+                            null
+                        } else {
+                            currentState.composer.attachmentOperation
+                        },
+                        attachmentOperations = if (clearPreparedAttachments) {
+                            emptyList()
+                        } else {
+                            currentState.composer.attachmentOperations
+                        },
+                        error = null,
+                    ),
+                    lastError = null,
+                )
+            }
             is SendFailed -> currentState.copy(
                 composer = currentState.composer.copy(
                     isSending = false,
                     activeOperationToken = null,
-                    attachmentOperation = null,
+                    attachmentOperation = currentState.composer.attachmentOperation,
                     attachmentOperations = currentState.composer.attachmentOperations,
                     error = result.error.message,
                 ),
@@ -562,4 +575,37 @@ class InMemoryHermesUiRepository(
         return active != null && active == operationToken
     }
 
+}
+
+private fun confirmedAttachmentDeliveryMatches(
+    message: MessageState,
+    delivery: AttachmentDeliveryResult?,
+    fence: SessionFence,
+    operationToken: String,
+): Boolean {
+    if (message.attachmentBindings.isEmpty() || delivery == null) return false
+    if (delivery.state != AttachmentDeliveryState.CONFIRMED) return false
+    if (delivery.operation != AttachmentOperation(fence.sessionId, operationToken)) return false
+    if (delivery.identities.size != message.attachmentBindings.size ||
+        delivery.uploadReceipts.size != delivery.identities.size
+    ) return false
+    if (delivery.identities.map { it.key }.distinct().size != delivery.identities.size ||
+        delivery.uploadReceipts.map { it.identity.key }.distinct().size != delivery.uploadReceipts.size
+    ) return false
+    if (message.attachmentBindings.any { binding ->
+            binding.attachmentId.isNullOrBlank() || binding.remoteReference.isNullOrBlank()
+        }
+    ) return false
+    if (message.attachmentBindings.map { it.attachmentId }.distinct().size != message.attachmentBindings.size) {
+        return false
+    }
+    val receiptByIdentity = delivery.uploadReceipts.associateBy { it.identity.key }
+    return message.attachmentBindings.all { binding ->
+        val identity = delivery.identities.firstOrNull {
+            it.operation == delivery.operation && it.attachmentId == binding.attachmentId
+        }
+        val receipt = identity?.let { receiptByIdentity[it.key] }
+        identity != null && receipt != null && receipt.identity == identity &&
+            receipt.remoteReference == binding.remoteReference
+    }
 }

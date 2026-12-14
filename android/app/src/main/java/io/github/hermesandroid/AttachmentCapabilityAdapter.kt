@@ -715,12 +715,25 @@ class AndroidAttachmentCapabilityAdapter(
     private val draftStore: AttachmentDraftStore,
     private val deliveryStore: AttachmentDeliveryStore,
 ) : AttachmentCapabilityAdapter {
+    /**
+     * A send is one adapter-owned claim/reconciliation transaction. The stores
+     * expose synchronized primitives individually, but load followed by the
+     * first remote side effect must also be serialized or two callers can both
+     * observe an empty record and submit the same operation.
+     */
+    private val sendClaimLock = Any()
+
     override fun prepare(
         operation: AttachmentOperation,
         uri: Uri,
     ): AttachmentPreparationResult = source.prepare(operation, uri)
 
-    override fun send(request: AttachmentSendRequest): AttachmentDeliveryResult {
+    override fun send(request: AttachmentSendRequest): AttachmentDeliveryResult =
+        synchronized(sendClaimLock) {
+            sendLocked(request)
+        }
+
+    private fun sendLocked(request: AttachmentSendRequest): AttachmentDeliveryResult {
         val draft = request.draft
         val prepared = request.prepared
         val identities = draft.attachments.map { it.identity }
