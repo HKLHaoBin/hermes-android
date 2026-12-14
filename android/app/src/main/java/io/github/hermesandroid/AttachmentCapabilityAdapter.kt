@@ -13,6 +13,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.UUID
 
 const val ATTACHMENT_CONTRACT_SCHEMA_VERSION: Int = 1
 const val DEFAULT_MAX_ATTACHMENT_BYTES: Long = 20_000_000L
@@ -330,6 +331,24 @@ data class AttachmentDraft(
     }
 }
 
+/** Complete attachment input for the single send boundary. */
+data class AttachmentSendRequest(
+    val draft: AttachmentDraft,
+    prepared: List<PreparedAttachment>,
+) {
+    val prepared: List<PreparedAttachment> = Collections.unmodifiableList(prepared.toList())
+
+    init {
+        require(draft.attachments.isNotEmpty()) { "attachment send requires attachments" }
+        require(this.prepared.size == draft.attachments.size) {
+            "attachment send prepared count mismatch"
+        }
+        require(this.prepared.map { it.envelope } == draft.attachments) {
+            "attachment send prepared envelope mismatch"
+        }
+    }
+}
+
 enum class AttachmentFailureCode(val value: String) {
     INVALID_REQUEST("invalid_request"),
     UNSUPPORTED_URI("unsupported_uri"),
@@ -352,6 +371,7 @@ enum class AttachmentFailureCode(val value: String) {
     DRAFT_CLEAR_UNCONFIRMED("draft_clear_unconfirmed"),
     DELIVERY_STATE_UNAVAILABLE("delivery_state_unavailable"),
     DELIVERY_STATE_UNPERSISTED("delivery_state_unpersisted"),
+    DELIVERY_IN_FLIGHT("delivery_in_flight"),
 }
 
 sealed interface AttachmentCapabilityResult {
@@ -644,9 +664,40 @@ interface AttachmentDraftStore {
 interface AttachmentDeliveryStore {
     fun load(operation: AttachmentOperation, identities: List<AttachmentIdentity>): AttachmentDeliveryRecord?
 
-    fun save(record: AttachmentDeliveryRecord)
+    /**
+     * Atomically installs a durable claim before any remote side effect. A
+     * claim remains until its owner records a result or explicit reconciliation
+     * clears it; it is not an expiring retry lease.
+     */
+    fun claim(
+        operation: AttachmentOperation,
+        identities: List<AttachmentIdentity>,
+        claimToken: String,
+    ): AttachmentDeliveryClaim
+
+    /** Completes the claim owned by claimToken and releases the operation fence. */
+    fun save(record: AttachmentDeliveryRecord, claimToken: String)
+
+    /**
+     * Atomically updates only draftRetention on the exact durable CONFIRMED
+     * record matching record's operation, identities, receipts and turn
+     * reference. Returns false and leaves the durable record unchanged when
+     * the exact confirmed record is missing or does not match.
+     */
+    fun markConfirmedDraftRetentionCleared(record: AttachmentDeliveryRecord): Boolean
+
+    /** Releases an owner claim only before any remote side effect has started. */
+    fun release(operation: AttachmentOperation, identities: List<AttachmentIdentity>, claimToken: String): Boolean
 
     fun clear(operation: AttachmentOperation, identities: List<AttachmentIdentity>): Boolean
+}
+
+sealed interface AttachmentDeliveryClaim {
+    class Acquired(val claimToken: String) : AttachmentDeliveryClaim
+
+    class Existing(val record: AttachmentDeliveryRecord) : AttachmentDeliveryClaim
+
+    object InFlight : AttachmentDeliveryClaim
 }
 
 /** Small deterministic fake/runtime store used by focused contract tests. */
@@ -657,6 +708,7 @@ class InMemoryAttachmentDeliveryStore : AttachmentDeliveryStore {
     )
 
     private val records = mutableMapOf<Key, AttachmentDeliveryRecord>()
+    private val claims = mutableMapOf<Key, String>()
 
     @Synchronized
     override fun load(
@@ -665,15 +717,76 @@ class InMemoryAttachmentDeliveryStore : AttachmentDeliveryStore {
     ): AttachmentDeliveryRecord? = records[key(operation, identities)]
 
     @Synchronized
-    override fun save(record: AttachmentDeliveryRecord) {
-        records[key(record.operation, record.identities)] = record
+    override fun claim(
+        operation: AttachmentOperation,
+        identities: List<AttachmentIdentity>,
+        claimToken: String,
+    ): AttachmentDeliveryClaim {
+        require(claimToken.isNotBlank()) { "claimToken must not be blank" }
+        val operationKey = key(operation, identities)
+        records[operationKey]?.let { return AttachmentDeliveryClaim.Existing(it) }
+        if (claims.containsKey(operationKey)) return AttachmentDeliveryClaim.InFlight
+        claims[operationKey] = claimToken
+        return AttachmentDeliveryClaim.Acquired(claimToken)
+    }
+
+    @Synchronized
+    override fun save(record: AttachmentDeliveryRecord, claimToken: String) {
+        val operationKey = key(record.operation, record.identities)
+        require(claims[operationKey] == claimToken) { "delivery claim is not owned by caller" }
+        records[operationKey] = record
+        claims.remove(operationKey)
+    }
+
+    @Synchronized
+    override fun markConfirmedDraftRetentionCleared(record: AttachmentDeliveryRecord): Boolean {
+        if (record.state != AttachmentDeliveryState.CONFIRMED ||
+            record.draftRetention != AttachmentDraftRetention.PRESERVED
+        ) return false
+        val operationKey = key(record.operation, record.identities)
+        val existing = records[operationKey] ?: return false
+        if (existing.state != AttachmentDeliveryState.CONFIRMED ||
+            existing.failureCode != null ||
+            existing.operation != record.operation ||
+            existing.identities != record.identities ||
+            existing.uploadReceipts != record.uploadReceipts ||
+            !sameTurnReference(existing.turnReference, record.turnReference) ||
+            existing.draftRetention != AttachmentDraftRetention.PRESERVED
+        ) return false
+        records[operationKey] = AttachmentDeliveryRecord(
+            operation = existing.operation,
+            identities = existing.identities,
+            state = existing.state,
+            failureCode = existing.failureCode,
+            uploadReceipts = existing.uploadReceipts,
+            turnReference = existing.turnReference,
+            draftRetention = AttachmentDraftRetention.CLEARED,
+        )
+        return true
+    }
+
+    @Synchronized
+    override fun release(
+        operation: AttachmentOperation,
+        identities: List<AttachmentIdentity>,
+        claimToken: String,
+    ): Boolean {
+        val operationKey = key(operation, identities)
+        if (claims[operationKey] != claimToken) return false
+        claims.remove(operationKey)
+        return true
     }
 
     @Synchronized
     override fun clear(
         operation: AttachmentOperation,
         identities: List<AttachmentIdentity>,
-    ): Boolean = records.remove(key(operation, identities)) != null
+    ): Boolean {
+        val operationKey = key(operation, identities)
+        val removedRecord = records.remove(operationKey) != null
+        val removedClaim = claims.remove(operationKey) != null
+        return removedRecord || removedClaim
+    }
 
     private fun key(operation: AttachmentOperation, identities: List<AttachmentIdentity>): Key =
         Key(operation, identities.map { it.key }.toSet())
@@ -682,10 +795,8 @@ class InMemoryAttachmentDeliveryStore : AttachmentDeliveryStore {
 interface AttachmentCapabilityAdapter {
     fun prepare(operation: AttachmentOperation, uri: Uri): AttachmentPreparationResult
 
-    fun deliver(
-        draft: AttachmentDraft,
-        prepared: List<PreparedAttachment>,
-    ): AttachmentDeliveryResult
+    /** The sole attachment send operation; it submits at most one turn. */
+    fun send(request: AttachmentSendRequest): AttachmentDeliveryResult
 }
 
 /**
@@ -704,10 +815,11 @@ class AndroidAttachmentCapabilityAdapter(
         uri: Uri,
     ): AttachmentPreparationResult = source.prepare(operation, uri)
 
-    override fun deliver(
-        draft: AttachmentDraft,
-        prepared: List<PreparedAttachment>,
-    ): AttachmentDeliveryResult {
+    override fun send(request: AttachmentSendRequest): AttachmentDeliveryResult = sendLocked(request)
+
+    private fun sendLocked(request: AttachmentSendRequest): AttachmentDeliveryResult {
+        val draft = request.draft
+        val prepared = request.prepared
         val identities = draft.attachments.map { it.identity }
         val validationError = validatePrepared(draft, prepared)
         if (validationError != null) {
@@ -719,8 +831,9 @@ class AndroidAttachmentCapabilityAdapter(
             )
         }
 
-        val existing = try {
-            deliveryStore.load(draft.operation, identities)
+        val requestedClaimToken = UUID.randomUUID().toString()
+        val claim = try {
+            deliveryStore.claim(draft.operation, identities, requestedClaimToken)
         } catch (_: Exception) {
             return AttachmentDeliveryResult.Uncertain(
                 operation = draft.operation,
@@ -729,11 +842,44 @@ class AndroidAttachmentCapabilityAdapter(
                 draftRetention = AttachmentDraftRetention.UNKNOWN,
             )
         }
-        if (existing != null) return recordResult(existing)
+        when (claim) {
+            is AttachmentDeliveryClaim.Existing -> return recordResult(claim.record)
+            AttachmentDeliveryClaim.InFlight -> return AttachmentDeliveryResult.Uncertain(
+                operation = draft.operation,
+                identities = identities,
+                code = AttachmentFailureCode.DELIVERY_IN_FLIGHT,
+                draftRetention = AttachmentDraftRetention.UNKNOWN,
+            )
+            is AttachmentDeliveryClaim.Acquired -> {
+                val claimToken = claim.claimToken
+                return sendClaimed(request, identities, claimToken)
+            }
+        }
+    }
 
+    private fun sendClaimed(
+        request: AttachmentSendRequest,
+        identities: List<AttachmentIdentity>,
+        claimToken: String,
+    ): AttachmentDeliveryResult {
+        val draft = request.draft
+        val prepared = request.prepared
         try {
             draftStore.save(draft)
         } catch (_: Exception) {
+            val released = try {
+                deliveryStore.release(draft.operation, identities, claimToken)
+            } catch (_: Exception) {
+                false
+            }
+            if (!released) {
+                return AttachmentDeliveryResult.Uncertain(
+                    operation = draft.operation,
+                    identities = identities,
+                    code = AttachmentFailureCode.DELIVERY_STATE_UNAVAILABLE,
+                    draftRetention = AttachmentDraftRetention.UNKNOWN,
+                )
+            }
             return AttachmentDeliveryResult.Rejected(
                 operation = draft.operation,
                 identities = identities,
@@ -745,42 +891,16 @@ class AndroidAttachmentCapabilityAdapter(
         val capability = try {
             transport.preflight(draft.operation, draft.attachments)
         } catch (_: Exception) {
-            return remember(
-                record(
-                    draft,
-                    AttachmentDeliveryState.UNCERTAIN,
-                    AttachmentFailureCode.PREFLIGHT_UNCERTAIN,
-                ),
-            )
+            return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, AttachmentFailureCode.PREFLIGHT_UNCERTAIN), claimToken)
         }
         when (capability) {
             is AttachmentCapabilityResult.Supported -> {
                 if (capability.operation != draft.operation || capability.attachments != draft.attachments) {
-                    return remember(
-                        record(
-                            draft,
-                            AttachmentDeliveryState.UNCERTAIN,
-                            AttachmentFailureCode.PREFLIGHT_UNCERTAIN,
-                        ),
-                    )
+                    return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, AttachmentFailureCode.PREFLIGHT_UNCERTAIN), claimToken)
                 }
             }
-
-            is AttachmentCapabilityResult.Unsupported -> return remember(
-                record(
-                    draft,
-                    AttachmentDeliveryState.UNSUPPORTED,
-                    capability.code,
-                ),
-            )
-
-            is AttachmentCapabilityResult.Rejected -> return remember(
-                record(
-                    draft,
-                    AttachmentDeliveryState.REJECTED,
-                    capability.code,
-                ),
-            )
+            is AttachmentCapabilityResult.Unsupported -> return remember(record(draft, AttachmentDeliveryState.UNSUPPORTED, capability.code), claimToken)
+            is AttachmentCapabilityResult.Rejected -> return remember(record(draft, AttachmentDeliveryState.REJECTED, capability.code), claimToken)
         }
 
         val receipts = mutableListOf<AttachmentUploadReceipt>()
@@ -788,116 +908,66 @@ class AndroidAttachmentCapabilityAdapter(
             val upload = try {
                 transport.upload(draft.operation, attachment)
             } catch (_: Exception) {
-                return remember(
-                    record(
-                        draft,
-                        AttachmentDeliveryState.UNCERTAIN,
-                        AttachmentFailureCode.UPLOAD_UNCERTAIN,
-                        receipts,
-                    ),
-                )
+                return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, AttachmentFailureCode.UPLOAD_UNCERTAIN, receipts), claimToken)
             }
             when (upload) {
                 is AttachmentUploadResult.Confirmed -> {
                     val receipt = upload.receipt
-                    val valid = receipt.operation == draft.operation &&
-                        receipt.identity == attachment.envelope.identity
+                    val valid = receipt.operation == draft.operation && receipt.identity == attachment.envelope.identity
                     if (!valid) {
-                        return remember(
-                            record(
-                                draft,
-                                AttachmentDeliveryState.UNCERTAIN,
-                                AttachmentFailureCode.UPLOAD_RECEIPT_INVALID,
-                                receipts,
-                            ),
-                        )
+                        return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, AttachmentFailureCode.UPLOAD_RECEIPT_INVALID, receipts), claimToken)
                     }
                     receipts += receipt
                 }
-
-                is AttachmentUploadResult.Rejected -> return remember(
-                    record(
-                        draft,
-                        AttachmentDeliveryState.REJECTED,
-                        upload.code,
-                        receipts,
-                    ),
-                )
-
-                is AttachmentUploadResult.Uncertain -> return remember(
-                    record(
-                        draft,
-                        AttachmentDeliveryState.UNCERTAIN,
-                        upload.code,
-                        receipts,
-                    ),
-                )
+                is AttachmentUploadResult.Rejected -> return remember(record(draft, AttachmentDeliveryState.REJECTED, upload.code, receipts), claimToken)
+                is AttachmentUploadResult.Uncertain -> return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, upload.code, receipts), claimToken)
             }
         }
 
         val turn = try {
             transport.submitTurn(AttachmentTurnRequest(draft.operation, draft.text, receipts))
         } catch (_: Exception) {
-            return remember(
-                record(
-                    draft,
-                    AttachmentDeliveryState.UNCERTAIN,
-                    AttachmentFailureCode.TURN_UNCERTAIN,
-                    receipts,
-                ),
-            )
+            return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, AttachmentFailureCode.TURN_UNCERTAIN, receipts), claimToken)
         }
         when (turn) {
-            is AttachmentTurnResult.Rejected -> return remember(
-                record(
-                    draft,
-                    AttachmentDeliveryState.REJECTED,
-                    turn.code,
-                    receipts,
-                ),
-            )
-
-            is AttachmentTurnResult.Uncertain -> return remember(
-                record(
-                    draft,
-                    AttachmentDeliveryState.UNCERTAIN,
-                    turn.code,
-                    receipts,
-                ),
-            )
-
+            is AttachmentTurnResult.Rejected -> return remember(record(draft, AttachmentDeliveryState.REJECTED, turn.code, receipts), claimToken)
+            is AttachmentTurnResult.Uncertain -> return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, turn.code, receipts), claimToken)
             is AttachmentTurnResult.Confirmed -> {
                 val reference = turn.reference
-                val valid = reference.operation == draft.operation &&
-                    sameIdentityKeys(identities, reference.identities)
+                val valid = reference.operation == draft.operation && sameIdentityKeys(identities, reference.identities)
                 if (!valid) {
-                    return remember(
-                        record(
-                            draft,
-                            AttachmentDeliveryState.UNCERTAIN,
-                            AttachmentFailureCode.TURN_REFERENCE_INVALID,
-                            receipts,
-                        ),
-                    )
+                    return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, AttachmentFailureCode.TURN_REFERENCE_INVALID, receipts), claimToken)
                 }
-                val draftRetention = try {
-                    if (draftStore.clearIfMatches(draft)) {
-                        AttachmentDraftRetention.CLEARED
-                    } else {
-                        AttachmentDraftRetention.PRESERVED
-                    }
+                val confirmedRecord = record(
+                    draft,
+                    AttachmentDeliveryState.CONFIRMED,
+                    failureCode = null,
+                    uploadReceipts = receipts,
+                    turnReference = reference,
+                    // Persist the confirmed remote side effect before clearing
+                    // the draft; the durable record is the reconciliation anchor.
+                    draftRetention = AttachmentDraftRetention.PRESERVED,
+                )
+                val persisted = remember(confirmedRecord, claimToken)
+                if (persisted !is AttachmentDeliveryResult.Confirmed) return persisted
+                val draftCleared = try {
+                    draftStore.clearIfMatches(draft)
                 } catch (_: Exception) {
-                    AttachmentDraftRetention.PRESERVED
+                    false
                 }
-                return remember(
-                    record(
-                        draft,
-                        AttachmentDeliveryState.CONFIRMED,
-                        failureCode = null,
-                        uploadReceipts = receipts,
-                        turnReference = reference,
-                        draftRetention = draftRetention,
-                    ),
+                if (!draftCleared) return persisted
+                val retentionUpdated = try {
+                    deliveryStore.markConfirmedDraftRetentionCleared(confirmedRecord)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!retentionUpdated) return persisted
+                return AttachmentDeliveryResult.Confirmed(
+                    operation = confirmedRecord.operation,
+                    identities = confirmedRecord.identities,
+                    uploadReceipts = confirmedRecord.uploadReceipts,
+                    turnReference = requireNotNull(confirmedRecord.turnReference),
+                    draftRetention = AttachmentDraftRetention.CLEARED,
                 )
             }
         }
@@ -938,9 +1008,12 @@ class AndroidAttachmentCapabilityAdapter(
         draftRetention = draftRetention,
     )
 
-    private fun remember(record: AttachmentDeliveryRecord): AttachmentDeliveryResult {
+    private fun remember(
+        record: AttachmentDeliveryRecord,
+        claimToken: String,
+    ): AttachmentDeliveryResult {
         return try {
-            deliveryStore.save(record)
+            deliveryStore.save(record, claimToken)
             recordResult(record)
         } catch (_: Exception) {
             // A result that cannot be durably recorded cannot be replayed
@@ -951,7 +1024,11 @@ class AndroidAttachmentCapabilityAdapter(
                 identities = record.identities,
                 code = AttachmentFailureCode.DELIVERY_STATE_UNPERSISTED,
                 uploadReceipts = record.uploadReceipts,
-                draftRetention = record.draftRetention,
+                draftRetention = if (record.draftRetention == AttachmentDraftRetention.CLEARED) {
+                    AttachmentDraftRetention.UNKNOWN
+                } else {
+                    record.draftRetention
+                },
                 observedTurnReference = record.turnReference,
             )
         }
@@ -1025,6 +1102,15 @@ private fun sameIdentityKeys(
     left: List<AttachmentIdentity>,
     right: List<AttachmentIdentity>,
 ): Boolean = left.map { it.key }.toSet() == right.map { it.key }.toSet()
+
+private fun sameTurnReference(
+    left: AttachmentTurnReference?,
+    right: AttachmentTurnReference?,
+): Boolean = left != null && right != null &&
+    left.operation == right.operation &&
+    left.identities == right.identities &&
+    left.turnId == right.turnId &&
+    left.streamId == right.streamId
 
 private fun sha256Hex(bytes: ByteArray): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(bytes)

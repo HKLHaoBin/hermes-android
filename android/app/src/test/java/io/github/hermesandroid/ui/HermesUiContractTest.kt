@@ -1,5 +1,11 @@
 package io.github.hermesandroid.ui
 
+import io.github.hermesandroid.AttachmentDeliveryResult
+import io.github.hermesandroid.AttachmentDraftRetention
+import io.github.hermesandroid.AttachmentIdentity
+import io.github.hermesandroid.AttachmentOperation
+import io.github.hermesandroid.AttachmentTurnReference
+import io.github.hermesandroid.AttachmentUploadReceipt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertFalse
@@ -458,7 +464,7 @@ class HermesUiContractTest {
     }
 
     @Test
-    fun attachmentBindingIsSessionAndOperationScopedWithoutUploadBehavior() {
+    fun attachmentBindingWithoutConfirmedDeliveryIsRejected() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
         val binding = AttachmentOperationBinding(
@@ -480,9 +486,9 @@ class HermesUiContractTest {
                 attachmentBindings = listOf(binding),
             ),
         )
-        assertEquals(ApplyResult.APPLIED, repository.apply(result))
-        assertEquals(binding, repository.state.messages.single().attachmentBindings.single())
-        assertNull(repository.state.composer.attachmentOperation)
+        assertEquals(ApplyResult.REJECTED, repository.apply(result))
+        assertTrue(repository.state.messages.isEmpty())
+        assertEquals(binding, repository.state.composer.attachmentOperation)
     }
 
     @Test
@@ -664,13 +670,202 @@ class HermesUiContractTest {
     fun currentOperationAttachmentBindingIsAccepted() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
-        val binding = AttachmentOperationBinding(fence.sessionId, "current")
+        val operation = AttachmentOperation(fence.sessionId, "current")
+        val attachmentId = "43fe60de6d78242e309bcabcda0f8ccf72583fc7ad949aff1a97e12d3e5281d3"
+        val identity = AttachmentIdentity(operation, attachmentId, attachmentId, size = 18L)
+        val receipt = AttachmentUploadReceipt(
+            operation = operation,
+            identity = identity,
+            remoteReference = "remote-current",
+            confirmedSize = identity.size,
+            confirmedSha256 = identity.sha256,
+        )
+        val delivery = AttachmentDeliveryResult.Confirmed(
+            operation = operation,
+            identities = listOf(identity),
+            uploadReceipts = listOf(receipt),
+            turnReference = AttachmentTurnReference(operation, listOf(identity), "turn-current"),
+            draftRetention = AttachmentDraftRetention.CLEARED,
+        )
+        val binding = AttachmentOperationBinding(
+            sessionId = operation.sessionId,
+            operationToken = operation.operationToken,
+            attachmentId = identity.attachmentId,
+            remoteReference = receipt.remoteReference,
+        )
         assertTrue(repository.begin(SendMessageIntent(fence, "current", "send", binding)))
         val result = SendSucceeded(
             fence,
             "current",
             MessageState("reply", MessageRole.ASSISTANT, "done", attachmentBindings = listOf(binding)),
+            attachmentDelivery = delivery,
         )
         assertEquals(ApplyResult.APPLIED, repository.apply(result))
+        assertNull(repository.state.composer.attachmentOperation)
+        assertTrue(repository.state.composer.attachmentOperations.isEmpty())
+    }
+
+    @Test
+    fun confirmedDeliveryWithoutClearedDraftRetentionPreservesComposerCustody() {
+        listOf(AttachmentDraftRetention.PRESERVED, AttachmentDraftRetention.UNKNOWN).forEachIndexed { index, retention ->
+            val repository = InMemoryHermesUiRepository()
+            val fence = repository.replaceSession("session-$index")
+            val operation = AttachmentOperation(fence.sessionId, "retained-$index")
+            val attachmentId = "${index + 1}".repeat(64)
+            val identity = AttachmentIdentity(operation, attachmentId, attachmentId, size = 0L)
+            val receipt = AttachmentUploadReceipt(
+                operation = operation,
+                identity = identity,
+                remoteReference = "remote-retained-$index",
+                confirmedSize = identity.size,
+                confirmedSha256 = identity.sha256,
+            )
+            val delivery = AttachmentDeliveryResult.Confirmed(
+                operation = operation,
+                identities = listOf(identity),
+                uploadReceipts = listOf(receipt),
+                turnReference = AttachmentTurnReference(operation, listOf(identity), "turn-retained-$index"),
+                draftRetention = retention,
+            )
+            val binding = AttachmentOperationBinding(
+                sessionId = operation.sessionId,
+                operationToken = operation.operationToken,
+                attachmentId = identity.attachmentId,
+                remoteReference = receipt.remoteReference,
+            )
+            assertTrue(repository.begin(SendMessageIntent(fence, operation.operationToken, "send", binding)))
+            assertEquals(
+                ApplyResult.APPLIED,
+                repository.apply(
+                    SendSucceeded(
+                        fence,
+                        operation.operationToken,
+                        MessageState(
+                            "reply-$index",
+                            MessageRole.ASSISTANT,
+                            "done",
+                            attachmentBindings = listOf(binding),
+                        ),
+                        attachmentDelivery = delivery,
+                    ),
+                ),
+            )
+            assertEquals(binding, repository.state.composer.attachmentOperation)
+        }
+    }
+
+    @Test
+    fun attachmentCustodyRejectsBindinglessSendSuccess() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val binding = AttachmentOperationBinding(fence.sessionId, "attachment", attachmentId = "attachment-ref")
+        assertTrue(repository.begin(SendMessageIntent(fence, binding.operationToken, "send", binding)))
+
+        assertEquals(
+            ApplyResult.REJECTED,
+            repository.apply(
+                SendSucceeded(
+                    fence,
+                    binding.operationToken,
+                    MessageState("reply", MessageRole.ASSISTANT, "done"),
+                ),
+            ),
+        )
+        assertTrue(repository.state.messages.isEmpty())
+        assertEquals(binding, repository.state.composer.attachmentOperation)
+    }
+
+    @Test
+    fun ordinaryZeroAttachmentSuccessStillAppliesWithoutCustody() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        assertTrue(repository.begin(SendMessageIntent(fence, "plain", "plain")))
+
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SendSucceeded(fence, "plain", MessageState("reply", MessageRole.ASSISTANT, "done")),
+            ),
+        )
+        assertEquals(listOf("reply"), repository.state.messages.map { it.id })
+        assertNull(repository.state.composer.attachmentOperation)
+        assertTrue(repository.state.composer.attachmentOperations.isEmpty())
+    }
+
+    @Test
+    fun differentConfirmedAttachmentSuccessPreservesRetainedCustody() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val attachmentA = AttachmentIdentity(
+            AttachmentOperation(fence.sessionId, "attachment-a"),
+            "43fe60de6d78242e309bcabcda0f8ccf72583fc7ad949aff1a97e12d3e5281d3",
+            "43fe60de6d78242e309bcabcda0f8ccf72583fc7ad949aff1a97e12d3e5281d3",
+            size = 18L,
+        )
+        val retainedA = AttachmentOperationBinding(
+            sessionId = attachmentA.operation.sessionId,
+            operationToken = attachmentA.operation.operationToken,
+            attachmentId = attachmentA.attachmentId,
+        )
+        assertTrue(repository.begin(SendMessageIntent(fence, "attachment-a", "send A", retainedA)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SendFailed(
+                    fence,
+                    "attachment-a",
+                    HermesFeatureError(HermesErrorCode.FAILED, "attachment A uncertain"),
+                    attachmentDelivery = AttachmentDeliveryResult.Uncertain(
+                        operation = attachmentA.operation,
+                        identities = listOf(attachmentA),
+                        code = io.github.hermesandroid.AttachmentFailureCode.TURN_UNCERTAIN,
+                    ),
+                ),
+            ),
+        )
+        assertEquals(retainedA, repository.state.composer.attachmentOperation)
+
+        val operationB = AttachmentOperation(fence.sessionId, "attachment-b")
+        val attachmentBId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val attachmentB = AttachmentIdentity(operationB, attachmentBId, attachmentBId, size = 18L)
+        val receiptB = AttachmentUploadReceipt(
+            operation = operationB,
+            identity = attachmentB,
+            remoteReference = "remote-b",
+            confirmedSize = attachmentB.size,
+            confirmedSha256 = attachmentB.sha256,
+        )
+        val deliveryB = AttachmentDeliveryResult.Confirmed(
+            operation = operationB,
+            identities = listOf(attachmentB),
+            uploadReceipts = listOf(receiptB),
+            turnReference = AttachmentTurnReference(operationB, listOf(attachmentB), "turn-b"),
+            draftRetention = AttachmentDraftRetention.CLEARED,
+        )
+        val messageBindingB = AttachmentOperationBinding(
+            sessionId = operationB.sessionId,
+            operationToken = operationB.operationToken,
+            attachmentId = attachmentB.attachmentId,
+            remoteReference = receiptB.remoteReference,
+        )
+        assertTrue(repository.begin(SendMessageIntent(fence, "attachment-b", "send B")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SendSucceeded(
+                    fence,
+                    "attachment-b",
+                    MessageState(
+                        "reply-b",
+                        MessageRole.ASSISTANT,
+                        "done B",
+                        attachmentBindings = listOf(messageBindingB),
+                    ),
+                    attachmentDelivery = deliveryB,
+                ),
+            ),
+        )
+        assertEquals(retainedA, repository.state.composer.attachmentOperation)
+        assertEquals(listOf("reply-b"), repository.state.messages.map { it.id })
     }
 }

@@ -119,6 +119,38 @@ class AndroidAttachmentAdapterContractTests(unittest.TestCase):
         clear = self.source.index("draftStore.clearIfMatches(draft)")
         confirmed = self.source.index("AttachmentDeliveryState.CONFIRMED")
         self.assertGreater(clear, confirmed)
+        persisted = self.source.index("val persisted = remember(confirmedRecord, claimToken)")
+        self.assertGreater(clear, persisted)
+        confirmed_record = self.source.index("val confirmedRecord = record(")
+        self.assertLess(confirmed_record, persisted)
+        self.assertIn("draftRetention = AttachmentDraftRetention.PRESERVED", self.source[confirmed_record:persisted])
+        self.assertIn("if (persisted !is AttachmentDeliveryResult.Confirmed) return persisted", self.source)
+        self.assertIn("draftRetention = if (record.draftRetention == AttachmentDraftRetention.CLEARED)", self.source)
+        retention_update = self.source.index("deliveryStore.markConfirmedDraftRetentionCleared(confirmedRecord)")
+        self.assertGreater(retention_update, clear)
+        confirmed_flow = self.source[
+            self.source.index("val persisted = remember(confirmedRecord, claimToken)"):
+            self.source.index("    private fun validatePrepared")
+        ]
+        self.assertIn("val draftCleared = try {", confirmed_flow)
+        self.assertIn("if (!draftCleared) return persisted", confirmed_flow)
+        self.assertIn("val retentionUpdated = try {", confirmed_flow)
+        self.assertIn("if (!retentionUpdated) return persisted", confirmed_flow)
+        self.assertIn("draftRetention = AttachmentDraftRetention.CLEARED", confirmed_flow)
+        self.assertLess(
+            confirmed_flow.index("if (!draftCleared) return persisted"),
+            confirmed_flow.index("deliveryStore.markConfirmedDraftRetentionCleared(confirmedRecord)"),
+        )
+        self.assertIn(
+            "fun markConfirmedDraftRetentionCleared(record: AttachmentDeliveryRecord): Boolean",
+            self.source,
+        )
+        self.assertIn(
+            "@Synchronized\n    override fun markConfirmedDraftRetentionCleared",
+            self.source,
+        )
+        self.assertIn("existing.draftRetention != AttachmentDraftRetention.PRESERVED", self.source)
+        self.assertIn("sameTurnReference(existing.turnReference, record.turnReference)", self.source)
 
         runtime = FakeAttachmentRuntime(capability="rejected")
         draft = FakeDraft(FakeIdentity("sid", "op", "a" * 64), "keep me")
@@ -126,11 +158,11 @@ class AndroidAttachmentAdapterContractTests(unittest.TestCase):
         self.assertEqual(runtime.saved_draft, draft)
 
     def test_uncertain_delivery_is_durable_and_never_automatically_resent(self):
-        self.assertIn("if (existing != null) return recordResult(existing)", self.source)
+        self.assertIn("AttachmentDeliveryClaim.Existing", self.source)
         self.assertIn("AttachmentDeliveryState.UNCERTAIN", self.source)
         self.assertIn("AttachmentFailureCode.UPLOAD_UNCERTAIN", self.source)
         self.assertIn("AttachmentFailureCode.TURN_UNCERTAIN", self.source)
-        self.assertIn("deliveryStore.save(record)", self.source)
+        self.assertIn("deliveryStore.save(record, claimToken)", self.source)
 
         runtime = FakeAttachmentRuntime(upload="uncertain")
         draft = FakeDraft(FakeIdentity("sid", "op", "b" * 64), "do not duplicate")
@@ -143,7 +175,8 @@ class AndroidAttachmentAdapterContractTests(unittest.TestCase):
         for state in ("UNSUPPORTED", "REJECTED", "UNCERTAIN", "CONFIRMED"):
             self.assertIn(f"AttachmentDeliveryState.{state}", self.source)
         self.assertIn("sealed interface AttachmentDeliveryResult", self.source)
-        self.assertNotRegex(self.source, r"return\s+AttachmentDeliveryResult\.Confirmed\s*\(")
+        self.assertIn("return AttachmentDeliveryResult.Confirmed(", self.source)
+        self.assertIn("val persisted = remember(confirmedRecord, claimToken)", self.source)
         self.assertIn("turnReference != null", self.source)
         self.assertIn("confirmed delivery needs every upload receipt", self.source)
 
