@@ -9,6 +9,7 @@ import io.github.hermesandroid.ui.HermesFeaturePort
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.SessionFence
 import io.github.hermesandroid.ui.SetDefaultModelIntent
 import io.github.hermesandroid.ui.SelectModelIntent
 import io.github.hermesandroid.ui.SetThinkingLengthIntent
@@ -57,16 +58,42 @@ enum class HermesChatActionResult {
     UNSUPPORTED,
 }
 
+internal data class ChatSendOutcome(val action: HermesChatActionResult, val clearDraft: Boolean = false)
+
 /** Dispatches only typed intents; it has no transport, platform, or runtime behavior. */
 class HermesChatActionDispatcher(
     private val repository: HermesUiRepository?,
     private val featurePort: HermesFeaturePort?,
 ) {
-    fun send(intent: SendMessageIntent): HermesChatActionResult {
-        if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
-        if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
-        val result = featurePort.send(intent)
-        return repository.apply(result).toChatResult(result.error)
+    internal fun isCurrent(fence: SessionFence): Boolean = repository?.state?.sessionFence == fence
+
+    fun send(intent: SendMessageIntent): HermesChatActionResult =
+        sendDraft(intent, null, HermesComposerAttachmentCoordinator()).action
+
+    internal fun sendDraft(
+        intent: SendMessageIntent,
+        adapter: HermesChatAttachmentAdapter?,
+        coordinator: HermesComposerAttachmentCoordinator,
+    ): ChatSendOutcome {
+        if (repository == null || featurePort == null) return ChatSendOutcome(HermesChatActionResult.DEFERRED)
+        if (!isCurrent(intent.fence)) return ChatSendOutcome(HermesChatActionResult.STALE_SESSION)
+        val request = intent.attachmentSendRequest
+        val port = if (request == null) featurePort else {
+            if (adapter == null) return ChatSendOutcome(HermesChatActionResult.DEFERRED)
+            AttachmentFeaturePort(featurePort, adapter)
+        }
+        if (intent.attachmentOperation != null || !coordinator.canSend(repository.state.composer, request?.draft?.operation) ||
+            !repository.begin(intent)
+        ) return ChatSendOutcome(HermesChatActionResult.REJECTED)
+        val result = port.send(intent)
+        val action = repository.apply(result).toChatResult(result.error)
+        val composer = repository.state.composer
+        val clearDraft = action == HermesChatActionResult.APPLIED && isCurrent(intent.fence) &&
+            result.fence == intent.fence && result.operationToken == intent.operationToken &&
+            composer.attachmentOperation == null && composer.attachmentOperations.isEmpty() &&
+            result.clearsDraft(request?.draft)
+        if (request != null) coordinator.finish(result, clearDraft)
+        return ChatSendOutcome(action, clearDraft)
     }
 
     fun stop(intent: StopIntent): HermesChatActionResult {
@@ -106,6 +133,7 @@ class HermesChatActionDispatcher(
             HermesChatActionResult.PROVIDER_UNAVAILABLE
         error != null -> HermesChatActionResult.REJECTED
         this == ApplyResult.APPLIED -> HermesChatActionResult.APPLIED
+        else -> HermesChatActionResult.REJECTED
     }
 }
 

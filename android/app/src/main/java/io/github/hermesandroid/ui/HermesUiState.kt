@@ -84,7 +84,7 @@ data class AttachmentOperationBinding(
     }
 }
 
-enum class ComposerAttachmentStatus { PREPARING, UPLOADING, CONFIRMED, FAILED, UNCERTAIN }
+enum class ComposerAttachmentStatus { PREPARING, READY, UPLOADING, CONFIRMED, FAILED, UNCERTAIN }
 
 data class ComposerAttachmentState(
     val selectionId: String,
