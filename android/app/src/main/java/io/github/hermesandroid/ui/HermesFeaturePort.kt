@@ -2,6 +2,7 @@ package io.github.hermesandroid.ui
 
 import io.github.hermesandroid.AttachmentDeliveryResult
 import io.github.hermesandroid.AttachmentDeliveryState
+import io.github.hermesandroid.AttachmentIdentityKey
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentSendRequest
 
@@ -441,8 +442,16 @@ class InMemoryHermesUiRepository(
                 val retainUnconfirmedAttachmentState = result.message.attachmentBindings.isEmpty() &&
                     (currentState.composer.attachmentOperation != null ||
                         currentState.composer.attachmentOperations.isNotEmpty())
+                val retainMismatchedAttachmentState = result.message.attachmentBindings.isNotEmpty() &&
+                    (currentState.composer.attachmentOperation != null ||
+                        currentState.composer.attachmentOperations.isNotEmpty()) &&
+                    !confirmedAttachmentDeliveryMatchesRetainedAttachmentState(
+                        currentState.composer,
+                        result.message,
+                    )
                 val shouldClearPreparedAttachments = clearPreparedAttachments &&
-                    !retainUnconfirmedAttachmentState
+                    !retainUnconfirmedAttachmentState &&
+                    !retainMismatchedAttachmentState
                 currentState.copy(
                     messages = currentState.messages + result.message,
                     session = currentState.session?.copy(
@@ -595,6 +604,32 @@ private fun confirmedAttachmentDeliveryMatches(
         identity != null && receipt != null && receipt.identity == identity &&
             receipt.remoteReference == binding.remoteReference
     }
+}
+
+private fun confirmedAttachmentDeliveryMatchesRetainedAttachmentState(
+    composer: ComposerState,
+    message: MessageState,
+): Boolean {
+    val retainedBindings = composer.attachmentOperations.ifEmpty {
+        composer.attachmentOperation?.let(::listOf).orEmpty()
+    }
+    if (retainedBindings.isEmpty() || message.attachmentBindings.isEmpty()) return false
+
+    val retainedKeys = retainedBindings.mapNotNull { binding ->
+        binding.attachmentId?.takeIf { it.isNotBlank() }?.let { attachmentId ->
+            AttachmentIdentityKey(binding.sessionId, binding.operationToken, attachmentId)
+        }
+    }
+    val messageKeys = message.attachmentBindings.mapNotNull { binding ->
+        binding.attachmentId?.takeIf { it.isNotBlank() }?.let { attachmentId ->
+            AttachmentIdentityKey(binding.sessionId, binding.operationToken, attachmentId)
+        }
+    }
+    return retainedKeys.size == retainedBindings.size &&
+        messageKeys.size == message.attachmentBindings.size &&
+        retainedKeys.distinct().size == retainedKeys.size &&
+        messageKeys.distinct().size == messageKeys.size &&
+        retainedKeys.toSet() == messageKeys.toSet()
 }
 
 private fun isSafeAttachmentSendSuccess(result: SendSucceeded): Boolean =
