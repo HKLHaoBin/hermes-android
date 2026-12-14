@@ -60,14 +60,22 @@ def main() -> int:
         "Provider unavailable: model control was rejected.",
         "Unsupported model control: the provider rejected this value.",
         "Session changed: model control was not applied.", "supportedThinkingLengths",
-        "enabled = controlsAvailable && state.models.availableModels.isNotEmpty()",
-        "enabled = controlsAvailable && currentOption != null && state.models.defaultModel != current",
         "tag = modelControlTag(option.ref)",
         "provider-length=",
-        "modelControlsAvailable(state.models)",
-        "internal fun modelControlsAvailable",
     ):
         require(controls, needle, "native model controls")
+    require(
+        controls,
+        "enabled = controlsAvailable && state.models.availableModels.isNotEmpty(),",
+        "model picker remains enabled from usable inventory",
+    )
+    require(
+        controls,
+        "enabled = controlsAvailable && currentOption != null && state.models.defaultModel != current,",
+        "default model control retains current-model readiness gate",
+    )
+    require(controls, "modelControlsAvailable(state.models)", "model controls availability binding")
+    require(controls, "internal fun modelControlsAvailable", "model controls availability helper")
     require(shell, "modelControls: (@Composable", "shell extension point")
     for needle in (
         "providerUnsupportedThinkingLengthPreservesTheLastAcceptedValue",

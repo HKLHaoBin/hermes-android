@@ -67,6 +67,7 @@ fun HermesModelControls(
                 label = currentOption?.displayName ?: current?.modelId ?: "Unavailable",
                 description = "Select the current session model",
                 tag = "hermes-model-picker",
+                // Keep the picker available with usable inventory even when current is absent; choosing another model is recovery. The default control also requires current membership because it submits current itself.
                 enabled = controlsAvailable && state.models.availableModels.isNotEmpty(),
                 onClick = { expanded = !expanded },
                 surface = surface,
