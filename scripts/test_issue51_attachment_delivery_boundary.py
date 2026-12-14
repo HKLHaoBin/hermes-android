@@ -1,13 +1,13 @@
-"""Focused source/fake-runtime checks for Issue #51's single-submit seam.
+"""Focused source and store-boundary checks for Issue #51.
 
 This intentionally does not run Kotlin, Gradle, Android, a gateway, or a
-device.  The fake models the externally observable custody and submit-count
-rules while source assertions pin the typed production boundary.
+device.  The production Kotlin symbols are read directly, while the small
+store model below checks only the atomic claim protocol exposed by that
+production boundary; it is not presented as Kotlin runtime execution.
 """
 from __future__ import annotations
 
 import unittest
-from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -17,52 +17,36 @@ PORT = ROOT / "android/app/src/main/java/io/github/hermesandroid/ui/HermesFeatur
 STATE = ROOT / "android/app/src/main/java/io/github/hermesandroid/ui/HermesUiState.kt"
 
 
-@dataclass(frozen=True)
-class FakeAttachment:
-    identity: str
-    remote_reference: str
+class StoreBoundaryModel:
+    """Model only the production AttachmentDeliveryStore claim protocol."""
 
+    def __init__(self):
+        self.records: dict[tuple[str, str, tuple[str, ...]], str] = {}
+        self.claims: dict[tuple[str, str, tuple[str, ...]], str] = {}
 
-@dataclass(frozen=True)
-class FakeSendRequest:
-    session_id: str
-    operation_token: str
-    text: str
-    attachments: tuple[FakeAttachment, ...] = ()
+    @staticmethod
+    def key(session_id, operation_token, identities):
+        return session_id, operation_token, tuple(sorted(identities))
 
+    def claim(self, key, token):
+        if key in self.records:
+            return "existing"
+        if key in self.claims:
+            return "in_flight"
+        self.claims[key] = token
+        return "acquired"
 
-class FakeSingleSubmitRuntime:
-    """Oracle for picker preparation, send ownership, and durable custody."""
+    def save(self, key, token, record):
+        if self.claims.get(key) != token:
+            raise ValueError("claim is not owned")
+        self.records[key] = record
+        del self.claims[key]
 
-    def __init__(self, outcome="confirmed"):
-        self.outcome = outcome
-        self.prepared: list[FakeAttachment] = []
-        self.saved_draft: FakeSendRequest | None = None
-        self.recorded: str | None = None
-        self.upload_calls = 0
-        self.submit_calls = 0
-
-    def prepare(self, attachment: FakeAttachment) -> None:
-        self.prepared.append(attachment)
-
-    def send(self, request: FakeSendRequest) -> str:
-        if self.recorded is not None:
-            return self.recorded
-        if request.attachments != tuple(self.prepared):
-            self.recorded = "rejected"
-            return self.recorded
-        self.saved_draft = request
-        if not request.attachments:
-            self.submit_calls += 1
-            self.recorded = self.outcome
-            return self.recorded
-        self.upload_calls += len(request.attachments)
-        if self.outcome in {"rejected", "uncertain"}:
-            self.recorded = self.outcome
-            return self.recorded
-        self.submit_calls += 1
-        self.recorded = "confirmed"
-        return self.recorded
+    def release(self, key, token):
+        if self.claims.get(key) != token:
+            return False
+        del self.claims[key]
+        return True
 
 
 class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
@@ -78,43 +62,55 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
         self.assertIn("fun send(request: AttachmentSendRequest)", self.adapter)
         self.assertNotIn("fun deliver(", self.adapter)
 
-        runtime = FakeSingleSubmitRuntime()
-        runtime.prepare(FakeAttachment("a", "remote-a"))
-        self.assertEqual((0, 0), (runtime.upload_calls, runtime.submit_calls))
+        self.assertIn("ContentUriAttachmentSource", self.adapter)
 
     def test_single_and_multiple_attachment_send_submit_once_with_receipts(self):
+        send = self.adapter[self.adapter.index("private fun sendClaimed"):self.adapter.index("    private fun validatePrepared")]
         self.assertIn("fun send(request: AttachmentSendRequest)", self.adapter)
-        self.assertIn("transport.submitTurn(AttachmentTurnRequest(draft.operation, draft.text, receipts))", self.adapter)
+        self.assertEqual(1, send.count("transport.submitTurn(AttachmentTurnRequest(draft.operation, draft.text, receipts))"))
+        self.assertIn("for (attachment in prepared)", send)
+        self.assertIn("receipts += receipt", send)
+        self.assertIn("this.uploadReceipts.size == this.identities.size", self.adapter)
+        self.assertIn("sameIdentityKeys(identities, reference.identities)", send)
+        self.assertNotIn("deliveryStore.clear", send)
+        self.assertLess(
+            self.adapter.index("deliveryStore.release(draft.operation, identities, claimToken)"),
+            self.adapter.index("transport.preflight(draft.operation, draft.attachments)"),
+        )
         self.assertIn("AttachmentUploadReceipt", self.adapter)
         self.assertIn("remoteReference", self.adapter)
         self.assertIn("AttachmentDeliveryState.CONFIRMED", self.adapter)
+        self.assertIn("require(draft.attachments.isNotEmpty())", self.adapter)
+        self.assertIn("require(this.prepared.size == draft.attachments.size)", self.adapter)
 
-        one = FakeSingleSubmitRuntime()
-        a = FakeAttachment("a", "remote-a")
-        one.prepare(a)
-        request = FakeSendRequest("session", "op", "text", (a,))
-        self.assertEqual("confirmed", one.send(request))
-        self.assertEqual((1, 1), (one.upload_calls, one.submit_calls))
-        self.assertEqual("remote-a", a.remote_reference)
-        self.assertEqual("confirmed", one.send(request))
-        self.assertEqual((1, 1), (one.upload_calls, one.submit_calls))
-
-        many = FakeSingleSubmitRuntime()
-        attachments = (FakeAttachment("a", "remote-a"), FakeAttachment("b", "remote-b"))
-        for attachment in attachments:
-            many.prepare(attachment)
-        self.assertEqual("confirmed", many.send(FakeSendRequest("session", "op", "text", attachments)))
-        self.assertEqual((2, 1), (many.upload_calls, many.submit_calls))
-
-    def test_zero_attachment_send_has_one_owner_and_one_submit(self):
+    def test_zero_attachment_send_is_owned_at_the_feature_port(self):
+        draft = self.adapter[self.adapter.index("data class AttachmentDraft"):self.adapter.index("enum class AttachmentFailureCode")]
+        self.assertIn("validateEnvelopeSet(operation, attachments, allowEmpty = true)", draft)
+        self.assertIn('require(draft.attachments.isNotEmpty()) { "attachment send requires attachments" }', self.adapter)
         self.assertIn("val attachmentSendRequest: AttachmentSendRequest? = null", self.port)
         self.assertIn("fun send(intent: SendMessageIntent): SendResult", self.port)
-        runtime = FakeSingleSubmitRuntime()
-        request = FakeSendRequest("session", "op", "text")
-        self.assertEqual("confirmed", runtime.send(request))
-        self.assertEqual((0, 1), (runtime.upload_calls, runtime.submit_calls))
-        self.assertEqual("confirmed", runtime.send(request))
-        self.assertEqual((0, 1), (runtime.upload_calls, runtime.submit_calls))
+        self.assertIn("zero-attachment send cannot carry attachment delivery", self.port)
+
+    def test_confirmed_attachment_success_clears_prepared_state_only_after_matching_delivery(self):
+        self.assertIn("val clearPreparedAttachments = result.message.attachmentBindings.isEmpty() ||", self.port)
+        self.assertIn("confirmedAttachmentDeliveryMatches(", self.port)
+        self.assertIn("attachmentOperation = if (clearPreparedAttachments)", self.port)
+        self.assertIn("attachmentOperations = if (clearPreparedAttachments)", self.port)
+        self.assertIn("AttachmentDeliveryState.CONFIRMED", self.port)
+        self.assertIn("remoteReference == binding.remoteReference", self.port)
+
+    def test_receipt_and_reference_invariants_reject_missing_duplicate_or_mismatched_data(self):
+        self.assertIn('require(this.receipts.isNotEmpty()) { "attachment turn requires receipts" }', self.adapter)
+        self.assertIn('"duplicate attachment identity in turn"', self.adapter)
+        self.assertIn('"upload receipt operation mismatch"', self.adapter)
+        self.assertIn('"upload receipt size mismatch"', self.adapter)
+        self.assertIn('"upload receipt hash mismatch"', self.adapter)
+        self.assertIn('"duplicate upload receipt identity"', self.adapter)
+        self.assertIn('"upload receipt is not owned by delivery record"', self.adapter)
+        self.assertIn('"turn reference operation mismatch"', self.adapter)
+        self.assertIn('"turn reference identity mismatch"', self.adapter)
+        self.assertIn('"confirmed delivery needs every upload receipt"', self.adapter)
+        self.assertIn('"upload_receipt_invalid"', self.adapter)
 
     def test_fencing_rejects_stale_and_mismatched_delivery(self):
         self.assertIn("return ApplyResult.STALE_SESSION", self.port)
@@ -125,23 +121,41 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
 
     def test_duplicate_custody_and_draft_uncertainty_are_fail_closed(self):
         self.assertIn("AttachmentFailureCode.DUPLICATE_IDENTITY", self.adapter)
-        self.assertIn("if (existing != null) return recordResult(existing)", self.adapter)
-        self.assertIn("synchronized(sendClaimLock)", self.adapter)
+        self.assertIn("AttachmentDeliveryClaim.Existing", self.adapter)
+        self.assertIn("deliveryStore.claim(draft.operation, identities, requestedClaimToken)", self.adapter)
+        self.assertIn("deliveryStore.save(record, claimToken)", self.adapter)
+        self.assertNotIn("sendClaimLock", self.adapter)
         self.assertIn("private fun sendLocked(request: AttachmentSendRequest)", self.adapter)
         self.assertIn("AttachmentFailureCode.UPLOAD_UNCERTAIN", self.adapter)
         self.assertIn("AttachmentFailureCode.TURN_UNCERTAIN", self.adapter)
         self.assertIn("draftStore.save(draft)", self.adapter)
         self.assertIn("draftStore.clearIfMatches(draft)", self.adapter)
         self.assertIn("AttachmentDraftRetention.PRESERVED", self.adapter)
+        self.assertIn("AttachmentDraftRetention.CLEARED", self.adapter)
 
-        runtime = FakeSingleSubmitRuntime(outcome="uncertain")
-        attachment = FakeAttachment("a", "remote-a")
-        runtime.prepare(attachment)
-        request = FakeSendRequest("session", "op", "keep this", (attachment,))
-        self.assertEqual("uncertain", runtime.send(request))
-        self.assertEqual(request, runtime.saved_draft)
-        self.assertEqual("uncertain", runtime.send(request))
-        self.assertEqual((1, 0), (runtime.upload_calls, runtime.submit_calls))
+        self.assertIn("AttachmentFailureCode.DELIVERY_IN_FLIGHT", self.adapter)
+        self.assertIn("draftRetention = AttachmentDraftRetention.UNKNOWN", self.adapter)
+        self.assertIn("deliveryStore.release(draft.operation, identities, claimToken)", self.adapter)
+
+    def test_store_claim_is_atomic_across_two_adapter_owners(self):
+        self.assertIn("interface AttachmentDeliveryStore", self.adapter)
+        self.assertIn("fun claim(", self.adapter)
+        self.assertIn("sealed interface AttachmentDeliveryClaim", self.adapter)
+        self.assertIn("private val claims = mutableMapOf<Key, String>()", self.adapter)
+        self.assertIn("@Synchronized\n    override fun claim", self.adapter)
+        self.assertIn("@Synchronized\n    override fun save", self.adapter)
+        self.assertIn("@Synchronized\n    override fun release", self.adapter)
+
+        store = StoreBoundaryModel()
+        key = store.key("session", "operation", ("attachment",))
+        self.assertEqual("acquired", store.claim(key, "adapter-a"))
+        self.assertEqual("in_flight", store.claim(key, "adapter-b"))
+        self.assertFalse(store.release(key, "adapter-b"))
+        self.assertEqual("in_flight", store.claim(key, "adapter-b"))
+        with self.assertRaises(ValueError):
+            store.save(key, "adapter-b", "confirmed")
+        store.save(key, "adapter-a", "uncertain")
+        self.assertEqual("existing", store.claim(key, "adapter-b"))
 
     def test_state_carries_multiple_operation_bindings_without_fabricating_reference(self):
         self.assertIn("val attachmentOperations: List<AttachmentOperationBinding>", self.state)

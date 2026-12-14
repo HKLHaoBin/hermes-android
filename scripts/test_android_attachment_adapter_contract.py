@@ -126,11 +126,11 @@ class AndroidAttachmentAdapterContractTests(unittest.TestCase):
         self.assertEqual(runtime.saved_draft, draft)
 
     def test_uncertain_delivery_is_durable_and_never_automatically_resent(self):
-        self.assertIn("if (existing != null) return recordResult(existing)", self.source)
+        self.assertIn("AttachmentDeliveryClaim.Existing", self.source)
         self.assertIn("AttachmentDeliveryState.UNCERTAIN", self.source)
         self.assertIn("AttachmentFailureCode.UPLOAD_UNCERTAIN", self.source)
         self.assertIn("AttachmentFailureCode.TURN_UNCERTAIN", self.source)
-        self.assertIn("deliveryStore.save(record)", self.source)
+        self.assertIn("deliveryStore.save(record, claimToken)", self.source)
 
         runtime = FakeAttachmentRuntime(upload="uncertain")
         draft = FakeDraft(FakeIdentity("sid", "op", "b" * 64), "do not duplicate")
