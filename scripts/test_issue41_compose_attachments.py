@@ -116,6 +116,17 @@ for needle in ("attachmentCoordinator.project(composer)", "hermes-chat-attachmen
                "attachmentSendRequest = request", "latestActions.sendDraft(", "if (outcome.clearDraft)"):
     require(SHELL, needle, "Compose attachment wiring")
 require(SHELL, "remember(attachmentCoordinator) { PendingAttachmentPick() }", "composition-owned picker")
+availability = SHELL[SHELL.index("canPick = "):SHELL.index("onPickAttachment = pick@")]
+require(" ".join(availability.split()),
+        "canPick = session != null && attachmentHost?.adapter != null && "
+        "actions.attachmentsFor(session.fence) === attachmentCoordinator && "
+        "attachmentCoordinator.canPick(composer, session.fence),", "live picker host, adapter and owner")
+require(SHELL, 'tag = "hermes-chat-attachment",\n                enabled = canPick,', "picker button availability")
+launch = SHELL[SHELL.index("onPickAttachment = pick@"):SHELL.index("host.requestContentUri")]
+for guard in ("val host = latestHost ?: return@pick", "host.adapter == null",
+              "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator",
+              "!attachmentCoordinator.canPick(current, currentSession.fence)"):
+    require(launch, guard, "recheck availability at launch")
 require(SHELL, "val request = pendingPick.begin(operation)\n                host.requestContentUri", "per-launch identity")
 require(COORD, "Request(operation).also { pending = it }", "fresh request within a batch")
 require(COORD, "if (pending !== request) return false\n        pending = null\n        return true", "only consume latest")
@@ -149,6 +160,17 @@ merge = PORT[PORT.index("private fun mergeSessionRead("):PORT.index("private fun
 for needle in ("activeOperations[OperationKind.SEND]?.let", "matchesActiveSend(send.token) && hasAttachmentCustody()",
                "composer = if (activeAttachmentSend || newerConversation", "workspace = snapshot.workspace"):
     require(merge, needle, "keep owned attachment admission without suppressing the read")
+require(PORT, "if (result is SendResult && hasAttachmentCustody()) {\n            lastAttachmentDispositionSequence = ++nextOperationSequence",
+        "sequence the owned attachment disposition")
+require(merge, "lastAttachmentDispositionSequence > readSequence", "protect only overlapping reads")
+overlap = UI_TEST[UI_TEST.index("fun lateReadCannotRollBackAnEditedOrReorderedRetry"):UI_TEST.index("fun latestPickerWins")]
+for needle in ('original.copy(text = "edited")', "original.attachments.reversed()", 'ReadSessionIntent(pickFence, "overlap")',
+               "repo.apply(secondFailure)", "picks.finish(secondFailure, false)", "composer = failed.copy()",
+               "assertEquals(snapshot.workspace, repo.state.workspace)", "assertEquals(latest, current)",
+               "assertTrue(picks.canPick(current, pickFence))", "assertFalse(picks.canSend(current, batch))",
+               "assertFalse(picks.canDispatch(current, original, prepared))", "assertTrue(picks.canDispatch(current, draft, prepared))",
+               "assertEquals(later, repo.state.composer)"):
+    require(overlap, needle, "released retry fails again before stale read returns")
 retry = UI_TEST[UI_TEST.index("fun readAdmittedDuringAttachmentRetry"):UI_TEST.index("fun latestPickerWins")]
 for needle in ('repo.begin(ReadSessionIntent(pickFence, "during-retry"))', "if (readFirst)",
                "assertEquals(uploading, repo.state.composer)", "assertTrue(owner.isClearedFailure(failed))",

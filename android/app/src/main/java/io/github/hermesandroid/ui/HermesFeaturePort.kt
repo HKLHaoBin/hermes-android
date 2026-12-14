@@ -336,6 +336,7 @@ class InMemoryHermesUiRepository(
     private var nextGeneration = initialState.session?.generation ?: -1L
     private var currentState = initialState
     private var nextOperationSequence = 0L
+    private var lastAttachmentDispositionSequence = 0L
     private var activeOperations = emptyMap<OperationKind, OperationOwner>()
     private var lastOperationSequence = emptyMap<OperationKind, Long>()
     private var stopTargetOperationToken: String? = null
@@ -352,6 +353,7 @@ class InMemoryHermesUiRepository(
         attachmentOwner.coordinator.release()
         attachmentOwner = ComposerAttachmentOwner()
         nextOperationSequence = 0L
+        lastAttachmentDispositionSequence = 0L
         activeOperations = emptyMap()
         lastOperationSequence = emptyMap()
         stopTargetOperationToken = null
@@ -434,6 +436,11 @@ class InMemoryHermesUiRepository(
             return ApplyResult.REJECTED
         }
 
+        // A read admitted during SEND can outlive its owner. Fence only the composer,
+        // using completion order because released retries reuse the operation token.
+        if (result is SendResult && hasAttachmentCustody()) {
+            lastAttachmentDispositionSequence = ++nextOperationSequence
+        }
         currentState = when (result) {
             is SessionReadSucceeded -> mergeSessionRead(result.snapshot, activeOperations[OperationKind.READ]!!.sequence)
             is SessionReadFailed -> if (hasNewerOperation(activeOperations[OperationKind.READ]!!.sequence)) {
@@ -593,7 +600,9 @@ class InMemoryHermesUiRepository(
             workspace = snapshot.workspace,
             terminal = snapshot.terminal,
             // A stale failed batch cannot replace a later draft, including an in-flight plain send.
-            composer = if (activeAttachmentSend || newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer)) {
+            composer = if (activeAttachmentSend || newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer) ||
+                lastAttachmentDispositionSequence > readSequence
+            ) {
                 currentState.composer
             } else snapshot.composer,
             lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,

@@ -237,11 +237,15 @@ fun HermesChatShell(
             attachmentState = attachmentState,
             canRemove = attachmentCoordinator::canRemove,
             onRemove = attachmentCoordinator::remove,
-            canPick = session != null && attachmentCoordinator.canPick(composer, session.fence),
+            canPick = session != null && attachmentHost?.adapter != null &&
+                actions.attachmentsFor(session.fence) === attachmentCoordinator &&
+                attachmentCoordinator.canPick(composer, session.fence),
             onPickAttachment = pick@{
                 val currentSession = session ?: return@pick
-                val host = attachmentHost ?: return@pick
-                if (host.adapter == null || latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator) return@pick
+                val host = latestHost ?: return@pick
+                if (host.adapter == null || latestState.sessionFence != currentSession.fence ||
+                    latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator
+                ) return@pick
                 val current = latestActions.composerFor(latestState)
                 if (!attachmentCoordinator.canPick(current, currentSession.fence)) return@pick
                 val operation = attachmentCoordinator.retryOperation(current, currentSession.fence)

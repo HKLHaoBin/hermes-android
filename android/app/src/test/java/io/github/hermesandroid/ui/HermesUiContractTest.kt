@@ -1277,6 +1277,61 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun lateReadCannotRollBackAnEditedOrReorderedRetryThatFailedAgain() {
+        val original = AttachmentDraft(batch, "original", listOf(file("one"), file("two")))
+        fun reject(draft: AttachmentDraft) = draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(
+            batch, draft.attachments.map { it.identity }, AttachmentFailureCode.DRAFT_SAVE_FAILED,
+            draftRetention = AttachmentDraftRetention.UNKNOWN,
+        ))
+        val firstFailure = reject(original)
+        val failed = applyDraft(original, firstFailure)
+        val session = SessionState(pickFence)
+        for (retry in listOf(original.copy(text = "edited"), original.copy(attachments = original.attachments.reversed()))) {
+            val picks = Picks().apply {
+                editedText = original.text
+                original.attachments.forEach { add(it) }
+                finish(firstFailure, false)
+                editedText = retry.text
+                retry.attachments.forEach { add(it, failed) }
+            }
+            assertTrue(picks.canDispatch(failed, retry, picks.files()))
+            // Mirror begin's ordered metadata projection without Android URI fixtures.
+            val admitted = failed.withAttachmentDraft(retry).copy(attachmentOperations = retry.attachments.map {
+                AttachmentOperationBinding(batch.sessionId, batch.operationToken, it.identity.attachmentId)
+            })
+            val repo = InMemoryHermesUiRepository(HermesUiState(session = session, composer = admitted))
+            assertTrue(repo.begin(SendMessageIntent(pickFence, batch.operationToken, retry.text)))
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, "overlap")))
+            val secondFailure = reject(retry)
+            assertEquals(ApplyResult.APPLIED, repo.apply(secondFailure))
+            picks.finish(secondFailure, false)
+            val latest = repo.state.composer
+            assertEquals(retry.text, latest.draftText)
+            assertEquals(retry.attachments.map { it.identity.attachmentId }, latest.attachments.map { it.attachmentId })
+            val snapshot = SessionReadSnapshot(session, workspace = WorkspaceState(displayName = "updated"), composer = failed.copy())
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "overlap", snapshot)))
+            assertEquals(snapshot.workspace, repo.state.workspace)
+            val current = repo.state.composer
+            assertEquals(latest, current)
+            assertFalse(picks.canPick(failed, pickFence))
+            assertTrue(picks.canPick(current, pickFence))
+            picks.add(retry.attachments.first(), current)
+            assertFalse(picks.canSend(current, batch))
+            picks.add(retry.attachments.last(), current)
+            val (draft, prepared) = requireNotNull(picks.request(picks.draftText(current)))
+            assertEquals(retry, draft)
+            assertFalse(picks.canDispatch(current, original, prepared))
+            assertTrue(picks.canDispatch(current, draft, prepared))
+
+            val later = ComposerState(draftText = "later")
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, "later")))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "later", snapshot.copy(composer = later))))
+            assertEquals(later, repo.state.composer)
+            assertFalse(picks.canDispatch(repo.state.composer, draft, prepared))
+        }
+    }
+
+    @Test
     fun latestPickerWinsInBothCallbackOrdersWithinOneBatch() {
         for (oldFirst in listOf(true, false)) {
             val picks = Picks().apply { add(file("existing")) }
