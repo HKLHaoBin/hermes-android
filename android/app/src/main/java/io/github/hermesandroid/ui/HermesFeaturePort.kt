@@ -7,6 +7,7 @@ enum class HermesErrorCode {
     CONFLICT,
     STALE_RESULT,
     UNSUPPORTED,
+    PROVIDER_UNAVAILABLE,
     FAILED,
 }
 
@@ -179,7 +180,13 @@ data class DefaultModelSucceeded(
     override val fence: SessionFence,
     override val operationToken: String,
     val model: ModelRef,
+    val readBackModel: ModelRef,
 ) : DefaultModelResult {
+    init {
+        require(readBackModel == model) { "default model result must match its read-back value" }
+    }
+
+    /** A successful result is only valid after the provider persisted and read back [model]. */
     override val error: HermesFeatureError? = null
 }
 
@@ -258,6 +265,7 @@ interface HermesFeaturePort {
 
 enum class ApplyResult {
     APPLIED,
+    UNSUPPORTED,
     STALE_SESSION,
     REJECTED,
 }
@@ -359,7 +367,6 @@ class InMemoryHermesUiRepository(
         if (!owns(result)) {
             return ApplyResult.REJECTED
         }
-
         currentState = when (result) {
             is SessionReadSucceeded -> mergeSessionRead(result.snapshot, activeOperations[OperationKind.READ]!!.sequence)
             is SessionReadFailed -> if (hasNewerOperation(activeOperations[OperationKind.READ]!!.sequence)) {
@@ -373,7 +380,7 @@ class InMemoryHermesUiRepository(
             )
             is ModelSelectionFailed -> currentState.copy(lastError = result.error)
             is DefaultModelSucceeded -> currentState.copy(
-                models = currentState.models.copy(defaultModel = result.model),
+                models = currentState.models.copy(defaultModel = result.readBackModel),
                 lastError = null,
             )
             is DefaultModelFailed -> currentState.copy(lastError = result.error)
@@ -437,7 +444,9 @@ class InMemoryHermesUiRepository(
         }
         activeOperations -= resultKind(result)
         if (result is StopResult) stopTargetOperationToken = null
-        return ApplyResult.APPLIED
+        val providerUnsupportedResult = result is ThinkingLengthFailed &&
+            result.error.code == HermesErrorCode.UNSUPPORTED
+        return if (providerUnsupportedResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED
     }
 
     private fun owns(result: HermesFeatureResult): Boolean {

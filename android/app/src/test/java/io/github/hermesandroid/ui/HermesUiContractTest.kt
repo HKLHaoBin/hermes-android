@@ -6,6 +6,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import io.github.hermesandroid.ui.chat.HermesChatActionDispatcher
+import io.github.hermesandroid.ui.chat.HermesChatActionResult
+import io.github.hermesandroid.ui.chat.modelControlTag
+import io.github.hermesandroid.ui.chat.modelControlsAvailable
 
 class HermesUiContractTest {
     @Test
@@ -50,7 +54,20 @@ class HermesUiContractTest {
                     SessionReadSnapshot(
                         SessionState(fence, status = SessionStatus.READY),
                         models = ModelInventoryState(
-                            availableModels = listOf(ModelOption(ModelRef("available"))),
+                            availableModels = listOf(
+                                ModelOption(
+                                    ModelRef("available"),
+                                    supportedThinkingLengths = ThinkingLength.entries.toSet(),
+                                ),
+                                ModelOption(
+                                    current,
+                                    supportedThinkingLengths = ThinkingLength.entries.toSet(),
+                                ),
+                                ModelOption(
+                                    selected,
+                                    supportedThinkingLengths = ThinkingLength.entries.toSet(),
+                                ),
+                            ),
                             currentModel = current,
                             defaultModel = default,
                             thinkingLength = ThinkingLength.LONG,
@@ -71,7 +88,14 @@ class HermesUiContractTest {
         assertTrue(repository.begin(SetDefaultModelIntent(fence, "default", replacementDefault)))
         assertEquals(
             ApplyResult.APPLIED,
-            repository.apply(DefaultModelSucceeded(fence, "default", replacementDefault)),
+            repository.apply(
+                DefaultModelSucceeded(
+                    fence,
+                    "default",
+                    replacementDefault,
+                    readBackModel = replacementDefault,
+                ),
+            ),
         )
         assertEquals(selected, repository.state.models.currentModel)
         assertEquals(replacementDefault, repository.state.models.defaultModel)
@@ -115,6 +139,322 @@ class HermesUiContractTest {
         assertFalse(repository.state.composer.isSending)
         assertNull(repository.state.composer.activeOperationToken)
         assertEquals(listOf("two"), repository.state.messages.map { it.id })
+    }
+
+    @Test
+    fun providerUnsupportedThinkingLengthPreservesTheLastAcceptedValue() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val model = ModelRef("reasoning")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SessionReadSucceeded(
+                    fence,
+                    "read",
+                    SessionReadSnapshot(
+                        SessionState(fence, status = SessionStatus.READY),
+                        models = ModelInventoryState(
+                            availableModels = listOf(
+                                ModelOption(model, supportedThinkingLengths = setOf(ThinkingLength.AUTO)),
+                            ),
+                            currentModel = model,
+                            thinkingLength = ThinkingLength.AUTO,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.LONG)))
+        assertEquals(
+            ApplyResult.UNSUPPORTED,
+            repository.apply(
+                ThinkingLengthFailed(
+                    fence,
+                    "thinking",
+                    HermesFeatureError(HermesErrorCode.UNSUPPORTED, "provider rejected thinking length"),
+                ),
+            ),
+        )
+        assertEquals(ThinkingLength.AUTO, repository.state.models.thinkingLength)
+        assertEquals(HermesErrorCode.UNSUPPORTED, repository.state.lastError?.code)
+    }
+
+    @Test
+    fun providerSuccessThinkingLengthIsAcceptedWithoutLocalCapabilityMetadata() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val model = ModelRef("reasoning")
+        assertTrue(repository.begin(ReadSessionIntent(fence, "read")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(
+                SessionReadSucceeded(
+                    fence,
+                    "read",
+                    SessionReadSnapshot(
+                        SessionState(fence, status = SessionStatus.READY),
+                        models = ModelInventoryState(
+                            currentModel = model,
+                            thinkingLength = ThinkingLength.AUTO,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(repository.begin(SetThinkingLengthIntent(fence, "thinking", ThinkingLength.LONG)))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repository.apply(ThinkingLengthSucceeded(fence, "thinking", ThinkingLength.LONG)),
+        )
+        assertEquals(ThinkingLength.LONG, repository.state.models.thinkingLength)
+        assertNull(repository.state.lastError)
+    }
+
+    @Test
+    fun defaultModelResultRequiresProviderReadback() {
+        val fence = SessionFence("session", 0)
+        assertThrows(IllegalArgumentException::class.java) {
+            DefaultModelSucceeded(
+                fence = fence,
+                operationToken = "default",
+                model = ModelRef("requested"),
+                readBackModel = ModelRef("different"),
+            )
+        }
+    }
+
+    @Test
+    fun modelControlFailuresRemainFailuresAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, FailingModelPort)
+
+        assertEquals(
+            HermesChatActionResult.PROVIDER_UNAVAILABLE,
+            dispatcher.selectModel(
+                SelectModelIntent(fence, "select-provider-down", ModelRef("model", "provider")),
+            ),
+        )
+        assertEquals(
+            HermesChatActionResult.UNSUPPORTED,
+            dispatcher.setThinkingLength(
+                SetThinkingLengthIntent(fence, "thinking-unsupported", ThinkingLength.LONG),
+            ),
+        )
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.setDefaultModel(
+                SetDefaultModelIntent(fence, "default-failed", ModelRef("model", "provider")),
+            ),
+        )
+    }
+
+    @Test
+    fun ownedModelUnsupportedErrorsRemainRejectedAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, UnsupportedModelPort)
+
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.selectModel(
+                SelectModelIntent(fence, "select-unsupported", ModelRef("model", "provider")),
+            ),
+        )
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.setDefaultModel(
+                SetDefaultModelIntent(fence, "default-unsupported", ModelRef("model", "provider")),
+            ),
+        )
+    }
+
+    @Test
+    fun staleApplyWinsOverProviderErrorAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, ModelPortWithSelect { intent ->
+            repository.replaceSession("replacement")
+            ModelSelectionFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.PROVIDER_UNAVAILABLE, "provider unavailable"),
+            )
+        })
+
+        assertEquals(
+            HermesChatActionResult.STALE_SESSION,
+            dispatcher.selectModel(SelectModelIntent(fence, "stale-provider-error", ModelRef("model"))),
+        )
+    }
+
+    @Test
+    fun rejectedApplyWinsOverUnsupportedErrorAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, ModelPortWithSelect { intent ->
+            repository.begin(SelectModelIntent(intent.fence, "newer-operation", ModelRef("newer")))
+            ModelSelectionFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "unsupported model"),
+            )
+        })
+
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.selectModel(SelectModelIntent(fence, "rejected-unsupported", ModelRef("model"))),
+        )
+    }
+
+    @Test
+    fun staleThinkingLengthResultRemainsRejectedAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, ModelPortWithThinking { intent ->
+            repository.begin(SetThinkingLengthIntent(intent.fence, "newer-operation", ThinkingLength.SHORT))
+            ThinkingLengthSucceeded(intent.fence, intent.operationToken, ThinkingLength.LONG)
+        })
+
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.setThinkingLength(
+                SetThinkingLengthIntent(fence, "replaced-operation", ThinkingLength.LONG),
+            ),
+        )
+    }
+
+    @Test
+    fun modelControlsDisableWhileInventoryLoadsOrReportsAnError() {
+        val model = ModelRef("same-id", "provider-a")
+        assertFalse(
+            modelControlsAvailable(
+                ModelInventoryState(
+                    availableModels = listOf(ModelOption(model)),
+                    currentModel = model,
+                    isLoading = true,
+                ),
+            ),
+        )
+        assertFalse(
+            modelControlsAvailable(
+                ModelInventoryState(
+                    availableModels = listOf(ModelOption(model)),
+                    currentModel = model,
+                    error = "provider unavailable",
+                ),
+            ),
+        )
+        assertTrue(
+            modelControlsAvailable(
+                ModelInventoryState(
+                    availableModels = listOf(ModelOption(model)),
+                    currentModel = model,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun modelControlTagsPreserveStructuredModelIdentity() {
+        val nullProvider = modelControlTag(ModelRef("a-b"))
+        val namedProvider = modelControlTag(ModelRef("b", "a"))
+        val otherNamedProvider = modelControlTag(ModelRef("b", "ab"))
+
+        assertFalse(nullProvider == namedProvider)
+        assertFalse(namedProvider == otherNamedProvider)
+        assertTrue(nullProvider.contains("provider-length=-1"))
+        assertTrue(namedProvider.contains("provider-length=1"))
+    }
+
+    private object FailingModelPort : HermesFeaturePort {
+        override fun readSession(intent: ReadSessionIntent): SessionReadResult = error("unused")
+
+        override fun selectModel(intent: SelectModelIntent): ModelSelectionResult =
+            ModelSelectionFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.PROVIDER_UNAVAILABLE, "provider unavailable"),
+            )
+
+        override fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult =
+            DefaultModelFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.FAILED, "default rejected"),
+            )
+
+        override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult =
+            ThinkingLengthFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "provider rejected thinking length"),
+            )
+
+        override fun send(intent: SendMessageIntent): SendResult = error("unused")
+
+        override fun stop(intent: StopIntent): StopResult = error("unused")
+    }
+
+    private object UnsupportedModelPort : HermesFeaturePort {
+        override fun readSession(intent: ReadSessionIntent): SessionReadResult = error("unused")
+
+        override fun selectModel(intent: SelectModelIntent): ModelSelectionResult =
+            ModelSelectionFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "unsupported model"),
+            )
+
+        override fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult =
+            DefaultModelFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "unsupported default model"),
+            )
+
+        override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult = error("unused")
+
+        override fun send(intent: SendMessageIntent): SendResult = error("unused")
+
+        override fun stop(intent: StopIntent): StopResult = error("unused")
+    }
+
+    private class ModelPortWithSelect(
+        private val select: (SelectModelIntent) -> ModelSelectionResult,
+    ) : HermesFeaturePort {
+        override fun readSession(intent: ReadSessionIntent): SessionReadResult = FailingModelPort.readSession(intent)
+
+        override fun selectModel(intent: SelectModelIntent): ModelSelectionResult = select(intent)
+
+        override fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult =
+            FailingModelPort.setDefaultModel(intent)
+
+        override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult =
+            FailingModelPort.setThinkingLength(intent)
+
+        override fun send(intent: SendMessageIntent): SendResult = FailingModelPort.send(intent)
+
+        override fun stop(intent: StopIntent): StopResult = FailingModelPort.stop(intent)
+    }
+
+    private class ModelPortWithThinking(
+        private val setThinking: (SetThinkingLengthIntent) -> ThinkingLengthResult,
+    ) : HermesFeaturePort {
+        override fun readSession(intent: ReadSessionIntent): SessionReadResult = FailingModelPort.readSession(intent)
+
+        override fun selectModel(intent: SelectModelIntent): ModelSelectionResult = FailingModelPort.selectModel(intent)
+
+        override fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult =
+            FailingModelPort.setDefaultModel(intent)
+
+        override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult = setThinking(intent)
+
+        override fun send(intent: SendMessageIntent): SendResult = FailingModelPort.send(intent)
+
+        override fun stop(intent: StopIntent): StopResult = FailingModelPort.stop(intent)
     }
 
     @Test

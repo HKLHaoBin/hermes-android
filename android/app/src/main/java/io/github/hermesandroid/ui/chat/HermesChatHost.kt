@@ -3,11 +3,17 @@ package io.github.hermesandroid.ui.chat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.HermesFeatureIntent
+import io.github.hermesandroid.ui.HermesFeatureResult
 import io.github.hermesandroid.ui.HermesFeaturePort
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.SetDefaultModelIntent
+import io.github.hermesandroid.ui.SelectModelIntent
+import io.github.hermesandroid.ui.SetThinkingLengthIntent
 import io.github.hermesandroid.ui.StopIntent
+
 
 /** Injectable presentation input; it exposes only the typed UI contracts to the Compose shell. */
 interface HermesChatStateHolder {
@@ -38,6 +44,8 @@ enum class HermesChatActionResult {
     DEFERRED,
     STALE_SESSION,
     REJECTED,
+    PROVIDER_UNAVAILABLE,
+    UNSUPPORTED,
 }
 
 /** Dispatches only typed intents; it has no transport, platform, or runtime behavior. */
@@ -48,19 +56,47 @@ class HermesChatActionDispatcher(
     fun send(intent: SendMessageIntent): HermesChatActionResult {
         if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
         if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
-        return repository.apply(featurePort.send(intent)).toChatResult()
+        val result = featurePort.send(intent)
+        return repository.apply(result).toChatResult(result.error)
     }
 
     fun stop(intent: StopIntent): HermesChatActionResult {
         if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
         if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
-        return repository.apply(featurePort.stop(intent)).toChatResult()
+        val result = featurePort.stop(intent)
+        return repository.apply(result).toChatResult(result.error)
     }
 
-    private fun ApplyResult.toChatResult(): HermesChatActionResult = when (this) {
-        ApplyResult.APPLIED -> HermesChatActionResult.APPLIED
-        ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION
-        ApplyResult.REJECTED -> HermesChatActionResult.REJECTED
+    fun selectModel(intent: SelectModelIntent): HermesChatActionResult =
+        dispatch(intent) { featurePort -> featurePort.selectModel(intent) }
+
+    fun setDefaultModel(intent: SetDefaultModelIntent): HermesChatActionResult =
+        dispatch(intent) { featurePort -> featurePort.setDefaultModel(intent) }
+
+    fun setThinkingLength(intent: SetThinkingLengthIntent): HermesChatActionResult =
+        dispatch(intent) { featurePort -> featurePort.setThinkingLength(intent) }
+
+    private fun dispatch(
+        intent: HermesFeatureIntent,
+        call: (HermesFeaturePort) -> HermesFeatureResult,
+    ): HermesChatActionResult {
+        if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
+        if (repository.state.sessionFence != intent.fence) return HermesChatActionResult.STALE_SESSION
+        if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
+        val result = call(featurePort)
+        return repository.apply(result).toChatResult(result.error)
+    }
+
+    private fun ApplyResult.toChatResult(
+        error: io.github.hermesandroid.ui.HermesFeatureError?,
+    ): HermesChatActionResult = when {
+        this == ApplyResult.UNSUPPORTED -> HermesChatActionResult.UNSUPPORTED
+        this == ApplyResult.STALE_SESSION -> HermesChatActionResult.STALE_SESSION
+        this == ApplyResult.REJECTED -> HermesChatActionResult.REJECTED
+        error?.code == io.github.hermesandroid.ui.HermesErrorCode.PROVIDER_UNAVAILABLE ->
+            HermesChatActionResult.PROVIDER_UNAVAILABLE
+        error != null -> HermesChatActionResult.REJECTED
+        this == ApplyResult.APPLIED -> HermesChatActionResult.APPLIED
     }
 }
 
@@ -77,5 +113,13 @@ fun HermesChatHost(
         state = state,
         actions = actions,
         onOpenConsole = onOpenConsole,
+        modelControls = { surface, nextOperationToken ->
+            HermesModelControls(
+                state = state,
+                actions = actions,
+                surface = surface,
+                nextOperationToken = nextOperationToken,
+            )
+        },
     )
 }

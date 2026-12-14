@@ -57,6 +57,7 @@ fun HermesChatShell(
     state: HermesUiState,
     actions: HermesChatActionDispatcher,
     onOpenConsole: () -> Unit,
+    modelControls: (@Composable (Color, () -> String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalHermesTokens.current
@@ -97,6 +98,11 @@ fun HermesChatShell(
             surface = surface,
             onOpenConsole = onOpenConsole,
         )
+
+        modelControls?.invoke(surface) {
+            operationSequence += 1
+            nextOperationToken("model", operationSequence)
+        }
 
         StatusBanner(
             state = state,
@@ -153,6 +159,12 @@ fun HermesChatShell(
                     HermesChatActionResult.DEFERRED -> {
                         actionError = "Send deferred: no live HermesFeaturePort is connected."
                     }
+                    HermesChatActionResult.PROVIDER_UNAVAILABLE -> {
+                        actionError = "Send rejected: provider unavailable."
+                    }
+                    HermesChatActionResult.UNSUPPORTED -> {
+                        actionError = "Send rejected: unsupported request."
+                    }
                     HermesChatActionResult.STALE_SESSION -> {
                         actionError = "Send rejected because the session changed."
                     }
@@ -174,6 +186,12 @@ fun HermesChatShell(
                     HermesChatActionResult.APPLIED -> Unit
                     HermesChatActionResult.DEFERRED -> {
                         actionError = "Stop deferred: no live HermesFeaturePort is connected."
+                    }
+                    HermesChatActionResult.PROVIDER_UNAVAILABLE -> {
+                        actionError = "Stop rejected: provider unavailable."
+                    }
+                    HermesChatActionResult.UNSUPPORTED -> {
+                        actionError = "Stop rejected: unsupported request."
                     }
                     HermesChatActionResult.STALE_SESSION -> {
                         actionError = "Stop rejected because the session changed."
