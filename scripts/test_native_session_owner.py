@@ -37,6 +37,15 @@ class NativeSessionOwnerSourceTests(unittest.TestCase):
         self.assertLess(worker.index("read()"), worker.index("change { if (owns()) finish(reply) }"))
         self.assertIn("finish(failure)", worker)
 
+    def test_selection_is_fenced_before_loading_and_observation(self):
+        admission = OWNER.split("fun refreshList(", 1)[1].split("submit(", 1)[0]
+        self.assertIn("snapshot.selected != null && snapshot.selected != repository.state.sessionFence", OWNER)
+        self.assertLess(admission.index("if (selectionIsStale()) forgetSelection()"),
+                        admission.index("val selection = readGeneration"))
+        self.assertIn("if (selectionIsStale()) snapshot.copy(selected = null, history = Phase.Idle)", OWNER)
+        self.assertIn("listener?.invoke(state)", OWNER)
+        self.assertIn("notify?.invoke(state)", OWNER)
+
     def test_failed_listing_reconciles_the_selection_at_completion(self):
         failure = OWNER.split("is NativeSessionListResult.Failed ->", 1)[1].split(
             "is NativeSessionListResult.Loaded ->", 1)[0]

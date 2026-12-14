@@ -76,6 +76,65 @@ class NativeSessionOwnerTest {
     }
 
     @Test
+    fun queuedRefreshDropsReplacedHistoryBeforePublishingAndStillRestores() {
+        load()
+        owner.select("A")
+        next()
+        val events = mutableListOf<NativeSessionOwner.State>()
+        owner.observe { events.add(it) }
+        assertEquals(Phase.Ready, events.single().history)
+        events.clear()
+
+        val replacement = repository.replaceSession("A")
+        owner.refreshList("B")
+        // The list worker has not run. Inspect the existing observer before polling state.
+        assertEquals(1, tasks.size)
+        val loading = events.single()
+        assertEquals(Phase.Loading, loading.listing)
+        assertNull(loading.selected)
+        assertEquals(Phase.Idle, loading.history)
+        assertEquals(loading, owner.state)
+        assertEquals(replacement, repository.state.sessionFence)
+        next()
+        assertEquals("B", owner.state.selected?.sessionId)
+        next()
+        assertEquals(Phase.Ready, owner.state.history)
+        assertEquals("B", repository.state.messages.single().text)
+    }
+
+    @Test
+    fun readsAndNewObserversHideReplacedHistoryWithoutWaitingForRefresh() {
+        load()
+        owner.select("A")
+        next()
+        val ready = owner.state
+        owner.refreshList("A")
+        assertEquals(ready.copy(listing = Phase.Loading), owner.state)
+        repository.replaceSession("B")
+        val events = mutableListOf<NativeSessionOwner.State>()
+        owner.observe { events.add(it) }
+        assertNull(events.single().selected)
+        assertEquals(Phase.Idle, events.single().history)
+        assertEquals(events.single(), owner.state)
+        next()
+        assertNull(owner.state.selected)
+        assertTrue(tasks.isEmpty())
+
+        owner.select("A")
+        next()
+        repository.replaceSession("A")
+        assertNull(owner.state.selected)
+        assertEquals(Phase.Idle, owner.state.history)
+        owner.refreshList("A")
+        owner.select("B")
+        next()
+        next()
+        assertEquals("B", owner.state.selected?.sessionId)
+        assertEquals("B", repository.state.messages.single().text)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
     fun failedRefreshDropsReplacedReadySelectionBeforeNotification() {
         load()
         owner.select("A")

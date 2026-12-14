@@ -55,15 +55,24 @@ internal class NativeSessionOwner(
     private var observer: ((State) -> Unit)? = null
     private var detach: (() -> Unit)? = null
 
-    val state: State get() = synchronized(repository) { snapshot }
+    private fun selectionIsStale() =
+        snapshot.selected != null && snapshot.selected != repository.state.sessionFence
+
+    // Other repository writers can replace a session between owner transitions.
+    // Project only current history without changing request ownership on a read.
+    val state: State get() = synchronized(repository) {
+        if (selectionIsStale()) snapshot.copy(selected = null, history = Phase.Idle) else snapshot
+    }
 
     /** Single host subscription. Callback runs on the publishing thread; do not block. */
     fun observe(listener: ((State) -> Unit)?): Unit = synchronized(repository) {
         observer = if (snapshot.stopped) null else listener
-        listener?.invoke(snapshot)
+        listener?.invoke(state)
     }
 
     fun refreshList(requestedId: String? = null) = change {
+        // Retire the old read before capturing the generation for this restore request.
+        if (selectionIsStale()) forgetSelection()
         val ticket = ++listGeneration
         val selection = readGeneration
         val originalFence = repository.state.sessionFence
@@ -169,7 +178,7 @@ internal class NativeSessionOwner(
         if (before !== snapshot) {
             val notify = observer
             if (snapshot.stopped) observer = null
-            notify?.invoke(snapshot)
+            notify?.invoke(state)
         }
     }
 
