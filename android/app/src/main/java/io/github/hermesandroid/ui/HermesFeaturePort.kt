@@ -6,6 +6,7 @@ import io.github.hermesandroid.AttachmentDraftRetention
 import io.github.hermesandroid.AttachmentIdentityKey
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentSendRequest
+import io.github.hermesandroid.ui.chat.HermesComposerAttachmentCoordinator
 
 /** Stable, typed error information exposed to the presentation layer. */
 enum class HermesErrorCode {
@@ -300,9 +301,16 @@ enum class ApplyResult {
     REJECTED,
 }
 
+/** Opaque, live-session custody. Never copied into a UI snapshot. */
+class ComposerAttachmentOwner {
+    internal val coordinator = HermesComposerAttachmentCoordinator()
+}
+
 /** State holder boundary for a ViewModel or another presentation owner. */
 interface HermesUiRepository {
     val state: HermesUiState
+    /** Stable for this repository and generation only. */
+    val attachmentOwner: ComposerAttachmentOwner
 
     /** Replaces the session and returns a new generation fence. */
     fun replaceSession(
@@ -335,9 +343,14 @@ class InMemoryHermesUiRepository(
     override val state: HermesUiState
         get() = currentState
 
+    override var attachmentOwner = ComposerAttachmentOwner()
+        private set
+
     override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val fence = SessionFence(sessionId, ++nextGeneration)
+        attachmentOwner.coordinator.release()
+        attachmentOwner = ComposerAttachmentOwner()
         nextOperationSequence = 0L
         activeOperations = emptyMap()
         lastOperationSequence = emptyMap()
@@ -382,7 +395,7 @@ class InMemoryHermesUiRepository(
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null
             currentState = currentState.copy(
-                composer = currentState.composer.copy(
+                composer = currentState.composer.withAttachmentDraft(intent.attachmentSendRequest?.draft).copy(
                     isSending = true,
                     activeOperationToken = intent.operationToken,
                     attachmentOperation = if (replacesAttachmentState) {
@@ -471,7 +484,7 @@ class InMemoryHermesUiRepository(
                         status = SessionStatus.READY,
                         running = false,
                     ),
-                    composer = currentState.composer.copy(
+                    composer = currentState.composer.afterAttachmentSend(result, shouldClearPreparedAttachments).copy(
                         isSending = false,
                         activeOperationToken = null,
                         attachmentOperation = if (shouldClearPreparedAttachments) {
@@ -490,7 +503,7 @@ class InMemoryHermesUiRepository(
                 )
             }
             is SendFailed -> currentState.copy(
-                composer = currentState.composer.copy(
+                composer = currentState.composer.afterAttachmentSend(result).copy(
                     isSending = false,
                     activeOperationToken = null,
                     attachmentOperation = currentState.composer.attachmentOperation,

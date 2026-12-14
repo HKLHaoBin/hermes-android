@@ -1,5 +1,8 @@
 package io.github.hermesandroid.ui
 
+import io.github.hermesandroid.AttachmentDeliveryResult
+import io.github.hermesandroid.AttachmentDraft
+
 /** Connection state owned by the presentation layer, independent of any screen. */
 enum class ConnectionStatus {
     DISCONNECTED,
@@ -80,6 +83,31 @@ data class AttachmentOperationBinding(
         }
         require(remoteReference == null || attachmentId != null) {
             "remoteReference requires attachmentId"
+        }
+    }
+}
+
+enum class ComposerAttachmentStatus { PREPARING, READY, UPLOADING, CONFIRMED, FAILED, UNCERTAIN, UNSUPPORTED }
+
+data class ComposerAttachmentState(
+    val selectionId: String,
+    val filename: String,
+    val status: ComposerAttachmentStatus,
+    val attachmentId: String? = null,
+    val remoteReference: String? = null,
+    val failureCode: String? = null,
+) {
+    init {
+        require(selectionId.isNotBlank()) { "attachment selectionId must not be blank" }
+        require(filename.isNotBlank()) { "attachment filename must not be blank" }
+        if (status == ComposerAttachmentStatus.CONFIRMED) {
+            require(!attachmentId.isNullOrBlank()) { "confirmed attachment needs an id" }
+            require(!remoteReference.isNullOrBlank()) { "confirmed attachment needs a reference" }
+        }
+        if (status == ComposerAttachmentStatus.FAILED || status == ComposerAttachmentStatus.UNCERTAIN ||
+            status == ComposerAttachmentStatus.UNSUPPORTED
+        ) {
+            require(!failureCode.isNullOrBlank()) { "failed attachment needs a failure code" }
         }
     }
 }
@@ -197,6 +225,7 @@ data class ComposerState(
     val activeOperationToken: String? = null,
     val attachmentOperation: AttachmentOperationBinding? = null,
     val attachmentOperations: List<AttachmentOperationBinding> = emptyList(),
+    val attachments: List<ComposerAttachmentState> = emptyList(),
     val error: String? = null,
 ) {
     init {
@@ -214,6 +243,47 @@ data class ComposerState(
             }
         }
     }
+}
+
+/** Only the submitted text and display metadata cross the lifetime of a picker. */
+internal fun ComposerState.withAttachmentDraft(draft: AttachmentDraft?): ComposerState {
+    if (draft == null) return this
+    return copy(draftText = draft.text, attachments = draft.attachments.map { envelope ->
+        val id = envelope.identity.attachmentId
+        ComposerAttachmentState(id, envelope.filename, ComposerAttachmentStatus.UPLOADING, attachmentId = id)
+    })
+}
+
+internal fun ComposerAttachmentState.afterDelivery(delivery: AttachmentDeliveryResult?): ComposerAttachmentState =
+    when (delivery) {
+        is AttachmentDeliveryResult.Confirmed -> copy(
+            status = ComposerAttachmentStatus.CONFIRMED,
+            remoteReference = delivery.uploadReceipts.single { it.identity.attachmentId == attachmentId }.remoteReference,
+        )
+        is AttachmentDeliveryResult.Rejected -> copy(status = ComposerAttachmentStatus.FAILED, failureCode = delivery.code.value)
+        is AttachmentDeliveryResult.Unsupported -> copy(status = ComposerAttachmentStatus.UNSUPPORTED, failureCode = delivery.code.value)
+        is AttachmentDeliveryResult.Uncertain -> copy(status = ComposerAttachmentStatus.UNCERTAIN, failureCode = delivery.code.value)
+        null -> copy(status = ComposerAttachmentStatus.UNCERTAIN, failureCode = "delivery_unverified")
+    }
+
+/** Called only for an owned result. A plain or unrelated send cannot retire this snapshot. */
+internal fun ComposerState.afterAttachmentSend(result: SendResult, cleared: Boolean = false): ComposerState {
+    if (attachments.isEmpty() || attachments.size != attachmentOperations.size ||
+        attachmentOperations.any { it.sessionId != result.fence.sessionId || it.operationToken != result.operationToken } ||
+        attachments.any { it.status != ComposerAttachmentStatus.UPLOADING } ||
+        attachments.map { it.attachmentId } != attachmentOperations.map { it.attachmentId }
+    ) return this
+    val delivery = when (result) {
+        is SendSucceeded -> result.attachmentDelivery
+        is SendFailed -> result.attachmentDelivery
+    }?.takeIf { value ->
+        value.identities.size == attachments.size &&
+            value.identities.map { it.attachmentId }.toSet() == attachments.map { it.attachmentId }.toSet()
+    }
+    if (cleared && result is SendSucceeded && delivery is AttachmentDeliveryResult.Confirmed &&
+        result.message.text == draftText
+    ) return copy(draftText = "", attachments = emptyList())
+    return copy(attachments = attachments.map { it.afterDelivery(delivery) })
 }
 
 /** Immutable presentation snapshot consumed by a future Compose/ViewModel layer. */
