@@ -107,6 +107,10 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
             self.port,
         )
         self.assertIn("val shouldClearPreparedAttachments = clearPreparedAttachments &&", self.port)
+        self.assertIn("val retainMismatchedAttachmentState = result.message.attachmentBindings.isNotEmpty()", self.port)
+        self.assertIn("confirmedAttachmentDeliveryMatchesRetainedAttachmentState(", self.port)
+        self.assertIn("AttachmentIdentityKey(binding.sessionId, binding.operationToken, attachmentId)", self.port)
+        self.assertIn("retainedKeys.toSet() == messageKeys.toSet()", self.port)
         self.assertIn("attachmentOperation = if (shouldClearPreparedAttachments)", self.port)
         self.assertIn("attachmentOperations = if (shouldClearPreparedAttachments)", self.port)
         self.assertIn("currentState.composer.attachmentOperation", self.port)
