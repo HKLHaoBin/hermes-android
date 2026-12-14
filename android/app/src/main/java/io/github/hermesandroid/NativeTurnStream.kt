@@ -32,6 +32,7 @@ internal class NativeTurnStream(
 ) : Closeable {
     private val active = AtomicReference<HttpURLConnection?>()
     private var started = false
+    private var queuedReader: Runnable? = null
     @Volatile private var closed = false
 
     @Synchronized
@@ -39,9 +40,15 @@ internal class NativeTurnStream(
         check(!started && !closed)
         require(initial.owner == owner && initial.running && initial.assistant.text.isEmpty())
         started = true
+        val task = Runnable {
+            synchronized(this) { queuedReader = null }
+            if (!closed) receive(initial, onTurn)
+        }
+        queuedReader = task
         try {
-            readers.execute { receive(initial, onTurn) }
+            readers.execute(task)
         } catch (_: RejectedExecutionException) {
+            queuedReader = null
             try {
                 if (!current()) return
                 val failed = initial.reduce(owner, NativeTurnEvent.Failed)
@@ -57,6 +64,8 @@ internal class NativeTurnStream(
     @Synchronized
     override fun close() {
         closed = true
+        queuedReader?.let { readers.remove(it) }
+        queuedReader = null
         if (active.get() != null) {
             try {
                 cleanup.execute { disconnect() }
@@ -167,6 +176,8 @@ private fun readFrames(input: InputStream, current: () -> Boolean, deliver: (Str
     val data = StringBuilder()
     var name: String? = null
     var frameBytes = 0
+    var afterCR = false
+    var nextFrame = false
     var remaining = 16 * 1024 * 1024
     var frames = 32_768
     while (current()) {
@@ -175,14 +186,25 @@ private fun readFrames(input: InputStream, current: () -> Boolean, deliver: (Str
         check(count > 0 && count <= remaining) // EOF, even after done, is not a terminal frame.
         remaining -= count
         for (index in 0 until count) {
-            check(++frameBytes <= MAX_FRAME)
             val byte = chunk[index].toInt()
-            if (byte != '\n'.code) {
+            // CR terminates immediately. Charge a paired LF to the same frame, even across reads.
+            if (afterCR && byte == '\n'.code) {
+                afterCR = false
+                check(++frameBytes <= MAX_FRAME)
+                continue
+            }
+            if (nextFrame) {
+                frameBytes = 0
+                nextFrame = false
+            }
+            check(++frameBytes <= MAX_FRAME)
+            afterCR = byte == '\r'.code
+            if (!afterCR && byte != '\n'.code) {
                 check(line.size() < MAX_LINE)
                 line.write(byte)
                 continue
             }
-            val field = line.toByteArray().decodeToString(throwOnInvalidSequence = true).removeSuffix("\r")
+            val field = line.toByteArray().decodeToString(throwOnInvalidSequence = true)
             line.reset()
             require('\r' !in field && '\u0000' !in field)
             when {
@@ -195,7 +217,7 @@ private fun readFrames(input: InputStream, current: () -> Boolean, deliver: (Str
                     }
                     name = null
                     data.clear()
-                    frameBytes = 0
+                    nextFrame = true
                 }
                 field.startsWith(":") || field.startsWith("id:") -> Unit // no resume cursor
                 field.startsWith("event:") -> {

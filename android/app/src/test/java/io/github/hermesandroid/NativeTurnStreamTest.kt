@@ -152,10 +152,22 @@ class NativeTurnStreamTest {
             })
         }
         val queued = List(2) { fixture(end) }
+        val retired = List(2) { fixture(end) }
         try {
             busy.forEach { it.subscription.subscribe(initial) {} }
             assertTrue(reading.await(3, TimeUnit.SECONDS))
-            queued.forEach { it.subscription.subscribe(initial) {} }
+            // Keep a live neighbor in the queue while recycling only the other slot.
+            val neighbor = queued.first()
+            neighbor.subscription.subscribe(initial) { neighbor.updates.add(it) }
+            for (old in retired) {
+                old.subscription.subscribe(initial) { old.updates.add(it) }
+                old.subscription.close()
+                old.subscription.close()
+            }
+            val replacement = queued.last()
+            replacement.subscription.subscribe(initial) { replacement.updates.add(it) }
+            assertTrue(replacement.updates.isEmpty())
+            assertEquals(0, replacement.connections.get())
             val rejected = fixture(end)
             rejected.subscription.subscribe(initial) { rejected.updates.add(it) }
             assertEquals(MessageStatus.FAILED, rejected.updates.single().assistant.status)
@@ -169,6 +181,25 @@ class NativeTurnStreamTest {
             release.countDown()
         }
         (busy + queued).forEach { assertTrue(it.disconnected.await(3, TimeUnit.SECONDS)) }
+        assertTrue(retired.all { it.updates.isEmpty() && it.connections.get() == 0 })
+        queued.forEach { assertEquals(MessageStatus.COMPLETE, it.updates.single().assistant.status) }
+    }
+
+    @Test
+    fun crLfAndSplitCrLfDispatchExactlyOnce() {
+        for (ending in listOf("\r", "\n", "\r\n")) {
+            val source = (token("界") + event("done") + end).replace("\n", ending)
+            for (split in listOf(1, 8192)) {
+                val updates = fixture(source, split).run()
+                assertEquals(listOf(MessageStatus.STREAMING, MessageStatus.STREAMING, MessageStatus.COMPLETE),
+                    updates.map { it.assistant.status })
+                assertTrue(updates.all { it.assistant.text == "界" })
+            }
+            val incomplete = fixture(source.dropLast(ending.length), 1).run()
+            assertEquals(MessageStatus.FAILED, incomplete.last().assistant.status)
+        }
+        val mixed = token("a").replace("\n", "\r") + event("done").replace("\n", "\r\n") + end
+        assertEquals(MessageStatus.COMPLETE, fixture(mixed, 1).run().last().assistant.status)
     }
 
     @Test

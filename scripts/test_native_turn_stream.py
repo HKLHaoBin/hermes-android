@@ -30,7 +30,8 @@ class NativeTurnStreamSourceTests(unittest.TestCase):
 
     def test_worker_uses_only_the_owned_loopback_stream(self):
         self.ordered(self.code, "internal class NativeTurnStream(", "it.openConnection(Proxy.NO_PROXY)",
-                     "fun subscribe(", "initial.owner == owner && initial.running", "readers.execute { receive(initial, onTurn) }")
+                     "fun subscribe(", "initial.owner == owner && initial.running", "val task = Runnable {",
+                     "if (!closed) receive(initial, onTurn)", "queuedReader = task", "readers.execute(task)")
         self.ordered(self.receive, "if (!current()) return", 'val base = "http://127.0.0.1:${admitted.port}"',
                      'URLEncoder.encode(streamId, "UTF-8")', 'open(URL("$base/api/chat/stream?stream_id=$encoded"))',
                      "active.set(connection)", 'connection.requestMethod = "GET"', "instanceFollowRedirects = false",
@@ -95,11 +96,28 @@ class NativeTurnStreamSourceTests(unittest.TestCase):
 
     def test_rejection_is_fenced_without_caller_io(self):
         subscribe = self.code.split('@Synchronized fun subscribe(', 1)[1].split('override fun close()', 1)[0]
-        self.ordered(subscribe, 'readers.execute { receive(initial, onTurn) }', 'catch (_: RejectedExecutionException)',
+        self.ordered(subscribe, 'readers.execute(task)', 'catch (_: RejectedExecutionException)', 'queuedReader = null',
                      'if (!current()) return', 'initial.reduce(owner, NativeTurnEvent.Failed)',
                      'if (current()) onTurn(failed)', 'finally { closed = true }')
         self.assertEqual(subscribe.count('receive('), 1)
         self.assertIn('@Test fun saturatedReadersFailOnlyCurrentOwner()', self.fixtures)
+
+    def test_disposal_removes_only_the_submitted_reader(self):
+        self.ordered(self.code, 'private var queuedReader: Runnable? = null', '@Synchronized fun subscribe(',
+                     'val task = Runnable { synchronized(this) { queuedReader = null }', 'queuedReader = task',
+                     'readers.execute(task)', '@Synchronized override fun close() { closed = true',
+                     'queuedReader?.let { readers.remove(it) } queuedReader = null', 'cleanup.execute')
+        self.ordered(self.fixtures, 'reading.await(', 'neighbor.subscription.subscribe(initial)',
+                     'old.subscription.close()', 'replacement.subscription.subscribe(initial)',
+                     'rejected.updates.single()', 'release.countDown()', 'retired.all', 'MessageStatus.COMPLETE')
+
+    def test_cr_delimits_and_paired_lf_is_counted_not_dispatched(self):
+        self.ordered(self.code, 'var afterCR = false', 'while (current())', 'remaining -= count',
+                     r"if (afterCR && byte == '\n'.code)", 'afterCR = false', 'check(++frameBytes <= MAX_FRAME)',
+                     'continue', 'if (nextFrame)', 'frameBytes = 0', 'check(++frameBytes <= MAX_FRAME)',
+                     r"afterCR = byte == '\r'.code", r"if (!afterCR && byte != '\n'.code)", 'line.write(byte)',
+                     'decodeToString(throwOnInvalidSequence = true)', 'field.isEmpty()', 'nextFrame = true')
+        self.assertIn('@Test fun crLfAndSplitCrLfDispatchExactlyOnce()', self.fixtures)
 
     def test_jvm_fixtures_reach_the_subscription(self):
         self.ordered(self.fixtures, "NativeTurn.pending(", "NativeTurnStream(", "object : HttpURLConnection(address)",
