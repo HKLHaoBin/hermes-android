@@ -119,6 +119,13 @@ class AndroidAttachmentAdapterContractTests(unittest.TestCase):
         clear = self.source.index("draftStore.clearIfMatches(draft)")
         confirmed = self.source.index("AttachmentDeliveryState.CONFIRMED")
         self.assertGreater(clear, confirmed)
+        persisted = self.source.index("val persisted = remember(confirmedRecord, claimToken)")
+        self.assertGreater(clear, persisted)
+        confirmed_record = self.source.index("val confirmedRecord = record(")
+        self.assertLess(confirmed_record, persisted)
+        self.assertIn("draftRetention = AttachmentDraftRetention.PRESERVED", self.source[confirmed_record:persisted])
+        self.assertIn("if (persisted !is AttachmentDeliveryResult.Confirmed) return persisted", self.source)
+        self.assertIn("draftRetention = if (record.draftRetention == AttachmentDraftRetention.CLEARED)", self.source)
 
         runtime = FakeAttachmentRuntime(capability="rejected")
         draft = FakeDraft(FakeIdentity("sid", "op", "a" * 64), "keep me")
@@ -143,7 +150,8 @@ class AndroidAttachmentAdapterContractTests(unittest.TestCase):
         for state in ("UNSUPPORTED", "REJECTED", "UNCERTAIN", "CONFIRMED"):
             self.assertIn(f"AttachmentDeliveryState.{state}", self.source)
         self.assertIn("sealed interface AttachmentDeliveryResult", self.source)
-        self.assertNotRegex(self.source, r"return\s+AttachmentDeliveryResult\.Confirmed\s*\(")
+        self.assertIn("return AttachmentDeliveryResult.Confirmed(", self.source)
+        self.assertIn("val persisted = remember(confirmedRecord, claimToken)", self.source)
         self.assertIn("turnReference != null", self.source)
         self.assertIn("confirmed delivery needs every upload receipt", self.source)
 

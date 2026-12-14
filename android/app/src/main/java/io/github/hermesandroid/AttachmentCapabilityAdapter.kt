@@ -903,21 +903,29 @@ class AndroidAttachmentCapabilityAdapter(
                 if (!valid) {
                     return remember(record(draft, AttachmentDeliveryState.UNCERTAIN, AttachmentFailureCode.TURN_REFERENCE_INVALID, receipts), claimToken)
                 }
+                val confirmedRecord = record(
+                    draft,
+                    AttachmentDeliveryState.CONFIRMED,
+                    failureCode = null,
+                    uploadReceipts = receipts,
+                    turnReference = reference,
+                    // Persist the confirmed remote side effect before clearing
+                    // the draft; the durable record is the reconciliation anchor.
+                    draftRetention = AttachmentDraftRetention.PRESERVED,
+                )
+                val persisted = remember(confirmedRecord, claimToken)
+                if (persisted !is AttachmentDeliveryResult.Confirmed) return persisted
                 val draftRetention = try {
                     if (draftStore.clearIfMatches(draft)) AttachmentDraftRetention.CLEARED else AttachmentDraftRetention.PRESERVED
                 } catch (_: Exception) {
                     AttachmentDraftRetention.PRESERVED
                 }
-                return remember(
-                    record(
-                        draft,
-                        AttachmentDeliveryState.CONFIRMED,
-                        failureCode = null,
-                        uploadReceipts = receipts,
-                        turnReference = reference,
-                        draftRetention = draftRetention,
-                    ),
-                    claimToken,
+                return AttachmentDeliveryResult.Confirmed(
+                    operation = confirmedRecord.operation,
+                    identities = confirmedRecord.identities,
+                    uploadReceipts = confirmedRecord.uploadReceipts,
+                    turnReference = requireNotNull(confirmedRecord.turnReference),
+                    draftRetention = draftRetention,
                 )
             }
         }
@@ -974,7 +982,11 @@ class AndroidAttachmentCapabilityAdapter(
                 identities = record.identities,
                 code = AttachmentFailureCode.DELIVERY_STATE_UNPERSISTED,
                 uploadReceipts = record.uploadReceipts,
-                draftRetention = record.draftRetention,
+                draftRetention = if (record.draftRetention == AttachmentDraftRetention.CLEARED) {
+                    AttachmentDraftRetention.UNKNOWN
+                } else {
+                    record.draftRetention
+                },
                 observedTurnReference = record.turnReference,
             )
         }

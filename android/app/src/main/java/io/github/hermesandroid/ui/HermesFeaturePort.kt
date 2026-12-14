@@ -2,6 +2,7 @@ package io.github.hermesandroid.ui
 
 import io.github.hermesandroid.AttachmentDeliveryResult
 import io.github.hermesandroid.AttachmentDeliveryState
+import io.github.hermesandroid.AttachmentDraftRetention
 import io.github.hermesandroid.AttachmentIdentityKey
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentSendRequest
@@ -413,7 +414,10 @@ class InMemoryHermesUiRepository(
         if (!owns(result)) {
             return ApplyResult.REJECTED
         }
-        if (result is SendSucceeded && !isSafeAttachmentSendSuccess(result)) {
+        if (result is SendSucceeded &&
+            (!isSafeAttachmentSendSuccess(result) ||
+                (result.message.attachmentBindings.isEmpty() && hasAttachmentCustody()))
+        ) {
             return ApplyResult.REJECTED
         }
 
@@ -441,12 +445,13 @@ class InMemoryHermesUiRepository(
             is ThinkingLengthFailed -> currentState.copy(lastError = result.error)
             is SendSucceeded -> {
                 val clearPreparedAttachments = result.message.attachmentBindings.isEmpty() ||
-                    confirmedAttachmentDeliveryMatches(
+                    (result.attachmentDelivery?.draftRetention == AttachmentDraftRetention.CLEARED &&
+                        confirmedAttachmentDeliveryMatches(
                         result.message,
                         result.attachmentDelivery,
                         result.fence,
                         result.operationToken,
-                    )
+                        ))
                 val retainUnconfirmedAttachmentState = result.message.attachmentBindings.isEmpty() &&
                     (currentState.composer.attachmentOperation != null ||
                         currentState.composer.attachmentOperations.isNotEmpty())
@@ -580,6 +585,10 @@ class InMemoryHermesUiRepository(
         val active = currentState.composer.activeOperationToken
         return active != null && active == operationToken
     }
+
+    private fun hasAttachmentCustody(): Boolean =
+        currentState.composer.attachmentOperation != null ||
+            currentState.composer.attachmentOperations.isNotEmpty()
 
 }
 

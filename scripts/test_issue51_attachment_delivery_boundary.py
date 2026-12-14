@@ -90,7 +90,9 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
         self.assertIn("val attachmentSendRequest: AttachmentSendRequest? = null", self.port)
         self.assertIn("fun send(intent: SendMessageIntent): SendResult", self.port)
         apply = self.port[self.port.index("override fun apply(result: HermesFeatureResult)"):self.port.index("currentState = when (result)")]
-        self.assertIn("if (result is SendSucceeded && !isSafeAttachmentSendSuccess(result))", apply)
+        self.assertIn("if (result is SendSucceeded &&", apply)
+        self.assertIn("!isSafeAttachmentSendSuccess(result)", apply)
+        self.assertIn("result.message.attachmentBindings.isEmpty() && hasAttachmentCustody()", apply)
         self.assertIn("return ApplyResult.REJECTED", apply)
         safe_success = self.port[self.port.index("private fun isSafeAttachmentSendSuccess"):]
         self.assertIn("if (result.message.attachmentBindings.isEmpty())", safe_success)
@@ -120,6 +122,7 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
             self.port.index("attachmentOperation = if (shouldClearPreparedAttachments)"),
         )
         self.assertIn("AttachmentDeliveryState.CONFIRMED", self.port)
+        self.assertIn("result.attachmentDelivery?.draftRetention == AttachmentDraftRetention.CLEARED", self.port)
         self.assertIn("remoteReference == binding.remoteReference", self.port)
 
     def test_receipt_and_reference_invariants_reject_missing_duplicate_or_mismatched_data(self):
@@ -140,7 +143,9 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
         self.assertIn("if (!owns(result))", self.port)
         self.assertIn("attachment send request operation does not match the intent", self.port)
         apply = self.port[self.port.index("override fun apply(result: HermesFeatureResult)"):self.port.index("currentState = when (result)")]
-        self.assertIn("if (result is SendSucceeded && !isSafeAttachmentSendSuccess(result))", apply)
+        self.assertIn("if (result is SendSucceeded &&", apply)
+        self.assertIn("!isSafeAttachmentSendSuccess(result)", apply)
+        self.assertIn("result.message.attachmentBindings.isEmpty() && hasAttachmentCustody()", apply)
         self.assertIn("return ApplyResult.REJECTED", apply)
         matches = self.port[
             self.port.index("private fun confirmedAttachmentDeliveryMatches"):
@@ -200,7 +205,9 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
         self.assertIn("remoteReference requires attachmentId", self.state)
         self.assertIn("val clearPreparedAttachments = result.message.attachmentBindings.isEmpty() ||", self.port)
         self.assertIn("val shouldClearPreparedAttachments = clearPreparedAttachments &&", self.port)
-        self.assertIn("if (result is SendSucceeded && !isSafeAttachmentSendSuccess(result))", self.port)
+        self.assertIn("if (result is SendSucceeded &&", self.port)
+        self.assertIn("!isSafeAttachmentSendSuccess(result)", self.port)
+        self.assertIn("result.message.attachmentBindings.isEmpty() && hasAttachmentCustody()", self.port)
         self.assertIn("return ApplyResult.REJECTED", self.port)
         self.assertIn("private fun confirmedAttachmentDeliveryMatches", self.port)
         self.assertIn("private fun isSafeAttachmentSendSuccess", self.port)
