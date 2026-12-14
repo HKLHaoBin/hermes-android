@@ -179,6 +179,15 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         } && retained.map { it.attachmentId }.toSet() == ids.toSet()
     }
 
+    // A picker can extend the same operation after the shell captured its request.
+    fun canDispatch(composer: ComposerState, draft: AttachmentDraft?, prepared: List<T>?): Boolean {
+        if (!canSend(composer, draft?.operation)) return false
+        if (draft == null) return prepared == null && selections.isEmpty()
+        if (prepared == null || selections.isEmpty() || prepared.size != selections.size) return false
+        val live = readyAttachments()
+        return live.indices.all { live[it] === prepared[it] } && draft.attachments == live.map(envelopeOf)
+    }
+
     fun release() {
         selections = emptyList()
         pickNotice = null

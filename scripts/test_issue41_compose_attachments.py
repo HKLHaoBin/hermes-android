@@ -72,11 +72,17 @@ for needle in ("delivery.operation != operation", "delivery.identities.toSet() !
                "attachmentDelivery == null && message.attachmentBindings.isEmpty()"):
     require(COORD, needle, "native result and retention")
 dispatch = HOST[HOST.index("internal fun sendDraft"):HOST.index("    fun stop(")]
-for needle in ("AttachmentFeaturePort(featurePort, adapter)", "coordinator.canSend(repository.state.composer",
+gate = "!coordinator.canDispatch(repository.state.composer, request?.draft, request?.prepared)"
+batch = COORD[COORD.index("fun canDispatch("):COORD.index("fun release()")]
+for needle in ("!canSend(composer, draft?.operation)", "prepared.size != selections.size",
+               "live[it] === prepared[it]", "draft.attachments == live.map(envelopeOf)"):
+    require(batch, needle, "exact live prepared batch")
+for needle in ("AttachmentFeaturePort(featurePort, adapter)", gate,
                "action == HermesChatActionResult.APPLIED", "result.clearsDraft(request?.draft)",
                "coordinator.finish(result, clearDraft)"):
     require(dispatch, needle, "repository admission and custody")
-if not dispatch.index("repository.begin(intent)") < dispatch.index("port.send(intent)") < dispatch.index("repository.apply(result)"):
+if not (dispatch.index(gate) < dispatch.index("repository.begin(intent)") <
+        dispatch.index("port.send(intent)") < dispatch.index("repository.apply(result)")):
     raise AssertionError("typed send must be admitted before submission and applied afterwards")
 for needle in ("ComposerAttachmentStatus.CONFIRMED", "ComposerAttachmentStatus.UNCERTAIN"):
     require(STATE + COORD + SHELL, needle, "delivery state handling")
@@ -113,6 +119,7 @@ if "firstOrNull" in send or send.index("if (outcome.clearDraft)") > send.index('
 for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",
                "preSendCustodySurvivesDispatcherRecreationButNotOwnerOrGenerationChange",
                "firstSendUsesReadyBatchWithoutCompositionTokenOrAdmittedSnapshot",
+               "dispatchRequiresTheEntireLivePreparedBatchBeforeAdmission",
                "composeSendProjectsEveryReceiptAndRequiresExactClearedDelivery",
                "retainedSelectionsBlockPlainSendAndSessionReplacementInvalidatesPicker",
                "differentUrisWithDuplicateBytesKeepFirstReadySelection", "uncertainDraftSurvivesRecreationWithoutReplay",

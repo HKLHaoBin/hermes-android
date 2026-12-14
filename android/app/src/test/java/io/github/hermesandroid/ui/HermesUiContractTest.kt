@@ -944,6 +944,31 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun dispatchRequiresTheEntireLivePreparedBatchBeforeAdmission() {
+        val composer = ComposerState(draftText = "keep")
+        val picks = Picks()
+        val a = file("a")
+        val b = file("b")
+        val c = file("c")
+        assertTrue(picks.canDispatch(composer, null, null))
+        picks.add(a)
+        val (stale, subset) = requireNotNull(picks.request(composer.draftText))
+        picks.add(b)
+        val before = picks.project(emptyList())
+        assertFalse(picks.canDispatch(composer, null, null))
+        assertFalse(picks.canDispatch(composer, stale, subset))
+        for (wrong in listOf(listOf(a, c), listOf(a, b, c))) {
+            assertFalse(picks.canDispatch(composer, stale.copy(attachments = wrong), wrong))
+        }
+        assertEquals(before, picks.project(emptyList()))
+        val (full, prepared) = requireNotNull(picks.request(composer.draftText))
+        assertEquals(listOf(a, b), prepared)
+        assertFalse(picks.canDispatch(composer, full, listOf(a, b.copy())))
+        assertFalse(picks.canDispatch(composer, full.copy(attachments = listOf(a, c)), prepared))
+        assertTrue(picks.canDispatch(composer, full, prepared))
+    }
+
+    @Test
     fun differentUrisWithDuplicateBytesKeepFirstReadySelection() {
         val bytes = "same content".toByteArray()
         val first = file("original", bytes)

@@ -86,7 +86,8 @@ class HermesChatActionDispatcher(
             if (adapter == null) return ChatSendOutcome(HermesChatActionResult.DEFERRED)
             AttachmentFeaturePort(featurePort, adapter)
         }
-        if (intent.attachmentOperation != null || !coordinator.canSend(repository.state.composer, request?.draft?.operation) ||
+        if (intent.attachmentOperation != null ||
+            !coordinator.canDispatch(repository.state.composer, request?.draft, request?.prepared) ||
             !repository.begin(intent)
         ) return ChatSendOutcome(HermesChatActionResult.REJECTED)
         val result = port.send(intent)
