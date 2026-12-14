@@ -33,7 +33,9 @@ if ".send(" in picker or "delivery_requires_send_turn_boundary" in COORD:
 for needle in ("mutableStateOf(emptyList<Selection<T>>())", "unresolved(retained) + selections.map",
                "unresolved(composer.attachments).isNotEmpty()", "it.operation != operation",
                "it.item.status != ComposerAttachmentStatus.READY", "retained.map { it.attachmentId }.toSet() == ids.toSet()",
-               "readyAttachments() = selections.map", "AttachmentSendRequest(AttachmentDraft(operation, text, prepared.map"):
+               "readyAttachments() = selections.map", "readyBatch(text, ::AttachmentSendRequest)",
+               "val batch = operation ?: return null", "val prepared = readyAttachments()",
+               "build(AttachmentDraft(batch, text, prepared.map(envelopeOf)), prepared)"):
     require(COORD, needle, "observable all-or-nothing selection")
 for needle in ("val id = envelope.identity.attachmentId", "base.singleOrNull { it.item.attachmentId == id }",
                "existing?.item?.status == ComposerAttachmentStatus.READY", "bindings.none { it.attachmentId == id }",
@@ -85,22 +87,32 @@ for needle in (
     "remoteReference",
 ):
     require(PORT + STATE, needle, "typed send fencing")
+for needle in ("internal val coordinator = HermesComposerAttachmentCoordinator()", "override var attachmentOwner = ComposerAttachmentOwner()",
+               "attachmentOwner.coordinator.release()", "attachmentOwner = ComposerAttachmentOwner()"):
+    require(PORT, needle, "repository-owned live custody")
+require(HOST, "it.state.sessionFence == fence }?.attachmentOwner?.coordinator", "owner and generation")
+require(dispatch, "val coordinator = attachmentsFor(intent.fence)", "authoritative admission")
+require(COORD, "get() = selections.map { it.operation }.distinct().singleOrNull()", "operation follows prepared batch")
 for needle in ("attachmentCoordinator.project(composer.attachments)", "hermes-chat-attachment",
-               "remember(session?.fence) { HermesComposerAttachmentCoordinator() }", "rememberUpdatedState(state)",
-               "actions.composerFor(state)", "attachmentCoordinator.canSend(current", "attachmentCoordinator.request(it, text)",
+               "val attachmentCoordinator = actions.attachmentsFor(state.sessionFence)", "rememberUpdatedState(state)",
+               "onDispose { pendingPick = null }", "attachmentCoordinator.request(text)",
+               "actions.composerFor(state)", "attachmentCoordinator.canSend(current, attachmentCoordinator.operation)",
                "attachmentCoordinator.retryOperation(current, currentSession.fence)", "attachmentCoordinator.canPick(",
                "onRemove = attachmentCoordinator::remove", "if (canRemove(attachment))", "onClick = { onRemove(attachment) }",
                "attachmentSendRequest = request", "latestActions.sendDraft(", "if (outcome.clearDraft)"):
     require(SHELL, needle, "Compose attachment wiring")
 callback = SHELL[SHELL.index("host.requestContentUri"):SHELL.index("private fun nextOperationToken")]
 for guard in ("latestState.sessionFence != currentSession.fence", "!latestActions.isCurrent(currentSession.fence)",
-              "attachmentOperation != operation", "latestActions.composerFor(latestState) != current"):
+              "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator",
+              "pendingPick != operation", "latestActions.composerFor(latestState) != current"):
     if callback.index(guard) > callback.index("attachmentCoordinator.select("):
         raise AssertionError("revalidate the picker fence before reading the URI")
 send = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
 if "firstOrNull" in send or send.index("if (outcome.clearDraft)") > send.index('localDraft = ""'):
     raise AssertionError("do not drop selections or clear based on APPLIED alone")
 for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",
+               "preSendCustodySurvivesDispatcherRecreationButNotOwnerOrGenerationChange",
+               "firstSendUsesReadyBatchWithoutCompositionTokenOrAdmittedSnapshot",
                "composeSendProjectsEveryReceiptAndRequiresExactClearedDelivery",
                "retainedSelectionsBlockPlainSendAndSessionReplacementInvalidatesPicker",
                "differentUrisWithDuplicateBytesKeepFirstReadySelection", "uncertainDraftSurvivesRecreationWithoutReplay",

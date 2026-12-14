@@ -55,11 +55,7 @@ internal class HermesComposerAttachmentCoordinator : ComposerAttachmentSelection
         }
     }
 
-    fun request(operation: AttachmentOperation, text: String): AttachmentSendRequest? {
-        val prepared = readyAttachments()
-        if (prepared.isEmpty()) return null
-        return AttachmentSendRequest(AttachmentDraft(operation, text, prepared.map { it.envelope }), prepared)
-    }
+    fun request(text: String): AttachmentSendRequest? = readyBatch(text, ::AttachmentSendRequest)
 }
 
 internal sealed interface Pick<out T> {
@@ -82,6 +78,15 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         private set
 
     protected fun readyAttachments() = selections.map { requireNotNull(it.prepared) }
+
+    // pick rejects mixed operations; derive the token from the same custody as the bytes.
+    val operation: AttachmentOperation? get() = selections.map { it.operation }.distinct().singleOrNull()
+
+    protected fun <R> readyBatch(text: String, build: (AttachmentDraft, List<T>) -> R): R? {
+        val batch = operation ?: return null
+        val prepared = readyAttachments()
+        return build(AttachmentDraft(batch, text, prepared.map(envelopeOf)), prepared)
+    }
 
     // Only an explicit successful re-pick supersedes the exact failed snapshot.
     private fun unresolved(retained: List<ComposerAttachmentState>) =
@@ -174,12 +179,14 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         } && retained.map { it.attachmentId }.toSet() == ids.toSet()
     }
 
-    fun finish(result: SendResult, clearDraft: Boolean) {
+    fun release() {
+        selections = emptyList()
         pickNotice = null
-        if (clearDraft) {
-            selections = emptyList()
-            return
-        }
+    }
+
+    fun finish(result: SendResult, clearDraft: Boolean) {
+        if (clearDraft) return release()
+        pickNotice = null
         val delivery = when (result) {
             is SendSucceeded -> result.attachmentDelivery
             is SendFailed -> result.attachmentDelivery

@@ -70,16 +70,17 @@ class HermesChatActionDispatcher(
     internal fun composerFor(state: HermesUiState) =
         repository?.state?.takeIf { it.sessionFence == state.sessionFence }?.composer ?: state.composer
 
-    fun send(intent: SendMessageIntent): HermesChatActionResult =
-        sendDraft(intent, null, HermesComposerAttachmentCoordinator()).action
+    internal fun attachmentsFor(fence: SessionFence?) =
+        repository?.takeIf { fence != null && it.state.sessionFence == fence }?.attachmentOwner?.coordinator
+
+    fun send(intent: SendMessageIntent): HermesChatActionResult = sendDraft(intent, null).action
 
     internal fun sendDraft(
         intent: SendMessageIntent,
         adapter: HermesChatAttachmentAdapter?,
-        coordinator: HermesComposerAttachmentCoordinator,
     ): ChatSendOutcome {
         if (repository == null || featurePort == null) return ChatSendOutcome(HermesChatActionResult.DEFERRED)
-        if (!isCurrent(intent.fence)) return ChatSendOutcome(HermesChatActionResult.STALE_SESSION)
+        val coordinator = attachmentsFor(intent.fence) ?: return ChatSendOutcome(HermesChatActionResult.STALE_SESSION)
         val request = intent.attachmentSendRequest
         val port = if (request == null) featurePort else {
             if (adapter == null) return ChatSendOutcome(HermesChatActionResult.DEFERRED)
@@ -147,7 +148,7 @@ fun HermesChatHost(
     attachmentHost: HermesChatAttachmentHost? = stateHolder.attachments,
 ) {
     val state = stateHolder.state
-    val actions = remember(stateHolder.repository, stateHolder.featurePort) {
+    val actions = remember(stateHolder.repository, stateHolder.repository?.attachmentOwner, stateHolder.featurePort) {
         HermesChatActionDispatcher(stateHolder.repository, stateHolder.featurePort)
     }
     HermesChatShell(

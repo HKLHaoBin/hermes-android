@@ -876,7 +876,7 @@ class HermesUiContractTest {
             val repository = InMemoryHermesUiRepository(HermesUiState(session = SessionState(fence), composer = composer))
             val actions = HermesChatActionDispatcher(repository, FailingModelPort)
             assertTrue(actions.isCurrent(fence))
-            val outcome = actions.sendDraft(SendMessageIntent(fence, "plain", "keep"), null, coordinator)
+            val outcome = actions.sendDraft(SendMessageIntent(fence, "plain", "keep"), null)
             assertEquals(HermesChatActionResult.REJECTED, outcome.action)
             assertFalse(outcome.clearDraft)
             assertEquals(composer, repository.state.composer)
@@ -897,6 +897,50 @@ class HermesUiContractTest {
         fun add(file: AttachmentEnvelope, composer: ComposerState = ComposerState()) =
             pick(file.operation, "content://picker/${file.filename}", file.filename, composer) { Pick.Ready(file) }
         fun files() = readyAttachments()
+        fun request(text: String) = readyBatch(text) { draft, prepared -> draft to prepared }
+    }
+
+    @Test
+    fun preSendCustodySurvivesDispatcherRecreationButNotOwnerOrGenerationChange() {
+        val initial = HermesUiState(session = SessionState(pickFence), composer = ComposerState(draftText = "keep"))
+        val repository = InMemoryHermesUiRepository(initial)
+        fun actions(owner: HermesUiRepository) = HermesChatActionDispatcher(owner, FailingModelPort)
+        val original = requireNotNull(actions(repository).attachmentsFor(pickFence))
+        // Exercise real owner routing without constructing an Android Uri in a JVM test.
+        original.pick(batch, "content://picker/one", "one", initial.composer) { Pick.Failed("read") }
+        val recreated = actions(repository)
+        val retained = requireNotNull(recreated.attachmentsFor(pickFence))
+        assertTrue(original === retained)
+        assertEquals(batch, retained.operation)
+        val plain = SendMessageIntent(pickFence, "plain", recreated.composerFor(initial).draftText)
+        assertEquals(HermesChatActionResult.REJECTED, recreated.send(plain))
+        assertEquals(initial, repository.state)
+        val other = requireNotNull(actions(InMemoryHermesUiRepository(initial)).attachmentsFor(pickFence))
+        assertTrue(other !== retained && other.canSend(initial.composer, null))
+        val next = repository.replaceSession(pickFence.sessionId)
+        assertNull(recreated.attachmentsFor(pickFence))
+        assertNull(retained.operation)
+        assertTrue(retained.project(emptyList()).isEmpty())
+        val fresh = requireNotNull(recreated.attachmentsFor(next))
+        assertTrue(fresh !== retained && fresh.canSend(repository.state.composer, null))
+    }
+
+    @Test
+    fun firstSendUsesReadyBatchWithoutCompositionTokenOrAdmittedSnapshot() {
+        val initial = HermesUiState(session = SessionState(pickFence), composer = ComposerState(draftText = "existing text"))
+        val repo = InMemoryHermesUiRepository(initial)
+        val files = listOf(file("one"), file("two"))
+        val retained = Picks().apply { files.forEach { add(it, initial.composer) } }
+        val composer = HermesChatActionDispatcher(repo, FailingModelPort).composerFor(initial)
+        assertTrue(composer.attachments.isEmpty() && composer.attachmentOperations.isEmpty())
+        assertFalse(retained.canSend(composer, null))
+        assertTrue(retained.canSend(composer, retained.operation))
+        val (draft, prepared) = requireNotNull(retained.request(composer.draftText))
+        assertEquals(AttachmentDraft(batch, "existing text", files), draft)
+        assertEquals(files, prepared)
+        retained.release()
+        assertNull(retained.request(composer.draftText))
+        assertTrue(retained.canSend(composer, null))
     }
 
     @Test
@@ -1044,7 +1088,7 @@ class HermesUiContractTest {
                 SendSucceeded(intent.fence, intent.operationToken, MessageState("reply", MessageRole.ASSISTANT, "done"))
         }
         val outcome = HermesChatActionDispatcher(repository, plain).sendDraft(
-            SendMessageIntent(fence, "plain", "send"), null, HermesComposerAttachmentCoordinator(),
+            SendMessageIntent(fence, "plain", "send"), null,
         )
         assertEquals(HermesChatActionResult.APPLIED, outcome.action)
         assertTrue(outcome.clearDraft)
