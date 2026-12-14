@@ -75,8 +75,18 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     )
 
     private var selections by mutableStateOf(emptyList<Selection<T>>())
-    // null means untouched; an explicit empty edit must still override a repository draft.
-    var editedText by mutableStateOf<String?>(null)
+    private var retained by mutableStateOf<ComposerState?>(null)
+    // Operation tombstones live only as long as this session owner, never retaining bytes.
+    private val clearedOperations = mutableSetOf<AttachmentOperation>()
+    private var localText by mutableStateOf<String?>(null)
+    private var justCleared = false
+    var editedText: String?
+        get() = localText
+        set(value) {
+            justCleared = false
+            localText = value
+        }
+    fun acceptsText(text: String) = justCleared || editedText == null || editedText == text
     fun draftText(composer: ComposerState) = editedText ?: composer.draftText
 
     var pickNotice by mutableStateOf<String?>(null)
@@ -93,8 +103,21 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         return build(AttachmentDraft(batch, text, prepared.map(envelopeOf)), prepared)
     }
 
+    // A later read can omit the whole composer. Never fill in a partial or conflicting batch.
+    private fun effective(read: ComposerState): ComposerState {
+        val held = retained ?: return read
+        if (read.attachments.isEmpty() && read.attachmentOperations.isEmpty() && read.attachmentOperation == null &&
+            (read.draftText.isEmpty() || read.draftText == held.draftText)
+        ) return held.copy(isSending = read.isSending)
+        return read
+    }
+
     // Local preparation failures live in selections. Only a released draft save can retry delivery.
     private fun retryBatch(composer: ComposerState): AttachmentOperation? {
+        val held = retained
+        if (held != null && (held.attachments != composer.attachments || held.draftText != composer.draftText ||
+                held.attachmentOperations != composer.attachmentOperations || held.attachmentOperation != composer.attachmentOperation)
+        ) return null
         if (composer.attachments.isEmpty() || composer.attachments.any {
                 it.status != ComposerAttachmentStatus.FAILED || it.remoteReference != null ||
                     it.failureCode != AttachmentFailureCode.DRAFT_SAVE_FAILED.value
@@ -104,6 +127,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         if (ids.size != composer.attachments.size || bindings.size != ids.size ||
             bindings.any { it.remoteReference != null } || bindings.map { it.attachmentId }.toSet() != ids) return null
         return bindings.map { AttachmentOperation(it.sessionId, it.operationToken) }.distinct().singleOrNull()
+            ?.takeUnless { it in clearedOperations }
     }
 
     private fun unresolved(composer: ComposerState): List<ComposerAttachmentState> {
@@ -111,13 +135,19 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         return composer.attachments.filterNot { item -> selections.any { it.operation == retry && it.retryOf == item } }
     }
 
-    fun project(composer: ComposerState): List<ComposerAttachmentState> =
-        (unresolved(composer) + selections.map { it.item }).distinct()
+    fun project(read: ComposerState): List<ComposerAttachmentState> {
+        val composer = effective(read)
+        val held = retained
+        if (held != null && retryBatch(held) == null && held.attachmentOperations.toSet() == composer.attachmentOperations.toSet()) {
+            return selections.map { it.item }
+        }
+        return (unresolved(composer) + selections.map { it.item }).distinct()
+    }
 
     fun retryOperation(composer: ComposerState, fence: SessionFence): AttachmentOperation? =
-        retryBatch(composer)?.takeIf { it.sessionId == fence.sessionId && (operation == null || operation == it) }
+        retryBatch(effective(composer))?.takeIf { it.sessionId == fence.sessionId && (operation == null || operation == it) }
 
-    private fun fresh(composer: ComposerState) = composer.attachments.isEmpty() &&
+    private fun fresh(composer: ComposerState) = retained == null && composer.attachments.isEmpty() &&
         composer.attachmentOperations.isEmpty() && composer.attachmentOperation == null &&
         selections.all { it.retryOf == null && (it.prepared == null || it.item.status == ComposerAttachmentStatus.READY) }
 
@@ -135,14 +165,19 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         operation: AttachmentOperation,
         uri: String,
         filename: String?,
-        composer: ComposerState,
+        read: ComposerState,
         prepare: () -> Pick<T>,
     ) {
-        if (uri.isBlank() || composer.isSending || selections.any { it.operation != operation } ||
+        val composer = effective(read)
+        if (uri.isBlank() || composer.isSending || operation in clearedOperations || selections.any { it.operation != operation } ||
             (!fresh(composer) && retryBatch(composer) != operation)
         ) return
         val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
         if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return
+        if (retained == null && bindings.isNotEmpty()) {
+            retained = composer.copy(attachments = composer.attachments.toList(), attachmentOperations = composer.attachmentOperations.toList())
+            if (editedText == null) editedText = composer.draftText
+        }
         pickNotice = null
         val pending = ComposerAttachmentState(
             UUID.randomUUID().toString(), filename?.ifBlank { null } ?: "Attachment", ComposerAttachmentStatus.PREPARING,
@@ -163,7 +198,8 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         val snapshot = composer.attachments.singleOrNull { it.attachmentId == id }
         if (existing?.item?.status == ComposerAttachmentStatus.READY ||
             (bindings.isNotEmpty() && bindings.none { it.attachmentId == id }) ||
-            (composer.attachments.isNotEmpty() && snapshot == null)
+            (composer.attachments.isNotEmpty() && snapshot == null) ||
+            (snapshot != null && snapshot.filename != envelope.filename)
         ) {
             pickNotice = if (existing?.item?.status == ComposerAttachmentStatus.READY) {
                 "This file is already selected."
@@ -176,7 +212,9 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     }
 
     /** Never fall back to plain text when any visible or repository-owned item is missing. */
-    fun canSend(composer: ComposerState, operation: AttachmentOperation?): Boolean {
+    fun canSend(read: ComposerState, operation: AttachmentOperation?): Boolean {
+        val composer = effective(read)
+        if (this.retained != null && retryBatch(composer) == null) return false
         if (unresolved(composer).isNotEmpty() || composer.isSending) return false
         if (selections.any { it.retryOf != null && it.retryOf !in composer.attachments }) return false
         val ids = selections.map {
@@ -203,6 +241,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     }
 
     fun release() {
+        retained = null
         editedText = null
         selections = emptyList()
         pickNotice = null
@@ -210,8 +249,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
 
     fun finish(result: SendResult, clearDraft: Boolean) {
         if (clearDraft) {
+            operation?.let { clearedOperations.add(it) }
             release()
             editedText = ""
+            justCleared = true
             return
         }
         pickNotice = null
@@ -220,6 +261,13 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
             is SendFailed -> result.attachmentDelivery
         }
         selections = selections.map { it.copy(item = it.item.afterDelivery(delivery), retryOf = null) }
+        retained = ComposerState(
+            draftText = editedText.orEmpty(),
+            attachments = selections.map { it.item },
+            attachmentOperations = selections.map {
+                AttachmentOperationBinding(it.operation.sessionId, it.operation.operationToken, it.item.attachmentId)
+            },
+        )
     }
 }
 

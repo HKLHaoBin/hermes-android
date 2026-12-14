@@ -125,7 +125,19 @@ send = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
 require(COORD, "editedText ?: composer.draftText", "empty edit survives recreation")
 require(batch, "draft.text != draftText(composer)", "reject stale text with retained files")
 require(dispatch, "if (request != null || clearDraft) coordinator.finish(result, clearDraft)", "plain and attachment clearance")
-require(COORD, 'if (clearDraft) {\n            release()\n            editedText = ""', "clear edits only when confirmed")
+require(COORD, 'if (clearDraft) {\n            operation?.let { clearedOperations.add(it) }\n'
+               '            release()\n            editedText = ""\n            justCleared = true', "clear edits only when confirmed")
+for needle in ("held.attachments != composer.attachments", "held.draftText != composer.draftText",
+               "held.attachmentOperations != composer.attachmentOperations", "return held.copy(isSending = read.isSending)",
+               "retryBatch(effective(composer))", "operation in clearedOperations", "takeUnless { it in clearedOperations }",
+               "clearedOperations.add(it)", "retained = null", "justCleared || editedText == null || editedText == text"):
+    require(COORD, needle, "session owner disposition survives later reads")
+require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
+require(dispatch, "coordinator.editedText = request.draft.text", "retain admitted attachment draft")
+for needle in ("sameSessionReadsCannotLoseReleasedBatchOrReplayUncertainRetry", "consecutivePublicTextSendsRespectExplicitEditsAndPendingPicks",
+               'read("old", failed.copy())', "assertTrue(picks.canDispatch(empty, draft, picks.files()))",
+               "assertFalse(picks.canDispatch(stale, draft, picks.files()))", 'error("confirmed replay")'):
+    require(UI_TEST, needle, "owner read and dispatcher regressions")
 if "firstOrNull" in send or "localDraft" in SHELL or send.index("if (outcome.clearDraft)") > send.index("pendingPick = null"):
     raise AssertionError("do not drop selections or clear based on APPLIED alone")
 for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",

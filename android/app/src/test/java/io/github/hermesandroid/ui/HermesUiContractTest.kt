@@ -1103,7 +1103,7 @@ class HermesUiContractTest {
         val failed = applyDraft(draft, failure)
         assertEquals(draft.text, failed.draftText)
         assertEquals(ids.map { it.attachmentId }, failed.attachments.map { it.selectionId })
-        val original = Picks().apply { files.forEach { add(it) }; finish(failure, false) }
+        val original = Picks().apply { editedText = draft.text; files.forEach { add(it) }; finish(failure, false) }
         for (picks in listOf(original, Picks())) {
             assertEquals(failed.attachments, picks.project(failed))
             assertEquals(batch, picks.retryOperation(failed, pickFence))
@@ -1144,12 +1144,88 @@ class HermesUiContractTest {
             assertFalse(Picks().canPick(retained, pickFence))
             val cleared = applyDraft(retry, success, failed)
             picks.finish(success, success.clearsDraft(retry))
+            assertNull(picks.retryOperation(refresh, pickFence))
+            assertFalse(picks.canPick(refresh, pickFence))
+            picks.pick(batch, "content://picker/alias", "a", refresh) { error("confirmed replay") }
+            assertTrue(picks.canSend(cleared, null))
             val fresh = HermesComposerAttachmentCoordinator()
             assertEquals("", cleared.draftText)
             assertEquals("", picks.draftText(failed))
             assertTrue(fresh.project(cleared).isEmpty())
             assertTrue(fresh.canSend(cleared, null))
         }
+    }
+
+    @Test
+    fun sameSessionReadsCannotLoseReleasedBatchOrReplayUncertainRetry() {
+        val files = listOf(file("one"), file("two"))
+        val draft = AttachmentDraft(batch, "retained draft", files)
+        val ids = files.map { it.identity }
+        val failure = draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, ids,
+            AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN))
+        val failed = applyDraft(draft, failure)
+        val session = SessionState(pickFence)
+        val repo = InMemoryHermesUiRepository(HermesUiState(session = session, composer = failed))
+        fun read(token: String, composer: ComposerState): ComposerState {
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, token)))
+            val snapshot = SessionReadSnapshot(session, composer = composer)
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, token, snapshot)))
+            return repo.state.composer
+        }
+        val picks = Picks().apply {
+            editedText = draft.text
+            files.forEach { add(it) }
+            finish(failure, false)
+        }
+        val empty = read("empty", ComposerState())
+        assertEquals(draft.text, picks.draftText(empty))
+        assertEquals(failed.attachments, picks.project(empty))
+        assertEquals(batch, picks.retryOperation(empty, pickFence))
+        assertTrue(picks.canPick(empty, pickFence))
+        assertFalse(picks.canPick(failed.copy(draftText = "different"), pickFence))
+        picks.add(file("unrelated"), empty)
+        assertEquals(files, picks.files())
+        picks.add(files.first(), empty)
+        assertFalse(picks.canSend(empty, batch))
+        assertFalse(picks.canDispatch(empty, null, null))
+        picks.add(files.last(), empty)
+        assertTrue(picks.canDispatch(empty, draft, picks.files()))
+        assertFalse(picks.canDispatch(empty, draft.copy(text = "different"), picks.files()))
+        val uncertain = draft.sendResult(pickFence,
+            AttachmentDeliveryResult.Uncertain(batch, ids, AttachmentFailureCode.TURN_UNCERTAIN))
+        picks.finish(uncertain, false)
+        for (stale in listOf(read("old", failed.copy()), read("missing", ComposerState()))) {
+            assertNull(picks.retryOperation(stale, pickFence))
+            assertFalse(picks.canPick(stale, pickFence))
+            picks.pick(batch, "content://picker/alias", "one", stale) { error("uncertain replay") }
+            assertEquals(files.size, picks.project(stale).size)
+            assertTrue(picks.project(stale).all { it.status == ComposerAttachmentStatus.UNCERTAIN })
+            assertFalse(picks.canDispatch(stale, draft, picks.files()))
+            assertFalse(picks.canDispatch(stale, null, null))
+        }
+    }
+
+    @Test
+    fun consecutivePublicTextSendsRespectExplicitEditsAndPendingPicks() {
+        val repo = InMemoryHermesUiRepository()
+        val fence = repo.replaceSession(batch.sessionId)
+        val sent = mutableListOf<String>()
+        val actions = HermesChatActionDispatcher(repo, object : HermesFeaturePort by FailingModelPort {
+            override fun send(intent: SendMessageIntent): SendResult {
+                sent.add(intent.text)
+                return SendSucceeded(fence, intent.operationToken, MessageState(intent.operationToken, MessageRole.USER, intent.text))
+            }
+        })
+        fun send(text: String) = actions.send(SendMessageIntent(fence, text, text))
+        assertEquals(HermesChatActionResult.APPLIED, send("first"))
+        assertEquals(HermesChatActionResult.APPLIED, send("second"))
+        val owner = repo.attachmentOwner.coordinator
+        owner.editedText = ""
+        assertEquals(HermesChatActionResult.REJECTED, send("stale"))
+        owner.editedText = "pending"
+        owner.pick(batch, "content://picker/one", "one", repo.state.composer) { Pick.Failed("read") }
+        assertEquals(HermesChatActionResult.REJECTED, send("pending"))
+        assertEquals(listOf("first", "second"), sent)
     }
 
     @Test
