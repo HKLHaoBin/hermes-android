@@ -100,6 +100,12 @@ class Issue51AttachmentDeliveryBoundaryTests(unittest.TestCase):
     def test_confirmed_attachment_success_clears_prepared_state_only_after_matching_delivery(self):
         self.assertIn("val clearPreparedAttachments = result.message.attachmentBindings.isEmpty() ||", self.port)
         self.assertIn("confirmedAttachmentDeliveryMatches(", self.port)
+        self.assertIn(
+            """val retainUnconfirmedAttachmentState = result.message.attachmentBindings.isEmpty() &&
+                    (currentState.composer.attachmentOperation != null ||
+                        currentState.composer.attachmentOperations.isNotEmpty())""",
+            self.port,
+        )
         self.assertIn("val shouldClearPreparedAttachments = clearPreparedAttachments &&", self.port)
         self.assertIn("attachmentOperation = if (shouldClearPreparedAttachments)", self.port)
         self.assertIn("attachmentOperations = if (shouldClearPreparedAttachments)", self.port)

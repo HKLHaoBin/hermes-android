@@ -439,8 +439,8 @@ class InMemoryHermesUiRepository(
                         result.operationToken,
                     )
                 val retainUnconfirmedAttachmentState = result.message.attachmentBindings.isEmpty() &&
-                    currentState.composer.attachmentOperation == null &&
-                    currentState.composer.attachmentOperations.isEmpty()
+                    (currentState.composer.attachmentOperation != null ||
+                        currentState.composer.attachmentOperations.isNotEmpty())
                 val shouldClearPreparedAttachments = clearPreparedAttachments &&
                     !retainUnconfirmedAttachmentState
                 currentState.copy(
