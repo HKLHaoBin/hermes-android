@@ -54,10 +54,14 @@ class NativeSessionSourceTests(unittest.TestCase):
         selected = dispatch_get("session.resume")
         self.assertEqual(ast.unparse(selected.left.right), "urllib.parse.quote(sid)")
         path = ast.literal_eval(selected.left.left) + "$encoded" + ast.literal_eval(selected.right)
-        self.assertCountEqual(re.findall(r'"(/api/[^"\n]*)"', READER), [listing, path])
-        self.assertIn('URLEncoder.encode(id, "UTF-8")', READER)
+        metadata = "/api/session?session_id=$encoded&messages=0"
+        self.assertCountEqual(re.findall(r'"(/api/[^"\n]*)"', READER), [listing, path, metadata, "/api/models"])
+        history = READER.split("fun readSession(", 1)[1].split("\n    }\n", 1)[0]
+        self.assertIn(f'get("{path}", request)', history)
+        self.assertIn("val session = selectedSession(root, id)", history)
+        self.assertIn('URLEncoder.encode(id, "UTF-8")', history)
         self.assertEqual(re.findall(r'requestMethod = "(\w+)"', READER), ["GET"])
-        self.assertEqual(READER.count("@WorkerThread"), 2)
+        self.assertEqual(READER.count("@WorkerThread"), 3)
         for forbidden in ("@Composable", "WebView", "AgentJobClient", "outputStream", "errorStream",
                           "appendLog(", "printStackTrace", "HermesRuntime.update", "Log."):
             self.assertNotIn(forbidden, READER)
@@ -107,7 +111,8 @@ class NativeSessionSourceTests(unittest.TestCase):
         self.assertIn('throw (failure.cause ?: failure)', READER)
         self.assertRegex(READER, r'network.submit<T> \{[^{}]*val result = project\(request\)[^{}]*\sresult\s*\}')
         for method, success in [('listSessions', 'NativeSessionListResult.Loaded'),
-                                ('readSession', 'SessionReadSucceeded')]:
+                                ('readSession', 'SessionReadSucceeded'),
+                                ('readModelInventory', 'NativeModelReadResult.Loaded')]:
             body = READER.split(f'fun {method}(', 1)[1].split('\n    }\n', 1)[0]
             self.assertRegex(body, r'= read\(\{[^}]+\}\) \{ request ->')
             self.assertRegex(body, r'val root = get\("/api/[^"\n]+", request\)')
