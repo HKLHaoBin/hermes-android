@@ -84,6 +84,29 @@ data class AttachmentOperationBinding(
     }
 }
 
+enum class ComposerAttachmentStatus { PREPARING, UPLOADING, CONFIRMED, FAILED, UNCERTAIN }
+
+data class ComposerAttachmentState(
+    val selectionId: String,
+    val filename: String,
+    val status: ComposerAttachmentStatus,
+    val attachmentId: String? = null,
+    val remoteReference: String? = null,
+    val failureCode: String? = null,
+) {
+    init {
+        require(selectionId.isNotBlank()) { "attachment selectionId must not be blank" }
+        require(filename.isNotBlank()) { "attachment filename must not be blank" }
+        if (status == ComposerAttachmentStatus.CONFIRMED) {
+            require(!attachmentId.isNullOrBlank()) { "confirmed attachment needs an id" }
+            require(!remoteReference.isNullOrBlank()) { "confirmed attachment needs a reference" }
+        }
+        if (status == ComposerAttachmentStatus.FAILED || status == ComposerAttachmentStatus.UNCERTAIN) {
+            require(!failureCode.isNullOrBlank()) { "failed attachment needs a failure code" }
+        }
+    }
+}
+
 data class MessageState(
     val id: String,
     val role: MessageRole,
@@ -197,6 +220,7 @@ data class ComposerState(
     val activeOperationToken: String? = null,
     val attachmentOperation: AttachmentOperationBinding? = null,
     val attachmentOperations: List<AttachmentOperationBinding> = emptyList(),
+    val attachments: List<ComposerAttachmentState> = emptyList(),
     val error: String? = null,
 ) {
     init {

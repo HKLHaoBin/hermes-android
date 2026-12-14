@@ -14,12 +14,20 @@ import io.github.hermesandroid.ui.SelectModelIntent
 import io.github.hermesandroid.ui.SetThinkingLengthIntent
 import io.github.hermesandroid.ui.StopIntent
 
+/** Typed host seam for the platform content picker and attachment preparation. */
+interface HermesChatAttachmentHost {
+    val adapter: HermesChatAttachmentAdapter?
+
+    fun requestContentUri(onSelected: (String) -> Unit)
+}
+
 
 /** Injectable presentation input; it exposes only the typed UI contracts to the Compose shell. */
 interface HermesChatStateHolder {
     val state: HermesUiState
     val repository: HermesUiRepository?
     val featurePort: HermesFeaturePort?
+    val attachments: HermesChatAttachmentHost?
 }
 
 /** Explicit host used until a reviewed live HermesFeaturePort adapter is available. */
@@ -37,6 +45,7 @@ class DeferredHermesChatHost : HermesChatStateHolder {
 
     override val repository: HermesUiRepository? = null
     override val featurePort: HermesFeaturePort? = null
+    override val attachments: HermesChatAttachmentHost? = null
 }
 
 enum class HermesChatActionResult {
@@ -104,6 +113,7 @@ class HermesChatActionDispatcher(
 fun HermesChatHost(
     stateHolder: HermesChatStateHolder,
     onOpenConsole: () -> Unit,
+    attachmentHost: HermesChatAttachmentHost? = stateHolder.attachments,
 ) {
     val state = stateHolder.state
     val actions = remember(stateHolder.repository, stateHolder.featurePort) {
@@ -121,5 +131,6 @@ fun HermesChatHost(
                 nextOperationToken = nextOperationToken,
             )
         },
+        attachmentHost = attachmentHost,
     )
 }

@@ -776,6 +776,31 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun composeAttachmentStateIsTypedAndFailClosed() {
+        val preparing = ComposerAttachmentState(
+            selectionId = "content://picker/one",
+            filename = "one.txt",
+            status = ComposerAttachmentStatus.PREPARING,
+        )
+        val failed = ComposerAttachmentState(
+            selectionId = "content://picker/two",
+            filename = "two.txt",
+            status = ComposerAttachmentStatus.FAILED,
+            failureCode = "attachment_preparation_failed",
+        )
+        val state = HermesUiState(
+            composer = ComposerState(attachments = listOf(preparing, failed)),
+        )
+        assertEquals(listOf(preparing, failed), state.composer.attachments)
+        assertThrows(IllegalArgumentException::class.java) {
+            ComposerAttachmentState("content://picker/three", "three.txt", ComposerAttachmentStatus.CONFIRMED)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ComposerAttachmentState("content://picker/four", "four.txt", ComposerAttachmentStatus.UNCERTAIN)
+        }
+    }
+
+    @Test
     fun ordinaryZeroAttachmentSuccessStillAppliesWithoutCustody() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
