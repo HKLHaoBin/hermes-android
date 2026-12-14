@@ -71,7 +71,11 @@ internal class NativeSessionOwner(
         snapshot = snapshot.copy(listing = Phase.Loading)
         submit({ ticket == listGeneration }, listSessions, NativeSessionListResult.Failed(unavailable)) { result ->
             when (result) {
-                is NativeSessionListResult.Failed -> snapshot = snapshot.copy(listing = Phase.Failed(result.error.code))
+                is NativeSessionListResult.Failed -> {
+                    val selected = snapshot.selected
+                    if (selected != null && selected != repository.state.sessionFence) forgetSelection()
+                    snapshot = snapshot.copy(listing = Phase.Failed(result.error.code))
+                }
                 is NativeSessionListResult.Loaded -> {
                     // A user choice or external replacement since admission wins over restoration.
                     val unchanged = selection == readGeneration && originalFence == repository.state.sessionFence

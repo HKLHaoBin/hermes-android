@@ -37,6 +37,13 @@ class NativeSessionOwnerSourceTests(unittest.TestCase):
         self.assertLess(worker.index("read()"), worker.index("change { if (owns()) finish(reply) }"))
         self.assertIn("finish(failure)", worker)
 
+    def test_failed_listing_reconciles_the_selection_at_completion(self):
+        failure = OWNER.split("is NativeSessionListResult.Failed ->", 1)[1].split(
+            "is NativeSessionListResult.Loaded ->", 1)[0]
+        self.assertIn("val selected = snapshot.selected", failure)
+        self.assertIn("if (selected != null && selected != repository.state.sessionFence) forgetSelection()", failure)
+        self.assertLess(failure.index("forgetSelection()"), failure.index("listing = Phase.Failed(result.error.code)"))
+
     def test_serialized_repository_and_fences(self):
         self.assertIn("private fun change(action: () -> Unit): Unit = synchronized(repository)", OWNER)
         self.assertIn("if (current()) action() else invalidate()", OWNER)

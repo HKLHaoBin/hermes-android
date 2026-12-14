@@ -76,6 +76,58 @@ class NativeSessionOwnerTest {
     }
 
     @Test
+    fun failedRefreshDropsReplacedReadySelectionBeforeNotification() {
+        load()
+        owner.select("A")
+        next()
+        assertEquals(Phase.Ready, owner.state.history)
+        assertEquals("A", repository.state.messages.single().text)
+        assertTrue(tasks.isEmpty())
+
+        val events = mutableListOf<NativeSessionOwner.State>()
+        owner.observe { events.add(it) }
+        list = { NativeSessionListResult.Failed(failure) }
+        owner.refreshList()
+        // Even a replacement with the same ID invalidates the completed transcript.
+        val replacement = repository.replaceSession("A")
+        assertNotEquals(replacement, owner.state.selected)
+        events.clear()
+        next()
+
+        val published = events.single()
+        assertEquals(Phase.Failed(failure.code), published.listing)
+        assertNull(published.selected)
+        assertEquals(Phase.Idle, published.history)
+        assertEquals(published, owner.state)
+        assertEquals(replacement, repository.state.sessionFence)
+        assertTrue(repository.state.messages.isEmpty())
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun failedRefreshKeepsCurrentAndNewlySelectedHistory() {
+        load()
+        owner.select("A")
+        next()
+        val ready = owner.state
+        list = { NativeSessionListResult.Failed(failure) }
+        owner.refreshList()
+        next()
+        assertEquals(ready.copy(listing = Phase.Failed(failure.code)), owner.state)
+
+        owner.refreshList()
+        owner.select("B")
+        val pending = owner.state
+        next() // Only the list has failed; B must still own the queued read.
+        assertEquals(pending.copy(listing = Phase.Failed(failure.code)), owner.state)
+        next()
+        assertEquals(Phase.Failed(failure.code), owner.state.listing)
+        assertEquals(Phase.Ready, owner.state.history)
+        assertEquals("B", owner.state.selected?.sessionId)
+        assertEquals("B", repository.state.messages.single().text)
+    }
+
+    @Test
     fun restorationWaitsForAdmissionAndPublishesImmutableRows() {
         val events = mutableListOf<NativeSessionOwner.State>()
         owner.observe { events.add(it) }
