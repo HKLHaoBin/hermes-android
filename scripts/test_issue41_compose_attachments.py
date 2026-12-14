@@ -30,8 +30,8 @@ for needle in ("adapter.prepare(operation, contentUri)", "it.source == uri && it
     require(picker, needle, "retryable picker preparation")
 if ".send(" in picker or "delivery_requires_send_turn_boundary" in COORD:
     raise AssertionError("selection must retain Ready bytes without submitting or fabricating failure")
-for needle in ("mutableStateOf(emptyList<Selection<T>>())", "unresolved(retained) + selections.map",
-               "unresolved(composer.attachments).isNotEmpty()", "it.operation != operation",
+for needle in ("mutableStateOf(emptyList<Selection<T>>())", "unresolved(composer) + selections.map",
+               "unresolved(composer).isNotEmpty()", "it.operation != operation",
                "it.item.status != ComposerAttachmentStatus.READY", "retained.map { it.attachmentId }.toSet() == ids.toSet()",
                "readyAttachments() = selections.map", "readyBatch(text, ::AttachmentSendRequest)",
                "val batch = operation ?: return null", "val prepared = readyAttachments()",
@@ -39,7 +39,9 @@ for needle in ("mutableStateOf(emptyList<Selection<T>>())", "unresolved(retained
     require(COORD, needle, "observable all-or-nothing selection")
 for needle in ("val id = envelope.identity.attachmentId", "base.singleOrNull { it.item.attachmentId == id }",
                "existing?.item?.status == ComposerAttachmentStatus.READY", "bindings.none { it.attachmentId == id }",
-               "composer.attachments.isNotEmpty() && snapshot == null", "it.retryOf === item",
+               "composer.attachments.isNotEmpty() && snapshot == null", "it.operation == retry && it.retryOf == item",
+               "it.failureCode != AttachmentFailureCode.DRAFT_SAVE_FAILED.value", "retryBatch(composer) != operation",
+               "it.sessionId == fence.sessionId", "bindings.map { it.attachmentId }.toSet() != ids",
                "it.item === item && it.prepared == null", "if (canRemove(item))"):
     require(picker, needle, "content identity and local-only removal")
 admission = PORT[PORT.index("override fun begin("):PORT.index("override fun apply(")]
@@ -52,7 +54,11 @@ for needle in ("draftText = draft.text", "ComposerAttachmentState(id, envelope.f
                "result.message.text == draftText", "delivery is AttachmentDeliveryResult.Confirmed", "attachments = emptyList()",
                "ComposerAttachmentStatus.UNCERTAIN", "ComposerAttachmentStatus.FAILED"):
     require(snapshot, needle, "recreatable composer metadata")
-for kind, status in (("Unsupported", "UNSUPPORTED"), ("Rejected", "FAILED"), ("Uncertain", "UNCERTAIN")):
+for needle in ("is AttachmentDeliveryResult.Rejected ->", "delivery.code == AttachmentFailureCode.DRAFT_SAVE_FAILED",
+               "delivery.draftRetention != AttachmentDraftRetention.UNKNOWN", "delivery.uploadReceipts.isNotEmpty()",
+               "if (unverifiedRelease) ComposerAttachmentStatus.UNCERTAIN else ComposerAttachmentStatus.FAILED"):
+    require(snapshot, needle, "only released draft save may retry")
+for kind, status in (("Unsupported", "UNSUPPORTED"), ("Uncertain", "UNCERTAIN")):
     require(snapshot, f"is AttachmentDeliveryResult.{kind} -> copy(status = ComposerAttachmentStatus.{status}, failureCode = delivery.code.value)",
             "typed retained delivery outcome")
 require(picker, "is AttachmentPreparationResult.Unsupported -> Pick.Failed(prepared.code.value)", "recoverable local preparation")
@@ -99,7 +105,9 @@ for needle in ("internal val coordinator = HermesComposerAttachmentCoordinator()
 require(HOST, "it.state.sessionFence == fence }?.attachmentOwner?.coordinator", "owner and generation")
 require(dispatch, "val coordinator = attachmentsFor(intent.fence)", "authoritative admission")
 require(COORD, "get() = selections.map { it.operation }.distinct().singleOrNull()", "operation follows prepared batch")
-for needle in ("attachmentCoordinator.project(composer.attachments)", "hermes-chat-attachment",
+for needle in ("attachmentCoordinator.project(composer)", "hermes-chat-attachment",
+               "val draft = attachmentCoordinator.draftText(composer)", "attachmentCoordinator.editedText = it",
+               "val text = attachmentCoordinator.draftText(current)",
                "val attachmentCoordinator = actions.attachmentsFor(state.sessionFence)", "rememberUpdatedState(state)",
                "onDispose { pendingPick = null }", "attachmentCoordinator.request(text)",
                "actions.composerFor(state)", "attachmentCoordinator.canSend(current, attachmentCoordinator.operation)",
@@ -114,7 +122,11 @@ for guard in ("latestState.sessionFence != currentSession.fence", "!latestAction
     if callback.index(guard) > callback.index("attachmentCoordinator.select("):
         raise AssertionError("revalidate the picker fence before reading the URI")
 send = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
-if "firstOrNull" in send or send.index("if (outcome.clearDraft)") > send.index('localDraft = ""'):
+require(COORD, "editedText ?: composer.draftText", "empty edit survives recreation")
+require(batch, "draft.text != draftText(composer)", "reject stale text with retained files")
+require(dispatch, "if (request != null || clearDraft) coordinator.finish(result, clearDraft)", "plain and attachment clearance")
+require(COORD, 'if (clearDraft) {\n            release()\n            editedText = ""', "clear edits only when confirmed")
+if "firstOrNull" in send or "localDraft" in SHELL or send.index("if (outcome.clearDraft)") > send.index("pendingPick = null"):
     raise AssertionError("do not drop selections or clear based on APPLIED alone")
 for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",
                "preSendCustodySurvivesDispatcherRecreationButNotOwnerOrGenerationChange",
@@ -126,6 +138,8 @@ for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",
                "invalidPickCanBeRemovedWithoutLosingReplacementOrText",
                "unsupportedDeliverySurvivesRecreationWithoutRepickOrSend",
                "unsupportedPreparationAllowsRemovalOrSameUriRetry",
+               "cachedDeliveryRejectionsCannotBeRepickedOrResent", "picks.canDispatch(refresh, retry, picks.files())",
+               "assertFalse(picks.canDispatch(changed, retry, picks.files()))",
                "rejectedBatchIgnoresExtraPicksAndConfirmedRetryStaysClearedAfterRecreation",
                "ordinaryTextDispatchClearsTheLocalDraft"):
     require(UI_TEST, needle, "typed UI attachment contract")

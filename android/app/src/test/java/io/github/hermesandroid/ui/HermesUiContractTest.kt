@@ -863,9 +863,9 @@ class HermesUiContractTest {
             ComposerAttachmentState("two", "two", ComposerAttachmentStatus.FAILED, failureCode = "read"),
             ComposerAttachmentState("three", "three", ComposerAttachmentStatus.UNCERTAIN, failureCode = "turn"),
         )
-        assertEquals(retained, coordinator.project(retained))
+        assertEquals(retained, coordinator.project(ComposerState(attachments = retained)))
         val retry = ComposerState(
-            attachments = listOf(retained[1]),
+            attachments = listOf(retained[1].copy(attachmentId = "file", failureCode = AttachmentFailureCode.DRAFT_SAVE_FAILED.value)),
             attachmentOperations = listOf(AttachmentOperationBinding(fence.sessionId, "retry", "file")),
         )
         assertEquals(AttachmentOperation(fence.sessionId, "retry"), coordinator.retryOperation(retry, fence))
@@ -908,19 +908,25 @@ class HermesUiContractTest {
         val original = requireNotNull(actions(repository).attachmentsFor(pickFence))
         // Exercise real owner routing without constructing an Android Uri in a JVM test.
         original.pick(batch, "content://picker/one", "one", initial.composer) { Pick.Failed("read") }
+        original.editedText = "edited"
         val recreated = actions(repository)
         val retained = requireNotNull(recreated.attachmentsFor(pickFence))
         assertTrue(original === retained)
+        assertEquals("edited", retained.draftText(recreated.composerFor(initial)))
+        retained.editedText = ""
+        assertEquals("", requireNotNull(actions(repository).attachmentsFor(pickFence)).draftText(initial.composer))
         assertEquals(batch, retained.operation)
         val plain = SendMessageIntent(pickFence, "plain", recreated.composerFor(initial).draftText)
         assertEquals(HermesChatActionResult.REJECTED, recreated.send(plain))
         assertEquals(initial, repository.state)
         val other = requireNotNull(actions(InMemoryHermesUiRepository(initial)).attachmentsFor(pickFence))
+        assertEquals("keep", other.draftText(initial.composer))
         assertTrue(other !== retained && other.canSend(initial.composer, null))
         val next = repository.replaceSession(pickFence.sessionId)
         assertNull(recreated.attachmentsFor(pickFence))
         assertNull(retained.operation)
-        assertTrue(retained.project(emptyList()).isEmpty())
+        assertNull(retained.editedText)
+        assertTrue(retained.project(ComposerState()).isEmpty())
         val fresh = requireNotNull(recreated.attachmentsFor(next))
         assertTrue(fresh !== retained && fresh.canSend(repository.state.composer, null))
     }
@@ -954,18 +960,26 @@ class HermesUiContractTest {
         picks.add(a)
         val (stale, subset) = requireNotNull(picks.request(composer.draftText))
         picks.add(b)
-        val before = picks.project(emptyList())
+        val before = picks.project(composer)
         assertFalse(picks.canDispatch(composer, null, null))
         assertFalse(picks.canDispatch(composer, stale, subset))
         for (wrong in listOf(listOf(a, c), listOf(a, b, c))) {
             assertFalse(picks.canDispatch(composer, stale.copy(attachments = wrong), wrong))
         }
-        assertEquals(before, picks.project(emptyList()))
+        assertEquals(before, picks.project(composer))
         val (full, prepared) = requireNotNull(picks.request(composer.draftText))
         assertEquals(listOf(a, b), prepared)
         assertFalse(picks.canDispatch(composer, full, listOf(a, b.copy())))
         assertFalse(picks.canDispatch(composer, full.copy(attachments = listOf(a, c)), prepared))
         assertTrue(picks.canDispatch(composer, full, prepared))
+        picks.editedText = "new text"
+        assertFalse(picks.canDispatch(composer, full, prepared))
+        val edited = requireNotNull(picks.request(picks.draftText(composer))).first
+        assertEquals("new text", edited.text)
+        assertTrue(picks.canDispatch(composer, edited, prepared))
+        picks.editedText = ""
+        assertFalse(picks.canDispatch(composer, edited, prepared))
+        assertEquals(before, picks.project(composer))
     }
 
     @Test
@@ -984,7 +998,7 @@ class HermesUiContractTest {
         val composer = ComposerState(draftText = "keep")
         val picks = Picks()
         picks.pick(batch, "content://picker/large", "large", composer) { Pick.Failed("attachment_too_large") }
-        val invalid = picks.project(emptyList()).single()
+        val invalid = picks.project(composer).single()
         val replacement = file("replacement")
         picks.add(replacement, composer)
         assertFalse(picks.canSend(composer, batch))
@@ -1017,7 +1031,7 @@ class HermesUiContractTest {
         assertEquals(batch.operationToken, state.attachmentOperations.single().operationToken)
         val original = Picks().apply { add(file); finish(result, false) }
         for (picks in listOf(original, Picks())) {
-            val item = picks.project(state.attachments).single()
+            val item = picks.project(state).single()
             assertEquals(file.identity.attachmentId, item.attachmentId)
             assertEquals(ComposerAttachmentStatus.UNSUPPORTED, item.status)
             assertEquals(delivery.code.value, item.failureCode)
@@ -1035,7 +1049,7 @@ class HermesUiContractTest {
         val composer = ComposerState(draftText = "keep")
         val picks = Picks()
         picks.pick(batch, "content://picker/one", "one", composer) { Pick.Failed(AttachmentFailureCode.UNSUPPORTED_URI.value) }
-        val invalid = picks.project(emptyList()).single()
+        val invalid = picks.project(composer).single()
         assertTrue(picks.canRemove(invalid))
         assertTrue(picks.canPick(composer, pickFence))
         picks.add(file("one"), composer)
@@ -1051,7 +1065,7 @@ class HermesUiContractTest {
             val state = applyDraft(draft, draft.sendResult(pickFence, delivery))
             val fresh = HermesComposerAttachmentCoordinator()
             assertEquals(draft.text, state.draftText)
-            assertEquals(ComposerAttachmentStatus.UNCERTAIN, fresh.project(state.attachments).single().status)
+            assertEquals(ComposerAttachmentStatus.UNCERTAIN, fresh.project(state).single().status)
             assertEquals(batch.operationToken, state.attachmentOperations.single().operationToken)
             assertNull(fresh.retryOperation(state, pickFence))
             assertFalse(fresh.canPick(state, pickFence))
@@ -1060,23 +1074,43 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun cachedDeliveryRejectionsCannotBeRepickedOrResent() {
+        val one = file("one")
+        val draft = AttachmentDraft(batch, "keep", listOf(one))
+        for (code in listOf(AttachmentFailureCode.CAPABILITY_REJECTED, AttachmentFailureCode.UPLOAD_REJECTED,
+            AttachmentFailureCode.TURN_REJECTED, AttachmentFailureCode.DRAFT_SAVE_FAILED)) {
+            val result = draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, listOf(one.identity), code))
+            val state = applyDraft(draft, result)
+            for (picks in listOf(Picks(), Picks().apply { add(one); finish(result, false) })) {
+                assertEquals(code.value, picks.project(state).single().failureCode)
+                assertNull(picks.retryOperation(state, pickFence))
+                assertFalse(picks.canPick(state, pickFence))
+                picks.pick(batch, "content://picker/one", "one", state) { error("cached rejection") }
+                assertFalse(picks.canSend(state, batch))
+                assertFalse(picks.canSend(state, null))
+            }
+        }
+    }
+
+    @Test
     fun rejectedBatchIgnoresExtraPicksAndConfirmedRetryStaysClearedAfterRecreation() {
         val files = listOf(file("a"), file("b"))
         val draft = AttachmentDraft(batch, "actual send text", files)
         val ids = files.map { it.identity }
-        val rejection = AttachmentDeliveryResult.Rejected(batch, ids, AttachmentFailureCode.DRAFT_SAVE_FAILED)
+        val rejection = AttachmentDeliveryResult.Rejected(batch, ids, AttachmentFailureCode.DRAFT_SAVE_FAILED,
+            draftRetention = AttachmentDraftRetention.UNKNOWN)
         val failure = draft.sendResult(pickFence, rejection)
         val failed = applyDraft(draft, failure)
         assertEquals(draft.text, failed.draftText)
         assertEquals(ids.map { it.attachmentId }, failed.attachments.map { it.selectionId })
         val original = Picks().apply { files.forEach { add(it) }; finish(failure, false) }
         for (picks in listOf(original, Picks())) {
-            assertEquals(failed.attachments, picks.project(failed.attachments))
+            assertEquals(failed.attachments, picks.project(failed))
             assertEquals(batch, picks.retryOperation(failed, pickFence))
             assertTrue(picks.canPick(failed, pickFence))
             assertFalse(picks.canRemove(failed.attachments.first()))
             picks.add(file("extra"), failed)
-            assertEquals(failed.attachments, picks.project(failed.attachments))
+            assertEquals(failed.attachments, picks.project(failed))
             assertFalse(picks.canSend(failed, null))
             picks.add(files.last(), failed)
             assertFalse(picks.canSend(failed, batch))
@@ -1084,6 +1118,19 @@ class HermesUiContractTest {
             assertEquals(files.toSet(), picks.files().toSet())
             assertTrue(picks.canSend(failed, batch))
             val retry = draft.copy(attachments = picks.files())
+            val refresh = failed.copy(attachments = failed.attachments.map { it.copy() },
+                attachmentOperations = failed.attachmentOperations.map { it.copy() })
+            assertTrue(picks.project(refresh).all { it.status == ComposerAttachmentStatus.READY })
+            assertTrue(picks.canDispatch(refresh, retry, picks.files()))
+            for (changed in listOf(
+                refresh.copy(attachmentOperations = refresh.attachmentOperations.map { it.copy(operationToken = "other") }),
+                refresh.copy(attachmentOperations = refresh.attachmentOperations.map { it.copy(sessionId = "other") }),
+                refresh.copy(attachments = refresh.attachments.map { it.copy(filename = "changed") }),
+                refresh.copy(attachments = refresh.attachments.map { it.copy(attachmentId = file("other").identity.attachmentId) }),
+            )) {
+                assertTrue(picks.project(changed).any { it.status == ComposerAttachmentStatus.FAILED })
+                assertFalse(picks.canDispatch(changed, retry, picks.files()))
+            }
             val receipts = ids.map { AttachmentUploadReceipt(batch, it, "ref-${it.attachmentId}", it.size, it.sha256) }
             val confirmation = AttachmentDeliveryResult.Confirmed(batch, ids, receipts,
                 AttachmentTurnReference(batch, ids, "turn"), AttachmentDraftRetention.CLEARED)
@@ -1099,7 +1146,8 @@ class HermesUiContractTest {
             picks.finish(success, success.clearsDraft(retry))
             val fresh = HermesComposerAttachmentCoordinator()
             assertEquals("", cleared.draftText)
-            assertTrue(fresh.project(cleared.attachments).isEmpty())
+            assertEquals("", picks.draftText(failed))
+            assertTrue(fresh.project(cleared).isEmpty())
             assertTrue(fresh.canSend(cleared, null))
         }
     }
@@ -1108,6 +1156,7 @@ class HermesUiContractTest {
     fun ordinaryTextDispatchClearsTheLocalDraft() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
+        repository.attachmentOwner.coordinator.editedText = "send"
         val plain = object : HermesFeaturePort by FailingModelPort {
             override fun send(intent: SendMessageIntent): SendResult =
                 SendSucceeded(intent.fence, intent.operationToken, MessageState("reply", MessageRole.ASSISTANT, "done"))
@@ -1117,6 +1166,7 @@ class HermesUiContractTest {
         )
         assertEquals(HermesChatActionResult.APPLIED, outcome.action)
         assertTrue(outcome.clearDraft)
+        assertEquals("", repository.attachmentOwner.coordinator.editedText)
         assertEquals(1, repository.state.messages.size)
     }
 

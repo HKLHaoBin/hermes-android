@@ -80,9 +80,8 @@ fun HermesChatShell(
     )
     val attachmentCoordinator = actions.attachmentsFor(state.sessionFence)
         ?: remember(actions, state.sessionFence) { HermesComposerAttachmentCoordinator() }
-    var localDraft by remember(attachmentCoordinator) { mutableStateOf<String?>(null) }
     val composer = actions.composerFor(state)
-    val draft = localDraft ?: composer.draftText
+    val draft = attachmentCoordinator.draftText(composer)
     var actionError by remember { mutableStateOf<String?>(null) }
     var operationSequence by remember { mutableStateOf(0L) }
     var sessionInfoOpen by remember(state.sessionFence) { mutableStateOf(false) }
@@ -93,7 +92,7 @@ fun HermesChatShell(
     // Only the outstanding picker callback belongs to this composition, not completed picks.
     var pendingPick by remember(attachmentCoordinator) { mutableStateOf<AttachmentOperation?>(null) }
     DisposableEffect(attachmentCoordinator) { onDispose { pendingPick = null } }
-    val attachmentState = attachmentCoordinator.project(composer.attachments)
+    val attachmentState = attachmentCoordinator.project(composer)
 
     val colors = tokens.colors
     val surface = tokens.surfaces.surfaceFor(reducedTransparency)
@@ -160,19 +159,19 @@ fun HermesChatShell(
             canStop = canStop,
             surface = surface,
             onDraftChanged = {
-                localDraft = it
+                attachmentCoordinator.editedText = it
                 actionError = null
             },
             onSend = send@{
                 val currentSession = session ?: return@send
                 val current = latestActions.composerFor(latestState)
-                val text = localDraft ?: current.draftText
+                val text = attachmentCoordinator.draftText(current)
                 if (text.isBlank() || latestState.sessionFence != currentSession.fence ||
                     latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator ||
                     !attachmentCoordinator.canSend(current, attachmentCoordinator.operation)
                 ) return@send
                 operationSequence += 1
-                localDraft = text
+                attachmentCoordinator.editedText = text
                 val request = attachmentCoordinator.request(text)
                 val intent = SendMessageIntent(
                     fence = currentSession.fence,
@@ -184,7 +183,6 @@ fun HermesChatShell(
                 when (outcome.action) {
                     HermesChatActionResult.APPLIED -> {
                         if (outcome.clearDraft) {
-                            localDraft = ""
                             pendingPick = null
                             actionError = null
                         } else {

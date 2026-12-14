@@ -9,6 +9,7 @@ import io.github.hermesandroid.AttachmentDeliveryResult
 import io.github.hermesandroid.AttachmentDraft
 import io.github.hermesandroid.AttachmentDraftRetention
 import io.github.hermesandroid.AttachmentEnvelope
+import io.github.hermesandroid.AttachmentFailureCode
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentPreparationResult
 import io.github.hermesandroid.AttachmentSendRequest
@@ -74,6 +75,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     )
 
     private var selections by mutableStateOf(emptyList<Selection<T>>())
+    // null means untouched; an explicit empty edit must still override a repository draft.
+    var editedText by mutableStateOf<String?>(null)
+    fun draftText(composer: ComposerState) = editedText ?: composer.draftText
+
     var pickNotice by mutableStateOf<String?>(null)
         private set
 
@@ -88,24 +93,36 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         return build(AttachmentDraft(batch, text, prepared.map(envelopeOf)), prepared)
     }
 
-    // Only an explicit successful re-pick supersedes the exact failed snapshot.
-    private fun unresolved(retained: List<ComposerAttachmentState>) =
-        retained.filterNot { item -> selections.any { it.retryOf === item } }
-
-    fun project(retained: List<ComposerAttachmentState>): List<ComposerAttachmentState> =
-        (unresolved(retained) + selections.map { it.item }).distinct()
-
-    fun retryOperation(composer: ComposerState, fence: SessionFence): AttachmentOperation? {
-        if (composer.attachments.isEmpty() || composer.attachments.any { it.status != ComposerAttachmentStatus.FAILED }) return null
+    // Local preparation failures live in selections. Only a released draft save can retry delivery.
+    private fun retryBatch(composer: ComposerState): AttachmentOperation? {
+        if (composer.attachments.isEmpty() || composer.attachments.any {
+                it.status != ComposerAttachmentStatus.FAILED || it.remoteReference != null ||
+                    it.failureCode != AttachmentFailureCode.DRAFT_SAVE_FAILED.value
+            }) return null
         val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
-        if (bindings.any { it.sessionId != fence.sessionId || it.remoteReference != null }) return null
-        val token = bindings.map { it.operationToken }.distinct().singleOrNull() ?: return null
-        return AttachmentOperation(fence.sessionId, token)
+        val ids = composer.attachments.mapNotNull { it.attachmentId }.toSet()
+        if (ids.size != composer.attachments.size || bindings.size != ids.size ||
+            bindings.any { it.remoteReference != null } || bindings.map { it.attachmentId }.toSet() != ids) return null
+        return bindings.map { AttachmentOperation(it.sessionId, it.operationToken) }.distinct().singleOrNull()
     }
 
+    private fun unresolved(composer: ComposerState): List<ComposerAttachmentState> {
+        val retry = retryBatch(composer) ?: return composer.attachments
+        return composer.attachments.filterNot { item -> selections.any { it.operation == retry && it.retryOf == item } }
+    }
+
+    fun project(composer: ComposerState): List<ComposerAttachmentState> =
+        (unresolved(composer) + selections.map { it.item }).distinct()
+
+    fun retryOperation(composer: ComposerState, fence: SessionFence): AttachmentOperation? =
+        retryBatch(composer)?.takeIf { it.sessionId == fence.sessionId && (operation == null || operation == it) }
+
+    private fun fresh(composer: ComposerState) = composer.attachments.isEmpty() &&
+        composer.attachmentOperations.isEmpty() && composer.attachmentOperation == null &&
+        selections.all { it.retryOf == null && (it.prepared == null || it.item.status == ComposerAttachmentStatus.READY) }
+
     fun canPick(composer: ComposerState, fence: SessionFence): Boolean = !composer.isSending &&
-        composer.attachments.all { it.status == ComposerAttachmentStatus.FAILED } &&
-        ((composer.attachmentOperations.isEmpty() && composer.attachmentOperation == null) || retryOperation(composer, fence) != null)
+        (fresh(composer) || retryOperation(composer, fence) != null)
 
     fun canRemove(item: ComposerAttachmentState): Boolean = item.status == ComposerAttachmentStatus.FAILED &&
         selections.any { it.item === item && it.prepared == null }
@@ -122,11 +139,9 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         prepare: () -> Pick<T>,
     ) {
         if (uri.isBlank() || composer.isSending || selections.any { it.operation != operation } ||
-            composer.attachments.any { it.status != ComposerAttachmentStatus.FAILED }
+            (!fresh(composer) && retryBatch(composer) != operation)
         ) return
         val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
-        if (bindings.any { it.sessionId != operation.sessionId || it.operationToken != operation.operationToken ||
-                it.remoteReference != null } || (bindings.isNotEmpty() && composer.attachments.isEmpty())) return
         if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return
         pickNotice = null
         val pending = ComposerAttachmentState(
@@ -145,10 +160,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         if (envelope.operation != operation) return fail("attachment_selection_mismatch")
         val id = envelope.identity.attachmentId
         val existing = base.singleOrNull { it.item.attachmentId == id }
-        val snapshot = composer.attachments.singleOrNull {
-            it.attachmentId == id || (it.attachmentId == null &&
-                (it.selectionId == uri || (composer.attachments.size == 1 && bindings.singleOrNull()?.attachmentId == id)))
-        }
+        val snapshot = composer.attachments.singleOrNull { it.attachmentId == id }
         if (existing?.item?.status == ComposerAttachmentStatus.READY ||
             (bindings.isNotEmpty() && bindings.none { it.attachmentId == id }) ||
             (composer.attachments.isNotEmpty() && snapshot == null)
@@ -165,7 +177,8 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
 
     /** Never fall back to plain text when any visible or repository-owned item is missing. */
     fun canSend(composer: ComposerState, operation: AttachmentOperation?): Boolean {
-        if (unresolved(composer.attachments).isNotEmpty() || composer.isSending) return false
+        if (unresolved(composer).isNotEmpty() || composer.isSending) return false
+        if (selections.any { it.retryOf != null && it.retryOf !in composer.attachments }) return false
         val ids = selections.map {
             if (it.operation != operation || it.item.status != ComposerAttachmentStatus.READY) return false
             it.prepared?.let(envelopeOf)?.identity?.attachmentId ?: return false
@@ -183,18 +196,24 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     fun canDispatch(composer: ComposerState, draft: AttachmentDraft?, prepared: List<T>?): Boolean {
         if (!canSend(composer, draft?.operation)) return false
         if (draft == null) return prepared == null && selections.isEmpty()
+        if (draft.text != draftText(composer)) return false
         if (prepared == null || selections.isEmpty() || prepared.size != selections.size) return false
         val live = readyAttachments()
         return live.indices.all { live[it] === prepared[it] } && draft.attachments == live.map(envelopeOf)
     }
 
     fun release() {
+        editedText = null
         selections = emptyList()
         pickNotice = null
     }
 
     fun finish(result: SendResult, clearDraft: Boolean) {
-        if (clearDraft) return release()
+        if (clearDraft) {
+            release()
+            editedText = ""
+            return
+        }
         pickNotice = null
         val delivery = when (result) {
             is SendSucceeded -> result.attachmentDelivery

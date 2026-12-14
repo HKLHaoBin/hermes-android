@@ -86,7 +86,7 @@ class HermesChatActionDispatcher(
             if (adapter == null) return ChatSendOutcome(HermesChatActionResult.DEFERRED)
             AttachmentFeaturePort(featurePort, adapter)
         }
-        if (intent.attachmentOperation != null ||
+        if (intent.attachmentOperation != null || coordinator.editedText?.let { it != intent.text } == true ||
             !coordinator.canDispatch(repository.state.composer, request?.draft, request?.prepared) ||
             !repository.begin(intent)
         ) return ChatSendOutcome(HermesChatActionResult.REJECTED)
@@ -97,7 +97,7 @@ class HermesChatActionDispatcher(
             result.fence == intent.fence && result.operationToken == intent.operationToken &&
             composer.attachmentOperation == null && composer.attachmentOperations.isEmpty() && composer.attachments.isEmpty() &&
             result.clearsDraft(request?.draft)
-        if (request != null) coordinator.finish(result, clearDraft)
+        if (request != null || clearDraft) coordinator.finish(result, clearDraft)
         return ChatSendOutcome(action, clearDraft)
     }
 

@@ -2,6 +2,8 @@ package io.github.hermesandroid.ui
 
 import io.github.hermesandroid.AttachmentDeliveryResult
 import io.github.hermesandroid.AttachmentDraft
+import io.github.hermesandroid.AttachmentDraftRetention
+import io.github.hermesandroid.AttachmentFailureCode
 
 /** Connection state owned by the presentation layer, independent of any screen. */
 enum class ConnectionStatus {
@@ -260,7 +262,13 @@ internal fun ComposerAttachmentState.afterDelivery(delivery: AttachmentDeliveryR
             status = ComposerAttachmentStatus.CONFIRMED,
             remoteReference = delivery.uploadReceipts.single { it.identity.attachmentId == attachmentId }.remoteReference,
         )
-        is AttachmentDeliveryResult.Rejected -> copy(status = ComposerAttachmentStatus.FAILED, failureCode = delivery.code.value)
+        is AttachmentDeliveryResult.Rejected -> {
+            // A recorded transport rejection can carry the same code, but is not a released claim.
+            val unverifiedRelease = delivery.code == AttachmentFailureCode.DRAFT_SAVE_FAILED &&
+                (delivery.draftRetention != AttachmentDraftRetention.UNKNOWN || delivery.uploadReceipts.isNotEmpty())
+            copy(status = if (unverifiedRelease) ComposerAttachmentStatus.UNCERTAIN else ComposerAttachmentStatus.FAILED,
+                failureCode = delivery.code.value)
+        }
         is AttachmentDeliveryResult.Unsupported -> copy(status = ComposerAttachmentStatus.UNSUPPORTED, failureCode = delivery.code.value)
         is AttachmentDeliveryResult.Uncertain -> copy(status = ComposerAttachmentStatus.UNCERTAIN, failureCode = delivery.code.value)
         null -> copy(status = ComposerAttachmentStatus.UNCERTAIN, failureCode = "delivery_unverified")
