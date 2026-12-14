@@ -18,7 +18,7 @@ def require(text: str, needle: str, label: str) -> None:
         raise AssertionError(f"{label}: missing {needle!r}")
 
 
-for state in ("PREPARING", "READY", "UPLOADING", "CONFIRMED", "FAILED", "UNCERTAIN"):
+for state in ("PREPARING", "READY", "UPLOADING", "CONFIRMED", "FAILED", "UNCERTAIN", "UNSUPPORTED"):
     require(STATE, state, "composer state")
 for needle in ("HermesChatAttachmentHost", "requestContentUri", "HermesChatAttachmentAdapter"):
     require(HOST + COORD, needle, "typed picker seam")
@@ -50,6 +50,12 @@ for needle in ("draftText = draft.text", "ComposerAttachmentState(id, envelope.f
                "result.message.text == draftText", "delivery is AttachmentDeliveryResult.Confirmed", "attachments = emptyList()",
                "ComposerAttachmentStatus.UNCERTAIN", "ComposerAttachmentStatus.FAILED"):
     require(snapshot, needle, "recreatable composer metadata")
+for kind, status in (("Unsupported", "UNSUPPORTED"), ("Rejected", "FAILED"), ("Uncertain", "UNCERTAIN")):
+    require(snapshot, f"is AttachmentDeliveryResult.{kind} -> copy(status = ComposerAttachmentStatus.{status}, failureCode = delivery.code.value)",
+            "typed retained delivery outcome")
+require(picker, "is AttachmentPreparationResult.Unsupported -> Pick.Failed(prepared.code.value)", "recoverable local preparation")
+require(SHELL, "attachment.status.name.lowercase()", "visible delivery status")
+require(SHELL, "attachment.failureCode?.let", "visible delivery reason")
 if any(value in snapshot for value in ("sourceUri", "PreparedAttachment", "ByteArray")):
     raise AssertionError("do not capture URI or bytes in the repository snapshot")
 port = COORD[COORD.index("internal class AttachmentFeaturePort"):COORD.index("internal fun AttachmentDraft.sendResult")]
@@ -99,6 +105,8 @@ for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",
                "retainedSelectionsBlockPlainSendAndSessionReplacementInvalidatesPicker",
                "differentUrisWithDuplicateBytesKeepFirstReadySelection", "uncertainDraftSurvivesRecreationWithoutReplay",
                "invalidPickCanBeRemovedWithoutLosingReplacementOrText",
+               "unsupportedDeliverySurvivesRecreationWithoutRepickOrSend",
+               "unsupportedPreparationAllowsRemovalOrSameUriRetry",
                "rejectedBatchIgnoresExtraPicksAndConfirmedRetryStaysClearedAfterRecreation",
                "ordinaryTextDispatchClearsTheLocalDraft"):
     require(UI_TEST, needle, "typed UI attachment contract")

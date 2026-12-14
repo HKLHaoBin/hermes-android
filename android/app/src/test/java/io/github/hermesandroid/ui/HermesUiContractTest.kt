@@ -938,6 +938,42 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun unsupportedDeliverySurvivesRecreationWithoutRepickOrSend() {
+        val file = file("one")
+        val draft = AttachmentDraft(batch, "keep text", listOf(file))
+        val delivery = AttachmentDeliveryResult.Unsupported(batch, listOf(file.identity), AttachmentFailureCode.CAPABILITY_UNSUPPORTED)
+        val result = draft.sendResult(pickFence, delivery)
+        val state = applyDraft(draft, result)
+        assertEquals(draft.text, state.draftText)
+        assertEquals(batch.operationToken, state.attachmentOperations.single().operationToken)
+        val original = Picks().apply { add(file); finish(result, false) }
+        for (picks in listOf(original, Picks())) {
+            val item = picks.project(state.attachments).single()
+            assertEquals(file.identity.attachmentId, item.attachmentId)
+            assertEquals(ComposerAttachmentStatus.UNSUPPORTED, item.status)
+            assertEquals(delivery.code.value, item.failureCode)
+            assertFalse(picks.canRemove(item))
+            assertNull(picks.retryOperation(state, pickFence))
+            assertFalse(picks.canPick(state, pickFence))
+            picks.pick(batch, "content://picker/one", file.filename, state) { error("unexpected preparation") }
+            assertFalse(picks.canSend(state, batch))
+            assertFalse(picks.canSend(state, null))
+        }
+    }
+
+    @Test
+    fun unsupportedPreparationAllowsRemovalOrSameUriRetry() {
+        val composer = ComposerState(draftText = "keep")
+        val picks = Picks()
+        picks.pick(batch, "content://picker/one", "one", composer) { Pick.Failed(AttachmentFailureCode.UNSUPPORTED_URI.value) }
+        val invalid = picks.project(emptyList()).single()
+        assertTrue(picks.canRemove(invalid))
+        assertTrue(picks.canPick(composer, pickFence))
+        picks.add(file("one"), composer)
+        assertTrue(picks.canSend(composer, batch))
+    }
+
+    @Test
     fun uncertainDraftSurvivesRecreationWithoutReplay() {
         val draft = AttachmentDraft(batch, "submitted text", listOf(file("one")))
         val ids = draft.attachments.map { it.identity }
@@ -968,6 +1004,7 @@ class HermesUiContractTest {
         for (picks in listOf(original, Picks())) {
             assertEquals(failed.attachments, picks.project(failed.attachments))
             assertEquals(batch, picks.retryOperation(failed, pickFence))
+            assertTrue(picks.canPick(failed, pickFence))
             assertFalse(picks.canRemove(failed.attachments.first()))
             picks.add(file("extra"), failed)
             assertEquals(failed.attachments, picks.project(failed.attachments))

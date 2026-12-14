@@ -87,7 +87,7 @@ data class AttachmentOperationBinding(
     }
 }
 
-enum class ComposerAttachmentStatus { PREPARING, READY, UPLOADING, CONFIRMED, FAILED, UNCERTAIN }
+enum class ComposerAttachmentStatus { PREPARING, READY, UPLOADING, CONFIRMED, FAILED, UNCERTAIN, UNSUPPORTED }
 
 data class ComposerAttachmentState(
     val selectionId: String,
@@ -104,7 +104,9 @@ data class ComposerAttachmentState(
             require(!attachmentId.isNullOrBlank()) { "confirmed attachment needs an id" }
             require(!remoteReference.isNullOrBlank()) { "confirmed attachment needs a reference" }
         }
-        if (status == ComposerAttachmentStatus.FAILED || status == ComposerAttachmentStatus.UNCERTAIN) {
+        if (status == ComposerAttachmentStatus.FAILED || status == ComposerAttachmentStatus.UNCERTAIN ||
+            status == ComposerAttachmentStatus.UNSUPPORTED
+        ) {
             require(!failureCode.isNullOrBlank()) { "failed attachment needs a failure code" }
         }
     }
@@ -259,7 +261,7 @@ internal fun ComposerAttachmentState.afterDelivery(delivery: AttachmentDeliveryR
             remoteReference = delivery.uploadReceipts.single { it.identity.attachmentId == attachmentId }.remoteReference,
         )
         is AttachmentDeliveryResult.Rejected -> copy(status = ComposerAttachmentStatus.FAILED, failureCode = delivery.code.value)
-        is AttachmentDeliveryResult.Unsupported -> copy(status = ComposerAttachmentStatus.FAILED, failureCode = delivery.code.value)
+        is AttachmentDeliveryResult.Unsupported -> copy(status = ComposerAttachmentStatus.UNSUPPORTED, failureCode = delivery.code.value)
         is AttachmentDeliveryResult.Uncertain -> copy(status = ComposerAttachmentStatus.UNCERTAIN, failureCode = delivery.code.value)
         null -> copy(status = ComposerAttachmentStatus.UNCERTAIN, failureCode = "delivery_unverified")
     }
