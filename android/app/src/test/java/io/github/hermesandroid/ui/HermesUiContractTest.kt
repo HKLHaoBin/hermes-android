@@ -1190,6 +1190,10 @@ class HermesUiContractTest {
         }
         assertEquals(ComposerState(), read("stale", failed.copy()))
         owner.finish(success, success.clearsDraft(draft))
+        val restoredPlain = ComposerState(draftText = "new plain draft")
+        assertEquals(restoredPlain.draftText, owner.draftText(read("plain-draft", restoredPlain)))
+        assertEquals(restoredPlain, read("cleared-failure", failed))
+        assertTrue(owner.canDispatch(repo.state.composer, null, null))
         owner.editedText = "next"
         val actions = HermesChatActionDispatcher(repo, object : HermesFeaturePort by FailingModelPort {
             override fun send(intent: SendMessageIntent): SendResult {
@@ -1444,6 +1448,92 @@ class HermesUiContractTest {
             assertTrue(picks.project(stale).all { it.status == ComposerAttachmentStatus.UNCERTAIN })
             assertFalse(picks.canDispatch(stale, draft, picks.files()))
             assertFalse(picks.canDispatch(stale, null, null))
+        }
+    }
+
+    @Test
+    fun restoredBatchSurvivesOmittedComposerBeforeAnyPickOrPlainAdmission() {
+        val files = listOf(file("one"), file("two"))
+        val draft = AttachmentDraft(batch, "submitted", files)
+        val failure = draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, files.map { it.identity },
+            AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN))
+        val failed = applyDraft(draft, failure)
+        val session = SessionState(pickFence)
+        for (edit in listOf(null, "edited", "")) {
+            val repo = InMemoryHermesUiRepository(HermesUiState(session = session))
+            fun read(token: String, snapshot: SessionReadSnapshot) {
+                assertTrue(repo.begin(ReadSessionIntent(pickFence, token)))
+                assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, token, snapshot)))
+            }
+            read("restore", SessionReadSnapshot(session, composer = failed))
+            val owner = repo.attachmentOwner.coordinator
+            if (edit != null) owner.editedText = edit
+            read("omitted", SessionReadSnapshot(session, workspace = WorkspaceState(displayName = "updated")))
+            assertEquals("updated", repo.state.workspace.displayName)
+            assertEquals(failed, repo.state.composer)
+            read("empty", SessionReadSnapshot(session, composer = ComposerState()))
+            assertEquals(failed, repo.state.composer)
+            read("echo", SessionReadSnapshot(session, composer = ComposerState(draftText = edit ?: draft.text)))
+            val actions = HermesChatActionDispatcher(repo, FailingModelPort)
+            val current = actions.composerFor(HermesUiState(session = session))
+            assertTrue(actions.attachmentsFor(pickFence) === owner)
+            assertEquals(failed, current)
+            assertEquals(edit ?: draft.text, owner.draftText(current))
+            assertEquals(failed.attachments, owner.project(current))
+            assertEquals(batch, owner.retryOperation(current, pickFence))
+            assertTrue(owner.canPick(current, pickFence))
+            assertFalse(owner.canDispatch(current, null, null))
+            val plain = SendMessageIntent(pickFence, "plain", edit?.takeIf { it.isNotBlank() } ?: draft.text)
+            assertEquals(HermesChatActionResult.REJECTED, actions.send(plain))
+            assertFalse(repo.begin(plain))
+            assertEquals(failed, repo.state.composer)
+
+            // Exercise the repository owner's actual picker without Android URI fixtures.
+            owner.pick(batch, "content://picker/one", "one", current) { Pick.Failed("read") }
+            assertTrue(owner.project(current).any { owner.canRemove(it) })
+            assertFalse(owner.canSend(current, batch))
+            assertEquals(edit ?: draft.text, owner.draftText(current))
+            repo.replaceSession(pickFence.sessionId)
+            assertNull(actions.attachmentsFor(pickFence))
+            assertEquals(ComposerState(), repo.state.composer)
+        }
+    }
+
+    @Test
+    fun admittedPlainDraftAfterClearanceRespectsEditsAndClearsOnResend() {
+        val session = SessionState(pickFence)
+        for (edit in listOf(null, "changed", "")) {
+            val repo = InMemoryHermesUiRepository(HermesUiState(session = session, composer = ComposerState(draftText = "old")))
+            val actions = HermesChatActionDispatcher(repo, object : HermesFeaturePort by FailingModelPort {
+                override fun send(intent: SendMessageIntent): SendResult {
+                    if (intent.operationToken == "first") assertTrue(repo.begin(ReadSessionIntent(pickFence, "during")))
+                    return SendSucceeded(pickFence, intent.operationToken, MessageState(intent.operationToken, MessageRole.USER, intent.text))
+                }
+            })
+            val owner = requireNotNull(actions.attachmentsFor(pickFence))
+            assertEquals(HermesChatActionResult.APPLIED, actions.send(SendMessageIntent(pickFence, "first", "old")))
+            assertEquals("", owner.draftText(repo.state.composer))
+            val pending = SessionReadSnapshot(session, composer = ComposerState(draftText = "old"))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "during", pending)))
+            assertEquals("", repo.state.composer.draftText)
+            if (edit != null) owner.editedText = edit
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, "restore")))
+            val snapshot = SessionReadSnapshot(session, composer = ComposerState(draftText = "new draft"))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "restore", snapshot)))
+            val current = actions.composerFor(repo.state)
+            assertEquals(snapshot.composer, current)
+            val text = owner.draftText(current)
+            assertEquals(edit ?: "new draft", text)
+            if (edit != null) {
+                val stale = SendMessageIntent(pickFence, "stale", snapshot.composer.draftText)
+                assertEquals(HermesChatActionResult.REJECTED, actions.send(stale))
+            }
+            if (text.isNotBlank()) {
+                assertTrue(owner.canDispatch(current, null, null))
+                assertEquals(HermesChatActionResult.APPLIED, actions.send(SendMessageIntent(pickFence, "second", text)))
+                assertEquals(text, repo.state.messages.last().text)
+                assertEquals("", owner.draftText(repo.state.composer))
+            }
         }
     }
 

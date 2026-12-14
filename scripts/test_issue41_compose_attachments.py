@@ -183,6 +183,26 @@ for needle in ("activeOperations[OperationKind.SEND]?.let", "matchesActiveSend(s
 require(PORT, "if (result is SendResult && hasAttachmentCustody()) {\n            lastAttachmentDispositionSequence = ++nextOperationSequence",
         "sequence the owned attachment disposition")
 require(merge, "lastAttachmentDispositionSequence > readSequence", "protect only overlapping reads")
+require(merge, "omittedAttachmentDraft", "retain repository custody before first re-pick")
+require(merge, "lastPlainClearanceSequence > readSequence", "ignore reads that predate plain clearance")
+require(UI_TEST, 'assertEquals(restoredPlain, read("cleared-failure", failed))', "stale failure cannot overwrite a new plain draft")
+for needle in ("incoming.attachments.isEmpty()", "incoming.attachmentOperations.isEmpty()",
+               "incoming.attachmentOperation == null", "incoming.draftText.isBlank()", "incoming.draftText == current.draftText"):
+    require(merge, needle, "distinguish omitted composer from conflicting or replacement state")
+require(admission[:admission.index("val owner = OperationOwner")],
+        "attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null",
+        "reject plain admission before recording ownership")
+require(draft_text, "if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText",
+        "admit authoritative plain draft only after implicit clearance")
+require(applied, 'draftText = if (result.message.attachmentBindings.isEmpty()) "" else delivered.draftText',
+        "do not re-display a plain draft immediately after success")
+recovery = UI_TEST[UI_TEST.index("fun restoredBatchSurvivesOmittedComposer"):UI_TEST.index("fun consecutivePublicTextSends")]
+for needle in ('read("restore", SessionReadSnapshot(session, composer = failed))', 'read("omitted", SessionReadSnapshot(session,',
+               'read("empty", SessionReadSnapshot(session, composer = ComposerState()))', "assertEquals(failed, repo.state.composer)",
+               "assertEquals(failed.attachments, owner.project(current))", "actions.send(plain)", "assertFalse(repo.begin(plain))",
+               "owner.pick(batch,", "fun admittedPlainDraftAfterClearance", 'listOf(null, "changed", "")',
+               'assertEquals(edit ?: "new draft", text)', "actions.send(stale)", 'assertEquals("", owner.draftText(repo.state.composer))'):
+    require(recovery, needle, "repository restoration and dispatch through the same session owner")
 overlap = UI_TEST[UI_TEST.index("fun lateReadCannotRollBackAnEditedOrReorderedRetry"):UI_TEST.index("fun latestPickerWins")]
 for needle in ('original.copy(text = "edited")', "original.attachments.reversed()", 'ReadSessionIntent(pickFence, "overlap")',
                "repo.apply(secondFailure)", "picks.finish(secondFailure, false)", "composer = failed.copy()",

@@ -337,6 +337,7 @@ class InMemoryHermesUiRepository(
     private var currentState = initialState
     private var nextOperationSequence = 0L
     private var lastAttachmentDispositionSequence = 0L
+    private var lastPlainClearanceSequence = 0L
     private var activeOperations = emptyMap<OperationKind, OperationOwner>()
     private var lastOperationSequence = emptyMap<OperationKind, Long>()
     private var stopTargetOperationToken: String? = null
@@ -354,6 +355,7 @@ class InMemoryHermesUiRepository(
         attachmentOwner = ComposerAttachmentOwner()
         nextOperationSequence = 0L
         lastAttachmentDispositionSequence = 0L
+        lastPlainClearanceSequence = 0L
         activeOperations = emptyMap()
         lastOperationSequence = emptyMap()
         stopTargetOperationToken = null
@@ -385,6 +387,10 @@ class InMemoryHermesUiRepository(
             is StopIntent -> OperationKind.STOP
         }
         if (activeOperations[kind]?.token == intent.operationToken) return false
+        // A restored retry owns its attachments even before the first picker callback.
+        if (intent is SendMessageIntent && intent.attachmentOperation == null && intent.attachmentSendRequest == null &&
+            attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null
+        ) return false
         if (intent is StopIntent) {
             val currentSend = currentState.composer.activeOperationToken
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
@@ -440,6 +446,9 @@ class InMemoryHermesUiRepository(
         // using completion order because released retries reuse the operation token.
         if (result is SendResult && hasAttachmentCustody()) {
             lastAttachmentDispositionSequence = ++nextOperationSequence
+        } else if (result is SendSucceeded && result.message.attachmentBindings.isEmpty()) {
+            // Only a read admitted after plain clearance can supply the next draft.
+            lastPlainClearanceSequence = ++nextOperationSequence
         }
         currentState = when (result) {
             is SessionReadSucceeded -> mergeSessionRead(result.snapshot, activeOperations[OperationKind.READ]!!.sequence)
@@ -496,6 +505,7 @@ class InMemoryHermesUiRepository(
                         running = false,
                     ),
                     composer = delivered.copy(
+                        draftText = if (result.message.attachmentBindings.isEmpty()) "" else delivered.draftText,
                         isSending = false,
                         activeOperationToken = null,
                         attachmentOperation = if (shouldClearPreparedAttachments) {
@@ -584,6 +594,16 @@ class InMemoryHermesUiRepository(
             matchesActiveSend(send.token) && hasAttachmentCustody()
         } == true
         val currentSession = currentState.session
+        // History-only reads can omit the composer. Keep the entire idle batch together;
+        // never splice its bindings into partial metadata or a different draft.
+        val current = currentState.composer
+        val incoming = snapshot.composer
+        val omittedAttachmentDraft = hasAttachmentCustody() && current.attachments.isNotEmpty() &&
+            !current.isSending && current.activeOperationToken == null &&
+            !incoming.isSending && incoming.activeOperationToken == null &&
+            incoming.attachments.isEmpty() && incoming.attachmentOperations.isEmpty() && incoming.attachmentOperation == null &&
+            (incoming.draftText.isBlank() || incoming.draftText == current.draftText ||
+                incoming.draftText == attachmentOwner.coordinator.editedText)
         return currentState.copy(
             connection = currentState.connection,
             session = snapshot.session.copy(
@@ -601,7 +621,7 @@ class InMemoryHermesUiRepository(
             terminal = snapshot.terminal,
             // A stale failed batch cannot replace a later draft, including an in-flight plain send.
             composer = if (activeAttachmentSend || newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer) ||
-                lastAttachmentDispositionSequence > readSequence
+                lastAttachmentDispositionSequence > readSequence || lastPlainClearanceSequence > readSequence || omittedAttachmentDraft
             ) {
                 currentState.composer
             } else snapshot.composer,

@@ -105,8 +105,9 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         }
     fun acceptsText(text: String) = justCleared || editedText == null || editedText == text
     fun draftText(composer: ComposerState): String {
-        // An implicit clearance hides stale text, not a different released batch.
+        // The repository clears submitted plain text and fences reads older than that clearance.
         if (justCleared && !composer.isSending && composer.activeOperationToken == null) {
+            if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText
             val retry = retryBatch(composer)
             if (retry != null && (operation == null || operation == retry)) return composer.draftText
         }
