@@ -1,0 +1,220 @@
+package io.github.hermesandroid
+
+import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.HermesErrorCode
+import io.github.hermesandroid.ui.HermesFeatureError
+import io.github.hermesandroid.ui.HermesUiRepository
+import io.github.hermesandroid.ui.ReadSessionIntent
+import io.github.hermesandroid.ui.SessionFence
+import io.github.hermesandroid.ui.SessionReadFailed
+import io.github.hermesandroid.ui.SessionReadResult
+import io.github.hermesandroid.ui.SessionReadSucceeded
+import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+/**
+ * One binding per running runtime. Close on host stop; bind afresh on restart.
+ * Share the repository monitor with other writers. Only project its transcript for the
+ * selected fence; history phase (not repository session status) settles a failed read.
+ * The injectable worker must enqueue or throw, never run on the submitting thread.
+ */
+internal class NativeSessionOwner(
+    private val repository: HermesUiRepository,
+    private val worker: Executor,
+    private val current: () -> Boolean,
+    private val listSessions: () -> NativeSessionListResult,
+    private val readSession: (ReadSessionIntent) -> SessionReadResult,
+) : AutoCloseable {
+    sealed interface Phase {
+        object Idle : Phase
+        object Loading : Phase
+        object Empty : Phase
+        object Ready : Phase
+        data class Failed(val code: HermesErrorCode) : Phase
+    }
+
+    class Catalog(rows: List<NativeSessionRow>) {
+        val rows: List<NativeSessionRow> = Collections.unmodifiableList(ArrayList(rows))
+    }
+
+    data class State(
+        val catalog: Catalog = Catalog(emptyList()),
+        val listing: Phase = Phase.Idle,
+        val selected: SessionFence? = null,
+        val history: Phase = Phase.Idle,
+        val stopped: Boolean = false,
+    )
+
+    private var snapshot = State()
+    private var listGeneration = 0L
+    private var readGeneration = 0L
+    private var observer: ((State) -> Unit)? = null
+    private var detach: (() -> Unit)? = null
+
+    private fun selectionIsStale() =
+        snapshot.selected != null && snapshot.selected != repository.state.sessionFence
+
+    // Other repository writers can replace a session between owner transitions.
+    // Project only current history without changing request ownership on a read.
+    val state: State get() = synchronized(repository) {
+        if (selectionIsStale()) snapshot.copy(selected = null, history = Phase.Idle) else snapshot
+    }
+
+    /** Single host subscription. Callback runs on the publishing thread; do not block. */
+    fun observe(listener: ((State) -> Unit)?): Unit = synchronized(repository) {
+        observer = if (snapshot.stopped) null else listener
+        listener?.invoke(state)
+    }
+
+    fun refreshList(requestedId: String? = null) = change {
+        // Retire the old read before capturing the generation for this restore request.
+        if (selectionIsStale()) forgetSelection()
+        val ticket = ++listGeneration
+        val selection = readGeneration
+        val originalFence = repository.state.sessionFence
+        val restore = requestedId?.takeIf { it.length in 1..1024 }
+        snapshot = snapshot.copy(listing = Phase.Loading)
+        submit({ ticket == listGeneration }, listSessions, NativeSessionListResult.Failed(unavailable)) { result ->
+            when (result) {
+                is NativeSessionListResult.Failed -> {
+                    val selected = snapshot.selected
+                    if (selected != null && selected != repository.state.sessionFence) forgetSelection()
+                    snapshot = snapshot.copy(listing = Phase.Failed(result.error.code))
+                }
+                is NativeSessionListResult.Loaded -> {
+                    // A user choice or external replacement since admission wins over restoration.
+                    val unchanged = selection == readGeneration && originalFence == repository.state.sessionFence
+                    snapshot = snapshot.copy(
+                        catalog = Catalog(result.rows),
+                        listing = if (result.rows.isEmpty()) Phase.Empty else Phase.Ready,
+                    )
+                    val selected = snapshot.selected
+                    if (selected != null && (selected != repository.state.sessionFence ||
+                            snapshot.catalog.rows.none { it.sessionId == selected.sessionId })) {
+                        forgetSelection()
+                    }
+                    if (restore != null && unchanged) selectAdmitted(restore)
+                }
+            }
+        }
+    }
+
+    fun select(id: String) = change { selectAdmitted(id) }
+
+    fun refreshHistory() = change {
+        val selected = snapshot.selected ?: return@change
+        if (selected == repository.state.sessionFence) startRead(selected) else forgetSelection()
+    }
+
+    private fun selectAdmitted(id: String) {
+        if (id.length !in 1..1024) return
+        val row = snapshot.catalog.rows.firstOrNull { it.sessionId == id } ?: return
+        val selected = snapshot.selected
+        val fence = if (selected != null && selected.sessionId == id && selected == repository.state.sessionFence) {
+            selected
+        } else {
+            repository.replaceSession(row.sessionId, row.title)
+        }
+        startRead(fence)
+    }
+
+    private fun forgetSelection() {
+        ++readGeneration
+        snapshot = snapshot.copy(selected = null, history = Phase.Idle)
+    }
+
+    private fun startRead(fence: SessionFence) {
+        val ticket = ++readGeneration
+        val intent = ReadSessionIntent(fence, "native-history-$ticket")
+        if (!repository.begin(intent)) {
+            snapshot = snapshot.copy(selected = fence, history = Phase.Failed(HermesErrorCode.CONFLICT))
+            return
+        }
+        snapshot = snapshot.copy(selected = fence, history = Phase.Loading)
+        val failure = SessionReadFailed(fence, intent.operationToken, unavailable)
+        submit({ ticket == readGeneration }, { readSession(intent) }, failure) { reply ->
+            if (repository.state.sessionFence != fence) {
+                forgetSelection()
+                return@submit
+            }
+            val result = if (reply.fence == fence && reply.operationToken == intent.operationToken) reply else failure
+            val phase = when {
+                repository.apply(result) != ApplyResult.APPLIED -> Phase.Failed(HermesErrorCode.CONFLICT)
+                result is SessionReadSucceeded -> if (repository.state.messages.isEmpty()) Phase.Empty else Phase.Ready
+                else -> Phase.Failed(result.error?.code ?: HermesErrorCode.FAILED)
+            }
+            snapshot = snapshot.copy(history = phase)
+        }
+    }
+
+    // No second executor/post for delivery: rejection and worker failure both settle the
+    // exact request on the same serialized path, including a read already begun in the repository.
+    private fun <T> submit(owns: () -> Boolean, read: () -> T, failure: T, finish: (T) -> Unit) {
+        try {
+            worker.execute {
+                var admitted = false
+                change { admitted = owns() }
+                if (!admitted) return@execute
+                val reply = try { read() } catch (_: Exception) { failure }
+                change { if (owns()) finish(reply) }
+            }
+        } catch (_: Exception) {
+            finish(failure)
+        }
+    }
+
+    private fun change(action: () -> Unit): Unit = synchronized(repository) {
+        if (snapshot.stopped) return@synchronized
+        val before = snapshot
+        // Runtime.update uses this monitor to replace the live snapshot. Keep read I/O
+        // and host notifications outside it, but admission and repository apply atomic.
+        synchronized(HermesRuntime) {
+            if (current()) action() else invalidate()
+        }
+        if (before !== snapshot) {
+            val notify = observer
+            if (snapshot.stopped) observer = null
+            notify?.invoke(state)
+        }
+    }
+
+    private fun invalidate() {
+        snapshot = State(stopped = true)
+        detach?.invoke()
+        detach = null
+    }
+
+    override fun close(): Unit = synchronized(repository) {
+        observer = null
+        if (!snapshot.stopped) invalidate()
+    }
+
+    companion object {
+        private val unavailable = HermesFeatureError(HermesErrorCode.FAILED, "Session data unavailable")
+        private val workers = ThreadPoolExecutor(
+            2, 2, 30L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(4),
+            ThreadFactory { task -> Thread(task, "native-session-owner").apply { isDaemon = true } },
+        ).apply { allowCoreThreadTimeOut(true) }
+
+        fun bind(repository: HermesUiRepository): NativeSessionOwner {
+            val admitted = HermesRuntime.snapshot
+            val reader = NativeSessionReader(admitted)
+            val owner = NativeSessionOwner(repository, workers, {
+                val live = HermesRuntime.snapshot
+                admitted.phase == HermesRuntime.Phase.RUNNING && live.phase == admitted.phase &&
+                    live.startedAt == admitted.startedAt &&
+                    live.port == admitted.port && live.pid == admitted.pid && live.runtimeJobId == admitted.runtimeJobId &&
+                    live.payloadId == admitted.payloadId && live.webCookie == admitted.webCookie && live.token == admitted.token
+            }, reader::listSessions, reader::readSession)
+            val listener: (HermesRuntime.Snapshot) -> Unit = { owner.change {} }
+            owner.detach = { HermesRuntime.removeListener(listener) }
+            HermesRuntime.addListener(listener)
+            owner.change {} // Close the gap between capturing the runtime and registering.
+            return owner
+        }
+    }
+}
