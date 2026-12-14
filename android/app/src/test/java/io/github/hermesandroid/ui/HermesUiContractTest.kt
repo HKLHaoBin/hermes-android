@@ -1,5 +1,11 @@
 package io.github.hermesandroid.ui
 
+import io.github.hermesandroid.AttachmentDeliveryResult
+import io.github.hermesandroid.AttachmentDraftRetention
+import io.github.hermesandroid.AttachmentIdentity
+import io.github.hermesandroid.AttachmentOperation
+import io.github.hermesandroid.AttachmentTurnReference
+import io.github.hermesandroid.AttachmentUploadReceipt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertFalse
@@ -324,12 +330,35 @@ class HermesUiContractTest {
     fun currentOperationAttachmentBindingIsAccepted() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
-        val binding = AttachmentOperationBinding(fence.sessionId, "current")
+        val operation = AttachmentOperation(fence.sessionId, "current")
+        val attachmentId = "43fe60de6d78242e309bcabcda0f8ccf72583fc7ad949aff1a97e12d3e5281d3"
+        val identity = AttachmentIdentity(operation, attachmentId, attachmentId, size = 18L)
+        val receipt = AttachmentUploadReceipt(
+            operation = operation,
+            identity = identity,
+            remoteReference = "remote-current",
+            confirmedSize = identity.size,
+            confirmedSha256 = identity.sha256,
+        )
+        val delivery = AttachmentDeliveryResult.Confirmed(
+            operation = operation,
+            identities = listOf(identity),
+            uploadReceipts = listOf(receipt),
+            turnReference = AttachmentTurnReference(operation, listOf(identity), "turn-current"),
+            draftRetention = AttachmentDraftRetention.CLEARED,
+        )
+        val binding = AttachmentOperationBinding(
+            sessionId = operation.sessionId,
+            operationToken = operation.operationToken,
+            attachmentId = identity.attachmentId,
+            remoteReference = receipt.remoteReference,
+        )
         assertTrue(repository.begin(SendMessageIntent(fence, "current", "send", binding)))
         val result = SendSucceeded(
             fence,
             "current",
             MessageState("reply", MessageRole.ASSISTANT, "done", attachmentBindings = listOf(binding)),
+            attachmentDelivery = delivery,
         )
         assertEquals(ApplyResult.APPLIED, repository.apply(result))
     }
