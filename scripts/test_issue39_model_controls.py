@@ -52,6 +52,8 @@ def main() -> int:
         "error != null -> HermesChatActionResult.REJECTED",
     ):
         require(host, needle, "production action boundary")
+    if "error?.code == io.github.hermesandroid.ui.HermesErrorCode.UNSUPPORTED" in host:
+        raise AssertionError("Compose action boundary must not classify every UNSUPPORTED error as unsupported")
     for needle in (
         "HermesModelControls", "hermes-model-picker", "hermes-model-default", "hermes-thinking-",
         "Provider unavailable: model controls are deferred.",
@@ -72,6 +74,7 @@ def main() -> int:
         "providerSuccessThinkingLengthIsAcceptedWithoutLocalCapabilityMetadata",
         "defaultModelResultRequiresProviderReadback",
         "modelControlFailuresRemainFailuresAtTheComposeActionBoundary",
+        "ownedModelUnsupportedErrorsRemainRejectedAtTheComposeActionBoundary",
         "staleApplyWinsOverProviderErrorAtTheComposeActionBoundary",
         "rejectedApplyWinsOverUnsupportedErrorAtTheComposeActionBoundary",
         "staleThinkingLengthResultRemainsRejectedAtTheComposeActionBoundary",

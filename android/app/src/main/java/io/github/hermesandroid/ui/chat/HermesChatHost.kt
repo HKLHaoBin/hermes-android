@@ -95,8 +95,6 @@ class HermesChatActionDispatcher(
         this == ApplyResult.REJECTED -> HermesChatActionResult.REJECTED
         error?.code == io.github.hermesandroid.ui.HermesErrorCode.PROVIDER_UNAVAILABLE ->
             HermesChatActionResult.PROVIDER_UNAVAILABLE
-        error?.code == io.github.hermesandroid.ui.HermesErrorCode.UNSUPPORTED ->
-            HermesChatActionResult.UNSUPPORTED
         error != null -> HermesChatActionResult.REJECTED
         this == ApplyResult.APPLIED -> HermesChatActionResult.APPLIED
     }

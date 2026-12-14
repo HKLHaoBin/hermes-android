@@ -252,6 +252,26 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun ownedModelUnsupportedErrorsRemainRejectedAtTheComposeActionBoundary() {
+        val repository = InMemoryHermesUiRepository()
+        val fence = repository.replaceSession("session")
+        val dispatcher = HermesChatActionDispatcher(repository, UnsupportedModelPort)
+
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.selectModel(
+                SelectModelIntent(fence, "select-unsupported", ModelRef("model", "provider")),
+            ),
+        )
+        assertEquals(
+            HermesChatActionResult.REJECTED,
+            dispatcher.setDefaultModel(
+                SetDefaultModelIntent(fence, "default-unsupported", ModelRef("model", "provider")),
+            ),
+        )
+    }
+
+    @Test
     fun staleApplyWinsOverProviderErrorAtTheComposeActionBoundary() {
         val repository = InMemoryHermesUiRepository()
         val fence = repository.replaceSession("session")
@@ -372,6 +392,30 @@ class HermesUiContractTest {
                 intent.operationToken,
                 HermesFeatureError(HermesErrorCode.UNSUPPORTED, "provider rejected thinking length"),
             )
+
+        override fun send(intent: SendMessageIntent): SendResult = error("unused")
+
+        override fun stop(intent: StopIntent): StopResult = error("unused")
+    }
+
+    private object UnsupportedModelPort : HermesFeaturePort {
+        override fun readSession(intent: ReadSessionIntent): SessionReadResult = error("unused")
+
+        override fun selectModel(intent: SelectModelIntent): ModelSelectionResult =
+            ModelSelectionFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "unsupported model"),
+            )
+
+        override fun setDefaultModel(intent: SetDefaultModelIntent): DefaultModelResult =
+            DefaultModelFailed(
+                intent.fence,
+                intent.operationToken,
+                HermesFeatureError(HermesErrorCode.UNSUPPORTED, "unsupported default model"),
+            )
+
+        override fun setThinkingLength(intent: SetThinkingLengthIntent): ThinkingLengthResult = error("unused")
 
         override fun send(intent: SendMessageIntent): SendResult = error("unused")
 
