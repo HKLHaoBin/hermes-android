@@ -42,6 +42,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hermesandroid.ui.ConnectionStatus
+import io.github.hermesandroid.ui.ComposerAttachmentState
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.MessageRole
@@ -72,7 +73,8 @@ fun HermesChatShell(
         label = "hermes-chat-shell-appearance",
     )
     var localDraft by remember(state.sessionFence) { mutableStateOf<String?>(null) }
-    val draft = localDraft ?: state.composer.draftText
+    val composer = actions.composerFor(state)
+    val draft = localDraft ?: composer.draftText
     var actionError by remember { mutableStateOf<String?>(null) }
     var operationSequence by remember { mutableStateOf(0L) }
     val session = state.session
@@ -81,18 +83,18 @@ fun HermesChatShell(
     val latestHost by rememberUpdatedState(attachmentHost)
     var attachmentOperation by remember(session?.fence) { mutableStateOf<AttachmentOperation?>(null) }
     val attachmentCoordinator = remember(session?.fence) { HermesComposerAttachmentCoordinator() }
-    val attachmentState = attachmentCoordinator.project(state.composer.attachments)
+    val attachmentState = attachmentCoordinator.project(composer.attachments)
 
     val colors = tokens.colors
     val surface = tokens.surfaces.surfaceFor(reducedTransparency)
-    val errorText = actionError
-        ?: state.composer.error
+    val errorText = attachmentCoordinator.pickNotice ?: actionError
+        ?: composer.error
         ?: state.lastError?.message
         ?: state.connection.error
     val canStop = session != null && state.composer.activeOperationToken != null &&
         (state.composer.isSending || session.running || session.status == SessionStatus.STOPPING)
     val canSend = session != null && draft.isNotBlank() &&
-        attachmentCoordinator.canSend(state.composer, attachmentOperation) &&
+        attachmentCoordinator.canSend(composer, attachmentOperation) &&
         (attachmentState.isEmpty() || attachmentHost?.adapter != null)
 
     Column(
@@ -159,9 +161,10 @@ fun HermesChatShell(
             },
             onSend = send@{
                 val currentSession = session ?: return@send
-                val text = localDraft ?: latestState.composer.draftText
+                val current = latestActions.composerFor(latestState)
+                val text = localDraft ?: current.draftText
                 if (text.isBlank() || latestState.sessionFence != currentSession.fence ||
-                    !attachmentCoordinator.canSend(latestState.composer, attachmentOperation)
+                    !attachmentCoordinator.canSend(current, attachmentOperation)
                 ) return@send
                 operationSequence += 1
                 localDraft = text
@@ -229,20 +232,25 @@ fun HermesChatShell(
                 }
             },
             attachmentState = attachmentState,
+            canRemove = attachmentCoordinator::canRemove,
+            onRemove = attachmentCoordinator::remove,
+            canPick = session != null && attachmentCoordinator.canPick(composer, session.fence),
             onPickAttachment = pick@{
                 val currentSession = session ?: return@pick
                 val host = attachmentHost ?: return@pick
                 if (host.adapter == null || !actions.isCurrent(currentSession.fence)) return@pick
-                val operation = attachmentOperation
-                    ?: attachmentCoordinator.retryOperation(latestState.composer, currentSession.fence)
+                val current = latestActions.composerFor(latestState)
+                if (!attachmentCoordinator.canPick(current, currentSession.fence)) return@pick
+                val operation = attachmentCoordinator.retryOperation(current, currentSession.fence)
+                    ?: attachmentOperation
                     ?: AttachmentOperation(currentSession.sessionId, "compose-attachment-${UUID.randomUUID()}")
                 attachmentOperation = operation
                 host.requestContentUri selected@{ uri ->
                     if (latestState.sessionFence != currentSession.fence || !latestActions.isCurrent(currentSession.fence) ||
-                        attachmentOperation != operation
+                        attachmentOperation != operation || latestActions.composerFor(latestState) != current
                     ) return@selected
                     val adapter = latestHost?.adapter ?: return@selected
-                    attachmentCoordinator.select(adapter, operation, uri, latestState.composer.attachments)
+                    attachmentCoordinator.select(adapter, operation, uri, current)
                 }
             },
         )
@@ -411,7 +419,10 @@ private fun Composer(
     onDraftChanged: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
-    attachmentState: List<io.github.hermesandroid.ui.ComposerAttachmentState>,
+    attachmentState: List<ComposerAttachmentState>,
+    canRemove: (ComposerAttachmentState) -> Boolean,
+    onRemove: (ComposerAttachmentState) -> Unit,
+    canPick: Boolean,
     onPickAttachment: () -> Unit,
 ) {
     val tokens = LocalHermesTokens.current
@@ -423,6 +434,13 @@ private fun Composer(
                 modifier = Modifier.testTag("hermes-chat-attachment-${attachment.selectionId}"),
                 style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
             )
+            if (canRemove(attachment)) {
+                ActionButton(
+                    label = "Remove", description = "Remove failed pick ${attachment.filename}",
+                    tag = "hermes-chat-remove-${attachment.selectionId}", enabled = true,
+                    onClick = { onRemove(attachment) }, surface = surface,
+                )
+            }
         }
         Row(
             modifier = Modifier
@@ -458,7 +476,7 @@ private fun Composer(
                 label = "📎",
                 description = "Add attachment",
                 tag = "hermes-chat-attachment",
-                enabled = true,
+                enabled = canPick,
                 onClick = onPickAttachment,
                 surface = surface,
             )

@@ -8,6 +8,7 @@ import io.github.hermesandroid.AttachmentCapabilityAdapter
 import io.github.hermesandroid.AttachmentDeliveryResult
 import io.github.hermesandroid.AttachmentDraft
 import io.github.hermesandroid.AttachmentDraftRetention
+import io.github.hermesandroid.AttachmentEnvelope
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentPreparationResult
 import io.github.hermesandroid.AttachmentSendRequest
@@ -26,78 +27,135 @@ import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SendResult
 import io.github.hermesandroid.ui.SendSucceeded
 import io.github.hermesandroid.ui.SessionFence
+import io.github.hermesandroid.ui.afterDelivery
+import java.util.UUID
 
 typealias HermesChatAttachmentAdapter = AttachmentCapabilityAdapter
 
 /** One session's local bytes. Replacing the host adapter must not replace this state. */
-internal class HermesComposerAttachmentCoordinator {
-    private data class Selection(
+internal class HermesComposerAttachmentCoordinator : ComposerAttachmentSelections<PreparedAttachment>({ it.envelope }) {
+    fun select(adapter: HermesChatAttachmentAdapter, operation: AttachmentOperation, uri: String, composer: ComposerState) {
+        val contentUri = Uri.parse(uri)
+        pick(operation, uri, contentUri.lastPathSegment, composer) {
+            val prepared = try {
+                adapter.prepare(operation, contentUri)
+            } catch (_: Exception) {
+                return@pick Pick.Failed("attachment_preparation_failed")
+            }
+            when (prepared) {
+                is AttachmentPreparationResult.Unsupported -> Pick.Failed(prepared.code.value)
+                is AttachmentPreparationResult.Rejected -> Pick.Failed(prepared.code.value)
+                is AttachmentPreparationResult.Ready -> {
+                    val attachment = prepared.attachment
+                    if (prepared.operation != operation || attachment.sourceUri != contentUri) {
+                        Pick.Failed("attachment_selection_mismatch")
+                    } else Pick.Ready(attachment)
+                }
+            }
+        }
+    }
+
+    fun request(operation: AttachmentOperation, text: String): AttachmentSendRequest? {
+        val prepared = readyAttachments()
+        if (prepared.isEmpty()) return null
+        return AttachmentSendRequest(AttachmentDraft(operation, text, prepared.map { it.envelope }), prepared)
+    }
+}
+
+internal sealed interface Pick<out T> {
+    class Ready<T>(val attachment: T) : Pick<T>
+    class Failed(val code: String) : Pick<Nothing>
+}
+
+/** Selection and retry rules use verified envelopes, not the provider's URI as byte identity. */
+internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf: (T) -> AttachmentEnvelope) {
+    private data class Selection<T>(
         val operation: AttachmentOperation,
         val item: ComposerAttachmentState,
-        val prepared: PreparedAttachment? = null,
+        val source: String,
+        val prepared: T? = null,
+        val retryOf: ComposerAttachmentState? = null,
     )
 
-    private var selections by mutableStateOf(emptyList<Selection>())
-    private val retried = mutableMapOf<String, ComposerAttachmentState>()
+    private var selections by mutableStateOf(emptyList<Selection<T>>())
+    var pickNotice by mutableStateOf<String?>(null)
+        private set
+
+    protected fun readyAttachments() = selections.map { requireNotNull(it.prepared) }
 
     // Only an explicit successful re-pick supersedes the exact failed snapshot.
     private fun unresolved(retained: List<ComposerAttachmentState>) =
-        retained.filterNot { retried[it.selectionId] === it }
+        retained.filterNot { item -> selections.any { it.retryOf === item } }
 
     fun project(retained: List<ComposerAttachmentState>): List<ComposerAttachmentState> =
         (unresolved(retained) + selections.map { it.item }).distinct()
 
     fun retryOperation(composer: ComposerState, fence: SessionFence): AttachmentOperation? {
-        if (composer.attachments.none { it.status == ComposerAttachmentStatus.FAILED }) return null
+        if (composer.attachments.isEmpty() || composer.attachments.any { it.status != ComposerAttachmentStatus.FAILED }) return null
         val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
         if (bindings.any { it.sessionId != fence.sessionId || it.remoteReference != null }) return null
         val token = bindings.map { it.operationToken }.distinct().singleOrNull() ?: return null
         return AttachmentOperation(fence.sessionId, token)
     }
 
-    fun select(
-        adapter: HermesChatAttachmentAdapter,
+    fun canPick(composer: ComposerState, fence: SessionFence): Boolean = !composer.isSending &&
+        composer.attachments.all { it.status == ComposerAttachmentStatus.FAILED } &&
+        ((composer.attachmentOperations.isEmpty() && composer.attachmentOperation == null) || retryOperation(composer, fence) != null)
+
+    fun canRemove(item: ComposerAttachmentState): Boolean = item.status == ComposerAttachmentStatus.FAILED &&
+        selections.any { it.item === item && it.prepared == null }
+
+    fun remove(item: ComposerAttachmentState) {
+        if (canRemove(item)) selections = selections.filterNot { it.item === item }
+    }
+
+    fun pick(
         operation: AttachmentOperation,
         uri: String,
-        retained: List<ComposerAttachmentState>,
+        filename: String?,
+        composer: ComposerState,
+        prepare: () -> Pick<T>,
     ) {
-        if (uri.isBlank() || selections.any { it.operation != operation }) return
-        val previous = selections.singleOrNull { it.item.selectionId == uri }
-        val snapshot = unresolved(retained).singleOrNull { it.selectionId == uri }
-        if (previous != null && previous.item.status != ComposerAttachmentStatus.FAILED) return
-        if (snapshot != null && snapshot.status != ComposerAttachmentStatus.FAILED) return
-        val contentUri = Uri.parse(uri)
+        if (uri.isBlank() || composer.isSending || selections.any { it.operation != operation } ||
+            composer.attachments.any { it.status != ComposerAttachmentStatus.FAILED }
+        ) return
+        val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
+        if (bindings.any { it.sessionId != operation.sessionId || it.operationToken != operation.operationToken ||
+                it.remoteReference != null } || (bindings.isNotEmpty() && composer.attachments.isEmpty())) return
+        if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return
+        pickNotice = null
         val pending = ComposerAttachmentState(
-            uri, contentUri.lastPathSegment?.ifBlank { null } ?: "Attachment", ComposerAttachmentStatus.PREPARING,
+            UUID.randomUUID().toString(), filename?.ifBlank { null } ?: "Attachment", ComposerAttachmentStatus.PREPARING,
         )
-        fun update(item: ComposerAttachmentState, bytes: PreparedAttachment? = previous?.prepared) {
-            val next = Selection(operation, item, bytes)
-            selections = if (selections.none { it.item.selectionId == uri }) selections + next
-            else selections.map { if (it.item.selectionId == uri) next else it }
+        val base = selections.filterNot { it.source == uri && it.prepared == null }
+        fun fail(code: String) {
+            selections = base + Selection<T>(operation, pending.copy(status = ComposerAttachmentStatus.FAILED, failureCode = code), uri)
         }
-        fun fail(code: String) = update(pending.copy(status = ComposerAttachmentStatus.FAILED, failureCode = code))
-        update(pending)
-        val prepared = try {
-            adapter.prepare(operation, contentUri)
-        } catch (_: Exception) {
-            return fail("attachment_preparation_failed")
+        selections = base + Selection<T>(operation, pending, uri)
+        val attachment = when (val pick = prepare()) {
+            is Pick.Failed -> return fail(pick.code)
+            is Pick.Ready -> pick.attachment
         }
-        when (prepared) {
-            is AttachmentPreparationResult.Unsupported -> fail(prepared.code.value)
-            is AttachmentPreparationResult.Rejected -> fail(prepared.code.value)
-            is AttachmentPreparationResult.Ready -> {
-                val attachment = prepared.attachment
-                val envelope = attachment.envelope
-                if (prepared.operation != operation || envelope.operation != operation || attachment.sourceUri != contentUri) {
-                    return fail("attachment_selection_mismatch")
-                }
-                val retainedId = snapshot?.attachmentId ?: previous?.prepared?.envelope?.identity?.attachmentId
-                if (retainedId != null && retainedId != envelope.identity.attachmentId) return fail("attachment_identity_changed")
-                if (snapshot != null) retried[uri] = snapshot
-                update(ComposerAttachmentState(uri, envelope.filename, ComposerAttachmentStatus.READY,
-                    attachmentId = envelope.identity.attachmentId), attachment)
-            }
+        val envelope = envelopeOf(attachment)
+        if (envelope.operation != operation) return fail("attachment_selection_mismatch")
+        val id = envelope.identity.attachmentId
+        val existing = base.singleOrNull { it.item.attachmentId == id }
+        val snapshot = composer.attachments.singleOrNull {
+            it.attachmentId == id || (it.attachmentId == null &&
+                (it.selectionId == uri || (composer.attachments.size == 1 && bindings.singleOrNull()?.attachmentId == id)))
         }
+        if (existing?.item?.status == ComposerAttachmentStatus.READY ||
+            (bindings.isNotEmpty() && bindings.none { it.attachmentId == id }) ||
+            (composer.attachments.isNotEmpty() && snapshot == null)
+        ) {
+            pickNotice = if (existing?.item?.status == ComposerAttachmentStatus.READY) {
+                "This file is already selected."
+            } else "File not added. Re-select a file from the retained batch."
+            selections = base
+            return
+        }
+        val ready = ComposerAttachmentState(id, envelope.filename, ComposerAttachmentStatus.READY, attachmentId = id)
+        selections = base.filterNot { it === existing } + Selection(operation, ready, uri, attachment, snapshot)
     }
 
     /** Never fall back to plain text when any visible or repository-owned item is missing. */
@@ -105,7 +163,7 @@ internal class HermesComposerAttachmentCoordinator {
         if (unresolved(composer.attachments).isNotEmpty() || composer.isSending) return false
         val ids = selections.map {
             if (it.operation != operation || it.item.status != ComposerAttachmentStatus.READY) return false
-            it.prepared?.envelope?.identity?.attachmentId ?: return false
+            it.prepared?.let(envelopeOf)?.identity?.attachmentId ?: return false
         }
         if (ids.distinct().size != ids.size) return false
         val retained = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
@@ -116,13 +174,8 @@ internal class HermesComposerAttachmentCoordinator {
         } && retained.map { it.attachmentId }.toSet() == ids.toSet()
     }
 
-    fun request(operation: AttachmentOperation, text: String): AttachmentSendRequest? {
-        if (selections.isEmpty()) return null
-        val prepared = selections.map { requireNotNull(it.prepared) }
-        return AttachmentSendRequest(AttachmentDraft(operation, text, prepared.map { it.envelope }), prepared)
-    }
-
     fun finish(result: SendResult, clearDraft: Boolean) {
+        pickNotice = null
         if (clearDraft) {
             selections = emptyList()
             return
@@ -131,21 +184,7 @@ internal class HermesComposerAttachmentCoordinator {
             is SendSucceeded -> result.attachmentDelivery
             is SendFailed -> result.attachmentDelivery
         }
-        selections = selections.map {
-            val item = it.item
-            val updated = when (delivery) {
-                is AttachmentDeliveryResult.Confirmed -> item.copy(
-                    status = ComposerAttachmentStatus.CONFIRMED,
-                    remoteReference = delivery.uploadReceipts.single { receipt -> receipt.identity.attachmentId == item.attachmentId }.remoteReference,
-                )
-                is AttachmentDeliveryResult.Rejected, is AttachmentDeliveryResult.Unsupported ->
-                    item.copy(status = ComposerAttachmentStatus.FAILED, failureCode = result.error?.message ?: "delivery_failed")
-                is AttachmentDeliveryResult.Uncertain, null -> item.copy(
-                    status = ComposerAttachmentStatus.UNCERTAIN, failureCode = result.error?.message ?: "delivery_unverified",
-                )
-            }
-            it.copy(item = updated)
-        }
+        selections = selections.map { it.copy(item = it.item.afterDelivery(delivery), retryOf = null) }
     }
 }
 

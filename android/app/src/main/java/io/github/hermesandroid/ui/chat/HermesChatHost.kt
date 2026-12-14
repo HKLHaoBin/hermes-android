@@ -67,6 +67,9 @@ class HermesChatActionDispatcher(
 ) {
     internal fun isCurrent(fence: SessionFence): Boolean = repository?.state?.sessionFence == fence
 
+    internal fun composerFor(state: HermesUiState) =
+        repository?.state?.takeIf { it.sessionFence == state.sessionFence }?.composer ?: state.composer
+
     fun send(intent: SendMessageIntent): HermesChatActionResult =
         sendDraft(intent, null, HermesComposerAttachmentCoordinator()).action
 
@@ -90,7 +93,7 @@ class HermesChatActionDispatcher(
         val composer = repository.state.composer
         val clearDraft = action == HermesChatActionResult.APPLIED && isCurrent(intent.fence) &&
             result.fence == intent.fence && result.operationToken == intent.operationToken &&
-            composer.attachmentOperation == null && composer.attachmentOperations.isEmpty() &&
+            composer.attachmentOperation == null && composer.attachmentOperations.isEmpty() && composer.attachments.isEmpty() &&
             result.clearsDraft(request?.draft)
         if (request != null) coordinator.finish(result, clearDraft)
         return ChatSendOutcome(action, clearDraft)

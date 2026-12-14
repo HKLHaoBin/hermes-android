@@ -24,17 +24,34 @@ for needle in ("HermesChatAttachmentHost", "requestContentUri", "HermesChatAttac
     require(HOST + COORD, needle, "typed picker seam")
 require(ATTACH, "AttachmentCapabilityAdapter", "typed adapter contract")
 picker = COORD[COORD.index("fun select("):COORD.index("fun canSend(")]
-for needle in ("adapter.prepare(operation, contentUri)", "previous.item.status != ComposerAttachmentStatus.FAILED",
+for needle in ("adapter.prepare(operation, contentUri)", "it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED",
                "prepared.attachment", "envelope.operation != operation", "ComposerAttachmentStatus.READY",
-               "attachmentId = envelope.identity.attachmentId), attachment)"):
+               "attachment.sourceUri != contentUri", "Selection(operation, ready, uri, attachment, snapshot)"):
     require(picker, needle, "retryable picker preparation")
 if ".send(" in picker or "delivery_requires_send_turn_boundary" in COORD:
     raise AssertionError("selection must retain Ready bytes without submitting or fabricating failure")
-for needle in ("mutableStateOf(emptyList<Selection>())", "unresolved(retained) + selections.map",
+for needle in ("mutableStateOf(emptyList<Selection<T>>())", "unresolved(retained) + selections.map",
                "unresolved(composer.attachments).isNotEmpty()", "it.operation != operation",
                "it.item.status != ComposerAttachmentStatus.READY", "retained.map { it.attachmentId }.toSet() == ids.toSet()",
-               "val prepared = selections.map", "AttachmentSendRequest(AttachmentDraft(operation, text, prepared.map"):
+               "readyAttachments() = selections.map", "AttachmentSendRequest(AttachmentDraft(operation, text, prepared.map"):
     require(COORD, needle, "observable all-or-nothing selection")
+for needle in ("val id = envelope.identity.attachmentId", "base.singleOrNull { it.item.attachmentId == id }",
+               "existing?.item?.status == ComposerAttachmentStatus.READY", "bindings.none { it.attachmentId == id }",
+               "composer.attachments.isNotEmpty() && snapshot == null", "it.retryOf === item",
+               "it.item === item && it.prepared == null", "if (canRemove(item))"):
+    require(picker, needle, "content identity and local-only removal")
+admission = PORT[PORT.index("override fun begin("):PORT.index("override fun apply(")]
+require(admission, "withAttachmentDraft(intent.attachmentSendRequest?.draft)", "snapshot admitted batch")
+applied = PORT[PORT.index("currentState = when (result)"):PORT.index("is StopSucceeded -> currentState.copy")]
+require(applied, "afterAttachmentSend(result, shouldClearPreparedAttachments)", "verified clearance")
+require(applied, "afterAttachmentSend(result).copy(", "failed presentation")
+snapshot = STATE[STATE.index("internal fun ComposerState.withAttachmentDraft"):STATE.index("data class HermesUiState")]
+for needle in ("draftText = draft.text", "ComposerAttachmentState(id, envelope.filename", "it.operationToken != result.operationToken",
+               "result.message.text == draftText", "delivery is AttachmentDeliveryResult.Confirmed", "attachments = emptyList()",
+               "ComposerAttachmentStatus.UNCERTAIN", "ComposerAttachmentStatus.FAILED"):
+    require(snapshot, needle, "recreatable composer metadata")
+if any(value in snapshot for value in ("sourceUri", "PreparedAttachment", "ByteArray")):
+    raise AssertionError("do not capture URI or bytes in the repository snapshot")
 port = COORD[COORD.index("internal class AttachmentFeaturePort"):COORD.index("internal fun AttachmentDraft.sendResult")]
 require(COORD, "typealias HermesChatAttachmentAdapter = AttachmentCapabilityAdapter", "native adapter")
 require(port, "intent.attachmentSendRequest ?: return delegate.send(intent)", "plain-only delegation")
@@ -62,15 +79,16 @@ for needle in (
     "remoteReference",
 ):
     require(PORT + STATE, needle, "typed send fencing")
-for needle in ("attachmentCoordinator.project(state.composer.attachments)", "hermes-chat-attachment",
+for needle in ("attachmentCoordinator.project(composer.attachments)", "hermes-chat-attachment",
                "remember(session?.fence) { HermesComposerAttachmentCoordinator() }", "rememberUpdatedState(state)",
-               "attachmentCoordinator.canSend(latestState.composer", "attachmentCoordinator.request(it, text)",
-               "attachmentCoordinator.retryOperation(latestState.composer, currentSession.fence)",
+               "actions.composerFor(state)", "attachmentCoordinator.canSend(current", "attachmentCoordinator.request(it, text)",
+               "attachmentCoordinator.retryOperation(current, currentSession.fence)", "attachmentCoordinator.canPick(",
+               "onRemove = attachmentCoordinator::remove", "if (canRemove(attachment))", "onClick = { onRemove(attachment) }",
                "attachmentSendRequest = request", "latestActions.sendDraft(", "if (outcome.clearDraft)"):
     require(SHELL, needle, "Compose attachment wiring")
 callback = SHELL[SHELL.index("host.requestContentUri"):SHELL.index("private fun nextOperationToken")]
 for guard in ("latestState.sessionFence != currentSession.fence", "!latestActions.isCurrent(currentSession.fence)",
-              "attachmentOperation != operation"):
+              "attachmentOperation != operation", "latestActions.composerFor(latestState) != current"):
     if callback.index(guard) > callback.index("attachmentCoordinator.select("):
         raise AssertionError("revalidate the picker fence before reading the URI")
 send = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
@@ -79,6 +97,9 @@ if "firstOrNull" in send or send.index("if (outcome.clearDraft)") > send.index('
 for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",
                "composeSendProjectsEveryReceiptAndRequiresExactClearedDelivery",
                "retainedSelectionsBlockPlainSendAndSessionReplacementInvalidatesPicker",
+               "differentUrisWithDuplicateBytesKeepFirstReadySelection", "uncertainDraftSurvivesRecreationWithoutReplay",
+               "invalidPickCanBeRemovedWithoutLosingReplacementOrText",
+               "rejectedBatchIgnoresExtraPicksAndConfirmedRetryStaysClearedAfterRecreation",
                "ordinaryTextDispatchClearsTheLocalDraft"):
     require(UI_TEST, needle, "typed UI attachment contract")
 for needle in ("AttachmentDeliveryClaim.Existing", "AttachmentDeliveryState.CONFIRMED", "AttachmentDeliveryState.UNCERTAIN"):
