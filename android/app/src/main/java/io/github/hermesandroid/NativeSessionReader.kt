@@ -106,9 +106,10 @@ internal class NativeSessionReader(
         val encoded = URLEncoder.encode(id, "UTF-8")
         val root = get("/api/session?session_id=$encoded&messages=0", request)
         val session = selectedSession(root, id)
-        val current = NativeModelReader.selection(
-            session.text("model"), session.text("model_provider"), session.text("provider"),
-        )
+        // Only legacy sessions omit the key. An explicit unknown must not inherit the alias.
+        val alias = session.text("provider")
+        val selectedProvider = if ("model_provider" in session) session.text("model_provider") else alias
+        val current = NativeModelReader.selection(session.text("model"), selectedProvider, alias)
 
         // Do not even open the second connection after a runtime replacement.
         requireCurrent()

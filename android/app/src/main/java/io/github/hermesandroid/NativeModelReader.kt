@@ -37,7 +37,7 @@ internal class NativeModelReader(private val sessions: NativeSessionReader) {
             val primary = identity(modelProvider, 256)
             val alias = identity(provider, 256)
             require(primary == null || alias == null || primary == alias)
-            return id?.let { ModelRef(modelId = it, providerId = primary ?: alias) }
+            return id?.let { ModelRef(modelId = it, providerId = primary) }
         }
 
         private fun identity(value: String?, limit: Int): String? {

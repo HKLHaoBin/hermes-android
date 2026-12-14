@@ -58,13 +58,26 @@ class NativeModelReaderSourceTest(unittest.TestCase):
             limit, = re.findall(rf'const val MAX_{key} = (\d+)', mapper)
             self.assertIn(f"identity({field}, {limit})", READER)
         for marker in ("primary == null || alias == null || primary == alias", "it.isISOControl()",
-                       "id?.let { ModelRef(modelId = it, providerId = primary ?: alias) }"):
+                       "id?.let { ModelRef(modelId = it, providerId = primary) }"):
             self.assertIn(marker, READER)
         for marker in ('session.text("model")', 'session.text("model_provider")', 'session.text("provider")',
                        'safe(option.ref.modelId)', 'safe(requireNotNull(option.ref.providerId))', 'safe(option.displayName)'):
             self.assertIn(marker, BINDING)
         for forbidden in ("firstOrNull", "defaultModel", "substringAfter", "thinkingLength", "ModelOption(", "catch ("):
             self.assertNotIn(forbidden, READER + BINDING)
+
+    def test_legacy_provider_only_when_canonical_key_is_absent(self):
+        self.assertIn('val alias = session.text("provider")', BINDING)
+        self.assertIn('val selectedProvider = if ("model_provider" in session) session.text("model_provider") else alias',
+                      BINDING)
+        self.assertIn('NativeModelReader.selection(session.text("model"), selectedProvider, alias)', BINDING)
+        self.assertNotIn('primary ?: alias', READER)
+        body = TEST.split('fun onlyOmittedCanonicalProviderAdmitsLegacyAlias()', 1)[1].split('@Test', 1)[0]
+        for marker in ('read(SESSION.replace(canonical, alias))', 'ModelRef("shared", "a"), legacy.models.currentModel',
+                       r'listOf("null", "\"\"", "\"   \"")', r'\"model_provider\":$value,$alias', 'read(mixed)',
+                       'legacy.models.copy(currentModel = ModelRef("shared")), result.models',
+                       'failed(read(SESSION.replace(canonical, "$canonical,$alias")), 1)'):
+            self.assertIn(marker, body)
 
     def test_synthetic_fixtures_exercise_production_reader(self):
         self.assertIn('NativeSessionReader(admitted, { live }, timeout)', TEST)
@@ -73,6 +86,7 @@ class NativeModelReaderSourceTest(unittest.TestCase):
         self.assertIn('assertEquals(intent.operationToken, result.operationToken)', TEST)
         self.assertNotRegex(TEST, r'\b(class NativeModelReader\b|fun readModels\(|NativeModelCatalog.project\()')
         for name in ("readsOrderedAuthenticatedRoutesAndKeepsProviderScopedSelection",
+                     "onlyOmittedCanonicalProviderAdmitsLegacyAlias",
                      "missingAndNonmemberSelectionsNeverFallBackToInventory", "wrongOrAmbiguousMetadataStopsBeforeCatalog",
                      "invalidOrFailedCatalogNeverReturnsPartialState", "runtimeIsFencedBeforeBetweenAndAfterReads",
                      "blockedCatalogDisconnectCannotReturnLateSuccess"):

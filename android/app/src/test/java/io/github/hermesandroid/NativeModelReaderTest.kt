@@ -120,6 +120,24 @@ class NativeModelReaderTest {
     }
 
     @Test
+    fun onlyOmittedCanonicalProviderAdmitsLegacyAlias() {
+        val canonical = "\"model_provider\":\"b\""
+        val alias = "\"provider\":\"a\""
+        val legacy = read(SESSION.replace(canonical, alias)) as NativeModelReadResult.Loaded
+        assertEquals(ModelRef("shared", "a"), legacy.models.currentModel)
+        assertEquals(ModelRef("shared", "a"), legacy.models.defaultModel)
+
+        for (value in listOf("null", "\"\"", "\"   \"")) {
+            val mixed = SESSION.replace(canonical, "\"model_provider\":$value,$alias")
+            val result = read(mixed) as NativeModelReadResult.Loaded
+            assertEquals(legacy.models.copy(currentModel = ModelRef("shared")), result.models)
+            assertEquals(2, requests.size)
+            assertTrue(requests.all { it.opened && it.closed })
+        }
+        failed(read(SESSION.replace(canonical, "$canonical,$alias")), 1)
+    }
+
+    @Test
     fun wrongOrAmbiguousMetadataStopsBeforeCatalog() {
         for (body in listOf(
             SESSION.replace("a&二+", "other"),
