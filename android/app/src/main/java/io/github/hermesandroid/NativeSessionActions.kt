@@ -1,0 +1,254 @@
+package io.github.hermesandroid
+
+import android.os.Handler
+import android.os.Looper
+import io.github.hermesandroid.NativeSessionCreator.Result
+import io.github.hermesandroid.NativeSessionOwner.Phase as ReadPhase
+import io.github.hermesandroid.ui.HermesUiRepository
+import io.github.hermesandroid.ui.SessionFence
+import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.chat.HermesSessionActions
+import io.github.hermesandroid.ui.chat.HermesSessionActions.Catalog
+import io.github.hermesandroid.ui.chat.HermesSessionActions.Creation
+import io.github.hermesandroid.ui.chat.HermesSessionActions.Intent
+import io.github.hermesandroid.ui.chat.HermesSessionActions.Phase
+import io.github.hermesandroid.ui.chat.HermesSessionActions.Row
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+/** One binding per running host. Other writers synchronize on the same repository and call
+ * repositoryChanged after transitions. Project chat only for state.selected == the live fence
+ * (both non-null). Neither a create acknowledgement nor a history request is that admission. */
+internal class NativeSessionActions(
+    private val repository: HermesUiRepository,
+    private val owner: NativeSessionOwner,
+    private val worker: Executor,
+    private val main: Executor,
+    private val live: () -> Boolean,
+    private val create: (Long) -> Result,
+    private val isCurrent: (Result, Long) -> Boolean,
+    restoredId: String?,
+) : AutoCloseable {
+    private class Candidate(val id: String, val original: SessionFence?, val created: Boolean)
+
+    private var candidate: Candidate? = null
+    private var operation = 0L
+    private var creation = Creation.Idle
+    private var source: NativeSessionOwner.Catalog? = null
+    private var catalog = Catalog(emptyList())
+    private var observer: ((HermesSessionActions) -> Unit)? = null
+    private var posted = false
+    private var closed = false
+
+    init {
+        synchronized(repository) {
+            owner.observe(::onRead)
+            if (!stopped()) {
+                if (restoredId != null && restoredId.length in 1..1024 && !busy()) {
+                    candidate = Candidate(restoredId, repository.state.sessionFence, false)
+                }
+                owner.refreshList()
+            }
+        }
+    }
+
+    private fun stopped() = closed || owner.state.stopped || !live()
+
+    private fun busy(): Boolean {
+        val current = repository.state
+        return current.composer.isSending || current.composer.activeOperationToken != null ||
+            current.session?.status == SessionStatus.STOPPING
+    }
+
+    val state: HermesSessionActions get() = synchronized(repository) {
+        val read = owner.state
+        val stopped = stopped()
+        val history = if (stopped) Phase.Idle else read.history.presentation()
+        HermesSessionActions(
+            catalog = if (stopped) Catalog(emptyList()) else catalog,
+            selected = read.selected?.takeIf { history == Phase.Ready || history == Phase.Empty },
+            listing = if (stopped) Phase.Idle else read.listing.presentation(),
+            history = history,
+            creation = if (stopped) Creation.Idle else creation,
+            stopped = stopped,
+            busy = busy(),
+            dispatch = ::dispatch,
+        )
+    }
+
+    /** Single main-thread subscriber. Assign the input synchronously; never queue a second snapshot. */
+    fun observe(listener: ((HermesSessionActions) -> Unit)?) = synchronized(repository) {
+        if (!closed) {
+            observer = listener
+            publish()
+        }
+    }
+
+    // Coalesce invalidations, not snapshots. Re-read the fence and lifetime at delivery.
+    private fun publish() {
+        if (posted || observer == null) return
+        posted = true
+        main.execute {
+            synchronized(repository) {
+                posted = false
+                if (!closed) observer?.invoke(state)
+            }
+        }
+    }
+
+    fun repositoryChanged() = synchronized(repository) {
+        if (busy() || candidate?.let { it.original != repository.state.sessionFence } == true) {
+            if (candidate?.created == true) creation = Creation.CreatedUnverified
+            candidate = null
+            if (creation == Creation.Creating) creation = Creation.Uncertain
+        }
+        publish()
+    }
+
+    // The owner publishes under the repository monitor. Only a successful list replaces its
+    // Catalog instance; history notifications must never consume a pending choice.
+    private fun onRead(read: NativeSessionOwner.State) {
+        val fresh = source !== read.catalog
+        if (fresh) {
+            source = read.catalog
+            catalog = Catalog(read.catalog.rows.map { Row(it.sessionId, it.title.take(120)) })
+        }
+        val pending = candidate
+        if (read.stopped) {
+            candidate = null
+        } else if (pending != null) {
+            when {
+                busy() || pending.original != repository.state.sessionFence || !live() -> {
+                    candidate = null
+                    if (pending.created) creation = Creation.CreatedUnverified
+                }
+                read.listing is ReadPhase.Failed -> if (pending.created) creation = Creation.CreatedUnverified
+                fresh -> {
+                    val listed = catalog.rows.any { it.id == pending.id }
+                    // A hidden created session can be checked again by explicit refresh only.
+                    if (listed || !pending.created) candidate = null
+                    if (pending.created) creation = if (listed) Creation.Idle else Creation.CreatedNotListed
+                    if (listed) owner.select(pending.id)
+                }
+            }
+        }
+        publish()
+    }
+
+    fun dispatch(intent: Intent): Unit = synchronized(repository) {
+        if (stopped() || busy()) return@synchronized
+        val read = owner.state
+        when (intent) {
+            Intent.RetryList -> if (creation != Creation.Creating && read.listing != ReadPhase.Loading) {
+                owner.refreshList()
+            }
+            Intent.RetryHistory -> if (read.selected != null && read.history is ReadPhase.Failed) {
+                retireChoice()
+                owner.refreshHistory()
+            }
+            is Intent.Select -> {
+                if (intent.id.length !in 1..1024 || read.listing is ReadPhase.Failed ||
+                    catalog.rows.none { it.id == intent.id }) return@synchronized
+                retireChoice() // Even a same-fence re-selection wins over a delayed create.
+                owner.select(intent.id)
+            }
+            Intent.New -> if (creation != Creation.Creating && read.listing != ReadPhase.Loading) {
+                candidate = null
+                startCreate(++operation, repository.state.sessionFence)
+            }
+        }
+        Unit
+    }
+
+    private fun retireChoice() {
+        candidate = null
+        if (creation != Creation.Uncertain) creation = Creation.Idle
+    }
+
+    private fun owns(ticket: Long) = !stopped() && creation == Creation.Creating && ticket == operation
+
+    private fun startCreate(ticket: Long, original: SessionFence?) {
+        creation = Creation.Creating
+        try {
+            worker.execute {
+                synchronized(repository) {
+                    if (!owns(ticket)) return@execute
+                    if (busy() || original != repository.state.sessionFence) {
+                        creation = Creation.NotDispatched
+                        publish()
+                        return@execute
+                    }
+                }
+                val result = try { create(ticket) } catch (_: Exception) { null }
+                synchronized(repository) {
+                    if (!owns(ticket)) return@execute
+                    when {
+                        result == null || !isCurrent(result, ticket) -> creation = Creation.Uncertain
+                        result is Result.NotDispatched -> creation = Creation.NotDispatched
+                        result is Result.Uncertain -> creation = Creation.Uncertain
+                        result is Result.Created -> {
+                            if (busy() || original != repository.state.sessionFence) {
+                                creation = Creation.CreatedUnverified
+                            } else {
+                                creation = Creation.CheckingList
+                                candidate = Candidate(result.sessionId, original, true)
+                                owner.refreshList()
+                            }
+                        }
+                    }
+                    publish()
+                }
+            }
+        } catch (_: Exception) {
+            creation = Creation.NotDispatched
+        }
+        publish()
+    }
+
+    override fun close() = synchronized(repository) {
+        closed = true
+        observer = null
+        candidate = null
+        source = null
+        catalog = Catalog(emptyList())
+        owner.close()
+    }
+
+    private fun ReadPhase.presentation() = when (this) {
+        ReadPhase.Idle -> Phase.Idle
+        ReadPhase.Loading -> Phase.Loading
+        ReadPhase.Empty -> Phase.Empty
+        ReadPhase.Ready -> Phase.Ready
+        is ReadPhase.Failed -> Phase.Failed
+    }
+
+    companion object {
+        private val workers = ThreadPoolExecutor(
+            1, 1, 30L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(2),
+            ThreadFactory { task -> Thread(task, "native-session-actions").apply { isDaemon = true } },
+        ).apply { allowCoreThreadTimeOut(true) }
+
+        fun bind(repository: HermesUiRepository, restoredId: String? = null): NativeSessionActions =
+            synchronized(repository) {
+                synchronized(HermesRuntime) {
+                    val admitted = HermesRuntime.snapshot
+                    val creator = NativeSessionCreator(admitted)
+                    val main = Handler(Looper.getMainLooper())
+                    NativeSessionActions(
+                        repository, NativeSessionOwner.bind(repository), workers, Executor { main.post(it) },
+                        live = {
+                            val now = HermesRuntime.snapshot
+                            admitted.phase == HermesRuntime.Phase.RUNNING && now.phase == admitted.phase &&
+                                now.startedAt == admitted.startedAt && now.port == admitted.port && now.pid == admitted.pid &&
+                                now.runtimeJobId == admitted.runtimeJobId && now.payloadId == admitted.payloadId &&
+                                now.webCookie == admitted.webCookie && now.token == admitted.token
+                        },
+                        create = { creator.create(it) }, isCurrent = creator::isCurrent, restoredId = restoredId,
+                    )
+                }
+            }
+    }
+}

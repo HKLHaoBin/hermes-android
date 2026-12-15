@@ -1,0 +1,76 @@
+"""Source contracts for #80. Behavioral fixtures live in NativeSessionActionsTest.kt."""
+
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1] / "android/app/src/main/java/io/github/hermesandroid"
+
+
+def source(name):
+    text = (ROOT / name).read_text(encoding="utf-8")
+    return " ".join(re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S).split())
+
+
+class SessionActionsTests(unittest.TestCase):
+    def test_header_input_reaches_the_product_controls_without_changing_default_callers(self):
+        activity = source("MainActivity.kt")
+        self.assertIn("HermesChatHost( stateHolder = chatHost, onOpenConsole = ::showConsoleRoute, )", activity)
+        host = source("ui/chat/HermesChatHost.kt").split("fun HermesChatHost(", 1)[1]
+        shell = source("ui/chat/HermesChatShell.kt").split("fun HermesChatShell(", 1)[1]
+        for caller, callee, preceding in (
+            (host, "HermesChatShell(", "attachmentHost = attachmentHost,"),
+            (shell, "ChatHeader(", "onOpenConsole = onOpenConsole,"),
+        ):
+            signature, call = caller.split(callee, 1)
+            self.assertIn("sessionActions: HermesSessionActions? = null", signature)
+            # The host's model-controls lambda contains its own nested call.
+            self.assertIn(f"{preceding} sessionActions = sessionActions, )", call.split("modelControls?.invoke", 1)[0])
+        header = shell.split("private fun ChatHeader(", 1)[1].split("private fun StatusBanner", 1)[0]
+        self.assertIn("if (sessionActions != null) SessionEntry(sessionActions, surface)", header)
+        self.assertIn("internal fun ActionButton(", shell)
+        entry = source("ui/chat/HermesSessionActions.kt")
+        self.assertIn('ActionButton( label = "Sessions"', entry)
+        self.assertIn("itemsIndexed(input.catalog.rows", entry)
+        for intent in ("New", "RetryList", "RetryHistory", "Select(row.id)"):
+            self.assertEqual(entry.count(f"input.dispatch(Intent.{intent})"), 1)
+        self.assertNotRegex(entry, r"NativeSession|HermesRuntime|rememberSaveable|LaunchedEffect|HttpURLConnection")
+
+    def test_binding_uses_existing_owner_and_worker_only_creator(self):
+        actions = source("NativeSessionActions.kt")
+        binding = actions.split("fun bind(", 1)[1]
+        self.assertIn("NativeSessionOwner.bind(repository)", binding)
+        self.assertIn("NativeSessionCreator(admitted)", binding)
+        self.assertIn("creator.create(it)", binding)
+        self.assertIn("creator::isCurrent", binding)
+        self.assertIn("owner.observe(::onRead)", actions)
+        self.assertIn("owner.close()", actions)
+        self.assertEqual(actions.count("startCreate("), 2)  # one intent and its declaration
+        self.assertIn("startCreate(++operation,", actions.split("Intent.New ->", 1)[1].split("private fun", 1)[0])
+        worker = actions.split("worker.execute {", 1)[1].split("companion object", 1)[0]
+        before, after = worker.split("create(ticket)")
+        for side in (before, after):
+            self.assertIn("!owns(ticket)", side)
+            self.assertIn("busy() || original != repository.state.sessionFence", side)
+        self.assertIn("!isCurrent(result, ticket)", after)
+        self.assertIn("result is Result.Uncertain -> creation = Creation.Uncertain", after)
+        self.assertIn("Candidate(result.sessionId, original, true)", after)
+        self.assertNotRegex(actions, r"replaceSession\(|HttpURLConnection|SendMessageIntent|SharedPreferences")
+
+    def test_list_first_and_history_admission(self):
+        actions = source("NativeSessionActions.kt")
+        self.assertNotRegex(actions, r"owner\.refreshList\([^)]+\)")
+        read = actions.split("private fun onRead(", 1)[1].split("fun dispatch(", 1)[0]
+        self.assertIn("pending.original != repository.state.sessionFence", read)
+        self.assertIn("val listed = catalog.rows.any { it.id == pending.id }", read)
+        self.assertIn("Creation.CreatedNotListed", read)
+        self.assertIn("if (listed) owner.select(pending.id)", read)
+        self.assertIn("selected = read.selected?.takeIf { history == Phase.Ready || history == Phase.Empty }", actions)
+        self.assertIn("owner.refreshHistory()", actions)
+        self.assertIn("current.composer.isSending", actions)
+        self.assertIn("SessionStatus.STOPPING", actions)
+
+
+if __name__ == "__main__":
+    unittest.main()

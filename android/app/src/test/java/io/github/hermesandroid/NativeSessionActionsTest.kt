@@ -1,0 +1,236 @@
+package io.github.hermesandroid
+
+import io.github.hermesandroid.NativeSessionCreator.Result
+import io.github.hermesandroid.ui.HermesErrorCode
+import io.github.hermesandroid.ui.HermesFeatureError
+import io.github.hermesandroid.ui.InMemoryHermesUiRepository
+import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.SessionReadFailed
+import io.github.hermesandroid.ui.SessionReadSnapshot
+import io.github.hermesandroid.ui.SessionReadSucceeded
+import io.github.hermesandroid.ui.SessionState
+import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.chat.HermesSessionActions
+import io.github.hermesandroid.ui.chat.HermesSessionActions.Creation
+import io.github.hermesandroid.ui.chat.HermesSessionActions.Intent
+import io.github.hermesandroid.ui.chat.HermesSessionActions.Phase
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NativeSessionActionsTest {
+    private val repository = InMemoryHermesUiRepository()
+    private val tasks = mutableListOf<Runnable>()
+    private val main = mutableListOf<Runnable>()
+    private val rows = mutableListOf(NativeSessionRow("A", "First", ""), NativeSessionRow("B", "Second", ""))
+    private val failure = HermesFeatureError(HermesErrorCode.FAILED, "Unavailable")
+    private val generation = NativeSessionCreator.Generation()
+    private val writes = mutableListOf<Long>()
+    private val reads = mutableListOf<String>()
+    private var live = true
+    private var failList = false
+    private var failHistory = false
+    private var reject = false
+    private var create: (Long) -> Result = { Result.Created(it, generation, "B") }
+
+    private fun next() = tasks.removeAt(0).run()
+
+    private fun bind(restored: String? = null): NativeSessionActions {
+        val owner = NativeSessionOwner(
+            repository, Executor { tasks.add(it) }, { live },
+            { if (failList) NativeSessionListResult.Failed(failure) else NativeSessionListResult.Loaded(rows) },
+            { intent ->
+                reads.add(intent.sessionId)
+                if (failHistory) SessionReadFailed(intent.fence, intent.operationToken, failure)
+                else SessionReadSucceeded(
+                    intent.fence, intent.operationToken,
+                    SessionReadSnapshot(SessionState(intent.fence, status = SessionStatus.READY), emptyList()),
+                )
+            },
+        )
+        return NativeSessionActions(
+            repository, owner, Executor { if (reject) throw RejectedExecutionException() else tasks.add(it) },
+            Executor { main.add(it) }, { live }, { writes.add(it); create(it) },
+            { result, ticket -> result.generation === generation && result.operationToken == ticket }, restored,
+        )
+    }
+
+    @Test
+    fun emptyErrorAndAbsentRestoreNeverCreateOrReadHistory() {
+        failList = true
+        val actions = bind("missing")
+        next()
+        assertEquals(Phase.Failed, actions.state.listing)
+        failList = false
+        actions.state.dispatch(Intent.RetryList)
+        next()
+        assertEquals(Phase.Ready, actions.state.listing)
+        rows.clear()
+        assertEquals(2, actions.state.catalog.rows.size)
+        actions.dispatch(Intent.RetryList)
+        next()
+        assertEquals(Phase.Empty, actions.state.listing)
+        actions.dispatch(Intent.Select("missing"))
+        assertNull(repository.state.sessionFence)
+        assertTrue(writes.isEmpty() && reads.isEmpty() && tasks.isEmpty())
+    }
+
+    @Test
+    fun explicitCreateNeedsFreshListAndSuccessfulHistory() {
+        rows.clear()
+        val actions = bind()
+        next()
+        assertTrue(writes.isEmpty())
+        actions.state.dispatch(Intent.New)
+        actions.dispatch(Intent.New)
+        assertTrue(writes.isEmpty())
+        next()
+        assertEquals(Creation.CheckingList, actions.state.creation)
+        assertNull(repository.state.sessionFence)
+        rows.add(NativeSessionRow("B", "Second", ""))
+        next()
+        assertNull(actions.state.selected)
+        assertEquals(Phase.Loading, actions.state.history)
+        failHistory = true
+        next()
+        assertEquals(Phase.Failed, actions.state.history)
+        assertNull(actions.state.selected)
+        failHistory = false
+        actions.dispatch(Intent.RetryHistory)
+        next()
+        assertEquals(Phase.Empty, actions.state.history)
+        assertEquals("B", actions.state.selected?.sessionId)
+        assertEquals(listOf("B", "B"), reads)
+        assertEquals(listOf(1L), writes)
+    }
+
+    @Test
+    fun hiddenCreationPreservesPriorSelectionAndRefreshOnlyReads() {
+        val hidden = rows.removeAt(1)
+        val actions = bind("A")
+        next()
+        next()
+        val original = requireNotNull(actions.state.selected)
+        actions.dispatch(Intent.New)
+        next()
+        next()
+        assertEquals(Creation.CreatedNotListed, actions.state.creation)
+        assertEquals(original, actions.state.selected)
+        assertEquals(original, repository.state.sessionFence)
+        assertEquals(listOf("A"), reads)
+        assertTrue(tasks.isEmpty())
+        rows.add(hidden)
+        actions.dispatch(Intent.RetryList)
+        next()
+        next()
+        assertEquals("B", actions.state.selected?.sessionId)
+        assertEquals(listOf(1L), writes)
+    }
+
+    @Test
+    fun latestChoiceWinsDuringCreateAndDuringItsList() {
+        val actions = bind()
+        next()
+        create = { actions.dispatch(Intent.Select("A")); Result.Created(it, generation, "B") }
+        actions.dispatch(Intent.New)
+        next()
+        next()
+        val first = requireNotNull(actions.state.selected)
+        create = { Result.Created(it, generation, "B") }
+        actions.dispatch(Intent.New)
+        next()
+        actions.dispatch(Intent.Select("A"))
+        next()
+        next()
+        assertEquals(first, actions.state.selected)
+        assertEquals(listOf("A", "A"), reads)
+        assertEquals(listOf(1L, 2L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun closeDuringCreateDropsResultAndQueuedPublication() {
+        val actions = bind()
+        next()
+        val observed = mutableListOf<HermesSessionActions>()
+        actions.observe { observed.add(it) }
+        create = { actions.close(); Result.Created(it, generation, "B") }
+        actions.dispatch(Intent.New)
+        next()
+        main.single().run()
+        assertTrue(actions.state.stopped && observed.isEmpty() && tasks.isEmpty())
+        assertNull(repository.state.sessionFence)
+    }
+
+    @Test
+    fun queuedCreateAndDeliveryRecheckRuntime() {
+        val actions = bind()
+        next()
+        val observed = mutableListOf<HermesSessionActions>()
+        actions.observe { observed.add(it) }
+        actions.dispatch(Intent.New)
+        live = false
+        next()
+        main.single().run()
+        assertTrue(observed.single().stopped && observed.single().catalog.rows.isEmpty())
+        assertTrue(writes.isEmpty())
+    }
+
+    @Test
+    fun rejectionAndUncertaintyAreDistinctAndNeverReplayed() {
+        val actions = bind()
+        next()
+        reject = true
+        actions.dispatch(Intent.New)
+        assertEquals(Creation.NotDispatched, actions.state.creation)
+        reject = false
+        create = { Result.Uncertain(it, generation) }
+        actions.dispatch(Intent.New)
+        next()
+        actions.dispatch(Intent.RetryList)
+        next()
+        assertEquals(Creation.Uncertain, actions.state.creation)
+        assertNull(actions.state.selected)
+        actions.close()
+        bind()
+        next()
+        assertEquals(listOf(2L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun sendStartingBeforeAdmissionBlocksSwitchAndNewWork() {
+        val actions = bind("A")
+        next()
+        next()
+        val fence = requireNotNull(actions.state.selected)
+        actions.dispatch(Intent.New)
+        next()
+        assertTrue(repository.begin(SendMessageIntent(fence, "sending", "test")))
+        next()
+        actions.dispatch(Intent.Select("B"))
+        actions.dispatch(Intent.New)
+        assertTrue(actions.state.busy && repository.state.composer.isSending)
+        assertEquals(fence, actions.state.selected)
+        assertEquals(listOf("A"), reads)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun externalReplacementDuringCreateCannotBeUndoneByItsReply() {
+        val actions = bind()
+        next()
+        create = {
+            repository.replaceSession("A", "First")
+            Result.Created(it, generation, "B")
+        }
+        actions.dispatch(Intent.New)
+        next()
+        assertEquals("A", repository.state.sessionFence?.sessionId)
+        assertNull(actions.state.selected)
+        assertTrue(tasks.isEmpty())
+    }
+}
