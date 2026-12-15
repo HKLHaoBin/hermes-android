@@ -221,6 +221,26 @@ class ProjectionContract(unittest.TestCase):
         self.assertIn('SessionReadSucceeded(fence, "overlap", idle)', TEST)
         self.assertIn('SessionReadSucceeded(fence, "reconcile", idle)', TEST)
 
+    def test_reconciliation_releases_only_the_displaced_projection_claim(self):
+        for name, result, admission in (
+            ('closeFencesOnlyReadsAlreadyBegun', 'SessionReadSucceeded(fence, "reconcile", idle)', 'after-idle'),
+            ('freshGenericStopsCannotSettleADetachedProjection', 'StopSucceeded(fence, "other-stop", stopped = true)', 'after-stop'),
+        ):
+            case = TEST.split(f'fun {name}()', 1)[1].split('@Test', 1)[0]
+            self.assertLess(case.index(result), case.index(f'repo.prepareCandidate(fence, "next", "{admission}")'))
+        self.assertIn('onlyAuthoritativeHistoryRetiresTheDetachedOwner', TEST)
+        self.assertIn('reconciliationCannotRetireNewerOrUnprojectedSends', TEST)
+        merge = PORT.split('private fun mergeSessionRead(', 1)[1].split('private fun hasNewerOperation(', 1)[0]
+        for step in ('projected != null || newer(OperationKind.SEND) || newer(OperationKind.STOP)',
+                     'activeAttachmentSend || newerConversation', 'rejectsRestoration(incoming)',
+                     'else if (omittedAttachmentDraft)', 'reconcileDetachedSend(snapshot, readSequence)',
+                     'val send = activeOperations[OperationKind.SEND] ?: return',
+                     '!send.projectionClaimed', 'send.sequence >= readSequence', 'target == send.token',
+                     'snapshot.session.running', 'activeOperations -= OperationKind.SEND',
+                     'stopTargetOperationToken == send.token', 'activeOperations -= OperationKind.STOP'):
+            self.assertIn(step, merge)
+            merge = merge.split(step, 1)[1]
+
     def test_owned_claim_installs_submitted_text(self):
         draft = PORT.split('internal fun projectTurn(', 1)[1].split('val draft = when {', 1)[1].split('}', 1)[0]
         self.assertIn('first -> intent.text', draft)

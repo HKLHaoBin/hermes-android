@@ -832,9 +832,29 @@ class InMemoryHermesUiRepository(
             } else if (omittedAttachmentDraft) {
                 // Refresh send availability without replacing the submitted text or ordered bindings.
                 current.copy(isSending = incoming.isSending, activeOperationToken = incoming.activeOperationToken)
-            } else incoming,
+            } else {
+                reconcileDetachedSend(snapshot, readSequence)
+                incoming
+            },
             lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,
         )
+    }
+
+    // Only reached when a fresh history read replaces the composer, not on a protected fallback.
+    private fun reconcileDetachedSend(snapshot: SessionReadSnapshot, readSequence: Long) {
+        val send = activeOperations[OperationKind.SEND] ?: return
+        if (!send.projectionClaimed || send.sequence >= readSequence) return
+        val target = snapshot.composer.activeOperationToken
+        if (target == send.token) return
+        // Native history can report a running turn without identifying its operation.
+        if (target == null && (snapshot.composer.isSending || snapshot.session.running ||
+                snapshot.session.status == SessionStatus.RUNNING || snapshot.session.status == SessionStatus.STOPPING)
+        ) return
+        activeOperations -= OperationKind.SEND
+        if (stopTargetOperationToken == send.token) {
+            activeOperations -= OperationKind.STOP
+            stopTargetOperationToken = null
+        }
     }
 
     private fun hasNewerOperation(readSequence: Long): Boolean =

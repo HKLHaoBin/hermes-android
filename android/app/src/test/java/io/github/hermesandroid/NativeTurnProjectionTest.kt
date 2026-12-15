@@ -21,6 +21,7 @@ import io.github.hermesandroid.ui.SendFailed
 import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SendSucceeded
 import io.github.hermesandroid.ui.SessionFence
+import io.github.hermesandroid.ui.SessionReadFailed
 import io.github.hermesandroid.ui.SessionReadSnapshot
 import io.github.hermesandroid.ui.SessionReadSucceeded
 import io.github.hermesandroid.ui.SessionState
@@ -553,7 +554,7 @@ class NativeTurnProjectionTest {
                 assertFalse(repo.begin(intent.copy()))
             }
 
-            // A fresh read can identify a different active send without replacing the old local owner.
+            // The adopted send still blocks selection until its own STOP settles.
             val fresh = SessionReadSnapshot(
                 SessionState(fence, status = SessionStatus.RUNNING, running = true),
                 composer = ComposerState(isSending = true, activeOperationToken = "other"),
@@ -561,9 +562,11 @@ class NativeTurnProjectionTest {
             assertTrue(repo.begin(ReadSessionIntent(fence, "refresh")))
             assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "refresh", fresh)))
             assertEquals(fresh.composer, repo.state.composer)
+            assertNull(repo.prepareCandidate(fence, "next", "busy"))
             assertTrue(repo.begin(StopIntent(fence, "other-stop", "other")))
             assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "other-stop", stopped = true)))
             assertFalse(repo.state.composer.isSending)
+            assertTrue(requireNotNull(repo.prepareCandidate(fence, "next", "after-stop")).isCurrent())
 
             assertTrue(repo.begin(intent.copy(operationToken = "ordinary")))
             assertTrue(repo.begin(StopIntent(fence, "ordinary-stop")))
@@ -587,11 +590,64 @@ class NativeTurnProjectionTest {
         assertTrue(repo.state.composer.isSending)
         assertEquals(intent.operationToken, repo.state.composer.activeOperationToken)
         assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
+        assertFalse(repo.begin(intent.copy()))
+        assertNull(repo.prepareCandidate(fence, "next", "overlapping"))
         assertTrue(repo.begin(ReadSessionIntent(fence, "reconcile")))
         assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "reconcile", idle)))
         assertTrue(repo.state.messages.isEmpty())
         assertEquals(ComposerState(), repo.state.composer)
         assertEquals(SessionStatus.READY, repo.state.session?.status)
+        val candidate = requireNotNull(repo.prepareCandidate(fence, "next", "after-idle"))
+        assertTrue(candidate.isCurrent())
+        assertEquals(ApplyResult.REJECTED, repo.apply(SendSucceeded(fence, intent.operationToken, history)))
+        assertTrue(repo.begin(intent.copy(text = "retry")))
+        assertFalse(candidate.isCurrent())
+    }
+
+    @Test fun onlyAuthoritativeHistoryRetiresTheDetachedOwner() = with(Fixture()) {
+        start().close()
+        val idle = SessionReadSnapshot(SessionState(fence, status = SessionStatus.READY))
+        val running = SessionState(fence, status = SessionStatus.RUNNING, running = true)
+        val same = SessionReadSnapshot(running, composer = repo.state.composer.copy())
+        assertTrue(repo.begin(ReadSessionIntent(fence, "stale")))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "failed")))
+        assertEquals(ApplyResult.REJECTED, repo.apply(SessionReadSucceeded(fence, "stale", idle)))
+        val error = HermesFeatureError(HermesErrorCode.FAILED, "read failed")
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadFailed(fence, "failed", error)))
+        assertFalse(repo.begin(intent.copy()))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "same")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "same", same)))
+        assertFalse(repo.begin(intent.copy()))
+        assertTrue(repo.begin(StopIntent(fence, "pending-stop")))
+        val late = StopSucceeded(fence, "pending-stop", stopped = true)
+        assertEquals(ApplyResult.REJECTED, repo.apply(late))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "unknown")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "unknown", SessionReadSnapshot(running))))
+        assertNull(repo.prepareCandidate(fence, "next", "unresolved"))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "idle")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "idle", idle)))
+        assertTrue(requireNotNull(repo.prepareCandidate(fence, "next", "available")).isCurrent())
+        assertTrue(repo.begin(ReadSessionIntent(fence, "reuse")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "reuse", same)))
+        assertEquals(ApplyResult.REJECTED, repo.apply(late))
+    }
+
+    @Test fun reconciliationCannotRetireNewerOrUnprojectedSends() = with(Fixture()) {
+        start().close()
+        val idle = SessionReadSnapshot(SessionState(fence, status = SessionStatus.READY))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "older")))
+        assertTrue(repo.begin(intent.copy(operationToken = "middle")))
+        val reused = intent.copy(text = "next")
+        assertTrue(repo.begin(reused))
+        val fresh = NativeTurnExchange.Admission(owner.copy(streamOwner = "next"), "reader-2")
+        requireNotNull(bind(reused, source = fresh)).close()
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "older", idle)))
+        assertFalse(repo.begin(reused.copy()))
+        val ordinary = intent.copy(operationToken = "ordinary")
+        assertTrue(repo.begin(ordinary))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "ordinary-read")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "ordinary-read", idle)))
+        assertFalse(repo.begin(ordinary.copy()))
     }
 
     @Test fun submittedEditReplacesOnlyOwnedRetainedDraft() {
