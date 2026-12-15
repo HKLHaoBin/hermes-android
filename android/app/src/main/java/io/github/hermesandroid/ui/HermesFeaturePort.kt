@@ -7,6 +7,7 @@ import io.github.hermesandroid.AttachmentIdentityKey
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentSendRequest
 import io.github.hermesandroid.ui.chat.HermesComposerAttachmentCoordinator
+import java.util.Collections
 
 /** Stable, typed error information exposed to the presentation layer. */
 enum class HermesErrorCode {
@@ -337,10 +338,24 @@ interface ConditionalSessionRepository : HermesUiRepository {
     }
 }
 
+/** Optional model-only lane. Capture the handle before dispatch, even for inline delivery.
+ * A successful prepare opts this generation into history omission handling. On loss, expiry
+ * of the caller's binding or a failed load, invalidate that exact handle, never a token.
+ */
+interface ModelInventoryRepository : HermesUiRepository {
+    fun prepareInventory(intent: ReadSessionIntent, expected: ModelRef?): Refresh?
+
+    interface Refresh {
+        /** Pass only a loaded inventory. The returned selection may differ from the expected one. */
+        fun commit(fence: SessionFence, operationToken: String, models: ModelInventoryState): Boolean
+        fun invalidate()
+    }
+}
+
 /** In-memory repository for contract tests and for adapters during integration. */
 class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
-) : ConditionalSessionRepository {
+) : ConditionalSessionRepository, ModelInventoryRepository {
     private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
     private data class OperationOwner(val token: String, val sequence: Long)
 
@@ -352,10 +367,17 @@ class InMemoryHermesUiRepository(
     private var activeOperations = emptyMap<OperationKind, OperationOwner>()
     private var lastOperationSequence = emptyMap<OperationKind, Long>()
     private var stopTargetOperationToken: String? = null
+    private var refresh: ModelInventoryRepository.Refresh? = null
+    // Null means legacy history semantics. Completion order is independent of operation begins:
+    // neither a refresh nor a confirmation may take READ ownership or reorder unrelated errors.
+    private var inventorySequence: Long? = null
+    private val confirmedAt = mutableMapOf<OperationKind, Long>()
 
+    @get:Synchronized
     override val state: HermesUiState
         get() = currentState
 
+    @get:Synchronized
     override var attachmentOwner = ComposerAttachmentOwner()
         private set
 
@@ -363,6 +385,61 @@ class InMemoryHermesUiRepository(
         attachmentOwner.coordinator.rememberDisposition(initialState.composer)
     }
 
+    private fun conflictsWithInventory(kind: OperationKind) = kind == OperationKind.SEND ||
+        kind == OperationKind.MODEL || kind == OperationKind.DEFAULT || kind == OperationKind.THINKING
+
+    private fun idleForInventory(): Boolean {
+        val session = currentState.session ?: return false
+        return currentState.connection.status == ConnectionStatus.CONNECTED &&
+            session.status == SessionStatus.READY && !session.running &&
+            !currentState.composer.isSending && currentState.composer.activeOperationToken == null &&
+            activeOperations.keys.none(::conflictsWithInventory)
+    }
+
+    @Synchronized
+    override fun prepareInventory(intent: ReadSessionIntent, expected: ModelRef?): ModelInventoryRepository.Refresh? {
+        if (!isCurrent(intent.fence) || currentState.models.currentModel != expected || !idleForInventory()) return null
+        if (inventorySequence == null) inventorySequence = 0L
+        return object : ModelInventoryRepository.Refresh {
+            override fun invalidate(): Unit = synchronized(this@InMemoryHermesUiRepository) {
+                if (refresh === this) refresh = null
+            }
+
+            override fun commit(fence: SessionFence, operationToken: String, models: ModelInventoryState): Boolean {
+                if (fence != intent.fence || operationToken != intent.operationToken ||
+                    models.isLoading || models.error != null) return false
+                // Snapshot caller collections outside the writer, then recheck exact ownership.
+                val inventory = snapshotInventory(models) ?: return false
+                return synchronized(this@InMemoryHermesUiRepository) {
+                    if (refresh !== this || !isCurrent(fence) || currentState.models.currentModel != expected ||
+                        !idleForInventory()) return false
+                    refresh = null
+                    inventorySequence = ++nextOperationSequence
+                    currentState = currentState.copy(models = inventory)
+                    true
+                }
+            }
+        }.also { refresh = it }
+    }
+
+    private fun snapshotInventory(models: ModelInventoryState): ModelInventoryState? {
+        // Match catalog bounds without assuming the selection must be an available option.
+        fun bounded(ref: ModelRef) = ref.modelId.length <= 512 && (ref.providerId?.length ?: 0) <= 256
+        if (models.availableModels.size > 4096 || models.currentModel?.let(::bounded) == false ||
+            models.defaultModel?.let(::bounded) == false) return null
+        val seen = HashSet<ModelRef>()
+        val options = models.availableModels.map { option ->
+            if (!bounded(option.ref) || option.displayName.length > 512 || !seen.add(option.ref)) return null
+            val choices = option.supportedThinkingLengths
+            // Retain immutable, producer-marked reasoning choices; detach mutable backing sets.
+            if (choices is MutableSet<*>) {
+                option.copy(supportedThinkingLengths = Collections.unmodifiableSet(option.supportedThinkingLengths.toSet()))
+            } else option
+        }
+        return models.copy(availableModels = Collections.unmodifiableList(options))
+    }
+
+    @Synchronized
     override fun prepareCandidate(
         original: SessionFence,
         candidateId: String,
@@ -377,15 +454,16 @@ class InMemoryHermesUiRepository(
         return object : ConditionalSessionRepository.CandidateRead {
             override val intent = ReadSessionIntent(target, token)
 
-            override fun isCurrent() = currentState.sessionFence == original &&
-                nextGeneration == target.generation - 1 &&
-                lastOperationSequence[OperationKind.SEND] == sendSequence &&
-                OperationKind.SEND !in activeOperations && !currentState.composer.isSending &&
-                currentState.composer.activeOperationToken == null
+            override fun isCurrent() = synchronized(this@InMemoryHermesUiRepository) {
+                currentState.sessionFence == original && nextGeneration == target.generation - 1 &&
+                    lastOperationSequence[OperationKind.SEND] == sendSequence &&
+                    OperationKind.SEND !in activeOperations && !currentState.composer.isSending &&
+                    currentState.composer.activeOperationToken == null
+            }
 
-            override fun commit(result: SessionReadSucceeded): Boolean {
+            override fun commit(result: SessionReadSucceeded): Boolean = synchronized(this@InMemoryHermesUiRepository) {
                 if (!isCurrent() || result.fence != target || result.operationToken != token ||
-                    result.snapshot.session.fence != target) return false
+                    result.snapshot.session.fence != target) return@synchronized false
                 val history = result.snapshot
                 val ready = HermesUiState(
                     connection = currentState.connection,
@@ -402,12 +480,15 @@ class InMemoryHermesUiRepository(
                 nextGeneration = target.generation
                 rotateSession(custody)
                 currentState = ready
-                return true
+                true
             }
         }.takeIf { it.isCurrent() }
     }
 
     private fun rotateSession(custody: ComposerAttachmentOwner) {
+        refresh = null
+        inventorySequence = null
+        confirmedAt.clear()
         attachmentOwner.coordinator.release()
         attachmentOwner = custody
         nextOperationSequence = 0L
@@ -418,11 +499,14 @@ class InMemoryHermesUiRepository(
         stopTargetOperationToken = null
     }
 
+    @Synchronized
     override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val fence = SessionFence(sessionId, ++nextGeneration)
+        val models = if (inventorySequence == null) currentState.models else ModelInventoryState()
         rotateSession(ComposerAttachmentOwner())
         currentState = currentState.copy(
+            models = models,
             session = SessionState(
                 fence = fence,
                 title = title,
@@ -439,6 +523,7 @@ class InMemoryHermesUiRepository(
         return fence
     }
 
+    @Synchronized
     override fun begin(intent: HermesFeatureIntent): Boolean {
         if (!isCurrent(intent.fence)) return false
         val kind = when (intent) {
@@ -466,6 +551,7 @@ class InMemoryHermesUiRepository(
         val owner = OperationOwner(intent.operationToken, ++nextOperationSequence)
         activeOperations += kind to owner
         lastOperationSequence += kind to owner.sequence
+        if (conflictsWithInventory(kind)) refresh = null
         if (intent is SendMessageIntent) {
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null
@@ -497,6 +583,7 @@ class InMemoryHermesUiRepository(
         return true
     }
 
+    @Synchronized
     override fun apply(result: HermesFeatureResult): ApplyResult {
         if (!isCurrent(result.fence)) return ApplyResult.STALE_SESSION
         if (!owns(result)) {
@@ -624,6 +711,10 @@ class InMemoryHermesUiRepository(
             )
             is StopFailed -> currentState.copy(lastError = result.error)
         }
+        if (result is ModelSelectionSucceeded || result is DefaultModelSucceeded || result is ThinkingLengthSucceeded) {
+            confirmedAt[resultKind(result)] = ++nextOperationSequence
+        }
+        if (result is SessionReadSucceeded && !idleForInventory()) refresh = null
         if (result is SessionReadSucceeded || result is SendResult) {
             attachmentOwner.coordinator.rememberDisposition(currentState.composer)
         }
@@ -656,6 +747,24 @@ class InMemoryHermesUiRepository(
         is StopResult -> OperationKind.STOP
     }
 
+    private fun historyModels(incoming: ModelInventoryState, readSequence: Long): ModelInventoryState {
+        val installed = currentState.models
+        val published = inventorySequence
+        // History has no presence bit. In a bound generation only the refresh lane can
+        // explicitly clear to the all-default value; ordinary message reads omit models.
+        if (published != null && (published > readSequence || incoming == ModelInventoryState())) return installed
+        fun retain(kind: OperationKind) = (lastOperationSequence[kind] ?: -1L) > readSequence ||
+            (published != null && (kind in activeOperations || (confirmedAt[kind] ?: -1L) > readSequence))
+        val merged = incoming.copy(
+            currentModel = if (retain(OperationKind.MODEL)) installed.currentModel else incoming.currentModel,
+            defaultModel = if (retain(OperationKind.DEFAULT)) installed.defaultModel else incoming.defaultModel,
+            thinkingLength = if (retain(OperationKind.THINKING)) installed.thinkingLength else incoming.thinkingLength,
+        )
+        // Retire on the transition itself: an A -> B -> A history sequence must not revive A.
+        if (refresh != null && merged != installed) refresh = null
+        return merged
+    }
+
     private fun mergeSessionRead(snapshot: SessionReadSnapshot, readSequence: Long): HermesUiState {
         fun newer(kind: OperationKind) = (lastOperationSequence[kind] ?: -1L) > readSequence
         val newerConversation = newer(OperationKind.SEND) || newer(OperationKind.STOP)
@@ -676,11 +785,7 @@ class InMemoryHermesUiRepository(
                 running = if (newerConversation) currentSession?.running ?: snapshot.session.running else snapshot.session.running,
             ),
             messages = if (newerConversation) currentState.messages else snapshot.messages,
-            models = snapshot.models.copy(
-                currentModel = if (newer(OperationKind.MODEL)) currentState.models.currentModel else snapshot.models.currentModel,
-                defaultModel = if (newer(OperationKind.DEFAULT)) currentState.models.defaultModel else snapshot.models.defaultModel,
-                thinkingLength = if (newer(OperationKind.THINKING)) currentState.models.thinkingLength else snapshot.models.thinkingLength,
-            ),
+            models = historyModels(snapshot.models, readSequence),
             contextUsage = snapshot.contextUsage,
             workspace = snapshot.workspace,
             terminal = snapshot.terminal,
