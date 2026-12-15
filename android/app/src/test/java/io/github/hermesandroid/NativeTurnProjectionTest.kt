@@ -36,14 +36,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativeTurnProjectionTest {
-    private class Fixture {
+    private class Fixture(retainedDraft: String? = null) {
         val fence = SessionFence("session", 3L)
         val intent = SendMessageIntent(fence, "send", "question")
         val owner = NativeTurnOwner(fence, intent.operationToken, "local")
         val admission = NativeTurnExchange.Admission(owner, "reader")
         val history = MessageState("old", MessageRole.ASSISTANT, "previous", MessageStatus.STREAMING)
         val repo = InMemoryHermesUiRepository(HermesUiState(
-            session = SessionState(fence), messages = listOf(history), composer = ComposerState(intent.text),
+            session = SessionState(fence), messages = listOf(history), composer = ComposerState(retainedDraft ?: intent.text),
         ))
         val lane = ConcurrentLinkedQueue<() -> Unit>()
         var live = true
@@ -53,7 +53,11 @@ class NativeTurnProjectionTest {
         lateinit var reduced: NativeTurn
         lateinit var offer: (NativeTurn) -> Unit
 
-        fun bind(send: SendMessageIntent = intent, failImmediately: Boolean = false): NativeTurnProjection? {
+        fun bind(
+            send: SendMessageIntent = intent,
+            failImmediately: Boolean = false,
+            source: NativeTurnExchange.Admission = admission,
+        ): NativeTurnProjection? {
             val reader = NativeTurnProjection.Reader({ initial, callback ->
                 assertFalse(Thread.holdsLock(repo))
                 reduced = initial
@@ -63,7 +67,7 @@ class NativeTurnProjectionTest {
                 assertFalse(Thread.holdsLock(repo))
                 closes++
             })
-            return NativeTurnProjection.bind(repo, send, admission, reader, { live }, { sameEdit },
+            return NativeTurnProjection.bind(repo, send, source, reader, { live }, { sameEdit },
                 { lane.add(it) }, { changes++ })
         }
 
@@ -215,6 +219,87 @@ class NativeTurnProjectionTest {
             assertSame(before, repo.state)
             assertEquals(0, changes)
             assertEquals(1, closes)
+        }
+    }
+
+    @Test fun oldStopCannotFollowReusedSendTokenAfterClose() = with(Fixture()) {
+        val original = start()
+        val oldStop = StopIntent(fence, "stop", intent.operationToken)
+        assertTrue(repo.begin(oldStop))
+        original.close()
+        assertTrue(repo.begin(intent.copy(operationToken = "middle")))
+        val reused = intent.copy(text = "successor")
+        assertTrue(repo.begin(reused))
+        val fresh = NativeTurnExchange.Admission(owner.copy(streamOwner = "next"), "next-reader")
+        val successor = requireNotNull(bind(reused, source = fresh))
+        val before = repo.state
+        successor.stopUncertain(oldStop)
+        assertSame(before, repo.state)
+        assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
+        val currentStop = oldStop.copy()
+        assertTrue(repo.begin(currentStop))
+        successor.stopUncertain(currentStop)
+        assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+        successor.close()
+    }
+
+    @Test fun queuedOldCloseCannotDiscardSuccessorStop() = with(Fixture()) {
+        start()
+        assertTrue(repo.begin(intent.copy(operationToken = "middle")))
+        val reused = intent.copy()
+        assertTrue(repo.begin(reused))
+        val fresh = NativeTurnExchange.Admission(owner.copy(streamOwner = "new"), "new-reader")
+        val successor = requireNotNull(bind(reused, source = fresh))
+        val stop = StopIntent(fence, "new-stop", reused.operationToken)
+        assertTrue(repo.begin(stop))
+        drain()
+        successor.stopUncertain(stop)
+        assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+        successor.close()
+    }
+
+    @Test fun closeFencesOnlyReadsAlreadyBegun() = with(Fixture()) {
+        val binding = start()
+        emit(NativeTurnEvent.Delta(0, "partial"))
+        drain()
+        assertTrue(repo.begin(ReadSessionIntent(fence, "overlap")))
+        val idle = SessionReadSnapshot(SessionState(fence, status = SessionStatus.READY))
+        val before = repo.state
+        binding.close()
+        assertSame(before, repo.state)
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "overlap", idle)))
+        assertEquals(before.messages, repo.state.messages)
+        assertEquals(before.composer, repo.state.composer)
+        assertTrue(repo.state.composer.isSending)
+        assertEquals(intent.operationToken, repo.state.composer.activeOperationToken)
+        assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
+        assertTrue(repo.begin(ReadSessionIntent(fence, "reconcile")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "reconcile", idle)))
+        assertTrue(repo.state.messages.isEmpty())
+        assertEquals(ComposerState(), repo.state.composer)
+        assertEquals(SessionStatus.READY, repo.state.session?.status)
+    }
+
+    @Test fun submittedEditReplacesOnlyOwnedRetainedDraft() {
+        for (event in listOf(NativeTurnEvent.Failed, NativeTurnEvent.Interrupted, NativeTurnEvent.Completed())) {
+            with(Fixture(retainedDraft = "old")) {
+                repo.attachmentOwner.coordinator.editedText = intent.text
+                start()
+                assertEquals(intent.text, repo.state.composer.draftText)
+                emit(event)
+                drain()
+                repo.attachmentOwner.coordinator.editedText = null
+                val expected = if (event is NativeTurnEvent.Completed) "" else intent.text
+                assertEquals(expected, repo.attachmentOwner.coordinator.draftText(repo.state.composer))
+            }
+        }
+        with(Fixture(retainedDraft = "newer")) {
+            sameEdit = false
+            start()
+            assertEquals("newer", repo.state.composer.draftText)
+            emit(NativeTurnEvent.Completed())
+            drain()
+            assertEquals("newer", repo.state.composer.draftText)
         }
     }
 

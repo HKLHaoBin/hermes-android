@@ -652,7 +652,7 @@ class InMemoryHermesUiRepository(
         val failed = turn.assistant.status == MessageStatus.FAILED
         val draft = when {
             !ownsDraft || attachmentOwner.coordinator.operation != null -> composer.draftText
-            first && composer.draftText.isEmpty() -> intent.text
+            first -> intent.text
             complete && composer.draftText == intent.text -> ""
             else -> composer.draftText
         }
@@ -667,21 +667,23 @@ class InMemoryHermesUiRepository(
             ),
         )
         if (!turn.running) {
-            projected = null
+            detachTurn(slot)
             activeOperations -= OperationKind.SEND
-            if (stopTargetOperationToken == send.token) {
-                activeOperations -= OperationKind.STOP
-                stopTargetOperationToken = null
-            }
-            // A history request started mid-stream may arrive after this terminal snapshot.
-            val settled = ++nextOperationSequence
-            lastOperationSequence += OperationKind.SEND to settled
         }
         return true
     }
 
     internal fun detachTurn(slot: TurnSlot) {
-        if (projected === slot) projected = null
+        if (projected !== slot) return
+        projected = null
+        if (stopTargetOperationToken == slot.owner.operationToken) {
+            activeOperations -= OperationKind.STOP
+            stopTargetOperationToken = null
+        }
+        // Fence overlapping reads on both local close and terminal delivery. Only a
+        // terminal turn retires SEND; a later explicit read can reconcile local close.
+        val boundary = ++nextOperationSequence
+        lastOperationSequence += OperationKind.SEND to boundary
     }
 
     private fun owns(result: HermesFeatureResult): Boolean {

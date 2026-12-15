@@ -47,7 +47,35 @@ class ProjectionContract(unittest.TestCase):
         self.assertLess(hook.index('if (!turn.running)'), hook.index('activeOperations -= OperationKind.SEND'))
         self.assertNotRegex(hook, r'\.finish\(|\.release\(|SendSucceeded\(|\.text\s*\+')
         self.assertIn('val newerConversation = projected != null ||', PORT)
-        self.assertIn('lastOperationSequence += OperationKind.SEND to settled', hook)
+        self.assertIn('detachTurn(slot)', hook.split('if (!turn.running)', 1)[1])
+
+    def test_detach_retires_only_the_matching_stop(self):
+        detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
+        self.assertIn('if (projected !== slot) return', detach)
+        self.assertLess(detach.index('projected !== slot'), detach.index('projected = null'))
+        self.assertIn('if (stopTargetOperationToken == slot.owner.operationToken)', detach)
+        self.assertIn('activeOperations -= OperationKind.STOP', detach)
+        self.assertIn('stopTargetOperationToken = null', detach)
+        self.assertNotIn('activeOperations -= OperationKind.SEND', detach)
+        self.assertNotIn('currentState =', detach)
+        for marker in ('successor.stopUncertain(oldStop)', 'successor.stopUncertain(currentStop)',
+                       'queuedOldCloseCannotDiscardSuccessorStop'):
+            self.assertIn(marker, TEST)
+
+    def test_close_advances_read_fence(self):
+        detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
+        self.assertIn('val boundary = ++nextOperationSequence', detach)
+        self.assertIn('lastOperationSequence += OperationKind.SEND to boundary', detach)
+        self.assertIn('SessionReadSucceeded(fence, "overlap", idle)', TEST)
+        self.assertIn('SessionReadSucceeded(fence, "reconcile", idle)', TEST)
+
+    def test_owned_claim_installs_submitted_text(self):
+        draft = PORT.split('internal fun projectTurn(', 1)[1].split('val draft = when {', 1)[1].split('}', 1)[0]
+        self.assertIn('first -> intent.text', draft)
+        self.assertLess(draft.index('!ownsDraft || attachmentOwner.coordinator.operation != null'),
+                        draft.index('first -> intent.text'))
+        self.assertIn('Fixture(retainedDraft = "old")', TEST)
+        self.assertIn('Fixture(retainedDraft = "newer")', TEST)
 
     def test_fixtures_drive_real_repository_and_reducer(self):
         for marker in ('InMemoryHermesUiRepository(', 'NativeTurnProjection.bind(', 'repo.begin(intent)',
