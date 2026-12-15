@@ -3,6 +3,8 @@ package io.github.hermesandroid
 import io.github.hermesandroid.ui.ApplyResult
 import io.github.hermesandroid.ui.AttachmentOperationBinding
 import io.github.hermesandroid.ui.ComposerState
+import io.github.hermesandroid.ui.HermesErrorCode
+import io.github.hermesandroid.ui.HermesFeatureError
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.InMemoryHermesUiRepository
 import io.github.hermesandroid.ui.MessageRole
@@ -15,6 +17,7 @@ import io.github.hermesandroid.ui.NativeTurnEvent
 import io.github.hermesandroid.ui.NativeTurnOwner
 import io.github.hermesandroid.ui.ReadSessionIntent
 import io.github.hermesandroid.ui.SelectModelIntent
+import io.github.hermesandroid.ui.SendFailed
 import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SendSucceeded
 import io.github.hermesandroid.ui.SessionFence
@@ -239,6 +242,18 @@ class NativeTurnProjectionTest {
         }
     }
 
+    @Test fun failedPreBindSendCannotPassStopToImmediateRetry() = with(Fixture()) {
+        assertTrue(repo.begin(intent))
+        val oldStop = StopIntent(fence, "stop", intent.operationToken)
+        assertTrue(repo.begin(oldStop))
+        val error = HermesFeatureError(HermesErrorCode.FAILED, "send failed")
+        assertEquals(ApplyResult.APPLIED, repo.apply(SendFailed(fence, intent.operationToken, error)))
+        assertNull(repo.state.composer.activeOperationToken)
+        assertFalse(repo.state.composer.isSending)
+        assertEquals(intent.text, repo.state.composer.draftText)
+        assertSuccessorOwnsStop(oldStop)
+    }
+
     @Test fun rejectedReplacementPreservesPreBindStop() = with(Fixture()) {
         assertTrue(repo.begin(intent))
         val stop = StopIntent(fence, "stop", intent.operationToken)
@@ -253,6 +268,10 @@ class NativeTurnProjectionTest {
 
     private fun Fixture.assertStopRetiredOnReuse(oldStop: StopIntent) {
         assertTrue(repo.begin(intent.copy(operationToken = "middle")))
+        assertSuccessorOwnsStop(oldStop)
+    }
+
+    private fun Fixture.assertSuccessorOwnsStop(oldStop: StopIntent) {
         val reused = intent.copy(text = "successor")
         assertTrue(repo.begin(reused))
         val fresh = NativeTurnExchange.Admission(owner.copy(streamOwner = "next"), "next-reader")

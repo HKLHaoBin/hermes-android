@@ -416,13 +416,11 @@ class InMemoryHermesUiRepository(
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
             stopTargetOperationToken = intent.targetOperationToken ?: currentSend
         }
+        // No earlier STOP can belong to this newly admitted send, even when a failed
+        // send already released its owner and the retry reuses its token.
         if (intent is SendMessageIntent) {
-            // STOP belongs to the outgoing send even before bind or after local detach.
-            val outgoing = activeOperations[OperationKind.SEND]
-            if (outgoing != null && stopTargetOperationToken == outgoing.token) {
-                activeOperations -= OperationKind.STOP
-                stopTargetOperationToken = null
-            }
+            activeOperations -= OperationKind.STOP
+            stopTargetOperationToken = null
         }
         // Keep exact request identity only for plain sends and stops, never prepared files.
         val request = when {
