@@ -34,6 +34,12 @@ internal class NativeSessionActions(
 ) : AutoCloseable {
     private class Candidate(val id: String, val original: SessionFence?, val created: Boolean)
 
+    // Only the worker settles an admitted write. A newer choice can revoke selection independently.
+    private class PendingCreate(val ticket: Long, val original: SessionFence?) {
+        var maySelect = true
+    }
+
+    private var pendingCreate: PendingCreate? = null
     private var candidate: Candidate? = null
     private var operation = 0L
     private var creation = Creation.Idle
@@ -66,7 +72,7 @@ internal class NativeSessionActions(
     }
 
     private fun canCreate(read: NativeSessionOwner.State) =
-        creation != Creation.Creating && read.listing != ReadPhase.Loading &&
+        pendingCreate == null && read.listing != ReadPhase.Loading &&
             (creation != Creation.Uncertain || reconciledOperation == operation)
 
     val state: HermesSessionActions get() = synchronized(repository) {
@@ -77,7 +83,7 @@ internal class NativeSessionActions(
         val shown = catalog
         val enabled = !stopped && !busy()
         val allowNew = enabled && canCreate(read)
-        val allowRefresh = enabled && creation != Creation.Creating && read.listing != ReadPhase.Loading
+        val allowRefresh = enabled && pendingCreate == null && read.listing != ReadPhase.Loading
         HermesSessionActions(
             catalog = if (stopped) Catalog(emptyList()) else catalog,
             selected = read.selected?.takeIf { history == Phase.Ready || history == Phase.Empty },
@@ -122,10 +128,12 @@ internal class NativeSessionActions(
     }
 
     fun repositoryChanged() = synchronized(repository) {
+        pendingCreate?.let { write ->
+            if (busy() || write.original != repository.state.sessionFence) write.maySelect = false
+        }
         if (busy() || candidate?.let { it.original != repository.state.sessionFence } == true) {
             if (candidate?.created == true) creation = Creation.CreatedUnverified
             candidate = null
-            if (creation == Creation.Creating) creation = Creation.Uncertain
         }
         publish()
     }
@@ -170,7 +178,7 @@ internal class NativeSessionActions(
         if (stopped() || busy()) return@synchronized
         val read = owner.state
         when (intent) {
-            Intent.RetryList -> if (creation != Creation.Creating && read.listing != ReadPhase.Loading) {
+            Intent.RetryList -> if (pendingCreate == null && read.listing != ReadPhase.Loading) {
                 reconciledOperation = null
                 reconciling = if (creation == Creation.Uncertain) operation else null
                 owner.refreshList()
@@ -195,18 +203,22 @@ internal class NativeSessionActions(
 
     private fun retireChoice() {
         candidate = null
-        if (creation != Creation.Uncertain) creation = Creation.Idle
+        pendingCreate?.maySelect = false
+        if (pendingCreate == null && creation != Creation.Uncertain) creation = Creation.Idle
     }
 
-    private fun owns(ticket: Long) = !stopped() && creation == Creation.Creating && ticket == operation
+    private fun owns(ticket: Long) = !stopped() && pendingCreate?.ticket == ticket
 
     private fun startCreate(ticket: Long, original: SessionFence?) {
+        val write = PendingCreate(ticket, original)
+        pendingCreate = write
         creation = Creation.Creating
         try {
             worker.execute {
                 synchronized(repository) {
                     if (!owns(ticket)) return@execute
-                    if (busy() || original != repository.state.sessionFence) {
+                    if (!write.maySelect || busy() || original != repository.state.sessionFence) {
+                        pendingCreate = null
                         creation = Creation.NotDispatched
                         publish()
                         return@execute
@@ -215,12 +227,13 @@ internal class NativeSessionActions(
                 val result = try { create(ticket) } catch (_: Exception) { null }
                 synchronized(repository) {
                     if (!owns(ticket)) return@execute
+                    pendingCreate = null
                     when {
                         result == null || !isCurrent(result, ticket) -> creation = Creation.Uncertain
                         result is Result.NotDispatched -> creation = Creation.NotDispatched
                         result is Result.Uncertain -> creation = Creation.Uncertain
                         result is Result.Created -> {
-                            if (busy() || original != repository.state.sessionFence) {
+                            if (!write.maySelect || busy() || original != repository.state.sessionFence) {
                                 creation = Creation.CreatedUnverified
                             } else {
                                 creation = Creation.CheckingList
@@ -233,6 +246,7 @@ internal class NativeSessionActions(
                 }
             }
         } catch (_: Exception) {
+            pendingCreate = null
             creation = Creation.NotDispatched
         }
         publish()

@@ -61,6 +61,27 @@ class SessionActionsTests(unittest.TestCase):
         self.assertIn("read.listing == ReadPhase.Ready || read.listing == ReadPhase.Empty", read)
         self.assertIn("reconciledOperation = operation", read)
 
+    def test_retiring_selection_does_not_release_a_dispatched_write(self):
+        actions = source("NativeSessionActions.kt")
+        retire = actions.split("private fun retireChoice()", 1)[1].split("private fun owns", 1)[0]
+        self.assertIn("pendingCreate?.maySelect = false", retire)
+        self.assertIn("pendingCreate == null && creation != Creation.Uncertain", retire)
+        self.assertIn("!stopped() && pendingCreate?.ticket == ticket", actions)
+        worker = actions.split("worker.execute {", 1)[1].split("override fun close", 1)[0]
+        before, after = worker.split("create(ticket)")
+        for side in (before, after):
+            self.assertIn("!write.maySelect || busy() || original != repository.state.sessionFence", side)
+        self.assertIn("if (!owns(ticket)) return@execute pendingCreate = null when", after)
+
+    def test_send_cannot_release_create_or_start_early_reconciliation(self):
+        actions = source("NativeSessionActions.kt")
+        changed = actions.split("fun repositoryChanged()", 1)[1].split("private fun onRead", 1)[0]
+        self.assertNotIn("creation = Creation.Uncertain", changed)
+        self.assertIn("write.maySelect = false", changed)
+        self.assertIn("private fun canCreate(read: NativeSessionOwner.State) = pendingCreate == null", actions)
+        self.assertIn("val allowRefresh = enabled && pendingCreate == null", actions)
+        self.assertIn("Intent.RetryList -> if (pendingCreate == null", actions)
+
     def test_binding_uses_existing_owner_and_worker_only_creator(self):
         actions = source("NativeSessionActions.kt")
         binding = actions.split("fun bind(", 1)[1]

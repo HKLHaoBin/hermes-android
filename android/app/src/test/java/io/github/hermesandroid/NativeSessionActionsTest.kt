@@ -1,9 +1,11 @@
 package io.github.hermesandroid
 
 import io.github.hermesandroid.NativeSessionCreator.Result
+import io.github.hermesandroid.ui.ApplyResult
 import io.github.hermesandroid.ui.HermesErrorCode
 import io.github.hermesandroid.ui.HermesFeatureError
 import io.github.hermesandroid.ui.InMemoryHermesUiRepository
+import io.github.hermesandroid.ui.SendFailed
 import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SessionReadFailed
 import io.github.hermesandroid.ui.SessionReadSnapshot
@@ -227,6 +229,111 @@ class NativeSessionActionsTest {
         assertEquals(Phase.Empty, actions.state.listing)
         assertEquals(Creation.Uncertain, actions.state.creation)
         assertTrue(actions.state.canCreate && !actions.state.canSelect)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun selectingDuringDispatchedCreateKeepsUncertaintyUntilLaterRefresh() {
+        val actions = bind()
+        next()
+        val published = mutableListOf<HermesSessionActions>()
+        actions.observe { published.add(it) }
+        create = { ticket ->
+            actions.dispatch(Intent.Select("A"))
+            next() // Finish the chosen history before the write returns.
+            main.removeAt(0).run()
+            val during = published.last()
+            assertEquals("A", during.selected?.sessionId)
+            assertEquals(Creation.Creating, during.creation)
+            assertTrue(!during.canCreate)
+            during.dispatch(Intent.New)
+            actions.dispatch(Intent.New)
+            assertTrue(tasks.isEmpty())
+            Result.Uncertain(ticket, generation)
+        }
+        actions.dispatch(Intent.New)
+        next()
+        main.removeAt(0).run()
+        val settled = published.last()
+        assertEquals(Creation.Uncertain, settled.creation)
+        assertTrue(!settled.canCreate)
+        actions.dispatch(Intent.New)
+        assertTrue(tasks.isEmpty())
+        settled.dispatch(Intent.RetryList)
+        next()
+        main.removeAt(0).run()
+        assertTrue(published.last().canCreate)
+        assertEquals("A", published.last().selected?.sessionId)
+        assertEquals(listOf(1L), writes)
+    }
+
+    @Test
+    fun historyRetrySupersedesAutoSelectionEvenWithoutChangingTheFence() {
+        failHistory = true
+        val actions = bind("A")
+        next()
+        next()
+        val original = requireNotNull(repository.state.sessionFence)
+        assertEquals(Phase.Failed, actions.state.history)
+        failHistory = false
+        create = { ticket ->
+            actions.dispatch(Intent.RetryHistory)
+            next()
+            assertEquals(original, actions.state.selected)
+            assertTrue(!actions.state.canCreate)
+            actions.dispatch(Intent.New)
+            assertTrue(tasks.isEmpty())
+            Result.Created(ticket, generation, "B")
+        }
+        actions.dispatch(Intent.New)
+        next()
+        assertEquals(Creation.CreatedUnverified, actions.state.creation)
+        assertEquals(original, actions.state.selected)
+        assertEquals(listOf("A", "A"), reads)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun completedSendCannotAuthorizeRefreshBeforeCreateSettles() {
+        val actions = bind("A")
+        next()
+        next()
+        val original = requireNotNull(actions.state.selected)
+        val published = mutableListOf<HermesSessionActions>()
+        actions.observe { published.add(it) }
+        create = { ticket ->
+            synchronized(repository) {
+                assertTrue(repository.begin(SendMessageIntent(original, "sending", "test")))
+                actions.repositoryChanged()
+                assertTrue(actions.state.busy)
+                assertEquals(ApplyResult.APPLIED, repository.apply(SendFailed(original, "sending", failure)))
+                actions.repositoryChanged()
+            }
+            main.removeAt(0).run()
+            val during = published.last()
+            assertTrue(!during.busy && !during.canCreate)
+            assertEquals(Creation.Creating, during.creation)
+            during.dispatch(Intent.RetryList)
+            actions.dispatch(Intent.RetryList)
+            actions.dispatch(Intent.New)
+            assertTrue(tasks.isEmpty())
+            Result.Uncertain(ticket, generation)
+        }
+        actions.dispatch(Intent.New)
+        next()
+        main.removeAt(0).run()
+        assertEquals(Creation.Uncertain, published.last().creation)
+        assertTrue(!published.last().canCreate)
+        published.first().dispatch(Intent.RetryList)
+        actions.dispatch(Intent.New)
+        assertTrue(tasks.isEmpty())
+        actions.dispatch(Intent.RetryList)
+        assertTrue(!actions.state.canCreate)
+        next()
+        main.removeAt(0).run()
+        assertTrue(published.last().canCreate)
+        assertEquals(original, published.last().selected)
+        assertEquals(listOf(1L), writes)
         assertTrue(tasks.isEmpty())
     }
 
