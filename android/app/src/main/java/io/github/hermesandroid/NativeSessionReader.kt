@@ -330,7 +330,7 @@ private fun Map<*, *>.array(key: String): List<*> = this[key] as List<*>
 
 /** Strict, bounded JSON for the guarded reads. Android JSONObject accepts ambiguous keys and
  * non-JSON syntax, and the local JVM test classpath has no JSON implementation. */
-private class SessionJson(private val source: String) {
+internal class SessionJson(private val source: String) {
     private var pos = 0
     private var remaining = 100_000
 
