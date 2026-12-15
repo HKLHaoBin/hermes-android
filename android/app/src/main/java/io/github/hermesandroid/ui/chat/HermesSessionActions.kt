@@ -42,8 +42,11 @@ class HermesSessionActions internal constructor(
     val creation: Creation,
     val stopped: Boolean,
     val busy: Boolean,
+    internal val canCreate: Boolean,
     val dispatch: (Intent) -> Unit,
 ) {
+    internal val canSelect: Boolean get() = !stopped && !busy && listing == Phase.Ready
+
     class Row internal constructor(val id: String, val title: String)
     class Catalog internal constructor(rows: List<Row>) {
         val rows: List<Row> = Collections.unmodifiableList(ArrayList(rows))
@@ -100,14 +103,14 @@ internal fun SessionEntry(input: HermesSessionActions, surface: Color) {
                 }
             }
             item {
-                SessionButton("New session", "new", enabled && !reading && !creating, surface) {
+                SessionButton("New session", "new", input.canCreate, surface) {
                     input.dispatch(Intent.New)
                 }
             }
             itemsIndexed(input.catalog.rows, key = { _, row -> row.id }) { index, row ->
                 val prefix = if (input.selected?.sessionId == row.id) "Current: " else ""
                 val title = row.title.ifBlank { "Untitled" }
-                SessionButton("$prefix${index + 1}. $title", "row-$index", enabled && input.listing != Phase.Failed, surface) {
+                SessionButton("$prefix${index + 1}. $title", "row-$index", input.canSelect, surface) {
                     input.dispatch(Intent.Select(row.id))
                 }
             }

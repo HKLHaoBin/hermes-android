@@ -37,6 +37,30 @@ class SessionActionsTests(unittest.TestCase):
             self.assertEqual(entry.count(f"input.dispatch(Intent.{intent})"), 1)
         self.assertNotRegex(entry, r"NativeSession|HermesRuntime|rememberSaveable|LaunchedEffect|HttpURLConnection")
 
+    def test_cached_rows_are_disabled_and_rejected_until_ready(self):
+        actions = source("NativeSessionActions.kt")
+        select = actions.split("is Intent.Select ->", 1)[1].split("owner.select(intent.id)", 1)[0]
+        self.assertIn("read.listing != ReadPhase.Ready", select)
+        entry = source("ui/chat/HermesSessionActions.kt")
+        self.assertIn("!stopped && !busy && listing == Phase.Ready", entry)
+        self.assertIn('"row-$index", input.canSelect, surface)', entry)
+
+    def test_new_requires_explicit_fresh_reconciliation_after_uncertainty(self):
+        actions = source("NativeSessionActions.kt")
+        entry = source("ui/chat/HermesSessionActions.kt")
+        self.assertIn('"new", input.canCreate, surface)', entry)
+        self.assertIn("val allowNew = enabled && canCreate(read)", actions)
+        self.assertIn("canCreate = allowNew,", actions)
+        self.assertIn("ticket == operation && shown === catalog", actions)
+        self.assertIn("Intent.New -> if (canCreate(read))", actions)
+        self.assertIn("creation != Creation.Uncertain || reconciledOperation == operation", actions)
+        retry = actions.split("Intent.RetryList ->", 1)[1].split("Intent.RetryHistory ->", 1)[0]
+        self.assertIn("reconciling = if (creation == Creation.Uncertain) operation else null", retry)
+        read = actions.split("private fun onRead(", 1)[1].split("fun dispatch(", 1)[0]
+        self.assertIn("fresh && reconciling == operation", read)
+        self.assertIn("read.listing == ReadPhase.Ready || read.listing == ReadPhase.Empty", read)
+        self.assertIn("reconciledOperation = operation", read)
+
     def test_binding_uses_existing_owner_and_worker_only_creator(self):
         actions = source("NativeSessionActions.kt")
         binding = actions.split("fun bind(", 1)[1]

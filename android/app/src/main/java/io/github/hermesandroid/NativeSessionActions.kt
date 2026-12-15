@@ -37,6 +37,8 @@ internal class NativeSessionActions(
     private var candidate: Candidate? = null
     private var operation = 0L
     private var creation = Creation.Idle
+    private var reconciling: Long? = null
+    private var reconciledOperation: Long? = null
     private var source: NativeSessionOwner.Catalog? = null
     private var catalog = Catalog(emptyList())
     private var observer: ((HermesSessionActions) -> Unit)? = null
@@ -63,10 +65,19 @@ internal class NativeSessionActions(
             current.session?.status == SessionStatus.STOPPING
     }
 
+    private fun canCreate(read: NativeSessionOwner.State) =
+        creation != Creation.Creating && read.listing != ReadPhase.Loading &&
+            (creation != Creation.Uncertain || reconciledOperation == operation)
+
     val state: HermesSessionActions get() = synchronized(repository) {
         val read = owner.state
         val stopped = stopped()
         val history = if (stopped) Phase.Idle else read.history.presentation()
+        val ticket = operation
+        val shown = catalog
+        val enabled = !stopped && !busy()
+        val allowNew = enabled && canCreate(read)
+        val allowRefresh = enabled && creation != Creation.Creating && read.listing != ReadPhase.Loading
         HermesSessionActions(
             catalog = if (stopped) Catalog(emptyList()) else catalog,
             selected = read.selected?.takeIf { history == Phase.Ready || history == Phase.Empty },
@@ -75,7 +86,18 @@ internal class NativeSessionActions(
             creation = if (stopped) Creation.Idle else creation,
             stopped = stopped,
             busy = busy(),
-            dispatch = ::dispatch,
+            canCreate = allowNew,
+            dispatch = { intent ->
+                synchronized(repository) {
+                    // A retained callback must not turn into a fresh action after reconciliation.
+                    val current = ticket == operation && shown === catalog
+                    when {
+                        intent == Intent.New && !(current && allowNew) -> Unit
+                        intent == Intent.RetryList && !(current && allowRefresh) -> Unit
+                        else -> dispatch(intent)
+                    }
+                }
+            },
         )
     }
 
@@ -116,6 +138,12 @@ internal class NativeSessionActions(
             source = read.catalog
             catalog = Catalog(read.catalog.rows.map { Row(it.sessionId, it.title.take(120)) })
         }
+        // A new catalog settles the explicit read, not the outcome of the uncertain write.
+        if (fresh && reconciling == operation && creation == Creation.Uncertain && !read.stopped && live() &&
+            (read.listing == ReadPhase.Ready || read.listing == ReadPhase.Empty)) {
+            reconciledOperation = operation
+        }
+        if (read.listing != ReadPhase.Loading) reconciling = null
         val pending = candidate
         if (read.stopped) {
             candidate = null
@@ -143,6 +171,8 @@ internal class NativeSessionActions(
         val read = owner.state
         when (intent) {
             Intent.RetryList -> if (creation != Creation.Creating && read.listing != ReadPhase.Loading) {
+                reconciledOperation = null
+                reconciling = if (creation == Creation.Uncertain) operation else null
                 owner.refreshList()
             }
             Intent.RetryHistory -> if (read.selected != null && read.history is ReadPhase.Failed) {
@@ -150,12 +180,12 @@ internal class NativeSessionActions(
                 owner.refreshHistory()
             }
             is Intent.Select -> {
-                if (intent.id.length !in 1..1024 || read.listing is ReadPhase.Failed ||
+                if (intent.id.length !in 1..1024 || read.listing != ReadPhase.Ready ||
                     catalog.rows.none { it.id == intent.id }) return@synchronized
                 retireChoice() // Even a same-fence re-selection wins over a delayed create.
                 owner.select(intent.id)
             }
-            Intent.New -> if (creation != Creation.Creating && read.listing != ReadPhase.Loading) {
+            Intent.New -> if (canCreate(read)) {
                 candidate = null
                 startCreate(++operation, repository.state.sessionFence)
             }

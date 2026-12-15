@@ -131,7 +131,7 @@ class NativeSessionActionsTest {
     }
 
     @Test
-    fun latestChoiceWinsDuringCreateAndDuringItsList() {
+    fun readyChoiceWinsDuringCreateButCachedChoiceCannotOverrideItsList() {
         val actions = bind()
         next()
         create = { actions.dispatch(Intent.Select("A")); Result.Created(it, generation, "B") }
@@ -142,12 +142,91 @@ class NativeSessionActionsTest {
         create = { Result.Created(it, generation, "B") }
         actions.dispatch(Intent.New)
         next()
+        assertTrue(!actions.state.canSelect)
+        actions.dispatch(Intent.Select("A"))
+        assertEquals(first, actions.state.selected)
+        next()
+        next()
+        assertEquals("B", actions.state.selected?.sessionId)
+        assertEquals(listOf("A", "B"), reads)
+        assertEquals(listOf(1L, 2L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun failedListRetryCannotSelectRemovedCachedRow() {
+        val actions = bind("A")
+        next()
+        next()
+        val ready = actions.state
+        val original = requireNotNull(ready.selected)
+        assertTrue(ready.canSelect)
+        failList = true
+        actions.dispatch(Intent.RetryList)
+        next()
+        assertTrue(!actions.state.canSelect)
+        actions.dispatch(Intent.Select("B"))
+        rows.removeAt(1)
+        failList = false
+        actions.dispatch(Intent.RetryList)
+        assertEquals(Phase.Loading, actions.state.listing)
+        assertTrue(!actions.state.canSelect)
+        ready.dispatch(Intent.Select("B"))
+        actions.dispatch(Intent.Select("B"))
+        assertEquals(original, repository.state.sessionFence)
+        next()
+        assertTrue(actions.state.canSelect)
+        actions.dispatch(Intent.Select("B"))
+        assertEquals(original, actions.state.selected)
+        assertEquals(listOf("A"), reads)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun uncertainWriteRequiresExplicitSuccessfulListBeforeFreshNew() {
+        val actions = bind()
+        next()
+        val before = actions.state
+        create = { Result.Uncertain(it, generation) }
+        before.dispatch(Intent.New)
+        next()
+        val uncertain = actions.state
+        assertTrue(!uncertain.canCreate)
+        before.dispatch(Intent.RetryList)
+        actions.dispatch(Intent.New)
+        assertTrue(tasks.isEmpty())
         actions.dispatch(Intent.Select("A"))
         next()
+        assertTrue(!actions.state.canCreate)
+        actions.dispatch(Intent.New)
+        assertTrue(tasks.isEmpty())
+        failList = true
+        actions.dispatch(Intent.RetryList)
         next()
-        assertEquals(first, actions.state.selected)
-        assertEquals(listOf("A", "A"), reads)
+        assertEquals(Creation.Uncertain, actions.state.creation)
+        assertTrue(!actions.state.canCreate)
+        actions.dispatch(Intent.New)
+        failList = false
+        actions.dispatch(Intent.RetryList)
+        assertTrue(!actions.state.canCreate)
+        actions.dispatch(Intent.New)
+        next()
+        assertEquals(Creation.Uncertain, actions.state.creation)
+        assertTrue(actions.state.canCreate)
+        before.dispatch(Intent.New)
+        uncertain.dispatch(Intent.New)
+        assertTrue(tasks.isEmpty())
+        assertEquals(listOf(1L), writes)
+        actions.state.dispatch(Intent.New)
+        next()
         assertEquals(listOf(1L, 2L), writes)
+        assertTrue(!actions.state.canCreate)
+        rows.clear()
+        actions.state.dispatch(Intent.RetryList)
+        next()
+        assertEquals(Phase.Empty, actions.state.listing)
+        assertEquals(Creation.Uncertain, actions.state.creation)
+        assertTrue(actions.state.canCreate && !actions.state.canSelect)
         assertTrue(tasks.isEmpty())
     }
 
