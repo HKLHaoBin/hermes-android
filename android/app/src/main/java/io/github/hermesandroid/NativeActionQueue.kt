@@ -97,6 +97,29 @@ internal class NativeActionQueue(
         is StopIntent -> result is StopResult
     }
 
+    /** Opt-in model lane. ReadSessionIntent here identifies inventory, never session history. */
+    fun <I : HermesFeatureIntent, R> submitModel(
+        intent: I, begin: (I) -> Boolean, work: (I) -> NativeModelPreferences.Outcome<R>,
+        onComplete: (Outcome<NativeModelPreferences.Outcome<R>>) -> Unit,
+    ): Admission {
+        if (intent !is ReadSessionIntent && intent !is SelectModelIntent &&
+            intent !is SetDefaultModelIntent && intent !is SetThinkingLengthIntent
+        ) return Refusal.INVALID
+        return schedule(intent, begin, {
+            val outcome = work(intent)
+            val valid = when (val result = outcome.result) {
+                is NativeModelReadResult -> intent is ReadSessionIntent &&
+                    result.fence == intent.fence && result.operationToken == intent.operationToken &&
+                    outcome.write == NativeModelPreferences.Write.NONE
+                is HermesFeatureResult -> intent !is ReadSessionIntent && matches(intent, result) &&
+                    result.fence == intent.fence && result.operationToken == intent.operationToken &&
+                    (result.error == null) == (outcome.write == NativeModelPreferences.Write.CONFIRMED)
+                else -> false
+            }
+            if (valid) Outcome.Returned(outcome) else Outcome.Mismatched
+        }, onComplete)
+    }
+
     /** A receipt is for the separate turn owner, not a final send or stop result. */
     fun <I : HermesFeatureIntent> submitTurn(
         intent: I, begin: (I) -> Boolean, work: (I) -> NativeTurnExchange.Receipt,
