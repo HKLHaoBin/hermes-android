@@ -55,6 +55,7 @@ internal class NativeSessionOwner(
     private var readGeneration = 0L
     private var candidateGeneration = 0L
     private var candidateNotification: (() -> Unit)? = null
+    private var initialAdmissionHandle: ConditionalSessionRepository.InitialAdmission? = null
     private var observer: ((State) -> Unit)? = null
     private var detach: (() -> Unit)? = null
 
@@ -112,6 +113,77 @@ internal class NativeSessionOwner(
         data class Adopted(val fence: SessionFence, val history: Phase) : CandidateResult
         data class ReadFailed(val code: HermesErrorCode) : CandidateResult
         object Rejected : CandidateResult
+    }
+
+    /** Admit a created result without selecting a catalog row or replacing the repository early. */
+    fun admitInitialCandidate(
+        candidateId: String,
+        expectedSelection: SessionFence?,
+        choiceStillCurrent: () -> Boolean,
+        completion: (CandidateResult) -> Unit,
+    ): Boolean {
+        var accepted = false
+        change {
+            val port = repository as? ConditionalSessionRepository ?: return@change
+            if (candidateId.length !in 1..1024) return@change
+            val listing = listGeneration
+            val selection = readGeneration
+            fun eligible() = listing == listGeneration && selection == readGeneration &&
+                (snapshot.listing == Phase.Ready || snapshot.listing == Phase.Empty)
+            fun exact() = eligible() && snapshot.selected == expectedSelection &&
+                repository.state.sessionFence == expectedSelection && choiceStillCurrent()
+            if (!exact()) return@change
+            val ticket = ++candidateGeneration
+            val token = "native-initial-$ticket"
+            val admission = port.prepareInitialAdmission(expectedSelection, candidateId, token) ?: return@change
+            val intent = admission.intent
+            if (intent.sessionId != candidateId || intent.operationToken != token || !admission.isCurrent()) {
+                admission.invalidate()
+                return@change
+            }
+            accepted = true
+            initialAdmissionHandle = admission
+            fun admissionIsCurrent(): Boolean {
+                val current = ticket == candidateGeneration && exact() && admission.isCurrent()
+                if (!current) {
+                    admission.invalidate()
+                    if (initialAdmissionHandle === admission) initialAdmissionHandle = null
+                }
+                return current
+            }
+            val failure = SessionReadFailed(intent.fence, intent.operationToken, unavailable)
+            submit(::admissionIsCurrent, { readSession.invoke(intent) }, failure) { reply ->
+                val result = when {
+                    reply.fence != intent.fence || reply.operationToken != token -> {
+                        admission.invalidate()
+                        CandidateResult.Rejected
+                    }
+                    reply is SessionReadFailed -> {
+                        admission.invalidate()
+                        CandidateResult.ReadFailed(reply.error.code)
+                    }
+                    reply is SessionReadSucceeded && admission.commit(reply) -> {
+                        initialAdmissionHandle = null
+                        ++readGeneration
+                        val phase = if (reply.snapshot.messages.isEmpty()) Phase.Empty else Phase.Ready
+                        snapshot = snapshot.copy(selected = intent.fence, history = phase)
+                        CandidateResult.Adopted(intent.fence, phase)
+                    }
+                    else -> {
+                        admission.invalidate()
+                        CandidateResult.Rejected
+                    }
+                }
+                candidateNotification = { completion(result) }
+            }
+        }
+        return accepted
+    }
+
+    /** Cancel a first-use handle when its Actions choice is retired before completion. */
+    fun invalidateInitialAdmission() = synchronized(repository) {
+        initialAdmissionHandle?.invalidate()
+        initialAdmissionHandle = null
     }
 
     /**
@@ -255,6 +327,8 @@ internal class NativeSessionOwner(
     }
 
     private fun invalidate() {
+        initialAdmissionHandle?.invalidate()
+        initialAdmissionHandle = null
         snapshot = State(stopped = true)
         detach?.invoke()
         detach = null

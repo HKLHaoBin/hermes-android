@@ -127,7 +127,11 @@ class SessionActionsTests(unittest.TestCase):
         self.assertIn("result is Result.Uncertain -> Creation.Uncertain", after)
         self.assertIn("outcome == Creation.CreatedUnverified && result is Result.Created", after)
         self.assertIn("else -> creation = outcome", after)
-        self.assertIn("Candidate(result.sessionId, original, true, priorSelection)", after)
+        candidate = after.split("candidate = Candidate(", 1)[1].split("owner.refreshList()", 1)[0]
+        self.assertIn("result.sessionId, original, true, priorSelection", candidate)
+        self.assertIn("creatorTicket = ticket", candidate)
+        self.assertIn("createdResult = result", candidate)
+        self.assertIn("custodyRevision = write.custodyRevision", candidate)
         self.assertNotRegex(actions, r"replaceSession\(|HttpURLConnection|SendMessageIntent|SharedPreferences")
 
     def test_forgotten_prior_selection_is_not_an_empty_start(self):

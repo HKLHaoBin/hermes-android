@@ -59,10 +59,20 @@ internal class NativeSessionActions(
         val created: Boolean,
         val priorSelection: SessionFence? = null,
         val history: Phase? = null,
+        val initialAdmission: Boolean = false,
+        val creatorTicket: Long? = null,
+        val createdResult: Result.Created? = null,
+        val custodyRevision: Long? = null,
+        val historyAttempted: Boolean = false,
     )
 
     // Only the worker settles an admitted write. A newer choice can revoke selection independently.
-    private class PendingCreate(val ticket: Long, val original: SessionFence?) {
+    private class PendingCreate(
+        val ticket: Long,
+        val original: SessionFence?,
+        val priorSelection: SessionFence?,
+        val custodyRevision: Long,
+    ) {
         var maySelect = true
     }
 
@@ -90,7 +100,10 @@ internal class NativeSessionActions(
         creation = current.phase
         reconciling = null
         reconciledOperation = null
-        if (candidate?.created == true) candidate = null
+        if (candidate?.created == true) {
+            if (candidate?.initialAdmission == true) owner.invalidateInitialAdmission()
+            candidate = null
+        }
     }
 
     private fun advance(ticket: Long, phase: Creation): Boolean {
@@ -187,11 +200,23 @@ internal class NativeSessionActions(
     }
 
     fun repositoryChanged() = synchronized(repository) {
+        val custodyRevision = repository.attachmentOwner.coordinator.custodyRevision
         pendingCreate?.let { write ->
-            if (busy() || write.original != repository.state.sessionFence) write.maySelect = false
+            if (busy() || write.original != repository.state.sessionFence ||
+                write.priorSelection != owner.state.selected ||
+                write.custodyRevision != custodyRevision
+            ) {
+                write.maySelect = false
+            }
         }
-        if (busy() || candidate?.let { it.original != repository.state.sessionFence } == true) {
-            if (candidate?.created == true) creation = Creation.CreatedUnverified
+        if (busy() || candidate?.let {
+                it.created && (it.original != repository.state.sessionFence ||
+                    it.custodyRevision != null && it.custodyRevision != custodyRevision)
+            } == true) {
+            if (candidate?.created == true) {
+                if (candidate?.initialAdmission == true) owner.invalidateInitialAdmission()
+                creation = Creation.CreatedUnverified
+            }
             candidate = null
         }
         publish()
@@ -217,14 +242,19 @@ internal class NativeSessionActions(
             writes.listeners.remove(invalidate)
             candidate = null
         } else if (pending != null) {
+            val exactCreated = pending.created && pending.createdResult?.sessionId == pending.id &&
+                pending.createdResult.operationToken == pending.creatorTicket &&
+                pending.custodyRevision == repository.attachmentOwner.coordinator.custodyRevision
             when {
-                busy() || pending.original != repository.state.sessionFence || !live() -> {
+                busy() || pending.original != repository.state.sessionFence ||
+                    pending.priorSelection != owner.state.selected || !exactCreated && pending.created || !live() -> {
+                    if (pending.initialAdmission) owner.invalidateInitialAdmission()
                     candidate = null
                     if (pending.created) creation = Creation.CreatedUnverified
                 }
                 read.listing == ReadPhase.Loading && pending.history != null -> {
                     // A new listing supersedes the owner's candidate read, which then completes silently.
-                    candidate = pending.copy(history = null)
+                    candidate = if (pending.initialAdmission) pending else pending.copy(history = null)
                     creation = Creation.CheckingList
                 }
                 read.listing is ReadPhase.Failed && pending.created -> {
@@ -236,6 +266,14 @@ internal class NativeSessionActions(
                     val listed = catalog.rows.any { it.id == pending.id }
                     val original = pending.original
                     when {
+                        pending.created && pending.initialAdmission -> {
+                            // A first-use attempt is one-shot. A later list may observe the
+                            // server row, but it must not turn a failed/stale read into a second
+                            // history request or an implicit selection.
+                            owner.invalidateInitialAdmission()
+                            candidate = pending.copy(history = null)
+                            creation = Creation.CreatedUnverified
+                        }
                         listed && pending.created && original != null -> {
                             // A list can forget the selection without releasing its draft. Only
                             // an uninterrupted admission may authorize a conditional switch.
@@ -245,6 +283,12 @@ internal class NativeSessionActions(
                                 creation = Creation.CreatedUnverified
                             }
                         }
+                        pending.created && !listed && !pending.historyAttempted &&
+                            ((original == null && pending.priorSelection == null && read.selected == null) ||
+                                (original != null && pending.priorSelection == original && read.selected == original)) -> {
+                            admitInitialCreated(pending, original)
+                        }
+                        pending.created && !listed && !pending.historyAttempted -> creation = Creation.CreatedUnverified
                         pending.created && !listed -> creation = Creation.CreatedNotListed
                         else -> {
                             candidate = null
@@ -308,10 +352,10 @@ internal class NativeSessionActions(
                 val pending = candidate
                 val original = read.selected ?: return@synchronized
                 if (pending != null && pending.history == Phase.Failed) {
-                    if (read.listing == ReadPhase.Ready && pending.original == original) {
+                    if (!pending.initialAdmission && read.listing == ReadPhase.Ready && pending.original == original) {
                         admitCreated(pending, original)
                     }
-                } else if (pending?.history == null && read.history is ReadPhase.Failed) {
+                } else if (pending?.history == null && !pending.initialAdmission && read.history is ReadPhase.Failed) {
                     retireChoice()
                     owner.refreshHistory()
                 }
@@ -332,15 +376,49 @@ internal class NativeSessionActions(
     }
 
     private fun retireChoice() {
+        if (candidate?.initialAdmission == true) owner.invalidateInitialAdmission()
         candidate = null
         pendingCreate?.maySelect = false
         if (pendingCreate == null && creation != Creation.Uncertain && creation != Creation.Creating) creation = Creation.Idle
     }
 
+    private fun admitInitialCreated(pending: Candidate, original: SessionFence?) {
+        val attempt = pending.copy(history = Phase.Loading, initialAdmission = true, historyAttempted = true)
+        candidate = attempt
+        creation = Creation.CheckingList
+        fun currentChoice() = pending.priorSelection == original && candidate === attempt &&
+            writes.status === seen && !stopped() && !busy()
+        val accepted = owner.admitInitialCandidate(attempt.id, original, ::currentChoice) { result ->
+            if (!currentChoice()) return@admitInitialCandidate
+            when (result) {
+                is CandidateResult.Adopted -> { candidate = null; creation = Creation.Idle }
+                is CandidateResult.ReadFailed -> {
+                    candidate = attempt.copy(history = Phase.Failed)
+                    creation = Creation.CreatedUnverified
+                }
+                CandidateResult.Rejected -> {
+                    candidate = attempt.copy(history = null)
+                    creation = Creation.CreatedUnverified
+                }
+            }
+            publish()
+        }
+        if (!accepted && currentChoice()) {
+            candidate = attempt.copy(history = null)
+            creation = Creation.CreatedUnverified
+        }
+        publish()
+    }
+
     private fun owns(ticket: Long) = !stopped() && pendingCreate?.ticket == ticket
 
     private fun startCreate(ticket: Long, original: SessionFence?, priorSelection: SessionFence?) {
-        val write = PendingCreate(ticket, original)
+        val write = PendingCreate(
+            ticket,
+            original,
+            priorSelection,
+            repository.attachmentOwner.coordinator.custodyRevision,
+        )
         pendingCreate = write
         creation = Creation.Creating
         try {
@@ -350,7 +428,9 @@ internal class NativeSessionActions(
                         advance(ticket, Creation.NotDispatched)
                         return@execute
                     }
-                    if (!write.maySelect || busy() || original != repository.state.sessionFence) {
+                    if (!write.maySelect || busy() || original != repository.state.sessionFence ||
+                        priorSelection != owner.state.selected ||
+                        write.custodyRevision != repository.attachmentOwner.coordinator.custodyRevision) {
                         advance(ticket, Creation.NotDispatched)
                         pendingCreate = null
                         creation = Creation.NotDispatched
@@ -372,11 +452,18 @@ internal class NativeSessionActions(
                     pendingCreate = null
                     when {
                         outcome == Creation.CreatedUnverified && result is Result.Created -> {
-                            if (!write.maySelect || busy() || original != repository.state.sessionFence) {
+                            if (!write.maySelect || busy() || original != repository.state.sessionFence ||
+                                priorSelection != owner.state.selected ||
+                                write.custodyRevision != repository.attachmentOwner.coordinator.custodyRevision) {
                                 creation = Creation.CreatedUnverified
                             } else {
                                 creation = Creation.CheckingList
-                                candidate = Candidate(result.sessionId, original, true, priorSelection)
+                                candidate = Candidate(
+                                    result.sessionId, original, true, priorSelection,
+                                    creatorTicket = ticket,
+                                    createdResult = result,
+                                    custodyRevision = write.custodyRevision,
+                                )
                                 owner.refreshList()
                             }
                         }

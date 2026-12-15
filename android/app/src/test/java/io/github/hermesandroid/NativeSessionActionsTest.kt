@@ -120,6 +120,58 @@ class NativeSessionActionsTest {
     }
 
     @Test
+    fun firstUseWithNullSelectionReadsOnceAndAdoptsEmptyHistoryWithoutCatalogRow() {
+        rows.clear()
+        val actions = bind()
+        next()
+        actions.dispatch(Intent.New)
+        next()
+        assertNull(repository.state.sessionFence)
+        next()
+        next()
+        assertEquals(listOf("B"), reads)
+        assertEquals("B", actions.state.selected?.sessionId)
+        assertEquals(Phase.Empty, actions.state.history)
+        assertTrue(actions.state.catalog.rows.none { it.id == "B" })
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun firstUseReadFailurePreservesNullSelectionAndDoesNotRetryCreate() {
+        rows.clear()
+        failHistory = true
+        val actions = bind()
+        next()
+        actions.dispatch(Intent.New)
+        next()
+        next()
+        next()
+        assertNull(repository.state.sessionFence)
+        assertNull(actions.state.selected)
+        assertEquals(Phase.Failed, actions.state.history)
+        assertEquals(Creation.CreatedUnverified, actions.state.creation)
+        assertEquals(listOf("B"), reads)
+        assertEquals(listOf(1L), writes)
+        actions.dispatch(Intent.RetryHistory)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun firstUseCustodyMutationInvalidatesAdmissionBeforeHistory() {
+        rows.clear()
+        val actions = bind()
+        next()
+        actions.dispatch(Intent.New)
+        val custody = repository.attachmentOwner
+        custody.coordinator.editedText = "changed"
+        next()
+        assertNull(repository.state.sessionFence)
+        assertTrue(reads.isEmpty())
+        assertEquals(listOf(1L), writes)
+    }
+
+    @Test
     fun createdRowWithoutPriorRowKeepsDraftUntilExplicitSelection() {
         val actions = bind("A")
         next(); next()
