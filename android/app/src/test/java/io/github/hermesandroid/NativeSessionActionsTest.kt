@@ -30,6 +30,7 @@ class NativeSessionActionsTest {
     private val rows = mutableListOf(NativeSessionRow("A", "First", ""), NativeSessionRow("B", "Second", ""))
     private val failure = HermesFeatureError(HermesErrorCode.FAILED, "Unavailable")
     private val generation = NativeSessionCreator.Generation()
+    private val runtimeWrites = NativeSessionActions.RuntimeWrites()
     private val writes = mutableListOf<Long>()
     private val reads = mutableListOf<String>()
     private var live = true
@@ -40,7 +41,10 @@ class NativeSessionActionsTest {
 
     private fun next() = tasks.removeAt(0).run()
 
-    private fun bind(restored: String? = null): NativeSessionActions {
+    private fun bind(
+        restored: String? = null,
+        repository: InMemoryHermesUiRepository = this.repository,
+    ): NativeSessionActions {
         val owner = NativeSessionOwner(
             repository, Executor { tasks.add(it) }, { live },
             { if (failList) NativeSessionListResult.Failed(failure) else NativeSessionListResult.Loaded(rows) },
@@ -57,6 +61,7 @@ class NativeSessionActionsTest {
             repository, owner, Executor { if (reject) throw RejectedExecutionException() else tasks.add(it) },
             Executor { main.add(it) }, { live }, { writes.add(it); create(it) },
             { result, ticket -> result.generation === generation && result.operationToken == ticket }, restored,
+            runtimeWrites,
         )
     }
 
@@ -335,6 +340,85 @@ class NativeSessionActionsTest {
         assertEquals(original, published.last().selected)
         assertEquals(listOf(1L), writes)
         assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun replacementListFinishesBeforeOldWriteButCannotAuthorizeAnotherCreate() {
+        val original = bind()
+        next()
+        val retired = mutableListOf<HermesSessionActions>()
+        val published = mutableListOf<HermesSessionActions>()
+        original.observe { retired.add(it) }
+        lateinit var replacement: NativeSessionActions
+        create = { ticket ->
+            original.close()
+            replacement = bind(repository = InMemoryHermesUiRepository())
+            replacement.observe { published.add(it) }
+            next() // The reader completes independently while the old creator is still running.
+            while (main.isNotEmpty()) main.removeAt(0).run()
+            val during = published.last()
+            assertEquals(Phase.Ready, during.listing)
+            assertEquals(Creation.Creating, during.creation)
+            assertTrue(!during.canCreate)
+            during.dispatch(Intent.New)
+            replacement.dispatch(Intent.New)
+            replacement.dispatch(Intent.RetryList)
+            assertTrue(tasks.isEmpty())
+            Result.Uncertain(ticket, generation)
+        }
+        original.dispatch(Intent.New)
+        next()
+        while (main.isNotEmpty()) main.removeAt(0).run()
+        assertTrue(retired.isEmpty())
+        assertEquals(Creation.Uncertain, published.last().creation)
+        assertTrue(!published.last().canCreate)
+        published.first().dispatch(Intent.RetryList)
+        published.last().dispatch(Intent.New)
+        replacement.dispatch(Intent.New)
+        assertTrue(tasks.isEmpty())
+        failList = true
+        replacement.dispatch(Intent.RetryList)
+        next()
+        assertTrue(!replacement.state.canCreate)
+        failList = false
+        replacement.state.dispatch(Intent.RetryList)
+        replacement.dispatch(Intent.New)
+        next()
+        while (main.isNotEmpty()) main.removeAt(0).run()
+        assertTrue(published.last().canCreate && tasks.isEmpty())
+        assertEquals(listOf(1L), writes)
+        create = { Result.NotDispatched(it, generation) }
+        published.last().dispatch(Intent.New)
+        next()
+        assertEquals(listOf(1L, 2L), writes)
+    }
+
+    @Test
+    fun initialReadReturningAfterSettlementIsNotExplicitReconciliation() {
+        val original = bind()
+        next()
+        lateinit var replacement: NativeSessionActions
+        create = { ticket ->
+            original.close()
+            replacement = bind()
+            Result.Uncertain(ticket, generation)
+        }
+        original.dispatch(Intent.New)
+        next()
+        next()
+        assertEquals(Creation.Uncertain, replacement.state.creation)
+        assertTrue(!replacement.state.canCreate)
+        replacement.dispatch(Intent.New)
+        replacement.close()
+        val again = bind()
+        next()
+        assertTrue(!again.state.canCreate)
+        again.dispatch(Intent.New)
+        assertTrue(tasks.isEmpty())
+        again.dispatch(Intent.RetryList)
+        next()
+        assertTrue(again.state.canCreate)
+        assertEquals(listOf(1L), writes)
     }
 
     @Test

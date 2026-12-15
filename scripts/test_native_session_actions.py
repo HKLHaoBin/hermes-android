@@ -82,6 +82,31 @@ class SessionActionsTests(unittest.TestCase):
         self.assertIn("val allowRefresh = enabled && pendingCreate == null", actions)
         self.assertIn("Intent.RetryList -> if (pendingCreate == null", actions)
 
+    def test_runtime_owns_creation_across_binding_replacement(self):
+        actions = source("NativeSessionActions.kt")
+        binding = actions.split("fun bind(", 1)[1]
+        self.assertIn("writes = writesFor(admitted)", binding)
+        self.assertIn("writes.listeners.remove(invalidate)", actions.split("override fun close", 1)[1])
+        self.assertIn("writes.listeners.add(invalidate)", actions)
+        self.assertIn("if (status !== expected) return false", actions)
+        self.assertIn("if (!advance(operation + 1, Creation.Creating)) return@synchronized", actions)
+        worker = actions.split("val result = try { create(ticket)", 1)[1].split("override fun close", 1)[0]
+        retired = worker.split("if (!owns(ticket)) return@execute", 1)[0]
+        self.assertIn("if (!advance(ticket, outcome)) return@execute", retired)
+        self.assertIn("phase == Creation.Creating || phase == Creation.Uncertain", actions)
+        self.assertIn("if (!writes.move(seen, next, invalidate)) return false", actions)
+        self.assertIn("seen.phase != Creation.Creating", actions.split("private fun canCreate", 1)[1].split("val state:", 1)[0])
+        self.assertIn("Intent.RetryList -> if (pendingCreate == null && seen.phase != Creation.Creating", actions)
+
+    def test_only_explicit_refresh_can_release_inherited_uncertainty(self):
+        actions = source("NativeSessionActions.kt")
+        self.assertIn("val state: HermesSessionActions get() = synchronized(repository) { syncWrites()", actions)
+        self.assertIn("if (expected != null && expected !== seen)", actions)
+        read = actions.split("private fun onRead(", 1)[1].split("fun dispatch(", 1)[0]
+        self.assertIn("syncWrites()", read)
+        self.assertIn("if (advance(operation, Creation.Idle)) reconciledOperation = operation", read)
+        self.assertEqual(actions.count("advance(operation, Creation.Idle)"), 1)
+
     def test_binding_uses_existing_owner_and_worker_only_creator(self):
         actions = source("NativeSessionActions.kt")
         binding = actions.split("fun bind(", 1)[1]
@@ -99,7 +124,9 @@ class SessionActionsTests(unittest.TestCase):
             self.assertIn("!owns(ticket)", side)
             self.assertIn("busy() || original != repository.state.sessionFence", side)
         self.assertIn("!isCurrent(result, ticket)", after)
-        self.assertIn("result is Result.Uncertain -> creation = Creation.Uncertain", after)
+        self.assertIn("result is Result.Uncertain -> Creation.Uncertain", after)
+        self.assertIn("outcome == Creation.CreatedUnverified && result is Result.Created", after)
+        self.assertIn("else -> creation = outcome", after)
         self.assertIn("Candidate(result.sessionId, original, true)", after)
         self.assertNotRegex(actions, r"replaceSession\(|HttpURLConnection|SendMessageIntent|SharedPreferences")
 

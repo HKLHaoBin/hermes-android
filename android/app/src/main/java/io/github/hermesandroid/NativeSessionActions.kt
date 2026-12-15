@@ -14,6 +14,7 @@ import io.github.hermesandroid.ui.chat.HermesSessionActions.Intent
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Phase
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Row
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -31,7 +32,26 @@ internal class NativeSessionActions(
     private val create: (Long) -> Result,
     private val isCurrent: (Result, Long) -> Boolean,
     restoredId: String?,
+    private val writes: RuntimeWrites,
 ) : AutoCloseable {
+    // Shared across repositories for one runtime. No session identity or selection crosses hosts.
+    internal class RuntimeWrites {
+        class Status(val ticket: Long, val phase: Creation)
+        @Volatile var status = Status(0L, Creation.Idle)
+            private set
+        val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+        fun move(expected: Status, next: Status, origin: () -> Unit): Boolean {
+            synchronized(this) {
+                if (status !== expected) return false
+                status = next
+            }
+            // Only enqueue invalidations; never acquire another host's monitor here.
+            listeners.forEach { if (it !== origin) it() }
+            return true
+        }
+    }
+
     private class Candidate(val id: String, val original: SessionFence?, val created: Boolean)
 
     // Only the worker settles an admitted write. A newer choice can revoke selection independently.
@@ -41,8 +61,9 @@ internal class NativeSessionActions(
 
     private var pendingCreate: PendingCreate? = null
     private var candidate: Candidate? = null
-    private var operation = 0L
-    private var creation = Creation.Idle
+    private var seen = writes.status
+    private var operation = seen.ticket
+    private var creation = seen.phase
     private var reconciling: Long? = null
     private var reconciledOperation: Long? = null
     private var source: NativeSessionOwner.Catalog? = null
@@ -50,9 +71,33 @@ internal class NativeSessionActions(
     private var observer: ((HermesSessionActions) -> Unit)? = null
     private var posted = false
     private var closed = false
+    private val invalidate: () -> Unit = {
+        main.execute { synchronized(repository) { if (!closed) observer?.invoke(state) } }
+    }
+
+    private fun syncWrites() {
+        val current = writes.status
+        if (seen === current || closed) return
+        seen = current
+        operation = current.ticket
+        creation = current.phase
+        reconciling = null
+        reconciledOperation = null
+        if (candidate?.created == true) candidate = null
+    }
+
+    private fun advance(ticket: Long, phase: Creation): Boolean {
+        // A settled host's list/selection result belongs to that host, not to later bindings.
+        val shared = if (phase == Creation.Creating || phase == Creation.Uncertain) phase else Creation.Idle
+        val next = RuntimeWrites.Status(ticket, shared)
+        if (!writes.move(seen, next, invalidate)) return false
+        if (!closed) seen = next
+        return true
+    }
 
     init {
         synchronized(repository) {
+            writes.listeners.add(invalidate)
             owner.observe(::onRead)
             if (!stopped()) {
                 if (restoredId != null && restoredId.length in 1..1024 && !busy()) {
@@ -72,10 +117,12 @@ internal class NativeSessionActions(
     }
 
     private fun canCreate(read: NativeSessionOwner.State) =
-        pendingCreate == null && read.listing != ReadPhase.Loading &&
+        pendingCreate == null && seen.phase != Creation.Creating && read.listing != ReadPhase.Loading &&
             (creation != Creation.Uncertain || reconciledOperation == operation)
 
     val state: HermesSessionActions get() = synchronized(repository) {
+        syncWrites()
+        val snapshot = seen
         val read = owner.state
         val stopped = stopped()
         val history = if (stopped) Phase.Idle else read.history.presentation()
@@ -83,7 +130,8 @@ internal class NativeSessionActions(
         val shown = catalog
         val enabled = !stopped && !busy()
         val allowNew = enabled && canCreate(read)
-        val allowRefresh = enabled && pendingCreate == null && read.listing != ReadPhase.Loading
+        val allowRefresh = enabled && pendingCreate == null && seen.phase != Creation.Creating &&
+            read.listing != ReadPhase.Loading
         HermesSessionActions(
             catalog = if (stopped) Catalog(emptyList()) else catalog,
             selected = read.selected?.takeIf { history == Phase.Ready || history == Phase.Empty },
@@ -100,6 +148,7 @@ internal class NativeSessionActions(
                     when {
                         intent == Intent.New && !(current && allowNew) -> Unit
                         intent == Intent.RetryList && !(current && allowRefresh) -> Unit
+                        intent == Intent.New || intent == Intent.RetryList -> dispatch(intent, snapshot)
                         else -> dispatch(intent)
                     }
                 }
@@ -141,6 +190,7 @@ internal class NativeSessionActions(
     // The owner publishes under the repository monitor. Only a successful list replaces its
     // Catalog instance; history notifications must never consume a pending choice.
     private fun onRead(read: NativeSessionOwner.State) {
+        syncWrites()
         val fresh = source !== read.catalog
         if (fresh) {
             source = read.catalog
@@ -149,11 +199,12 @@ internal class NativeSessionActions(
         // A new catalog settles the explicit read, not the outcome of the uncertain write.
         if (fresh && reconciling == operation && creation == Creation.Uncertain && !read.stopped && live() &&
             (read.listing == ReadPhase.Ready || read.listing == ReadPhase.Empty)) {
-            reconciledOperation = operation
+            if (advance(operation, Creation.Idle)) reconciledOperation = operation
         }
         if (read.listing != ReadPhase.Loading) reconciling = null
         val pending = candidate
         if (read.stopped) {
+            writes.listeners.remove(invalidate)
             candidate = null
         } else if (pending != null) {
             when {
@@ -174,11 +225,16 @@ internal class NativeSessionActions(
         publish()
     }
 
-    fun dispatch(intent: Intent): Unit = synchronized(repository) {
+    fun dispatch(intent: Intent): Unit = dispatch(intent, null)
+
+    private fun dispatch(intent: Intent, expected: RuntimeWrites.Status?): Unit = synchronized(repository) {
         if (stopped() || busy()) return@synchronized
+        syncWrites()
+        if (expected != null && expected !== seen) return@synchronized
         val read = owner.state
         when (intent) {
-            Intent.RetryList -> if (pendingCreate == null && read.listing != ReadPhase.Loading) {
+            Intent.RetryList -> if (pendingCreate == null && seen.phase != Creation.Creating &&
+                read.listing != ReadPhase.Loading) {
                 reconciledOperation = null
                 reconciling = if (creation == Creation.Uncertain) operation else null
                 owner.refreshList()
@@ -194,6 +250,7 @@ internal class NativeSessionActions(
                 owner.select(intent.id)
             }
             Intent.New -> if (canCreate(read)) {
+                if (!advance(operation + 1, Creation.Creating)) return@synchronized
                 candidate = null
                 startCreate(++operation, repository.state.sessionFence)
             }
@@ -204,7 +261,7 @@ internal class NativeSessionActions(
     private fun retireChoice() {
         candidate = null
         pendingCreate?.maySelect = false
-        if (pendingCreate == null && creation != Creation.Uncertain) creation = Creation.Idle
+        if (pendingCreate == null && creation != Creation.Uncertain && creation != Creation.Creating) creation = Creation.Idle
     }
 
     private fun owns(ticket: Long) = !stopped() && pendingCreate?.ticket == ticket
@@ -216,8 +273,12 @@ internal class NativeSessionActions(
         try {
             worker.execute {
                 synchronized(repository) {
-                    if (!owns(ticket)) return@execute
+                    if (!owns(ticket)) {
+                        advance(ticket, Creation.NotDispatched)
+                        return@execute
+                    }
                     if (!write.maySelect || busy() || original != repository.state.sessionFence) {
+                        advance(ticket, Creation.NotDispatched)
                         pendingCreate = null
                         creation = Creation.NotDispatched
                         publish()
@@ -226,13 +287,18 @@ internal class NativeSessionActions(
                 }
                 val result = try { create(ticket) } catch (_: Exception) { null }
                 synchronized(repository) {
+                    // Settle the runtime fence even after close, before considering local selection.
+                    val outcome = when {
+                        result == null || !isCurrent(result, ticket) -> Creation.Uncertain
+                        result is Result.NotDispatched -> Creation.NotDispatched
+                        result is Result.Uncertain -> Creation.Uncertain
+                        else -> Creation.CreatedUnverified
+                    }
+                    if (!advance(ticket, outcome)) return@execute
                     if (!owns(ticket)) return@execute
                     pendingCreate = null
                     when {
-                        result == null || !isCurrent(result, ticket) -> creation = Creation.Uncertain
-                        result is Result.NotDispatched -> creation = Creation.NotDispatched
-                        result is Result.Uncertain -> creation = Creation.Uncertain
-                        result is Result.Created -> {
+                        outcome == Creation.CreatedUnverified && result is Result.Created -> {
                             if (!write.maySelect || busy() || original != repository.state.sessionFence) {
                                 creation = Creation.CreatedUnverified
                             } else {
@@ -241,11 +307,13 @@ internal class NativeSessionActions(
                                 owner.refreshList()
                             }
                         }
+                        else -> creation = outcome
                     }
                     publish()
                 }
             }
         } catch (_: Exception) {
+            advance(ticket, Creation.NotDispatched)
             pendingCreate = null
             creation = Creation.NotDispatched
         }
@@ -254,6 +322,7 @@ internal class NativeSessionActions(
 
     override fun close() = synchronized(repository) {
         closed = true
+        writes.listeners.remove(invalidate)
         observer = null
         candidate = null
         source = null
@@ -270,6 +339,16 @@ internal class NativeSessionActions(
     }
 
     companion object {
+        private data class RuntimeKey(val job: String, val startedAt: Long, val pid: Int, val port: Int)
+        private var active: Pair<RuntimeKey, RuntimeWrites>? = null
+
+        // Called under HermesRuntime's monitor. A restarted service never inherits an old result.
+        private fun writesFor(snapshot: HermesRuntime.Snapshot): RuntimeWrites {
+            if (snapshot.phase != HermesRuntime.Phase.RUNNING) return RuntimeWrites()
+            val key = RuntimeKey(snapshot.runtimeJobId, snapshot.startedAt, snapshot.pid, snapshot.port)
+            return active?.takeIf { it.first == key }?.second ?: RuntimeWrites().also { active = key to it }
+        }
+
         private val workers = ThreadPoolExecutor(
             1, 1, 30L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(2),
             ThreadFactory { task -> Thread(task, "native-session-actions").apply { isDaemon = true } },
@@ -291,6 +370,7 @@ internal class NativeSessionActions(
                                 now.webCookie == admitted.webCookie && now.token == admitted.token
                         },
                         create = { creator.create(it) }, isCurrent = creator::isCurrent, restoredId = restoredId,
+                        writes = writesFor(admitted),
                     )
                 }
             }
