@@ -104,6 +104,60 @@ class NativeModelPreferencesTest {
     )
 
     @Test
+    fun verifiedDefaultAllowsSelectionRecoveryDespiteMissingCurrent() {
+        postResult = Wire.Uncertain
+        assertEquals(Write.UNCERTAIN, adapter.setDefaultModel(defaultIntent, ticket()).write)
+        postResult = null
+        catalog = catalog.copy(currentModel = null, defaultModel = a)
+        val read = adapter.refresh(ReadSessionIntent(fence, "default-read"), ticket())
+        assertEquals(Problem.UNAVAILABLE, read.problem)
+        assertEquals(Write.NONE, read.write)
+        val models = (read.result as NativeModelReadResult.Loaded).models
+        assertNull(models.currentModel)
+        assertEquals(a, models.defaultModel)
+        state = state.copy(models = models)
+        assertEquals(Problem.STALE_SESSION, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        onPost = { catalog = catalog.copy(currentModel = b) }
+        val recovery = adapter.selectModel(SelectModelIntent(fence, "recover", b), ticket())
+        assertEquals(ModelSelectionSucceeded(fence, "recover", b), recovery.result)
+        assertEquals(listOf("models", "default", "models", "models", "session", "models"), calls)
+    }
+
+    @Test
+    fun verifiedDefaultDoesNotHideFailedEffortRead() {
+        postResult = Wire.Uncertain
+        assertEquals(Write.UNCERTAIN, adapter.setDefaultModel(defaultIntent, ticket()).write)
+        postResult = null
+        effortFailed = true
+        val read = adapter.refresh(ReadSessionIntent(fence, "reconcile"), ticket())
+        assertEquals(Problem.UNKNOWN, read.problem)
+        assertNull(read.projection)
+        assertEquals(b, (read.result as NativeModelReadResult.Loaded).models.defaultModel)
+        onPost = { catalog = catalog.copy(currentModel = b) }
+        val recovery = adapter.selectModel(SelectModelIntent(fence, "recover", b), ticket())
+        assertEquals(Write.CONFIRMED, recovery.write)
+        assertEquals(listOf("models", "default", "models", "effort", "models", "session", "models"), calls)
+    }
+
+    @Test
+    fun absentUnlistedOrStaleDefaultCannotUnlockSelection() {
+        postResult = Wire.Uncertain
+        assertEquals(Write.UNCERTAIN, adapter.setDefaultModel(defaultIntent, ticket()).write)
+        val pick = SelectModelIntent(fence, "recover", b)
+        catalog = catalog.copy(currentModel = null, defaultModel = null)
+        adapter.refresh(ReadSessionIntent(fence, "absent"), ticket())
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.selectModel(pick, ticket()).problem)
+        catalog = catalog.copy(defaultModel = ModelRef(a.modelId, "unlisted"))
+        adapter.refresh(ReadSessionIntent(fence, "unlisted"), ticket())
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.selectModel(pick, ticket()).problem)
+        catalog = catalog.copy(defaultModel = a)
+        wrongToken = true
+        assertEquals(Problem.STALE_SESSION, adapter.refresh(ReadSessionIntent(fence, "stale"), ticket()).problem)
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.selectModel(pick, ticket()).problem)
+        assertEquals(listOf("models", "default", "models", "models", "models"), calls)
+    }
+
+    @Test
     fun sessionSelectionRecoversMissingCurrentWithoutWritingDefault() {
         catalog = catalog.copy(currentModel = null, defaultModel = a)
         state = state.copy(models = catalog)

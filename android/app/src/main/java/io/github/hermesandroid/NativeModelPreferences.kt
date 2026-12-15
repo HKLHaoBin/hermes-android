@@ -102,13 +102,14 @@ internal class NativeModelPreferences(
             // Reconcile the resource actually read, not the attempted value. A different
             // installed value settles uncertainty without retroactively claiming success.
             val reconciled = when (val pending = needsRefresh) {
-                is Pending.Session -> intent.sessionId == pending.sessionId
+                is Pending.Session -> problem == null && intent.sessionId == pending.sessionId
+                // The catalog proves the installed default independently of session and effort diagnostics.
                 Pending.Default -> inventory.defaultModel?.let { inventory.contains(it) } == true
-                is Pending.Effort -> current == pending.target &&
+                is Pending.Effort -> problem == null && current == pending.target &&
                     projection?.current is NativeReasoningOptions.Current.Known
                 null -> false
             }
-            if (problem == null && reconciled) needsRefresh = null
+            if (reconciled) needsRefresh = null
             Outcome(NativeModelReadResult.Loaded(intent.fence, intent.operationToken, projection?.inventory ?: inventory),
                 Write.NONE, problem, projection)
         }

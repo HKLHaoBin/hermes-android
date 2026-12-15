@@ -105,6 +105,17 @@ class PreferenceBoundary(unittest.TestCase):
                        "NativeReasoningOptions.Current.Known"):
             self.assertTrue(marker in refresh, marker)
 
+    def test_default_reconciliation_is_independent_of_refresh_diagnostics(self):
+        refresh = ADAPTER.split("fun refresh(", 1)[1].split("fun selectModel(", 1)[0]
+        for marker in ("guard()", "val reconciled = when (val pending = needsRefresh)",
+                       "is Pending.Session -> problem == null && intent.sessionId == pending.sessionId",
+                       "Pending.Default -> inventory.defaultModel?.let { inventory.contains(it) } == true",
+                       "is Pending.Effort -> problem == null && current == pending.target &&",
+                       "projection?.current is NativeReasoningOptions.Current.Known",
+                       "if (reconciled) needsRefresh = null", "Write.NONE, problem, projection"):
+            self.assertIn(marker, refresh)
+            refresh = refresh.split(marker, 1)[1]
+
     def test_replay_keys_survive_intervening_writes(self):
         self.assertTrue("in posted" in ADAPTER and "posted.size >=" in ADAPTER)
         self.assertLess(ADAPTER.index("posted.add("), ADAPTER.index("send(operation)"))
@@ -113,6 +124,8 @@ class PreferenceBoundary(unittest.TestCase):
     def test_fixtures_call_the_adapter(self):
         self.assertIn("adapter = NativeModelPreferences(", FIXTURE)
         for name in ("sessionSelectionRecoversMissingCurrentWithoutWritingDefault",
+                     "verifiedDefaultAllowsSelectionRecoveryDespiteMissingCurrent",
+                     "verifiedDefaultDoesNotHideFailedEffortRead", "absentUnlistedOrStaleDefaultCannotUnlockSelection",
                      "installedDefaultRequiresIndependentExactPair", "sessionMatchAndSameModelIdDoNotProveDefault",
                      "onlyAdvertisedChoicesAndExplicitClearWithFreshConfirmation", "retainedThinkingValueIsNotReadback",
                      "rejectsLoadingSendingStaleAndKnownConfigurationBeforeIo", "supersededSelectionAndForeignReadNeverWrite",
