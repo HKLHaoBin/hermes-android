@@ -43,6 +43,10 @@ internal object NativeReasoningOptions {
         override fun iterator(): Iterator<ThinkingLength> = snapshot.iterator()
     }
 
+    // Only our own immutable snapshot carries provenance. Other read-only sets can be live views.
+    internal fun snapshotChoices(values: Set<ThinkingLength>): Set<ThinkingLength> =
+        if (values is ProjectedChoices) values else Collections.unmodifiableSet(values.toSet())
+
     /** [requested] is the exact pair used for this read, not inferred from the reply or default. */
     fun project(inventory: ModelInventoryState, requested: ModelRef, decoded: Any?): Projection {
         val selected = inventory.currentModel

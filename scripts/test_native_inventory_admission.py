@@ -38,6 +38,25 @@ class InventoryAdmissionContract(unittest.TestCase):
             self.assertLess(commit.index(marker), publish)
         self.assertEqual(1, REFRESH.count('currentState ='))
 
+    def test_publication_detaches_views_but_preserves_projection_origin(self):
+        reasoning = (SRC / 'main' / PACKAGE / 'NativeReasoningOptions.kt').read_text(encoding='utf-8')
+        helper = reasoning.split('internal fun snapshotChoices(', 1)[1].split('fun project(', 1)[0]
+        self.assertIn('if (values is ProjectedChoices) values else Collections.unmodifiableSet(values.toSet())', helper)
+        self.assertIn('val inventory = snapshotInventory(models) ?: return false', REFRESH)
+        snapshot = REPO.split('private fun snapshotInventory(', 1)[1].split('override fun prepareCandidate(', 1)[0]
+        self.assertNotIn('MutableSet', snapshot)
+        self.assertIn('option.copy(supportedThinkingLengths = NativeReasoningOptions.snapshotChoices('
+                      'option.supportedThinkingLengths))', snapshot)
+        delegate = FIXTURES.split('fun readOnlyDelegateCannotChangePublishedChoices()', 1)[1].split('@Test', 1)[0]
+        self.assertIn('object : Set<ThinkingLength> by backing', delegate)
+        self.assertLess(delegate.index('prepare().publish('), delegate.index('backing.clear()'))
+        self.assertLess(delegate.index('backing.clear()'), delegate.index('repository.state.models'))
+        origin = FIXTURES.split('fun selectionChangeDropsOnlyPublishedProjection()', 1)[1].split('@Test', 1)[0]
+        for marker in ('prepare().publish(projected.inventory)', 'repository.apply(ModelSelectionSucceeded(',
+                       'NativeReasoningOptions.project(repository.state.models, a, status)',
+                       'first().supportedThinkingLengths.isEmpty()', 'assertEquals(independent,'):
+            self.assertIn(marker, origin)
+
     def test_pending_work_and_generation(self):
         idle = REPO.split('private fun conflictsWithInventory(', 1)[1].split('override fun prepareInventory(', 1)[0]
         for guard in ('OperationKind.SEND', 'OperationKind.MODEL', 'OperationKind.DEFAULT', 'OperationKind.THINKING',

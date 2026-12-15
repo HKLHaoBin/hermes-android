@@ -6,6 +6,7 @@ import io.github.hermesandroid.AttachmentDraftRetention
 import io.github.hermesandroid.AttachmentIdentityKey
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentSendRequest
+import io.github.hermesandroid.NativeReasoningOptions
 import io.github.hermesandroid.ui.chat.HermesComposerAttachmentCoordinator
 import java.util.Collections
 
@@ -430,11 +431,7 @@ class InMemoryHermesUiRepository(
         val seen = HashSet<ModelRef>()
         val options = models.availableModels.map { option ->
             if (!bounded(option.ref) || option.displayName.length > 512 || !seen.add(option.ref)) return null
-            val choices = option.supportedThinkingLengths
-            // Retain immutable, producer-marked reasoning choices; detach mutable backing sets.
-            if (choices is MutableSet<*>) {
-                option.copy(supportedThinkingLengths = Collections.unmodifiableSet(option.supportedThinkingLengths.toSet()))
-            } else option
+            option.copy(supportedThinkingLengths = NativeReasoningOptions.snapshotChoices(option.supportedThinkingLengths))
         }
         return models.copy(availableModels = Collections.unmodifiableList(options))
     }

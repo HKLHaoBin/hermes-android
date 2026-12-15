@@ -241,6 +241,34 @@ class NativeInventoryAdmissionTest {
         assertEquals(catalog, repository.state.models)
     }
 
+    @Test fun readOnlyDelegateCannotChangePublishedChoices() {
+        val backing = mutableSetOf(ThinkingLength.SHORT, ThinkingLength.LONG)
+        val view = object : Set<ThinkingLength> by backing {}
+        val option = ModelOption(a, supportedThinkingLengths = view)
+        assertTrue(prepare().publish(catalog.copy(availableModels = listOf(option))))
+        backing.clear()
+        assertTrue(view.isEmpty())
+        assertEquals(setOf(ThinkingLength.SHORT, ThinkingLength.LONG),
+            repository.state.models.availableModels.single().supportedThinkingLengths)
+    }
+
+    @Test fun selectionChangeDropsOnlyPublishedProjection() {
+        val status = mapOf("supports_reasoning_effort" to true, "supported_efforts" to listOf("low"),
+            "reasoning_effort" to "low")
+        // Equal values, different origins: only a's choices came from this projection.
+        val independent = ModelOption(b, supportedThinkingLengths = setOf(ThinkingLength.SHORT))
+        val base = catalog.copy(availableModels = listOf(ModelOption(a), independent))
+        val projected = NativeReasoningOptions.project(base, a, status)
+        assertTrue(prepare().publish(projected.inventory))
+        assertEquals(setOf(ThinkingLength.SHORT), repository.state.models.availableModels.first().supportedThinkingLengths)
+        assertTrue(repository.begin(SelectModelIntent(fence, "switch", b)))
+        assertEquals(ApplyResult.APPLIED, repository.apply(ModelSelectionSucceeded(fence, "switch", b)))
+        val late = NativeReasoningOptions.project(repository.state.models, a, status)
+        assertEquals(b, late.inventory.currentModel)
+        assertTrue(late.inventory.availableModels.first().supportedThinkingLengths.isEmpty())
+        assertEquals(independent, late.inventory.availableModels.last())
+    }
+
     @Test fun publishedCollectionsAreDetachedFromMutableInputs() {
         val choices = mutableSetOf(ThinkingLength.SHORT)
         val options = mutableListOf(ModelOption(a, supportedThinkingLengths = choices))
