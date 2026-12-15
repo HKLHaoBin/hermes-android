@@ -47,6 +47,7 @@ class NativeModelPreferencesTest {
         models = catalog.copy(thinkingLength = ThinkingLength.LONG),
     )
     private var effort = "high"
+    private var effortFailed = false
     private var sequence = 0L
     private var configured = true
     private var current = true
@@ -69,10 +70,10 @@ class NativeModelPreferencesTest {
     private val adapter = NativeModelPreferences(
         readModels = { request ->
             calls.add("models")
-            assertEquals(fence, request.fence)
-            if (readFailure) NativeModelReadResult.Failed(fence, request.operationToken,
+            assertEquals(state.sessionFence, request.fence)
+            if (readFailure) NativeModelReadResult.Failed(request.fence, request.operationToken,
                 HermesFeatureError(HermesErrorCode.FAILED, "Unavailable"))
-            else NativeModelReadResult.Loaded(fence, if (wrongToken) "other" else request.operationToken, catalog)
+            else NativeModelReadResult.Loaded(request.fence, if (wrongToken) "other" else request.operationToken, catalog)
         },
         updateSession = { op, id, target ->
             assertEquals(fence.sessionId, id)
@@ -85,9 +86,9 @@ class NativeModelPreferencesTest {
         },
         readEffort = { op, target ->
             assertTrue(operations.add(op))
-            assertEquals(a, target)
+            assertEquals(catalog.currentModel, target)
             calls.add("effort")
-            Wire.Decoded(owner, op, mapOf("supports_reasoning_effort" to true,
+            if (effortFailed) Wire.ReadFailed else Wire.Decoded(owner, op, mapOf("supports_reasoning_effort" to true,
                 "supported_efforts" to listOf("low", "high"), "reasoning_effort" to effort))
         },
         writeEffort = { op, target, value ->
@@ -210,6 +211,73 @@ class NativeModelPreferencesTest {
         assertEquals(Problem.STALE_SESSION, adapter.setDefaultModel(defaultIntent, original).problem)
         assertEquals(Problem.STALE_SESSION, adapter.setDefaultModel(defaultIntent, ticket()).problem)
         assertEquals(listOf("models", "default", "models", "effort"), calls)
+    }
+
+    @Test
+    fun effortRequiresKnownReadOfOriginalPairAndOldWriteCannotFollowNewWrite() {
+        val first = SetThinkingLengthIntent(fence, "first", ThinkingLength.SHORT)
+        postResult = Wire.Uncertain
+        assertEquals(Write.UNCERTAIN, adapter.setThinkingLength(first, ticket()).write)
+        postResult = null
+        fun stillBlocked(selected: ModelRef?) {
+            catalog = catalog.copy(currentModel = selected)
+            state = state.copy(models = catalog)
+            adapter.refresh(ReadSessionIntent(fence, "refresh-$sequence"), ticket())
+            assertEquals(Problem.REFRESH_REQUIRED, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        }
+        stillBlocked(b) // same model ID, different provider
+        stillBlocked(null)
+        effortFailed = true
+        stillBlocked(a)
+        effortFailed = false
+        effort = "unknown"
+        stillBlocked(a)
+        effort = "low"
+        adapter.refresh(ReadSessionIntent(fence, "reconcile"), ticket())
+        onPost = { effort = "high" }
+        val second = SetThinkingLengthIntent(fence, "second", ThinkingLength.LONG)
+        assertEquals(Write.CONFIRMED, adapter.setThinkingLength(second, ticket()).write)
+        assertEquals(Problem.STALE_SESSION, adapter.setThinkingLength(first, ticket()).problem)
+        assertEquals(listOf("set:low", "set:high"), calls.filter { it.startsWith("set:") })
+    }
+
+    @Test
+    fun selectionNeedsOriginalSessionAndDefaultNeedsInstalledPair() {
+        postResult = Wire.Uncertain
+        val pick = SelectModelIntent(fence, "select", b)
+        assertEquals(Write.UNCERTAIN, adapter.selectModel(pick, ticket()).write)
+        val original = state
+        val other = SessionFence("other", 3)
+        state = state.copy(session = SessionState(other, status = SessionStatus.READY))
+        adapter.refresh(ReadSessionIntent(other, "wrong"), ticket())
+        val change = defaultIntent.copy(fence = other)
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.setDefaultModel(change, ticket()).problem)
+        state = original
+        adapter.refresh(ReadSessionIntent(fence, "session-read"), ticket())
+        assertEquals(Write.UNCERTAIN, adapter.setDefaultModel(defaultIntent, ticket()).write)
+        catalog = catalog.copy(defaultModel = null)
+        adapter.refresh(ReadSessionIntent(fence, "no-default"), ticket())
+        val next = defaultIntent.copy(operationToken = "next")
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.setDefaultModel(next, ticket()).problem)
+        catalog = catalog.copy(defaultModel = a)
+        adapter.refresh(ReadSessionIntent(fence, "default-read"), ticket())
+        postResult = null
+        assertEquals(Write.CONFIRMED, adapter.setDefaultModel(next, ticket()).write)
+        assertEquals(Problem.STALE_SESSION, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        assertEquals(2, calls.count { it == "default" })
+    }
+
+    @Test
+    fun fullReplayLedgerRefusesNewWritesWithoutEviction() {
+        catalog = catalog.copy(defaultModel = a)
+        repeat(1024) { index ->
+            val intent = defaultIntent.copy(operationToken = "write-$index")
+            assertEquals(Write.CONFIRMED, adapter.setDefaultModel(intent, ticket()).write)
+        }
+        assertEquals(Problem.NOT_DISPATCHED, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        val oldest = defaultIntent.copy(operationToken = "write-0")
+        assertEquals(Problem.STALE_SESSION, adapter.setDefaultModel(oldest, ticket()).problem)
+        assertEquals(1024, calls.count { it == "default" })
     }
 
     @Test

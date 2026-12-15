@@ -77,8 +77,15 @@ internal class NativeModelPreferences(
 
     private val active = AtomicBoolean()
     private var lastSequence = -1L
-    private var lastWrite: Pair<SessionFence, String>? = null
-    private var needsRefresh = false
+    // Both fences live for the admitted runtime, serialized by active. A fresh ticket
+    // changes scheduling order, not the original fence/token identity of a write.
+    private val posted = HashSet<Pair<SessionFence, String>>()
+    private sealed interface Pending {
+        class Session(val sessionId: String) : Pending
+        object Default : Pending
+        class Effort(val target: ModelRef) : Pending
+    }
+    private var needsRefresh: Pending? = null
 
     @WorkerThread
     fun refresh(intent: ReadSessionIntent, ticket: Ticket): Outcome<NativeModelReadResult> =
@@ -92,7 +99,16 @@ internal class NativeModelPreferences(
                 else -> null
             }
             guard()
-            if (problem != Problem.UNKNOWN) needsRefresh = false
+            // Reconcile the resource actually read, not the attempted value. A different
+            // installed value settles uncertainty without retroactively claiming success.
+            val reconciled = when (val pending = needsRefresh) {
+                is Pending.Session -> intent.sessionId == pending.sessionId
+                Pending.Default -> inventory.defaultModel?.let { inventory.contains(it) } == true
+                is Pending.Effort -> current == pending.target &&
+                    projection?.current is NativeReasoningOptions.Current.Known
+                null -> false
+            }
+            if (problem == null && reconciled) needsRefresh = null
             Outcome(NativeModelReadResult.Loaded(intent.fence, intent.operationToken, projection?.inventory ?: inventory),
                 Write.NONE, problem, projection)
         }
@@ -152,8 +168,11 @@ internal class NativeModelPreferences(
             lastSequence = ticket.sequence
             attempt.guard()
             if (intent !is ReadSessionIntent) {
-                if (needsRefresh) reject(Problem.REFRESH_REQUIRED)
-                if (lastWrite == (intent.fence to intent.operationToken)) reject(Problem.STALE_SESSION)
+                if (needsRefresh != null) reject(Problem.REFRESH_REQUIRED)
+                if (intent.sessionId.length > 1024 || intent.operationToken.length > 1024) reject(Problem.NOT_DISPATCHED)
+                if ((intent.fence to intent.operationToken) in posted) reject(Problem.STALE_SESSION)
+                // No expiry proof exists within a binding: refuse rather than evict.
+                if (posted.size >= 1024) reject(Problem.NOT_DISPATCHED)
             }
             attempt.action()
         } catch (rejected: Rejected) {
@@ -227,13 +246,19 @@ internal class NativeModelPreferences(
         fun post(send: (Operation) -> Wire) {
             val operation = Operation()
             guard()
+            val pending = when (request) {
+                is SelectModelIntent -> Pending.Session(request.sessionId)
+                is SetDefaultModelIntent -> Pending.Default
+                is SetThinkingLengthIntent -> Pending.Effort(admission.selected ?: reject(Problem.UNAVAILABLE))
+                else -> reject(Problem.NOT_DISPATCHED)
+            }
+            posted.add(request.fence to request.operationToken)
             write = Write.UNCERTAIN
-            needsRefresh = true
-            lastWrite = request.fence to request.operationToken
+            needsRefresh = pending
             val reply = send(operation)
             if (reply === Wire.NotDispatched) {
                 write = Write.NONE
-                needsRefresh = false
+                needsRefresh = null
             }
             guard()
             when (reply) {
@@ -248,7 +273,7 @@ internal class NativeModelPreferences(
 
         fun <T> confirmed(result: T): Outcome<T> {
             guard()
-            needsRefresh = false
+            needsRefresh = null
             return Outcome(result, Write.CONFIRMED)
         }
     }

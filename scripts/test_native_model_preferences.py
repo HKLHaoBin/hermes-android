@@ -46,6 +46,18 @@ class PreferenceBoundary(unittest.TestCase):
             self.assertIn(marker, ADAPTER)
         self.assertNotRegex(ADAPTER, r'\.(lowercase|substringAfter|trim|split)\(')
 
+    def test_reconciliation_is_subject_bound(self):
+        refresh = ADAPTER.split("fun refresh(", 1)[1].split("fun selectModel(", 1)[0]
+        for marker in ("Pending.Session", "intent.sessionId == pending.sessionId", "Pending.Default",
+                       "inventory.defaultModel", "Pending.Effort", "current == pending.target",
+                       "NativeReasoningOptions.Current.Known"):
+            self.assertTrue(marker in refresh, marker)
+
+    def test_replay_keys_survive_intervening_writes(self):
+        self.assertTrue("in posted" in ADAPTER and "posted.size >=" in ADAPTER)
+        self.assertLess(ADAPTER.index("posted.add("), ADAPTER.index("send(operation)"))
+        self.assertNotRegex(ADAPTER, r"posted\.(clear|remove)|lastWrite")
+
     def test_fixtures_call_the_adapter(self):
         self.assertIn("adapter = NativeModelPreferences(", FIXTURE)
         for name in ("sessionSelectionRecoversMissingCurrentWithoutWritingDefault",
@@ -53,6 +65,8 @@ class PreferenceBoundary(unittest.TestCase):
                      "onlyAdvertisedChoicesAndExplicitClearWithFreshConfirmation", "retainedThinkingValueIsNotReadback",
                      "rejectsLoadingSendingStaleAndKnownConfigurationBeforeIo", "supersededSelectionAndForeignReadNeverWrite",
                      "uncertainDispatchRequiresRefreshAndNeverReplaysTicket", "failedReadbackIsNotConfigurationOrNoDispatch",
+                     "effortRequiresKnownReadOfOriginalPairAndOldWriteCannotFollowNewWrite",
+                     "selectionNeedsOriginalSessionAndDefaultNeedsInstalledPair", "fullReplayLedgerRefusesNewWritesWithoutEviction",
                      "runtimeReplacementAfterPostCannotSucceed", "foreignWriteAcknowledgementCannotAuthorizeReadback"):
             body = re.search(rf"@Test\s+fun {name}\(\) \{{(.*?)\n    \}}", FIXTURE, re.S)
             if body is None:
