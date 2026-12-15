@@ -213,13 +213,39 @@ internal class NativeModelControlBinding(
         if (ticket.state != State.COMPLETED || completion == null || request.invalid ||
             snapshot.sessionFence != request.intent.fence || snapshot.models.currentModel != request.after) {
             request.handle?.invalidate()
+            val lostMutation = ticket.state == State.LOST && request.handle == null && ticket.write != Write.NONE
+            val released = releaseLostMutation(request, ticket)
             status = if (snapshot.sessionFence != request.intent.fence) ModelControlStatus(snapshot.sessionFence)
                 else ModelControlStatus(snapshot.sessionFence, ModelChange.ERROR, "Model result unavailable. Refresh models.")
+            if (lostMutation && released && snapshot.sessionFence == request.intent.fence) {
+                status = ModelControlStatus(snapshot.sessionFence, ModelChange.ERROR,
+                    "Model change uncertain; verifying installed model.")
+                refresh(request.intent.fence, snapshot.models.currentModel)
+            }
             return
         }
         status = completion
         if (request.handle == null && (ticket.write != Write.NONE || ticket.problem == Problem.REFRESH_REQUIRED)) {
             refresh(request.intent.fence, snapshot.models.currentModel)
+        }
+    }
+
+    /** Release only the exact repository reservation; NativeModelActions keeps its lost fence. */
+    private fun releaseLostMutation(request: Request, ticket: Ticket): Boolean {
+        if (request.handle != null || ticket.state != State.LOST || ticket.write == Write.NONE ||
+            ticket.intent !== request.intent || ticket.selected != request.selected ||
+            repository.state.sessionFence != request.intent.fence) return false
+        val problem = ticket.problem ?: Problem.UNKNOWN
+        val error = HermesFeatureError(problem.code, problem.message)
+        val failure = when (val intent = request.intent) {
+            is SelectModelIntent -> ModelSelectionFailed(intent.fence, intent.operationToken, error)
+            is SetDefaultModelIntent -> DefaultModelFailed(intent.fence, intent.operationToken, error)
+            is SetThinkingLengthIntent -> ThinkingLengthFailed(intent.fence, intent.operationToken, error)
+            else -> return false
+        }
+        return when (repository.apply(failure)) {
+            ApplyResult.APPLIED, ApplyResult.UNSUPPORTED -> true
+            ApplyResult.STALE_SESSION, ApplyResult.REJECTED -> false
         }
     }
 

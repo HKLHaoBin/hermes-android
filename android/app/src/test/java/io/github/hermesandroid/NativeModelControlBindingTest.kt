@@ -235,21 +235,27 @@ class NativeModelControlBindingTest {
         assertEquals(ModelChange.CLOSED, binding.status.change)
     }
 
-    @Test fun lostPostAndRetiredGenerationDoNotLeak() {
+    @Test fun lostPostReleasesMutationReservationAndReadsBackWithoutReplay() {
+        load()
+        val readsBeforeMutation = reads.size
         lost = true
-        binding.synchronize()
+        binding.submit(pick, a)
         work()
-        binding.synchronize()
-        assertFalse(binding.status.pending)
-        assertEquals(initial, repo.state)
+        assertTrue(posts.isEmpty())
+        assertEquals(1, writes)
+        assertEquals(a, repo.state.models.currentModel)
         lost = false
-        binding.refresh(fence, null)
+        binding.synchronize()
+        assertTrue(binding.status.refreshing)
+        assertEquals(a, repo.state.models.currentModel)
         work()
-        repo.replaceSession("next")
-        val next = repo.state
         deliver()
-        assertSame(next, repo.state)
-        assertEquals(next.sessionFence, binding.status.fence)
+        assertEquals(readsBeforeMutation + 2, reads.size)
+        assertEquals(b, repo.state.models.currentModel)
+        assertEquals(fence, repo.state.sessionFence)
+        assertEquals(1, applies)
+        assertEquals(1, writes)
+        assertNotEquals(ModelChange.CONFIRMED, binding.status.change)
         assertFalse(binding.status.pending)
     }
 }

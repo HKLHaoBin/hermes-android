@@ -60,9 +60,16 @@ class ModelBindingSource(unittest.TestCase):
                        'ticket.state != State.COMPLETED', 'outcome.write == Write.CONFIRMED',
                        'result.readBackModel == models.defaultModel', 'NativeReasoningOptions.Current.Known',
                        'refresh(request.intent.fence, snapshot.models.currentModel)',
-                       'handle.commit(result.fence, result.operationToken, result.models)', 'actions.close()'):
+                       'handle.commit(result.fence, result.operationToken, result.models)', 'actions.close()',
+                       'releaseLostMutation(request, ticket)', 'ticket.state == State.LOST',
+                       'ticket.intent !== request.intent', 'repository.state.sessionFence != request.intent.fence',
+                       'repository.apply(failure)', 'ModelSelectionFailed(intent.fence, intent.operationToken, error)',
+                       'DefaultModelFailed(intent.fence, intent.operationToken, error)',
+                       'ThinkingLengthFailed(intent.fence, intent.operationToken, error)',
+                       'Model change uncertain; verifying installed model.'):
             self.assertIn(marker, BIND)
-        self.assertNotRegex(BIND, r'SessionRead|repository\.(apply|begin|replaceSession)\(|ModelOption\(|'
+        self.assertEqual(1, BIND.count('repository.apply('))
+        self.assertNotRegex(BIND, r'SessionRead|repository\.(begin|replaceSession)\(|ModelOption\(|'
                                   r'ModelInventoryState\(|NativeModelExchange|/api/|java\.net|@Composable')
 
     def test_stepped_fixture_coverage(self):
@@ -73,7 +80,8 @@ class ModelBindingSource(unittest.TestCase):
                        'inlineDefaultAndAdvertisedThinkingOnly', 'wrongDefaultReadbackNeverBecomesConfirmation',
                        'providerDenialAndSendingDoNotWrite', 'busyGateProtectsSendAndPreservesProviderError',
                        'unavailableSelectionCanRecoverAndUnknownEffortIsNotEvidence',
-                       'supersededHandleAndClosedCallbackDoNotPublish', 'lostPostAndRetiredGenerationDoNotLeak'):
+                       'supersededHandleAndClosedCallbackDoNotPublish',
+                       'lostPostReleasesMutationReservationAndReadsBackWithoutReplay'):
             self.assertIn(marker, TEST)
 
 
