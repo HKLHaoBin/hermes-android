@@ -1,0 +1,65 @@
+"""Source guards only. Runtime behavior belongs to NativeModelPreferencesTest."""
+from pathlib import Path
+import re
+import unittest
+
+
+SRC = Path(__file__).resolve().parents[1] / "android/app/src"
+PKG = "java/io/github/hermesandroid"
+ADAPTER = (SRC / "main" / PKG / "NativeModelPreferences.kt").read_text(encoding="utf-8")
+FIXTURE = (SRC / "test" / PKG / "NativeModelPreferencesTest.kt").read_text(encoding="utf-8")
+
+
+class PreferenceBoundary(unittest.TestCase):
+    def test_worker_binding_reuses_closed_transport(self):
+        for name in ("refresh", "selectModel", "setDefaultModel", "setThinkingLength"):
+            self.assertRegex(ADAPTER, rf"@WorkerThread\s+fun {name}\(")
+        for binding in ("NativeModelReader(NativeSessionReader(admitted))", "NativeModelExchange(admitted)",
+                        "reader::readModels", "exchange::updateSessionModel", "exchange::updateDefaultModel",
+                        "exchange::readEffort", "exchange::writeEffort", "exchange::isCurrent"):
+            self.assertIn(binding, ADAPTER)
+        self.assertNotRegex(ADAPTER, r"/api/|java\.net|@Composable|WebView|Log\.|println\(|\.apply\(result|ModelRef\(")
+        self.assertEqual(ADAPTER.count("reply.document"), 1)
+        self.assertEqual(ADAPTER.count("!owns(reply, operation)"), 2)
+
+    def test_write_then_independent_confirmation(self):
+        cases = {
+            "selectModel": ("updateSession(", "load()", "installed.currentModel != intent.model", "ModelSelectionSucceeded("),
+            "setDefaultModel": ("updateDefault(", "load().defaultModel", "installed != intent.model", "DefaultModelSucceeded("),
+            "setThinkingLength": ("NativeReasoningOptions.resolve(", "writeEffort(", "request.effort", "load()",
+                                  "effort(installed, target)", "NativeReasoningOptions.confirm(", "ThinkingLengthSucceeded("),
+        }
+        for name, markers in cases.items():
+            body = ADAPTER.split(f"fun {name}(", 1)[1].split("\n        }\n", 1)[0]
+            self.assertEqual(body.count("post {"), 1)
+            offsets = [body.index(marker) for marker in markers]
+            self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(ADAPTER.count("send(operation)"), 1)
+        self.assertNotRegex(ADAPTER, r"\b(repeat|while|retry)\s*\(")
+
+    def test_admission_and_uncertainty(self):
+        for marker in ("!onWorker()", "!runtimeCurrent()", "session.fence != request.fence",
+                       "reply.operationToken != request.operationToken", "state.composer.isSending",
+                       "state.composer.activeOperationToken != null", "access.providerRejected",
+                       "ticket.sequence <= lastSequence", "needsRefresh", "Write.UNCERTAIN",
+                       "Write.UNCONFIRMED", "Wire.NotDispatched", "Problem.UNKNOWN"):
+            self.assertIn(marker, ADAPTER)
+        self.assertNotRegex(ADAPTER, r'\.(lowercase|substringAfter|trim|split)\(')
+
+    def test_fixtures_call_the_adapter(self):
+        self.assertIn("adapter = NativeModelPreferences(", FIXTURE)
+        for name in ("sessionSelectionRecoversMissingCurrentWithoutWritingDefault",
+                     "installedDefaultRequiresIndependentExactPair", "sessionMatchAndSameModelIdDoNotProveDefault",
+                     "onlyAdvertisedChoicesAndExplicitClearWithFreshConfirmation", "retainedThinkingValueIsNotReadback",
+                     "rejectsLoadingSendingStaleAndKnownConfigurationBeforeIo", "supersededSelectionAndForeignReadNeverWrite",
+                     "uncertainDispatchRequiresRefreshAndNeverReplaysTicket", "failedReadbackIsNotConfigurationOrNoDispatch",
+                     "runtimeReplacementAfterPostCannotSucceed", "foreignWriteAcknowledgementCannotAuthorizeReadback"):
+            body = re.search(rf"@Test\s+fun {name}\(\) \{{(.*?)\n    \}}", FIXTURE, re.S)
+            if body is None:
+                self.fail(f"Missing fixture: {name}")
+            self.assertIn("adapter.", body.group(1))
+            self.assertIn("assertEquals(", body.group(1))
+
+
+if __name__ == "__main__":
+    unittest.main()

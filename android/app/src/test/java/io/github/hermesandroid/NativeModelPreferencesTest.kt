@@ -1,0 +1,241 @@
+package io.github.hermesandroid
+
+import io.github.hermesandroid.NativeModelExchange.Operation
+import io.github.hermesandroid.NativeModelExchange.Result as Wire
+import io.github.hermesandroid.NativeModelPreferences.Access
+import io.github.hermesandroid.NativeModelPreferences.Problem
+import io.github.hermesandroid.NativeModelPreferences.Ticket
+import io.github.hermesandroid.NativeModelPreferences.Write
+import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.ComposerState
+import io.github.hermesandroid.ui.ConnectionState
+import io.github.hermesandroid.ui.ConnectionStatus
+import io.github.hermesandroid.ui.DefaultModelSucceeded
+import io.github.hermesandroid.ui.HermesErrorCode
+import io.github.hermesandroid.ui.HermesFeatureError
+import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.InMemoryHermesUiRepository
+import io.github.hermesandroid.ui.ModelInventoryState
+import io.github.hermesandroid.ui.ModelOption
+import io.github.hermesandroid.ui.ModelRef
+import io.github.hermesandroid.ui.ModelSelectionSucceeded
+import io.github.hermesandroid.ui.ReadSessionIntent
+import io.github.hermesandroid.ui.SelectModelIntent
+import io.github.hermesandroid.ui.SessionFence
+import io.github.hermesandroid.ui.SessionState
+import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.SetDefaultModelIntent
+import io.github.hermesandroid.ui.SetThinkingLengthIntent
+import io.github.hermesandroid.ui.ThinkingLength
+import io.github.hermesandroid.ui.ThinkingLengthSucceeded
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NativeModelPreferencesTest {
+    private val a = ModelRef("shared", "a")
+    private val b = ModelRef("shared", "b")
+    private val fence = SessionFence("session", 2)
+    private val owner = Any()
+    private val calls = mutableListOf<String>()
+    private val operations = mutableSetOf<Operation>()
+    private var catalog = ModelInventoryState(listOf(ModelOption(a), ModelOption(b)), a, b)
+    private var state = HermesUiState(
+        connection = ConnectionState(ConnectionStatus.CONNECTED),
+        session = SessionState(fence, status = SessionStatus.READY),
+        models = catalog.copy(thinkingLength = ThinkingLength.LONG),
+    )
+    private var effort = "high"
+    private var sequence = 0L
+    private var configured = true
+    private var current = true
+    private var worker = true
+    private var readFailure = false
+    private var wrongToken = false
+    private var onPost: () -> Unit = {}
+    private var postResult: Wire? = null
+    private val defaultIntent = SetDefaultModelIntent(fence, "default", a)
+
+    private fun ticket() = Ticket(++sequence, state.models.currentModel) { Access(state, !configured) }
+
+    private fun post(operation: Operation, route: String): Wire {
+        assertTrue(operations.add(operation))
+        calls.add(route)
+        onPost()
+        return postResult ?: Wire.Decoded(owner, operation, emptyMap<String, Any>())
+    }
+
+    private val adapter = NativeModelPreferences(
+        readModels = { request ->
+            calls.add("models")
+            assertEquals(fence, request.fence)
+            if (readFailure) NativeModelReadResult.Failed(fence, request.operationToken,
+                HermesFeatureError(HermesErrorCode.FAILED, "Unavailable"))
+            else NativeModelReadResult.Loaded(fence, if (wrongToken) "other" else request.operationToken, catalog)
+        },
+        updateSession = { op, id, target ->
+            assertEquals(fence.sessionId, id)
+            assertEquals(b, target)
+            post(op, "session")
+        },
+        updateDefault = { op, target ->
+            assertEquals(a, target)
+            post(op, "default")
+        },
+        readEffort = { op, target ->
+            assertTrue(operations.add(op))
+            assertEquals(a, target)
+            calls.add("effort")
+            Wire.Decoded(owner, op, mapOf("supports_reasoning_effort" to true,
+                "supported_efforts" to listOf("low", "high"), "reasoning_effort" to effort))
+        },
+        writeEffort = { op, target, value ->
+            assertEquals(a, target)
+            post(op, "set:$value")
+        },
+        owns = { reply, op -> reply.owner === owner && reply.operation === op },
+        runtimeCurrent = { current },
+        onWorker = { worker },
+    )
+
+    @Test
+    fun sessionSelectionRecoversMissingCurrentWithoutWritingDefault() {
+        catalog = catalog.copy(currentModel = null, defaultModel = a)
+        state = state.copy(models = catalog)
+        val read = adapter.refresh(ReadSessionIntent(fence, "read"), ticket())
+        assertEquals(Problem.UNAVAILABLE, read.problem)
+        assertNull((read.result as NativeModelReadResult.Loaded).models.currentModel)
+        assertEquals(Problem.UNAVAILABLE, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        onPost = { catalog = catalog.copy(currentModel = b) }
+        val choice = adapter.selectModel(SelectModelIntent(fence, "pick", b), ticket())
+        assertEquals(ModelSelectionSucceeded(fence, "pick", b), choice.result)
+        assertEquals(listOf("models", "models", "session", "models"), calls)
+    }
+
+    @Test
+    fun installedDefaultRequiresIndependentExactPair() {
+        onPost = { catalog = catalog.copy(defaultModel = a) }
+        val outcome = adapter.setDefaultModel(defaultIntent, ticket())
+        assertEquals(DefaultModelSucceeded(fence, "default", a, a), outcome.result)
+        assertEquals(Write.CONFIRMED, outcome.write)
+        assertEquals(listOf("models", "default", "models"), calls)
+    }
+
+    @Test
+    fun sessionMatchAndSameModelIdDoNotProveDefault() {
+        val outcome = adapter.setDefaultModel(defaultIntent, ticket())
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(Problem.MISMATCH, outcome.problem)
+        assertEquals(HermesErrorCode.FAILED, outcome.result.error?.code)
+    }
+
+    @Test
+    fun onlyAdvertisedChoicesAndExplicitClearWithFreshConfirmation() {
+        val read = adapter.refresh(ReadSessionIntent(fence, "refresh"), ticket())
+        val projection = requireNotNull(read.projection)
+        assertTrue(projection.canClear)
+        assertEquals(setOf(ThinkingLength.SHORT, ThinkingLength.LONG), projection.choices)
+        val repository = InMemoryHermesUiRepository(state)
+        val unsupported = SetThinkingLengthIntent(fence, "medium", ThinkingLength.MEDIUM)
+        assertTrue(repository.begin(unsupported))
+        val denied = adapter.setThinkingLength(unsupported, ticket())
+        assertEquals(Write.NONE, denied.write)
+        assertEquals(HermesErrorCode.UNSUPPORTED, denied.result.error?.code)
+        assertEquals(ApplyResult.UNSUPPORTED, repository.apply(denied.result))
+        assertEquals(ThinkingLength.LONG, repository.state.models.thinkingLength)
+        assertEquals(0, calls.count { it.startsWith("set:") })
+        onPost = { effort = "low" }
+        val short = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "short", ThinkingLength.SHORT), ticket())
+        assertEquals(ThinkingLengthSucceeded(fence, "short", ThinkingLength.SHORT), short.result)
+        assertEquals(listOf("models", "effort", "set:low", "models", "effort"), calls.takeLast(5))
+        onPost = { effort = "" }
+        val clear = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "clear", ThinkingLength.AUTO), ticket())
+        assertEquals(ThinkingLengthSucceeded(fence, "clear", ThinkingLength.AUTO), clear.result)
+        assertEquals(listOf("models", "effort", "set:", "models", "effort"), calls.takeLast(5))
+    }
+
+    @Test
+    fun retainedThinkingValueIsNotReadback() {
+        onPost = { effort = "unknown" }
+        val outcome = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "high", ThinkingLength.LONG), ticket())
+        assertEquals(Problem.MISMATCH, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertNull(outcome.projection)
+    }
+
+    @Test
+    fun rejectsLoadingSendingStaleAndKnownConfigurationBeforeIo() {
+        val original = state
+        fun change() = adapter.setDefaultModel(defaultIntent, ticket())
+        state = original.copy(models = catalog.copy(isLoading = true))
+        assertEquals(Problem.LOADING, change().problem)
+        state = original.copy(composer = ComposerState(isSending = true))
+        assertEquals(Problem.SENDING, change().problem)
+        state = original.copy(session = SessionState(fence.copy(generation = 3), status = SessionStatus.READY))
+        assertEquals(Problem.STALE_SESSION, change().problem)
+        state = original
+        configured = false
+        assertEquals(HermesErrorCode.PROVIDER_UNAVAILABLE, change().result.error?.code)
+        configured = true
+        worker = false
+        assertEquals(Problem.NOT_DISPATCHED, change().problem)
+        worker = true
+        current = false
+        assertEquals(Problem.STALE_RUNTIME, change().problem)
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun supersededSelectionAndForeignReadNeverWrite() {
+        val captured = ticket()
+        state = state.copy(models = catalog.copy(currentModel = b))
+        val change = SetThinkingLengthIntent(fence, "old", ThinkingLength.SHORT)
+        assertEquals(Problem.STALE_SESSION, adapter.setThinkingLength(change, captured).problem)
+        state = state.copy(models = catalog)
+        wrongToken = true
+        assertEquals(Problem.STALE_SESSION, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        assertEquals(listOf("models"), calls)
+    }
+
+    @Test
+    fun uncertainDispatchRequiresRefreshAndNeverReplaysTicket() {
+        postResult = Wire.Uncertain
+        val original = ticket()
+        val outcome = adapter.setDefaultModel(defaultIntent, original)
+        assertEquals(Write.UNCERTAIN, outcome.write)
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        adapter.refresh(ReadSessionIntent(fence, "reconcile"), ticket())
+        assertEquals(Problem.STALE_SESSION, adapter.setDefaultModel(defaultIntent, original).problem)
+        assertEquals(Problem.STALE_SESSION, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        assertEquals(listOf("models", "default", "models", "effort"), calls)
+    }
+
+    @Test
+    fun foreignWriteAcknowledgementCannotAuthorizeReadback() {
+        postResult = Wire.Decoded(owner, Operation(), emptyMap<String, Any>())
+        val outcome = adapter.setDefaultModel(defaultIntent, ticket())
+        assertEquals(Write.UNCERTAIN, outcome.write)
+        assertEquals(Problem.STALE_RUNTIME, outcome.problem)
+        assertEquals(listOf("models", "default"), calls)
+    }
+
+    @Test
+    fun failedReadbackIsNotConfigurationOrNoDispatch() {
+        onPost = { readFailure = true }
+        val outcome = adapter.setDefaultModel(defaultIntent, ticket())
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(listOf("models", "default", "models"), calls)
+    }
+
+    @Test
+    fun runtimeReplacementAfterPostCannotSucceed() {
+        onPost = { current = false }
+        val outcome = adapter.setDefaultModel(defaultIntent, ticket())
+        assertEquals(Problem.STALE_RUNTIME, outcome.problem)
+        assertEquals(Write.UNCERTAIN, outcome.write)
+        assertEquals(listOf("models", "default"), calls)
+    }
+}
