@@ -6,6 +6,7 @@ import unittest
 SRC = Path(__file__).resolve().parents[1] / "android/app/src"
 PACKAGE = Path("java/io/github/hermesandroid")
 OWNER = (SRC / "main" / PACKAGE / "NativeSessionOwner.kt").read_text(encoding="utf-8")
+PORT = (SRC / "main" / PACKAGE / "ui/HermesFeaturePort.kt").read_text(encoding="utf-8")
 FIXTURES = (SRC / "test" / PACKAGE / "NativeSessionOwnerTest.kt").read_text(encoding="utf-8")
 
 
@@ -28,7 +29,10 @@ class NativeSessionOwnerSourceTests(unittest.TestCase):
         self.assertIn("ArrayBlockingQueue<Runnable>", OWNER)
         self.assertNotIn("CallerRunsPolicy", OWNER)
         self.assertIn("submit({ ticket == listGeneration }, listSessions,", OWNER)
-        self.assertIn("submit({ ticket == readGeneration }, { readSession(intent) },", OWNER)
+        self.assertIn("submitHistory(intent, { ticket == readGeneration })", OWNER)
+        self.assertEqual(OWNER.count("submitHistory("), 3)  # manual, conditional and declaration
+        shared = OWNER.split("private fun submitHistory(", 1)[1].split("private fun <T> submit(", 1)[0]
+        self.assertIn("submit(owns, { readSession(intent) }, failure, finish)", shared)
         self.assertNotIn("listSessions()", OWNER)
         self.assertEqual(OWNER.count("readSession("), 1)
         dispatch = OWNER.split("private fun <T> submit(", 1)[1].split("private fun change(", 1)[0]
@@ -57,14 +61,36 @@ class NativeSessionOwnerSourceTests(unittest.TestCase):
         self.assertIn("private fun change(action: () -> Unit): Unit = synchronized(repository)", OWNER)
         self.assertIn("if (current()) action() else invalidate()", OWNER)
         self.assertIn("repository.replaceSession(row.sessionId, row.title)", OWNER)
-        history = OWNER.split("private fun startRead(", 1)[1].split("private fun <T> submit(", 1)[0]
-        self.assertLess(history.index("repository.begin(intent)"), history.index("readSession(intent)"))
+        history = OWNER.split("private fun startRead(", 1)[1].split("private fun submitHistory(", 1)[0]
+        self.assertLess(history.index("repository.begin(intent)"), history.index("submitHistory(intent,"))
         for check in ("repository.state.sessionFence != fence", "reply.fence == fence",
                       "reply.operationToken == intent.operationToken"):
             self.assertLess(history.index(check), history.index("repository.apply(result)"))
         self.assertIn("Collections.unmodifiableList(ArrayList(rows))", OWNER)
         self.assertIn("private val owner = NativeSessionOwner(", FIXTURES)
         self.assertIn("private val repository = InMemoryHermesUiRepository()", FIXTURES)
+
+    def test_candidate_has_no_early_swap_or_second_read(self):
+        candidate = OWNER.split("fun admitListedCandidate(", 1)[1].split("fun refreshHistory(", 1)[0]
+        for forbidden in ("replaceSession(", "selectAdmitted(", "startRead(", "repository.begin(", "repository.apply("):
+            self.assertNotIn(forbidden, candidate)
+        self.assertEqual(candidate.count("submitHistory("), 1)
+        for guard in ("repository as? ConditionalSessionRepository", "listing == listGeneration",
+                      "selection == readGeneration", "snapshot.selected == expectedSelection",
+                      "repository.state.sessionFence == expectedSelection", "it.sessionId == candidateId",
+                      "choiceStillCurrent()", "ticket == candidateGeneration && eligible() && candidate.isCurrent()",
+                      "reply.fence != intent.fence", "reply.operationToken != token"):
+            self.assertLess(candidate.index(guard), candidate.index("candidate.commit(reply)"))
+        self.assertLess(candidate.index("reply is SessionReadSucceeded && candidate.commit(reply)"),
+                        candidate.index("snapshot = snapshot.copy(selected = intent.fence"))
+        commit = PORT.split("override fun prepareCandidate(", 1)[1].split("private fun rotateSession(", 1)[0]
+        for guard in ("currentState.sessionFence == original", "nextGeneration == target.generation - 1",
+                      "lastOperationSequence[OperationKind.SEND] == sendSequence", "OperationKind.SEND !in activeOperations",
+                      "!isCurrent()", "result.operationToken != token", "result.snapshot.session.fence != target",
+                      "messages = history.messages"):
+            self.assertLess(commit.index(guard), commit.index("rotateSession(custody)"))
+        self.assertNotIn("replaceSession(", commit)
+        self.assertIn("currentState = ready", commit)
 
 
 if __name__ == "__main__":

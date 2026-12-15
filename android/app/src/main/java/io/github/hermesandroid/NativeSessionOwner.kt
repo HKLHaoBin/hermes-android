@@ -1,6 +1,7 @@
 package io.github.hermesandroid
 
 import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.ConditionalSessionRepository
 import io.github.hermesandroid.ui.HermesErrorCode
 import io.github.hermesandroid.ui.HermesFeatureError
 import io.github.hermesandroid.ui.HermesUiRepository
@@ -52,6 +53,8 @@ internal class NativeSessionOwner(
     private var snapshot = State()
     private var listGeneration = 0L
     private var readGeneration = 0L
+    private var candidateGeneration = 0L
+    private var candidateNotification: (() -> Unit)? = null
     private var observer: ((State) -> Unit)? = null
     private var detach: (() -> Unit)? = null
 
@@ -105,6 +108,61 @@ internal class NativeSessionOwner(
 
     fun select(id: String) = change { selectAdmitted(id) }
 
+    sealed interface CandidateResult {
+        data class Adopted(val fence: SessionFence, val history: Phase) : CandidateResult
+        data class ReadFailed(val code: HermesErrorCode) : CandidateResult
+        object Rejected : CandidateResult
+    }
+
+    /**
+     * False means refused before dispatch. A current attempt may complete synchronously on
+     * queue rejection. Retry ReadFailed by requesting only this history again, never creation.
+     * Superseded/stopped work is silent. Invalidate choices under the repository monitor;
+     * the guard must be pure and both callbacks nonblocking on the publishing thread.
+     */
+    fun admitListedCandidate(
+        candidateId: String,
+        expectedSelection: SessionFence,
+        choiceStillCurrent: () -> Boolean,
+        completion: (CandidateResult) -> Unit,
+    ): Boolean {
+        var accepted = false
+        change {
+            val port = repository as? ConditionalSessionRepository ?: return@change
+            if (candidateId.length !in 1..1024 || candidateId == expectedSelection.sessionId) return@change
+            val listing = listGeneration
+            val selection = readGeneration
+            fun eligible() = listing == listGeneration && selection == readGeneration &&
+                snapshot.listing == Phase.Ready && snapshot.selected == expectedSelection &&
+                repository.state.sessionFence == expectedSelection &&
+                snapshot.catalog.rows.any { it.sessionId == candidateId } && choiceStillCurrent()
+
+            if (!eligible()) return@change
+            val ticket = ++candidateGeneration
+            val token = "native-candidate-$ticket"
+            val candidate = port.prepareCandidate(expectedSelection, candidateId, token) ?: return@change
+            val intent = candidate.intent
+            if (intent.sessionId != candidateId || intent.operationToken != token) return@change
+            accepted = true
+            // Ordinary begin/apply would require B to have already displaced A.
+            submitHistory(intent, { ticket == candidateGeneration && eligible() && candidate.isCurrent() }) { reply ->
+                val result = when {
+                    reply.fence != intent.fence || reply.operationToken != token -> CandidateResult.Rejected
+                    reply is SessionReadFailed -> CandidateResult.ReadFailed(reply.error.code)
+                    reply is SessionReadSucceeded && candidate.commit(reply) -> {
+                        ++readGeneration // Retire any prior A read, including one still in flight.
+                        val phase = if (reply.snapshot.messages.isEmpty()) Phase.Empty else Phase.Ready
+                        snapshot = snapshot.copy(selected = intent.fence, history = phase)
+                        CandidateResult.Adopted(intent.fence, phase)
+                    }
+                    else -> CandidateResult.Rejected
+                }
+                candidateNotification = { completion(result) }
+            }
+        }
+        return accepted
+    }
+
     fun refreshHistory() = change {
         val selected = snapshot.selected ?: return@change
         if (selected == repository.state.sessionFence) startRead(selected) else forgetSelection()
@@ -135,13 +193,13 @@ internal class NativeSessionOwner(
             return
         }
         snapshot = snapshot.copy(selected = fence, history = Phase.Loading)
-        val failure = SessionReadFailed(fence, intent.operationToken, unavailable)
-        submit({ ticket == readGeneration }, { readSession(intent) }, failure) { reply ->
+        submitHistory(intent, { ticket == readGeneration }) { reply ->
             if (repository.state.sessionFence != fence) {
                 forgetSelection()
-                return@submit
+                return@submitHistory
             }
-            val result = if (reply.fence == fence && reply.operationToken == intent.operationToken) reply else failure
+            val result = if (reply.fence == fence && reply.operationToken == intent.operationToken) reply
+                else SessionReadFailed(fence, intent.operationToken, unavailable)
             val phase = when {
                 repository.apply(result) != ApplyResult.APPLIED -> Phase.Failed(HermesErrorCode.CONFLICT)
                 result is SessionReadSucceeded -> if (repository.state.messages.isEmpty()) Phase.Empty else Phase.Ready
@@ -149,6 +207,11 @@ internal class NativeSessionOwner(
             }
             snapshot = snapshot.copy(history = phase)
         }
+    }
+
+    private fun submitHistory(intent: ReadSessionIntent, owns: () -> Boolean, finish: (SessionReadResult) -> Unit) {
+        val failure = SessionReadFailed(intent.fence, intent.operationToken, unavailable)
+        submit(owns, { readSession(intent) }, failure, finish)
     }
 
     // No second executor/post for delivery: rejection and worker failure both settle the
@@ -175,10 +238,19 @@ internal class NativeSessionOwner(
         synchronized(HermesRuntime) {
             if (current()) action() else invalidate()
         }
-        if (before !== snapshot) {
-            val notify = observer
-            if (snapshot.stopped) observer = null
-            notify?.invoke(state)
+        // Drain before host re-entry and outside the runtime lock. A nested selection
+        // publishes its own state and must not receive a second notification here.
+        val settled = snapshot
+        val completion = candidateNotification
+        candidateNotification = null
+        try {
+            completion?.invoke()
+        } finally {
+            if (before !== settled && settled === snapshot) {
+                val notify = observer
+                if (snapshot.stopped) observer = null
+                notify?.invoke(state)
+            }
         }
     }
 

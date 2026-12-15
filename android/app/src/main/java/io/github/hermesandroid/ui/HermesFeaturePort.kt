@@ -326,10 +326,21 @@ interface HermesUiRepository {
     fun apply(result: HermesFeatureResult): ApplyResult
 }
 
+/** Optional, repository-bound preview. Call under the same monitor as all repository writers. */
+interface ConditionalSessionRepository : HermesUiRepository {
+    fun prepareCandidate(original: SessionFence, candidateId: String, token: String): CandidateRead?
+
+    interface CandidateRead {
+        val intent: ReadSessionIntent
+        fun isCurrent(): Boolean
+        fun commit(result: SessionReadSucceeded): Boolean
+    }
+}
+
 /** In-memory repository for contract tests and for adapters during integration. */
 class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
-) : HermesUiRepository {
+) : ConditionalSessionRepository {
     private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
     private data class OperationOwner(val token: String, val sequence: Long)
 
@@ -352,17 +363,65 @@ class InMemoryHermesUiRepository(
         attachmentOwner.coordinator.rememberDisposition(initialState.composer)
     }
 
-    override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
-        require(sessionId.isNotBlank()) { "sessionId must not be blank" }
-        val fence = SessionFence(sessionId, ++nextGeneration)
+    override fun prepareCandidate(
+        original: SessionFence,
+        candidateId: String,
+        token: String,
+    ): ConditionalSessionRepository.CandidateRead? {
+        if (candidateId.length !in 1..1024 || candidateId.isBlank() || candidateId == original.sessionId ||
+            token.isBlank() || nextGeneration == Long.MAX_VALUE) return null
+
+        // History keys already contain this generation. Preview it without consuming it.
+        val target = SessionFence(candidateId, nextGeneration + 1)
+        val sendSequence = lastOperationSequence[OperationKind.SEND]
+        return object : ConditionalSessionRepository.CandidateRead {
+            override val intent = ReadSessionIntent(target, token)
+
+            override fun isCurrent() = currentState.sessionFence == original &&
+                nextGeneration == target.generation - 1 &&
+                lastOperationSequence[OperationKind.SEND] == sendSequence &&
+                OperationKind.SEND !in activeOperations && !currentState.composer.isSending &&
+                currentState.composer.activeOperationToken == null
+
+            override fun commit(result: SessionReadSucceeded): Boolean {
+                if (!isCurrent() || result.fence != target || result.operationToken != token ||
+                    result.snapshot.session.fence != target) return false
+                val history = result.snapshot
+                val ready = HermesUiState(
+                    connection = currentState.connection,
+                    session = history.session,
+                    messages = history.messages,
+                    models = history.models,
+                    contextUsage = history.contextUsage,
+                    workspace = history.workspace,
+                    terminal = history.terminal,
+                    composer = history.composer,
+                )
+                val custody = ComposerAttachmentOwner()
+                custody.coordinator.rememberDisposition(ready.composer)
+                nextGeneration = target.generation
+                rotateSession(custody)
+                currentState = ready
+                return true
+            }
+        }.takeIf { it.isCurrent() }
+    }
+
+    private fun rotateSession(custody: ComposerAttachmentOwner) {
         attachmentOwner.coordinator.release()
-        attachmentOwner = ComposerAttachmentOwner()
+        attachmentOwner = custody
         nextOperationSequence = 0L
         lastAttachmentDispositionSequence = 0L
         lastPlainClearanceSequence = 0L
         activeOperations = emptyMap()
         lastOperationSequence = emptyMap()
         stopTargetOperationToken = null
+    }
+
+    override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
+        require(sessionId.isNotBlank()) { "sessionId must not be blank" }
+        val fence = SessionFence(sessionId, ++nextGeneration)
+        rotateSession(ComposerAttachmentOwner())
         currentState = currentState.copy(
             session = SessionState(
                 fence = fence,
