@@ -57,6 +57,7 @@ internal class NativeSessionActions(
         val id: String,
         val original: SessionFence?,
         val created: Boolean,
+        val priorSelection: SessionFence? = null,
         val history: Phase? = null,
     )
 
@@ -233,9 +234,17 @@ internal class NativeSessionActions(
                 }
                 fresh -> {
                     val listed = catalog.rows.any { it.id == pending.id }
-                    val original = read.selected
+                    val original = pending.original
                     when {
-                        listed && pending.created && original != null -> admitCreated(pending, original)
+                        listed && pending.created && original != null -> {
+                            // A list can forget the selection without releasing its draft. Only
+                            // an uninterrupted admission may authorize a conditional switch.
+                            if (pending.priorSelection == original && read.selected == original) {
+                                admitCreated(pending, original)
+                            } else {
+                                creation = Creation.CreatedUnverified
+                            }
+                        }
                         pending.created && !listed -> creation = Creation.CreatedNotListed
                         else -> {
                             candidate = null
@@ -316,7 +325,7 @@ internal class NativeSessionActions(
             Intent.New -> if (canCreate(read)) {
                 if (!advance(operation + 1, Creation.Creating)) return@synchronized
                 candidate = null
-                startCreate(++operation, repository.state.sessionFence)
+                startCreate(++operation, repository.state.sessionFence, read.selected)
             }
         }
         Unit
@@ -330,7 +339,7 @@ internal class NativeSessionActions(
 
     private fun owns(ticket: Long) = !stopped() && pendingCreate?.ticket == ticket
 
-    private fun startCreate(ticket: Long, original: SessionFence?) {
+    private fun startCreate(ticket: Long, original: SessionFence?, priorSelection: SessionFence?) {
         val write = PendingCreate(ticket, original)
         pendingCreate = write
         creation = Creation.Creating
@@ -367,7 +376,7 @@ internal class NativeSessionActions(
                                 creation = Creation.CreatedUnverified
                             } else {
                                 creation = Creation.CheckingList
-                                candidate = Candidate(result.sessionId, original, true)
+                                candidate = Candidate(result.sessionId, original, true, priorSelection)
                                 owner.refreshList()
                             }
                         }

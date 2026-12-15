@@ -127,8 +127,20 @@ class SessionActionsTests(unittest.TestCase):
         self.assertIn("result is Result.Uncertain -> Creation.Uncertain", after)
         self.assertIn("outcome == Creation.CreatedUnverified && result is Result.Created", after)
         self.assertIn("else -> creation = outcome", after)
-        self.assertIn("Candidate(result.sessionId, original, true)", after)
+        self.assertIn("Candidate(result.sessionId, original, true, priorSelection)", after)
         self.assertNotRegex(actions, r"replaceSession\(|HttpURLConnection|SendMessageIntent|SharedPreferences")
+
+    def test_forgotten_prior_selection_is_not_an_empty_start(self):
+        actions = source("NativeSessionActions.kt")
+        new = actions.split("Intent.New ->", 1)[1].split("private fun retireChoice", 1)[0]
+        self.assertIn("startCreate(++operation, repository.state.sessionFence, read.selected)", new)
+        fresh = actions.split("val listed = catalog.rows.any", 1)[1].split("private fun admitCreated", 1)[0]
+        self.assertIn("val original = pending.original", fresh)
+        guarded, fallback = fresh.split("pending.created && !listed", 1)
+        self.assertIn("pending.priorSelection == original && read.selected == original", guarded)
+        self.assertIn("else { creation = Creation.CreatedUnverified }", guarded)
+        self.assertNotRegex(guarded, r"owner\.select\(|Creation\.Idle|candidate = null")
+        self.assertIn("if (listed) owner.select(pending.id)", fallback)
 
     def test_listed_creation_with_prior_selection_uses_conditional_history(self):
         actions = source("NativeSessionActions.kt")

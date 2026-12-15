@@ -120,6 +120,91 @@ class NativeSessionActionsTest {
     }
 
     @Test
+    fun createdRowWithoutPriorRowKeepsDraftUntilExplicitSelection() {
+        val actions = bind("A")
+        next(); next()
+        val original = requireNotNull(actions.state.selected)
+        val before = repository.state
+        val custody = repository.attachmentOwner
+        custody.coordinator.editedText = "unsent draft"
+        fun assertPreserved() {
+            assertNull(actions.state.selected)
+            assertEquals(Phase.Idle, actions.state.history)
+            assertEquals(Creation.CreatedUnverified, actions.state.creation)
+            assertEquals(original, repository.state.sessionFence)
+            assertSame(before, repository.state)
+            assertSame(custody, repository.attachmentOwner)
+            assertEquals("unsent draft", custody.coordinator.draftText(before.composer))
+            assertEquals(listOf("A"), reads)
+            assertEquals(listOf(1L), writes)
+            assertTrue(tasks.isEmpty())
+        }
+
+        actions.dispatch(Intent.New)
+        next()
+        val prior = rows.removeAt(0)
+        failHistory = true
+        next()
+        assertEquals(listOf("B"), actions.state.catalog.rows.map { it.id })
+        assertPreserved()
+        actions.dispatch(Intent.Select("A"))
+        actions.dispatch(Intent.RetryHistory)
+        assertPreserved()
+
+        failList = true
+        actions.state.dispatch(Intent.RetryList)
+        next()
+        assertEquals(Phase.Failed, actions.state.listing)
+        assertPreserved()
+        failList = false
+        rows.add(prior) // Listing A again does not restore its forgotten admission.
+        actions.state.dispatch(Intent.RetryList)
+        next()
+        assertEquals(Phase.Ready, actions.state.listing)
+        assertPreserved()
+
+        actions.state.dispatch(Intent.Select("B"))
+        next()
+        assertEquals(Phase.Failed, actions.state.history)
+        assertNull(actions.state.selected)
+        failHistory = false
+        actions.state.dispatch(Intent.RetryHistory)
+        next()
+        assertEquals("B", actions.state.selected?.sessionId)
+        assertEquals(listOf("A", "B", "B"), reads)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun refreshDroppingPriorRowRetiresFailedCandidateRetryWithoutReplacingDraft() {
+        val actions = bind("A")
+        next(); next()
+        val before = repository.state
+        val custody = repository.attachmentOwner
+        custody.coordinator.editedText = "local edit"
+        failHistory = true
+        actions.dispatch(Intent.New)
+        next(); next(); next()
+        val failed = actions.state
+        assertEquals(Phase.Failed, failed.history)
+        rows.removeAt(0)
+        failed.dispatch(Intent.RetryList)
+        next()
+        failed.dispatch(Intent.RetryHistory)
+        actions.dispatch(Intent.RetryHistory)
+        assertNull(actions.state.selected)
+        assertEquals(Phase.Idle, actions.state.history)
+        assertEquals(Creation.CreatedUnverified, actions.state.creation)
+        assertSame(before, repository.state)
+        assertSame(custody, repository.attachmentOwner)
+        assertEquals("local edit", custody.coordinator.draftText(before.composer))
+        assertEquals(listOf("A", "B"), reads)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
     fun failedCreatedHistoryKeepsAAndRetryAdoptsBWithoutAnotherCreation() {
         val actions = bind("A")
         next(); next()
