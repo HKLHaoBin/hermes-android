@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused Issue #41 Compose attachment source contract checks."""
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -383,7 +384,12 @@ for needle in ('repo.begin(ReadSessionIntent(pickFence, "during-retry"))', "if (
                "assertEquals(uploading, repo.state.composer)", "assertTrue(owner.isClearedFailure(failed))",
                "if (!readFirst) applyRead()", "actions.send(SendMessageIntent(", "owner.pick(next,"):
     require(retry, needle, "both retry/read completion orders")
-composer = SHELL[SHELL.index("private fun Composer("):SHELL.index("private fun ActionButton(")]
+composer_start = SHELL.index("private fun Composer(")
+action_button = re.compile(r"^(?:private|internal)[ \t]+fun[ \t]+ActionButton[ \t]*\(", re.MULTILINE)
+composer_end = action_button.search(SHELL, composer_start)
+if composer_end is None:
+    raise AssertionError("missing ActionButton declaration after Composer")
+composer = SHELL[composer_start:composer_end.start()]
 region, controls = composer.split("\n        Row(", 1)
 for needle in ("minOf(120.dp, maxHeight / 4)", "LazyColumn(", ".heightIn(max = listLimit)",
                "items(attachmentState) { attachment ->", "attachment.filename.take(96)", "maxLines = 2",
