@@ -111,7 +111,11 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
             localText = value
         }
     fun acceptsText(text: String) = justCleared || editedText == null || editedText == text
-    fun draftText(composer: ComposerState): String {
+
+    // Missing metadata falls back to the held batch. A different bound draft supplies its own text.
+    fun draftText(composer: ComposerState): String = displayedText(effective(composer))
+
+    private fun displayedText(composer: ComposerState): String {
         // The repository clears submitted plain text and fences reads older than that clearance.
         if (justCleared && !composer.isSending && composer.activeOperationToken == null) {
             if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText
@@ -261,9 +265,6 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         ) return
         val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
         if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return
-        if (retained == null && bindings.isNotEmpty()) {
-            retained = composer.copy(attachments = composer.attachments.toList(), attachmentOperations = composer.attachmentOperations.toList())
-        }
         pickNotice = null
         val pending = ComposerAttachmentState(
             UUID.randomUUID().toString(), filename?.ifBlank { null } ?: "Attachment", ComposerAttachmentStatus.PREPARING,
@@ -294,9 +295,9 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
             return
         }
         val ready = ComposerAttachmentState(id, envelope.filename, ComposerAttachmentStatus.READY, attachmentId = id)
-        // Only an accepted re-pick needs a text fallback. A failed attempt is not an edit.
-        if (snapshot != null) {
-            if (editedText == null || justCleared) editedText = draftText(composer)
+        // Only the first verified re-pick acquires custody. The picker never edits text.
+        if (retained == null && snapshot != null) {
+            retained = composer.copy(attachments = composer.attachments.toList(), attachmentOperations = composer.attachmentOperations.toList())
         }
         selections = base.filterNot { it === existing } + Selection(operation, ready, uri, attachment, snapshot)
     }
@@ -353,7 +354,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         }
         selections = selections.map { it.copy(item = it.item.afterDelivery(delivery), retryOf = null) }
         retained = ComposerState(
-            draftText = editedText.orEmpty(),
+            draftText = retained?.let { displayedText(it) } ?: editedText.orEmpty(),
             attachments = selections.map { it.item },
             attachmentOperations = selections.map {
                 AttachmentOperationBinding(it.operation.sessionId, it.operation.operationToken, it.item.attachmentId)

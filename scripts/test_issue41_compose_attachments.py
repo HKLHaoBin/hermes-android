@@ -156,11 +156,27 @@ for needle in ("justCleared && !composer.isSending && composer.activeOperationTo
     require(draft_text, needle, "only recover eligible text after implicit clearance")
 if any(term in draft_text for term in ("retryBatch(", "releasedBatch(", "failureCode", "ComposerAttachmentStatus.")):
     raise AssertionError("retained draft visibility must not be gated on retry or selected failure categories")
-require(picker, "if (editedText == null || justCleared) editedText = draftText(composer)", "retain displayed retry text")
 pick = picker[picker.index("fun pick("):]
-if not (pick.index("snapshot.filename != envelope.filename") < pick.index("selections = base\n") <
-        pick.index("editedText = draftText(composer)") < pick.index("Selection(operation, ready")):
-    raise AssertionError("a rejected file must not commit the displayed draft as an edit")
+if any(term in pick for term in ("editedText", "localText", "justCleared")):
+    raise AssertionError("neither rejected nor accepted picks own the explicit edit slot")
+if not (pick.count("retained = ") == 1 and
+        pick.index("is Pick.Failed -> return fail") < pick.index("snapshot.filename != envelope.filename") <
+        pick.index("selections = base\n") < pick.index("val ready = ComposerAttachmentState") <
+        pick.index("retained = composer.copy") < pick.index("Selection(operation, ready")):
+    raise AssertionError("only a validated retry file may acquire draft custody")
+require(pick, "retained == null && snapshot != null", "never replace a real prior hold")
+require(draft_text, "effective(composer)", "resolve fallback from the same bound snapshot as the files")
+custody = UI_TEST[UI_TEST.index("fun unacceptedPicksCannotPin"):UI_TEST.index("fun rejectedPickDoesNotOverride")]
+for step in ('picks.add(wrong, previous)', 'owner.pick(old,', 'ReadSessionIntent(pickFence, "restore-next")',
+             'actions.composerFor(before)', 'live.remove(failed)', 'assertEquals(batch, live.retryOperation(current, pickFence))',
+             'assertTrue(picks.canPick(current, pickFence))', 'assertFalse(repo.begin(plain))', 'picks.add(files.first(), current)',
+             'picks.remove(picks.project(current).single', 'assertEquals(batch, picks.retryOperation(ComposerState(), pickFence))',
+             'assertFalse(picks.canSend(current, batch))', 'assertFalse(picks.canDispatch(current, null, null))',
+             'picks.add(files.last(), current)', 'assertTrue(picks.canDispatch(current, draft, picks.files()))',
+             'assertFalse(picks.canDispatch(current, draft, picks.files().reversed()))', 'picks.finish(failure, false)',
+             'assertEquals(draft.text, picks.draftText(ComposerState()))'):
+    require(custody, step, "unaccepted attempts cannot pin a draft or release a real partial retry")
+    custody = custody.split(step, 1)[1]
 projection = picker[picker.index("fun project("):picker.index("fun retryOperation(")]
 for needle in ("releasedBatch(held)", "settled(composer)", "releasedBatch(composer) == null",
                "boundBatch(composer) == released", "held.attachments.map { it.attachmentId }.toSet()",
@@ -175,6 +191,10 @@ for step in ('picks.add(files.last(), before.composer)', 'read("settled", uncert
     require(rows, step, "partial retry and completed local delivery project different owners")
 rejected = UI_TEST[UI_TEST.index("fun rejectedPickDoesNotOverride"):UI_TEST.index("fun restoredUncertaintyFences")]
 for step in ('listOf(null, "edited", "")', 'picks.add(file("unrelated"), released)', 'assertNull(picks.operation)',
+             'accepted.add(first, released)', 'assertEquals(priorEdit, accepted.editedText)',
+             'assertEquals(edit ?: draft.text, accepted.draftText(ComposerState()))',
+             'assertEquals(edit ?: other.text, accepted.draftText(current))',
+             'assertFalse(accepted.canDispatch(current, draft, accepted.files()))',
              'actions.composerFor(before)', 'assertEquals(edit ?: other.text, picks.draftText(current))',
              'assertEquals(edit ?: other.text, live.draftText(current))', 'assertFalse(picks.canSend(current, next))'):
     require(rejected, step, "rejected picks preserve real edits without shadowing a restored draft")
