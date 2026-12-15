@@ -416,6 +416,14 @@ class InMemoryHermesUiRepository(
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
             stopTargetOperationToken = intent.targetOperationToken ?: currentSend
         }
+        if (intent is SendMessageIntent) {
+            // STOP belongs to the outgoing send even before bind or after local detach.
+            val outgoing = activeOperations[OperationKind.SEND]
+            if (outgoing != null && stopTargetOperationToken == outgoing.token) {
+                activeOperations -= OperationKind.STOP
+                stopTargetOperationToken = null
+            }
+        }
         // Keep exact request identity only for plain sends and stops, never prepared files.
         val request = when {
             intent is StopIntent -> intent
@@ -429,11 +437,6 @@ class InMemoryHermesUiRepository(
             projected?.let { previous ->
                 previous.enqueueClose()
                 projected = null
-                // A stop targeting this projection cannot follow a reused operation token.
-                if (stopTargetOperationToken == previous.owner.operationToken) {
-                    activeOperations -= OperationKind.STOP
-                    stopTargetOperationToken = null
-                }
             }
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null

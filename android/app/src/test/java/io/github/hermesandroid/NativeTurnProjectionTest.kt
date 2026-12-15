@@ -227,6 +227,31 @@ class NativeTurnProjectionTest {
         val oldStop = StopIntent(fence, "stop", intent.operationToken)
         assertTrue(repo.begin(oldStop))
         original.close()
+        assertStopRetiredOnReuse(oldStop)
+    }
+
+    @Test fun replacementRetiresStopBeforeBindAndAfterDetach() {
+        for (detached in listOf(false, true)) with(Fixture()) {
+            if (detached) start().close() else assertTrue(repo.begin(intent))
+            val oldStop = StopIntent(fence, "stop", intent.operationToken)
+            assertTrue(repo.begin(oldStop))
+            assertStopRetiredOnReuse(oldStop)
+        }
+    }
+
+    @Test fun rejectedReplacementPreservesPreBindStop() = with(Fixture()) {
+        assertTrue(repo.begin(intent))
+        val stop = StopIntent(fence, "stop", intent.operationToken)
+        assertTrue(repo.begin(stop))
+        assertFalse(repo.begin(intent.copy(text = "duplicate")))
+        assertFalse(repo.begin(intent.copy(fence = fence.copy(generation = 4L), operationToken = "other")))
+        val current = requireNotNull(bind())
+        current.stopUncertain(stop)
+        assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+        current.close()
+    }
+
+    private fun Fixture.assertStopRetiredOnReuse(oldStop: StopIntent) {
         assertTrue(repo.begin(intent.copy(operationToken = "middle")))
         val reused = intent.copy(text = "successor")
         assertTrue(repo.begin(reused))
@@ -238,6 +263,8 @@ class NativeTurnProjectionTest {
         assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
         val currentStop = oldStop.copy()
         assertTrue(repo.begin(currentStop))
+        successor.stopUncertain(oldStop)
+        assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
         successor.stopUncertain(currentStop)
         assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
         successor.close()

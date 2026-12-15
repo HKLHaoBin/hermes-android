@@ -62,6 +62,22 @@ class ProjectionContract(unittest.TestCase):
                        'queuedOldCloseCannotDiscardSuccessorStop'):
             self.assertIn(marker, TEST)
 
+    def test_accepted_send_retires_outgoing_stop_without_a_projection(self):
+        begin = PORT.split('override fun begin(', 1)[1].split('override fun apply(', 1)[0]
+        # Cleanup needs the outgoing owner, after all rejections but before publishing its replacement.
+        admitted = begin.rsplit('return false', 1)[1].split('activeOperations += kind to owner', 1)[0]
+        self.assertIn('if (intent is SendMessageIntent) {', admitted)
+        self.assertIn('val outgoing = activeOperations[OperationKind.SEND]', admitted)
+        self.assertIn('if (outgoing != null && stopTargetOperationToken == outgoing.token)', admitted)
+        self.assertIn('activeOperations -= OperationKind.STOP', admitted)
+        self.assertIn('stopTargetOperationToken = null', admitted)
+        self.assertNotIn('projected', admitted)
+        self.assertEqual(1, begin.count('activeOperations -= OperationKind.STOP'))
+        for marker in ('if (detached) start().close() else assertTrue(repo.begin(intent))',
+                       'assertStopRetiredOnReuse(oldStop)', 'rejectedReplacementPreservesPreBindStop',
+                       'current.stopUncertain(stop)', 'successor.stopUncertain(currentStop)'):
+            self.assertIn(marker, TEST)
+
     def test_close_advances_read_fence(self):
         detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
         self.assertIn('val boundary = ++nextOperationSequence', detach)
