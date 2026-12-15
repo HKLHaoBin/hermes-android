@@ -147,6 +147,7 @@ fun HermesChatHost(
     stateHolder: HermesChatStateHolder,
     onOpenConsole: () -> Unit,
     attachmentHost: HermesChatAttachmentHost? = stateHolder.attachments,
+    sessionActions: HermesSessionActions? = null,
 ) {
     val state = stateHolder.state
     val actions = remember(stateHolder.repository, stateHolder.repository?.attachmentOwner, stateHolder.featurePort) {
@@ -165,5 +166,6 @@ fun HermesChatHost(
             )
         },
         attachmentHost = attachmentHost,
+        sessionActions = sessionActions,
     )
 }
