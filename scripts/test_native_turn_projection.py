@@ -1,0 +1,137 @@
+"""Source contracts only; behavioral checks live in the Kotlin fixtures."""
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1] / 'android/app/src'
+PACKAGE = Path('java/io/github/hermesandroid')
+MAIN = ROOT / 'main' / PACKAGE
+PROJECTION = (MAIN / 'NativeTurnProjection.kt').read_text(encoding='utf-8')
+PORT = (MAIN / 'ui/HermesFeaturePort.kt').read_text(encoding='utf-8')
+TEST = (ROOT / 'test' / PACKAGE / 'NativeTurnProjectionTest.kt').read_text(encoding='utf-8')
+
+
+class ProjectionContract(unittest.TestCase):
+    def test_only_admitted_reader(self):
+        self.assertIn('exchange.stream(admission) ?: return null', PROJECTION)
+        self.assertIn('Reader(stream::subscribe, stream::close)', PROJECTION)
+        self.assertIn('NativeTurn.pending(slot.owner, slot.assistantId)', PROJECTION)
+        self.assertLess(PROJECTION.index('repository.projectTurn(binding.slot'),
+                        PROJECTION.index('reader.subscribe(binding.turn, binding::offer)'))
+        self.assertNotRegex(PROJECTION, r'\.start\(|\.stop\(|\.begin\(|\.apply\(|/api/|HttpURLConnection|\bandroidx?\.|JSONObject|NativeTurnStream\(')
+
+    def test_reader_handoff_and_close(self):
+        offer = PROJECTION.split('private fun offer(', 1)[1].split('fun stopUncertain(', 1)[0]
+        self.assertNotIn('synchronized(', offer)
+        self.assertNotIn('repository.', offer)
+        for guard in ('snapshot.owner != slot.owner', 'snapshot.assistant.id != slot.assistantId',
+                      'previous != null && !previous.running', 'post {'):
+            self.assertIn(guard, offer)
+        delivery = PROJECTION.split('private fun deliver(', 1)[1]
+        self.assertLess(delivery.index('!current()'), delivery.index('repository.projectTurn('))
+        self.assertIn('NativeTurnEvent.StopUncertain', delivery)
+        self.assertIn('repository.detachTurn(slot)\n        }\n        reader.close()', delivery)
+        self.assertIn('projected?.enqueueClose?.invoke()', PORT)
+
+    def test_one_claim_one_pair_and_narrow_settlement(self):
+        hook = PORT.split('internal fun projectTurn(', 1)[1].split('internal fun detachTurn(', 1)[0]
+        for guard in ('turn.owner != slot.owner', 'turn.owner.fence != session.fence',
+                      'intent.operationToken != send.token', 'send.request !== intent',
+                      'first != claim', 'projected !== slot', 'hasAttachmentCustody()',
+                      'stop.targetOperationToken != send.token', 'history.any {'):
+            self.assertIn(guard, hook)
+        self.assertIn('history.dropLast(1) + turn.assistant', hook)
+        self.assertIn('turn.assistant.status == MessageStatus.COMPLETE', hook)
+        self.assertIn('!ownsDraft', hook)
+        self.assertIn('complete && composer.draftText == intent.text', hook)
+        self.assertLess(hook.index('if (!turn.running)'), hook.index('activeOperations -= OperationKind.SEND'))
+        self.assertNotRegex(hook, r'\.finish\(|\.release\(|SendSucceeded\(|\.text\s*\+')
+        self.assertIn('val newerConversation = projected != null ||', PORT)
+        self.assertIn('detachTurn(slot)', hook.split('if (!turn.running)', 1)[1])
+
+    def test_detach_retires_only_the_matching_stop(self):
+        detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
+        self.assertIn('if (projected !== slot) return', detach)
+        self.assertLess(detach.index('projected !== slot'), detach.index('projected = null'))
+        self.assertIn('if (stopTargetOperationToken == slot.owner.operationToken)', detach)
+        self.assertIn('activeOperations -= OperationKind.STOP', detach)
+        self.assertIn('stopTargetOperationToken = null', detach)
+        self.assertNotIn('activeOperations -= OperationKind.SEND', detach)
+        self.assertNotIn('currentState =', detach)
+        for marker in ('successor.stopUncertain(oldStop)', 'successor.stopUncertain(currentStop)',
+                       'queuedOldCloseCannotDiscardSuccessorStop'):
+            self.assertIn(marker, TEST)
+
+    def test_accepted_send_retires_outgoing_stop_without_a_projection(self):
+        begin = PORT.split('override fun begin(', 1)[1].split('override fun apply(', 1)[0]
+        # Even a settled SEND can leave a pending STOP. Only an admitted send supersedes it.
+        admitted = begin.rsplit('return false', 1)[1].split('activeOperations += kind to owner', 1)[0]
+        self.assertRegex(admitted, r'if \(intent is SendMessageIntent\) \{\s*'
+                         r'activeOperations -= OperationKind\.STOP\s+stopTargetOperationToken = null\s*\}')
+        self.assertNotIn('activeOperations[OperationKind.SEND]', admitted)
+        self.assertNotIn('projected', admitted)
+        self.assertEqual(1, begin.count('activeOperations -= OperationKind.STOP'))
+        for marker in ('if (detached) start().close() else assertTrue(repo.begin(intent))',
+                       'assertStopRetiredOnReuse(oldStop)', 'rejectedReplacementPreservesPreBindStop',
+                       'current.stopUncertain(stop)', 'successor.stopUncertain(currentStop)'):
+            self.assertIn(marker, TEST)
+
+    def test_failed_send_reuses_token_without_an_intermediate_send(self):
+        case = TEST.split('fun failedPreBindSendCannotPassStopToImmediateRetry()', 1)[1].split('@Test', 1)[0]
+        steps = ('repo.begin(intent)', 'repo.begin(oldStop)', 'repo.apply(SendFailed(fence, intent.operationToken, error))',
+                 'assertNull(repo.state.composer.activeOperationToken)', 'assertSuccessorOwnsStop(oldStop)')
+        positions = [case.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(2, case.count('repo.begin('))
+        retry = TEST.split('private fun Fixture.assertSuccessorOwnsStop(', 1)[1].split('@Test', 1)[0]
+        self.assertNotIn('operationToken =', retry)
+        for marker in ('val reused = intent.copy(text = "successor")', 'repo.begin(reused)',
+                       'bind(reused, source = fresh)', 'successor.stopUncertain(oldStop)',
+                       'assertSame(before, repo.state)', 'repo.begin(currentStop)', 'successor.stopUncertain(currentStop)'):
+            self.assertIn(marker, retry)
+
+    def test_projected_stop_rejects_token_only_results_before_settlement(self):
+        apply = PORT.split('override fun apply(result: HermesFeatureResult)', 1)[1]
+        admission = apply.split('if (!owns(result))', 1)[0]
+        self.assertRegex(admission, r'if \(projected != null && \(result is SendResult \|\| result is StopResult\)\)'
+                         r'\s*\{\s*return ApplyResult.REJECTED\s*\}')
+        self.assertNotRegex(admission, r'currentState =|activeOperations -=|stopTargetOperationToken =')
+        retry = TEST.split('private fun Fixture.assertSuccessorOwnsStop(', 1)[1].split('@Test', 1)[0]
+        steps = ('val currentStop = oldStop.copy()', 'repo.begin(currentStop)',
+                 'StopFailed(fence, oldStop.operationToken, staleError)',
+                 'StopSucceeded(fence, oldStop.operationToken, stopped = false)',
+                 'ApplyResult.REJECTED, repo.apply(failure)', 'assertSame(pending, repo.state)',
+                 'ApplyResult.REJECTED, repo.apply(declined)', 'assertSame(pending, repo.state)',
+                 'successor.stopUncertain(currentStop)', 'assertEquals(SessionStatus.STOPPING,')
+        for step in steps:
+            self.assertIn(step, retry)
+            retry = retry.split(step, 1)[1]
+        self.assertIn('genericStopNegativesStillSettleWithoutProjection', TEST)
+
+    def test_close_advances_read_fence(self):
+        detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
+        self.assertIn('val boundary = ++nextOperationSequence', detach)
+        self.assertIn('lastOperationSequence += OperationKind.SEND to boundary', detach)
+        self.assertIn('SessionReadSucceeded(fence, "overlap", idle)', TEST)
+        self.assertIn('SessionReadSucceeded(fence, "reconcile", idle)', TEST)
+
+    def test_owned_claim_installs_submitted_text(self):
+        draft = PORT.split('internal fun projectTurn(', 1)[1].split('val draft = when {', 1)[1].split('}', 1)[0]
+        self.assertIn('first -> intent.text', draft)
+        self.assertLess(draft.index('!ownsDraft || attachmentOwner.coordinator.operation != null'),
+                        draft.index('first -> intent.text'))
+        self.assertIn('Fixture(retainedDraft = "old")', TEST)
+        self.assertIn('Fixture(retainedDraft = "newer")', TEST)
+
+    def test_fixtures_drive_real_repository_and_reducer(self):
+        for marker in ('InMemoryHermesUiRepository(', 'NativeTurnProjection.bind(', 'repo.begin(intent)',
+                       'reduced.reduce(owner, event)', 'NativeTurnEvent.Done(', 'NativeTurnEvent.Completed(',
+                       'NativeTurnEvent.Failed', 'NativeTurnEvent.Interrupted', 'binding.stopUncertain(stop)',
+                       'repo.replaceSession(', 'binding.close()', 'repo.apply(SessionReadSucceeded(',
+                       'assertNull(bind(attached))', 'posted.await(', 'assertSame(before, repo.state)'):
+            self.assertIn(marker, TEST)
+        self.assertNotRegex(TEST, r'@Ignore|fun (reduce|projectTurn)\(|class InMemoryHermesUiRepository')
+
+
+if __name__ == '__main__':
+    unittest.main()
