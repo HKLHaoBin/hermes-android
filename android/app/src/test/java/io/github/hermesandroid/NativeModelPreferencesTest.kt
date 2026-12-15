@@ -118,6 +118,77 @@ class NativeModelPreferencesTest {
     }
 
     @Test
+    fun missingSessionSelectionIsUnknown() {
+        onPost = { catalog = catalog.copy(currentModel = null) }
+        val outcome = adapter.selectModel(SelectModelIntent(fence, "pick", b), ticket())
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        assertEquals(listOf("models", "session", "models"), calls)
+    }
+
+    @Test
+    fun requestedIdWithoutProviderIsUnknown() {
+        onPost = { catalog = catalog.copy(currentModel = ModelRef(b.modelId)) }
+        val outcome = adapter.selectModel(SelectModelIntent(fence, "pick", b), ticket())
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+    }
+
+    @Test
+    fun requestedPairDroppedFromCatalogCannotConfirmSelection() {
+        onPost = { catalog = catalog.copy(currentModel = b, availableModels = listOf(ModelOption(a)), defaultModel = a) }
+        val outcome = adapter.selectModel(SelectModelIntent(fence, "pick", b), ticket())
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+    }
+
+    @Test
+    fun knownOtherSessionProviderIsMismatch() {
+        val outcome = adapter.selectModel(SelectModelIntent(fence, "pick", b), ticket())
+        assertEquals(Problem.MISMATCH, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(listOf("models", "session", "models"), calls)
+    }
+
+    @Test
+    fun missingDefaultCannotBeInferredFromCurrent() {
+        onPost = { catalog = catalog.copy(defaultModel = null) }
+        val outcome = adapter.setDefaultModel(defaultIntent, ticket())
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.selectModel(SelectModelIntent(fence, "blocked", b), ticket()).problem)
+        assertEquals(listOf("models", "default", "models"), calls)
+    }
+
+    @Test
+    fun foreignReadPrecedesMissingDefault() {
+        onPost = { wrongToken = true; catalog = catalog.copy(defaultModel = null) }
+        val outcome = adapter.setDefaultModel(defaultIntent, ticket())
+        assertEquals(Problem.STALE_SESSION, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+    }
+
+    @Test
+    fun changedSelectionCannotDisproveOriginalEffort() {
+        onPost = { catalog = catalog.copy(currentModel = b) }
+        val outcome = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "short", ThinkingLength.SHORT), ticket())
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+        assertEquals(listOf("models", "effort", "set:low", "models"), calls)
+    }
+
+    @Test
+    fun missingSelectionCannotDisproveOriginalEffort() {
+        onPost = { catalog = catalog.copy(currentModel = null) }
+        val outcome = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "clear", ThinkingLength.AUTO), ticket())
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(listOf("models", "effort", "set:", "models"), calls)
+    }
+
+    @Test
     fun installedDefaultRequiresIndependentExactPair() {
         onPost = { catalog = catalog.copy(defaultModel = a) }
         val outcome = adapter.setDefaultModel(defaultIntent, ticket())

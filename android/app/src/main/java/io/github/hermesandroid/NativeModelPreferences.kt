@@ -119,7 +119,11 @@ internal class NativeModelPreferences(
             requireTarget(intent.model, currentOnly = false)
             post { updateSession(it, intent.sessionId, intent.model) }
             val installed = load()
-            if (installed.currentModel != intent.model || !installed.contains(intent.model)) reject(Problem.MISMATCH)
+            val selected = installed.currentModel ?: reject(Problem.UNKNOWN)
+            // A different ID disproves the selection; the same ID alone cannot identify its provider.
+            if (selected.modelId == intent.model.modelId && selected.providerId == null) reject(Problem.UNKNOWN)
+            if (selected != intent.model) reject(Problem.MISMATCH)
+            if (!installed.contains(intent.model)) reject(Problem.UNKNOWN)
             confirmed(ModelSelectionSucceeded(intent.fence, intent.operationToken, intent.model))
         }
 
@@ -128,7 +132,9 @@ internal class NativeModelPreferences(
         run<DefaultModelResult>(intent, ticket, { DefaultModelFailed(intent.fence, intent.operationToken, it) }) {
             requireTarget(intent.model, currentOnly = true)
             post { updateDefault(it, intent.model) }
-            val installed = load().defaultModel ?: reject(Problem.MISMATCH)
+            val inventory = load()
+            val installed = inventory.defaultModel ?: reject(Problem.UNKNOWN)
+            if (!inventory.contains(installed)) reject(Problem.UNKNOWN)
             if (installed != intent.model) reject(Problem.MISMATCH)
             confirmed(DefaultModelSucceeded(intent.fence, intent.operationToken, intent.model, installed))
         }
@@ -143,7 +149,7 @@ internal class NativeModelPreferences(
                 ?: reject(Problem.UNSUPPORTED)
             post { writeEffort(it, target, request.effort) }
             val installed = load()
-            if (installed.currentModel != target) reject(Problem.MISMATCH)
+            if (installed.currentModel != target || !installed.contains(target)) reject(Problem.UNKNOWN)
             val after = effort(installed, target) ?: reject(Problem.UNKNOWN)
             if (after.current !is NativeReasoningOptions.Current.Known) reject(Problem.UNKNOWN)
             if (NativeReasoningOptions.confirm(request, after) != NativeReasoningOptions.Confirmation.MATCH) {

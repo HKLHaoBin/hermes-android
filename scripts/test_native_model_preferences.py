@@ -24,18 +24,54 @@ class PreferenceBoundary(unittest.TestCase):
 
     def test_write_then_independent_confirmation(self):
         cases = {
-            "selectModel": ("updateSession(", "load()", "installed.currentModel != intent.model", "ModelSelectionSucceeded("),
-            "setDefaultModel": ("updateDefault(", "load().defaultModel", "installed != intent.model", "DefaultModelSucceeded("),
+            "selectModel": ("updateSession(", "load()", "installed.currentModel", "selected != intent.model", "ModelSelectionSucceeded("),
+            "setDefaultModel": ("updateDefault(", "val inventory = load()", "inventory.defaultModel",
+                                "installed != intent.model", "DefaultModelSucceeded("),
             "setThinkingLength": ("NativeReasoningOptions.resolve(", "writeEffort(", "request.effort", "load()",
                                   "effort(installed, target)", "NativeReasoningOptions.confirm(", "ThinkingLengthSucceeded("),
         }
         for name, markers in cases.items():
             body = ADAPTER.split(f"fun {name}(", 1)[1].split("\n        }\n", 1)[0]
             self.assertEqual(body.count("post {"), 1)
+            for marker in markers:
+                self.assertIn(marker, body)
             offsets = [body.index(marker) for marker in markers]
             self.assertEqual(offsets, sorted(offsets))
         self.assertEqual(ADAPTER.count("send(operation)"), 1)
         self.assertNotRegex(ADAPTER, r"\b(repeat|while|retry)\s*\(")
+
+    def test_subject_evidence_precedes_post_write_classification(self):
+        cases = {
+            "selectModel": ("installed.currentModel ?: reject(Problem.UNKNOWN)",
+                            "selected.modelId == intent.model.modelId && selected.providerId == null) reject(Problem.UNKNOWN)",
+                            "selected != intent.model) reject(Problem.MISMATCH)",
+                            "!installed.contains(intent.model)) reject(Problem.UNKNOWN)"),
+            "setDefaultModel": ("inventory.defaultModel ?: reject(Problem.UNKNOWN)",
+                                "!inventory.contains(installed)) reject(Problem.UNKNOWN)",
+                                "installed != intent.model) reject(Problem.MISMATCH)"),
+            "setThinkingLength": ("installed.currentModel != target || !installed.contains(target)) reject(Problem.UNKNOWN)",
+                                  "effort(installed, target)"),
+        }
+        for name, markers in cases.items():
+            with self.subTest(operation=name):
+                body = ADAPTER.split(f"fun {name}(", 1)[1].split("confirmed(", 1)[0].split("post {", 1)[1]
+                for marker in markers:
+                    self.assertIn(marker, body)
+                    body = body.split(marker, 1)[1]
+
+    def test_subject_readback_fixtures(self):
+        for name, problem in (("missingSessionSelectionIsUnknown", "UNKNOWN"),
+                              ("requestedIdWithoutProviderIsUnknown", "UNKNOWN"),
+                              ("requestedPairDroppedFromCatalogCannotConfirmSelection", "UNKNOWN"),
+                              ("knownOtherSessionProviderIsMismatch", "MISMATCH"),
+                              ("missingDefaultCannotBeInferredFromCurrent", "UNKNOWN"),
+                              ("foreignReadPrecedesMissingDefault", "STALE_SESSION"),
+                              ("changedSelectionCannotDisproveOriginalEffort", "UNKNOWN"),
+                              ("missingSelectionCannotDisproveOriginalEffort", "UNKNOWN")):
+            case = FIXTURE.split(f"fun {name}()", 1)[1].split("\n    }", 1)[0]
+            self.assertIn("val outcome = adapter.", case)
+            self.assertIn(f"assertEquals(Problem.{problem}, outcome.problem)", case)
+            self.assertIn("assertEquals(Write.UNCONFIRMED, outcome.write)", case)
 
     def test_effort_readback_requires_known_value_before_mismatch(self):
         body = ADAPTER.split("val after = effort(installed, target)", 1)[1].split("ThinkingLengthSucceeded(", 1)[0]
