@@ -1,19 +1,25 @@
 package io.github.hermesandroid.ui.chat
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.HermesFeatureIntent
 import io.github.hermesandroid.ui.HermesFeatureResult
 import io.github.hermesandroid.ui.HermesFeaturePort
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.ModelInventoryRepository
+import io.github.hermesandroid.ui.ModelRef
 import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SessionFence
+import io.github.hermesandroid.ui.SessionStatus
 import io.github.hermesandroid.ui.SetDefaultModelIntent
 import io.github.hermesandroid.ui.SelectModelIntent
 import io.github.hermesandroid.ui.SetThinkingLengthIntent
 import io.github.hermesandroid.ui.StopIntent
+import kotlinx.coroutines.delay
 
 /** Typed host seam for the platform content picker and attachment preparation. */
 interface HermesChatAttachmentHost {
@@ -23,12 +29,42 @@ interface HermesChatAttachmentHost {
 }
 
 
+enum class ModelChange { IDLE, PENDING, REFUSED, ERROR, CONFIRMED, CLOSED }
+
+/** Presentation diagnostics only. Inventory always comes from the holder's repository. */
+data class ModelControlStatus(
+    val fence: SessionFence? = null,
+    val change: ModelChange = ModelChange.IDLE,
+    val message: String? = null,
+    val refreshing: Boolean = false,
+    val refreshError: String? = null,
+    val effortKnown: Boolean = false,
+    val delivered: Boolean = false,
+) {
+    val pending get() = refreshing || change == ModelChange.PENDING
+}
+
+interface HermesModelControlPort {
+    val repository: ModelInventoryRepository
+    val status: ModelControlStatus
+    fun nextToken(): String
+    fun submit(intent: HermesFeatureIntent, selected: ModelRef?)
+    fun refresh(fence: SessionFence, selected: ModelRef?)
+    fun synchronize()
+    fun busy(): Boolean
+}
+
+internal fun HermesUiState.modelReady() = connection.status == ConnectionStatus.CONNECTED &&
+    session?.status == SessionStatus.READY && !session.running &&
+    !composer.isSending && composer.activeOperationToken == null
+
 /** Injectable presentation input; it exposes only the typed UI contracts to the Compose shell. */
 interface HermesChatStateHolder {
     val state: HermesUiState
     val repository: HermesUiRepository?
     val featurePort: HermesFeaturePort?
     val attachments: HermesChatAttachmentHost?
+    val modelBinding: HermesModelControlPort? get() = null
 }
 
 /** Explicit host used until a reviewed live HermesFeaturePort adapter is available. */
@@ -64,7 +100,9 @@ internal data class ChatSendOutcome(val action: HermesChatActionResult, val clea
 class HermesChatActionDispatcher(
     private val repository: HermesUiRepository?,
     private val featurePort: HermesFeaturePort?,
+    internal val modelBinding: HermesModelControlPort? = null,
 ) {
+    internal val sameRepository get() = modelBinding == null || modelBinding.repository === repository
     internal fun isCurrent(fence: SessionFence): Boolean = repository?.state?.sessionFence == fence
 
     internal fun composerFor(state: HermesUiState) =
@@ -88,6 +126,7 @@ class HermesChatActionDispatcher(
         }
         if (intent.attachmentOperation != null || !coordinator.acceptsText(intent.text) ||
             !coordinator.canDispatch(repository.state.composer, request?.draft, request?.prepared) ||
+            !sameRepository || modelBinding?.busy() == true ||
             !repository.begin(intent)
         ) return ChatSendOutcome(HermesChatActionResult.REJECTED)
         val result = port.send(intent)
@@ -121,6 +160,7 @@ class HermesChatActionDispatcher(
         intent: HermesFeatureIntent,
         call: (HermesFeaturePort) -> HermesFeatureResult,
     ): HermesChatActionResult {
+        if (modelBinding != null) return HermesChatActionResult.REJECTED
         if (repository == null || featurePort == null) return HermesChatActionResult.DEFERRED
         if (repository.state.sessionFence != intent.fence) return HermesChatActionResult.STALE_SESSION
         if (!repository.begin(intent)) return HermesChatActionResult.REJECTED
@@ -149,9 +189,24 @@ fun HermesChatHost(
     attachmentHost: HermesChatAttachmentHost? = stateHolder.attachments,
     sessionActions: HermesSessionActions? = null,
 ) {
-    val state = stateHolder.state
-    val actions = remember(stateHolder.repository, stateHolder.repository?.attachmentOwner, stateHolder.featurePort) {
-        HermesChatActionDispatcher(stateHolder.repository, stateHolder.featurePort)
+    val supplied = stateHolder.state
+    val binding = stateHolder.modelBinding
+    val actions = remember(stateHolder.repository, stateHolder.repository?.attachmentOwner, stateHolder.featurePort, binding) {
+        HermesChatActionDispatcher(stateHolder.repository, stateHolder.featurePort, binding)
+    }
+    val status = binding?.status
+    // Observe delivery here, above both consumers. Never keep a second picker inventory.
+    val latest = binding?.repository?.state?.takeIf { actions.sameRepository && it.sessionFence == supplied.sessionFence }
+    val state = if (latest == null) supplied else supplied.copy(models = latest.models)
+    if (binding != null && latest != null) {
+        LaunchedEffect(binding, state, status) {
+            binding.synchronize()
+            // Normal delivery changes status. A silently retired queue ticket has no callback.
+            while (binding.status.pending) {
+                delay(250)
+                binding.synchronize()
+            }
+        }
     }
     HermesChatShell(
         state = state,
@@ -162,7 +217,7 @@ fun HermesChatHost(
                 state = state,
                 actions = actions,
                 surface = surface,
-                nextOperationToken = nextOperationToken,
+                nextOperationToken = if (binding == null) nextOperationToken else binding::nextToken,
             )
         },
         attachmentHost = attachmentHost,

@@ -48,9 +48,13 @@ fun HermesModelControls(
     val session = state.session ?: return
     val current = state.models.currentModel
     val currentOption = state.models.availableModels.firstOrNull { it.ref == current }
-    val controlsAvailable = modelControlsAvailable(state.models)
-    var expanded by remember(current, state.models.availableModels) { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val binding = actions.modelBinding
+    val status = binding?.status?.takeIf { it.fence == session.fence }
+    val ready = binding != null && actions.sameRepository && actions.isCurrent(session.fence) && state.modelReady() && status != null &&
+        !status.pending && status.change != ModelChange.CLOSED
+    val controlsAvailable = modelControlsAvailable(state.models) && (binding == null || ready)
+    var expanded by remember(binding, session.fence, current, state.models.availableModels) { mutableStateOf(false) }
+    var error by remember(binding, session.fence) { mutableStateOf<String?>(null) }
     val tokens = LocalHermesTokens.current
 
     Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
@@ -79,10 +83,9 @@ fun HermesModelControls(
                 tag = "hermes-model-default",
                 enabled = controlsAvailable && currentOption != null && state.models.defaultModel != current,
                 onClick = {
-                    val result = actions.setDefaultModel(
-                        SetDefaultModelIntent(session.fence, nextOperationToken(), current!!),
-                    )
-                    error = actionError(result, "Default model was not saved.")
+                    val intent = SetDefaultModelIntent(session.fence, nextOperationToken(), current!!)
+                    if (binding != null) binding.submit(intent, current)
+                    else error = actionError(actions.setDefaultModel(intent), "Default model was not saved.")
                 },
                 surface = surface,
             )
@@ -104,11 +107,15 @@ fun HermesModelControls(
                         tag = modelControlTag(option.ref),
                         enabled = controlsAvailable && option.ref != current,
                         onClick = {
-                            val result = actions.selectModel(
-                                SelectModelIntent(session.fence, nextOperationToken(), option.ref),
-                            )
-                            error = actionError(result, "Model selection was rejected.")
-                            if (result == HermesChatActionResult.APPLIED) expanded = false
+                            val intent = SelectModelIntent(session.fence, nextOperationToken(), option.ref)
+                            if (binding != null) {
+                                binding.submit(intent, current)
+                                expanded = false
+                            } else {
+                                val result = actions.selectModel(intent)
+                                error = actionError(result, "Model selection was rejected.")
+                                if (result == HermesChatActionResult.APPLIED) expanded = false
+                            }
                         },
                         surface = surface,
                         modifier = Modifier.fillMaxWidth(),
@@ -132,12 +139,11 @@ fun HermesModelControls(
                         label = length.label(),
                         description = "Set thinking length to ${length.name.lowercase()}",
                         tag = "hermes-thinking-${length.name.lowercase()}",
-                        enabled = length != state.models.thinkingLength,
+                        enabled = status?.effortKnown == false || length != state.models.thinkingLength,
                         onClick = {
-                            val result = actions.setThinkingLength(
-                                SetThinkingLengthIntent(session.fence, nextOperationToken(), length),
-                            )
-                            error = actionError(result, "Thinking length was rejected.")
+                            val intent = SetThinkingLengthIntent(session.fence, nextOperationToken(), length)
+                            if (binding != null) binding.submit(intent, current)
+                            else error = actionError(actions.setThinkingLength(intent), "Thinking length was rejected.")
                         },
                         surface = surface,
                         modifier = Modifier.weight(1f),
@@ -146,7 +152,24 @@ fun HermesModelControls(
             }
         }
 
-        val visibleError = error ?: state.models.error
+        if (binding != null) {
+            val note = when {
+                !actions.sameRepository -> "Model controls unavailable: repository changed."
+                status?.change == ModelChange.PENDING -> "Waiting for model confirmation…"
+                status?.refreshing == true -> "Refreshing models…"
+                status?.change == ModelChange.CONFIRMED -> "Model change confirmed."
+                else -> null
+            }
+            if (note != null) BasicText(note, Modifier.testTag("hermes-model-status"),
+                style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp))
+            if (ready && (status?.refreshError != null || status?.message != null ||
+                    state.models.availableModels.isEmpty() || !modelControlsAvailable(state.models))) {
+                ModelControlButton("Refresh models", "Reload available models", "hermes-model-refresh", true,
+                    { binding.refresh(session.fence, current) }, surface)
+            }
+        }
+        val visibleError = if (binding == null) error ?: state.models.error else
+            listOfNotNull(status?.message, status?.refreshError, state.models.error).distinct().joinToString(" ")
         if (!visibleError.isNullOrBlank()) {
             BasicText(
                 text = visibleError,
