@@ -49,6 +49,28 @@ class NativeAttachmentCustodySource(unittest.TestCase):
         self.assertLess(STORE.index('output.fd.sync()'), STORE.index('publish(next, state)'))
         self.assertIn('Os.fsync(fd)', STORE)
 
+    def test_turn_size_is_independent_of_upload_size(self):
+        writer = STORE.split('record.turnReference?.let { turn ->', 1)[1].split('text(turn.turnId)', 1)[0]
+        reader = STORE.split('val turn = if (state == AttachmentDeliveryState.CONFIRMED)', 1)[1].split('AttachmentTurnReference(', 1)[0]
+        self.assertIn('ids.indexOfFirst { it.key == id.key }', writer)
+        self.assertIn('if (ids[index].size == id.size) { writeInt(index) } else { '
+                      'writeInt(-1) writeInt(index) writeLong(id.size)', ' '.join(writer.split()))
+        self.assertIn('-1 -> ids[count(ids.lastIndex)].copy(size = readLong())', reader)
+        self.assertIn('in ids.indices -> ids[index]', reader)
+        self.assertIn('ref.identities != turn.identities', STORE)
+
+    def test_first_publication_retry_is_before_admission_only(self):
+        transaction = STORE.split('private fun <T> transaction', 1)[1].split('private fun commit', 1)[0]
+        self.assertIn('val first = guard.length() == 0L', transaction)
+        bootstrap = transaction.split('decode(state)', 1)[0]
+        self.assertIn('if (first) {', bootstrap)
+        self.assertIn('if (entries.all { it == "snapshot.next" }) commit(Snapshot())', bootstrap)
+        markers = ['guard.channel.lock()', 'if (first)', 'directory.list()', '"snapshot.next"',
+                   'commit(Snapshot())', 'decode(state)', 'guard.writeByte(1)', 'guard.fd.sync()', 'snapshot.action()']
+        positions = [transaction.index(marker) for marker in markers]
+        self.assertEqual(sorted(positions), positions)
+        self.assertEqual(transaction.count('commit(Snapshot())'), 1)
+
     def test_real_store_fixtures_present_not_executed(self):
         self.assertIn('NativeAttachmentCustody(folder.root)', FIXTURES)
         self.assertNotIn('InMemoryAttachmentDeliveryStore', FIXTURES)
@@ -57,6 +79,8 @@ class NativeAttachmentCustodySource(unittest.TestCase):
             'explicitReleaseAndReconciliationAreKeyScoped',
             'draftReplacementIsSessionScopedAndDoesNotReleaseDelivery',
             'confirmedReferencesAndRetentionSurviveSeparateCommits',
+            'turnSizeAndOrderSurviveReopenWithoutChangingUploadEvidence',
+            'interruptedFirstPublicationCanRetryOnlyBeforeAdmission',
             'failedPublicationLeavesTheDurableClaimInPlace',
             'corruptOversizedOrMissingSnapshotCannotAuthorizeAnotherClaim',
             'limitsRejectWithoutTruncationOrEviction',

@@ -149,10 +149,15 @@ class NativeAttachmentCustody internal constructor(
     private fun <T> transaction(action: Snapshot.() -> T): T = synchronized(processLock) {
         RandomAccessFile(File(root, "attachment-custody.lock"), "rw").use { guard ->
             guard.channel.lock().use {
-                // Only a newly created directory can start empty. A lost snapshot or directory
-                // after initialization is an error, not permission to acquire a second claim.
+                // The guard is synced before the first action. Only before that boundary can
+                // an interrupted empty publication leave a directory with just staging data.
                 val first = guard.length() == 0L
-                if (first && directory.mkdir()) commit(Snapshot())
+                if (first) {
+                    check(directory.mkdir() || directory.isDirectory)
+                    val entries = checkNotNull(directory.list())
+                    if (entries.all { it == "snapshot.next" }) commit(Snapshot())
+                }
+                // Never repair a failed decode or promote an orphan over an admitted claim.
                 val snapshot = decode(state)
                 if (first) {
                     guard.writeByte(1)
@@ -297,7 +302,19 @@ private fun DataOutputStream.writeSlot(slot: Slot) {
         text(receipt.remoteReference)
     }
     record.turnReference?.let { turn ->
-        for (id in turn.identities) writeInt(ids.indexOf(id).also { require(it >= 0) })
+        // Old snapshots use plain batch indices. Only turn keys, not sizes, must match
+        // the uploads. Escape a differing size with -1 followed by the index and size.
+        for (id in turn.identities) {
+            val index = ids.indexOfFirst { it.key == id.key }
+            require(index >= 0)
+            if (ids[index].size == id.size) {
+                writeInt(index)
+            } else {
+                writeInt(-1)
+                writeInt(index)
+                writeLong(id.size)
+            }
+        }
         text(turn.turnId)
         text(turn.streamId.orEmpty())
     }
@@ -359,7 +376,13 @@ private fun DataInputStream.readSlot(): Slot {
         AttachmentUploadReceipt(op, id, text(), id.size, id.sha256)
     }
     val turn = if (state == AttachmentDeliveryState.CONFIRMED) {
-        val ordered = List(ids.size) { ids[count(ids.lastIndex)] }
+        val ordered = List(ids.size) {
+            when (val index = readInt()) {
+                -1 -> ids[count(ids.lastIndex)].copy(size = readLong())
+                in ids.indices -> ids[index]
+                else -> error("Invalid turn identity index")
+            }
+        }
         AttachmentTurnReference(op, ordered, text(), text().takeIf { it.isNotEmpty() })
     } else null
     return Slot(batch, record = AttachmentDeliveryRecord(op, ids, state, failure, receipts, turn, retention))
