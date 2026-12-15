@@ -168,7 +168,15 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
 
     fun rejectsRestoration(read: ComposerState): Boolean {
         val batch = boundBatch(read) ?: return false
-        if (batch in nonReplayable && releasedBatch(read) != null) return true
+        if (releasedBatch(read) != null) {
+            if (batch in nonReplayable) return true
+            // A later read can echo an earlier attempt with the same files and operation.
+            // Compare membership only to reject rollback, never to admit an unordered retry.
+            val held = retained
+            if (held != null && releasedBatch(held) == batch &&
+                held.attachments.toSet() == read.attachments.toSet() && retryBatch(read) == null
+            ) return true
+        }
         return settled(read) && clearedOperations[batch] == read.attachments.mapNotNull { it.attachmentId }.toSet()
     }
 
@@ -242,8 +250,11 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         composer.attachmentOperations.isEmpty() && composer.attachmentOperation == null &&
         selections.all { it.retryOf == null && (it.prepared == null || it.item.status == ComposerAttachmentStatus.READY) }
 
-    fun canPick(composer: ComposerState, fence: SessionFence): Boolean = !composer.isSending &&
-        (fresh(effective(composer)) || retryOperation(composer, fence) != null)
+    fun canPick(composer: ComposerState, fence: SessionFence): Boolean {
+        if (composer.isSending) return false
+        val current = effective(composer)
+        return fresh(current) || (retryOperation(current, fence) != null && unresolved(current).isNotEmpty())
+    }
 
     fun canRemove(item: ComposerAttachmentState): Boolean = item.status == ComposerAttachmentStatus.FAILED &&
         selections.any { (it.item === item && it.prepared == null) || (retained == null && it.conflict === item) }

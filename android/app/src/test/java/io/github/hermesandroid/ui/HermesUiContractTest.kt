@@ -1122,8 +1122,15 @@ class HermesUiContractTest {
             assertFalse(picks.canSend(failed, null))
             picks.add(files.last(), failed)
             assertFalse(picks.canSend(failed, batch))
+            assertTrue(picks.canPick(failed, pickFence))
+            picks.pick(batch, "content://picker/a", "a", failed) { Pick.Failed("read") }
+            assertTrue(picks.canPick(failed, pickFence))
+            assertFalse(picks.canSend(failed, batch))
             picks.add(files.first(), failed)
             assertEquals(files.toSet(), picks.files().toSet())
+            assertFalse(picks.canPick(failed, pickFence))
+            assertFalse(picks.canPick(ComposerState(), pickFence))
+            assertEquals(batch, picks.retryOperation(failed, pickFence))
             assertTrue(picks.canSend(failed, batch))
             val retry = draft.copy(attachments = picks.files())
             val refresh = failed.copy(attachments = failed.attachments.map { it.copy() },
@@ -1878,6 +1885,11 @@ class HermesUiContractTest {
             assertEquals(snapshot.workspace, repo.state.workspace)
             val current = repo.state.composer
             assertEquals(latest, current)
+            assertTrue(picks.rejectsRestoration(failed))
+            assertFalse(picks.rejectsRestoration(latest.copy()))
+            assertFalse(picks.rejectsRestoration(failed.copy(attachmentOperations = failed.attachmentOperations.map {
+                it.copy(operationToken = "other")
+            })))
             assertFalse(picks.canPick(failed, pickFence))
             assertTrue(picks.canPick(current, pickFence))
             picks.add(retry.attachments.first(), current)
@@ -1888,13 +1900,113 @@ class HermesUiContractTest {
             assertFalse(picks.canDispatch(current, original, prepared))
             assertTrue(picks.canDispatch(current, draft, prepared))
 
-            // A later attachment-bearing read can still invalidate this prepared request.
+            // This metadata-only repository has no local hold; its later read can invalidate the separate picks.
             val later = latest.copy(draftText = "later")
             assertTrue(repo.begin(ReadSessionIntent(pickFence, "later")))
             assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "later", snapshot.copy(composer = later))))
             assertEquals(later, repo.state.composer)
             assertFalse(picks.canDispatch(repo.state.composer, draft, prepared))
         }
+    }
+
+    @Test
+    fun releasedReadStartedAfterSecondFailureKeepsTheLiveOrderedRetry() {
+        org.junit.Assume.assumeTrue("requires Android Uri implementation", android.os.Build.VERSION.SDK_INT > 0)
+        val session = SessionState(pickFence)
+        val original = AttachmentDraft(batch, "first", listOf(file("one"), file("two")))
+        val retry = original.copy(text = "second", attachments = original.attachments.reversed())
+        val initial = HermesUiState(session = session, composer = ComposerState(draftText = original.text))
+        val repo = InMemoryHermesUiRepository(initial)
+        val actions = HermesChatActionDispatcher(repo, FailingModelPort)
+        val owner = requireNotNull(actions.attachmentsFor(pickFence))
+        val submitted = mutableListOf<AttachmentDraft>()
+        val adapter = object : AttachmentCapabilityAdapter {
+            override fun prepare(operation: AttachmentOperation, uri: Uri): AttachmentPreparationResult {
+                val item = original.attachments.single { it.filename == uri.lastPathSegment }
+                return AttachmentPreparationResult.Ready(operation, PreparedAttachment(item, uri, item.filename.toByteArray()))
+            }
+
+            override fun send(request: AttachmentSendRequest): AttachmentDeliveryResult {
+                submitted.add(request.draft)
+                return AttachmentDeliveryResult.Rejected(batch, request.draft.attachments.map { it.identity },
+                    AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN)
+            }
+        }
+        fun select(item: AttachmentEnvelope) {
+            assertTrue(owner.canPick(repo.state.composer, pickFence))
+            owner.select(adapter, batch, "content://picker/${item.filename}", repo.state.composer)
+        }
+        fun send(draft: AttachmentDraft): ComposerState {
+            val request = requireNotNull(owner.request(owner.draftText(repo.state.composer)))
+            assertEquals(draft, request.draft)
+            val intent = SendMessageIntent(pickFence, batch.operationToken, draft.text, attachmentSendRequest = request)
+            assertEquals(HermesChatActionResult.REJECTED, actions.sendDraft(intent, adapter).action)
+            assertEquals(draft, submitted.last())
+            return repo.state.composer
+        }
+        original.attachments.forEach { select(it) }
+        assertTrue(owner.canPick(initial.composer, pickFence))
+        val first = send(original)
+        owner.editedText = retry.text
+        retry.attachments.forEach { select(it) }
+        assertFalse(owner.canPick(first, pickFence))
+        val latest = send(retry)
+        assertEquals(listOf(original, retry), submitted)
+        assertEquals(first.attachments.reversed(), latest.attachments)
+        assertEquals(first.attachmentOperations.reversed(), latest.attachmentOperations)
+        assertEquals(retry.text, latest.draftText)
+
+        fun read(token: String, composer: ComposerState): ComposerState {
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, token)))
+            val snapshot = SessionReadSnapshot(session.copy(title = token), composer = composer)
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, token, snapshot)))
+            assertEquals(token, repo.state.session?.title)
+            return repo.state.composer
+        }
+        assertEquals(latest, read("late", first.copy()))
+        val recreated = HermesChatActionDispatcher(repo, FailingModelPort)
+        val live = requireNotNull(recreated.attachmentsFor(pickFence))
+        assertTrue(live === owner)
+        val current = recreated.composerFor(initial)
+        assertEquals(latest, current)
+        assertEquals(batch, live.retryOperation(current, pickFence))
+        assertEquals(latest.attachments, live.project(current))
+        assertFalse(live.canSend(current, batch))
+        assertFalse(repo.begin(SendMessageIntent(pickFence, "plain", retry.text)))
+        select(retry.attachments.first())
+        assertEquals(latest, read("late-order", first.copy(draftText = retry.text)))
+        assertFalse(live.canSend(current, batch))
+        select(retry.attachments.last())
+        assertEquals(latest, read("late-text", latest.copy(draftText = original.text)))
+        assertFalse(live.canPick(current, pickFence))
+        assertTrue(live.canSend(current, batch))
+        val exact = requireNotNull(live.request(live.draftText(current)))
+        assertEquals(retry, exact.draft)
+        assertTrue(live.canDispatch(current, retry, exact.prepared))
+        assertFalse(live.canDispatch(current, retry, exact.prepared.reversed()))
+        assertFalse(live.canDispatch(current, retry.copy(attachments = original.attachments), exact.prepared))
+        live.editedText = "new edit"
+        assertEquals(latest, read("still-late", first))
+        assertEquals("new edit", live.draftText(repo.state.composer))
+        assertFalse(live.canDispatch(current, retry, exact.prepared))
+        assertTrue(live.canDispatch(current, retry.copy(text = "new edit"), exact.prepared))
+
+        val ids = retry.attachments.map { it.identity }
+        val receipts = ids.map { AttachmentUploadReceipt(batch, it, "ref-${it.attachmentId}", it.size, it.sha256) }
+        for (delivery in listOf(
+            AttachmentDeliveryResult.Uncertain(batch, ids, AttachmentFailureCode.TURN_UNCERTAIN),
+            AttachmentDeliveryResult.Rejected(batch, ids, AttachmentFailureCode.TURN_REJECTED),
+            AttachmentDeliveryResult.Confirmed(batch, ids, receipts, AttachmentTurnReference(batch, ids, "turn"),
+                AttachmentDraftRetention.PRESERVED),
+        )) {
+            val settled = applyDraft(retry, retry.sendResult(pickFence, delivery))
+            assertEquals(settled, read("settled-${delivery.state}", settled))
+            assertEquals(settled, read("old-${delivery.state}", first))
+            assertEquals(settled.attachments, live.project(repo.state.composer))
+            assertFalse(live.canPick(latest, pickFence))
+            assertFalse(live.canDispatch(latest, retry.copy(text = "new edit"), exact.prepared))
+        }
+        assertEquals(2, submitted.size)
     }
 
     @Test

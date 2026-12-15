@@ -252,7 +252,7 @@ for needle in ("held.attachments != composer.attachments", "held.draftText != co
                "clearedOperations[delivery.operation] = delivery.identities.map { it.attachmentId }.toSet()",
                "val batch = releasedBatch(read) ?: return false", "delivery.draftRetention == AttachmentDraftRetention.CLEARED",
                "clearedOperations[batch] == read.attachments.mapNotNull { it.attachmentId }.toSet()",
-               "if (isClearedFailure(read)) return retained ?: ComposerState()", "fresh(effective(composer))",
+               "if (isClearedFailure(read)) return retained ?: ComposerState()",
                "retained = null", "justCleared || editedText == null || editedText == text"):
     require(COORD, needle, "session owner disposition survives later reads")
 require(applied, "delivered.attachments.isEmpty()\n                ) attachmentOwner.coordinator.recordClearance(result)",
@@ -266,7 +266,29 @@ require(merge, "attachmentOwner.coordinator.rejectsRestoration(incoming)", "do n
 require(admission[:admission.index("val owner = OperationOwner")], "blocksReplay(currentState.composer,",
         "reject plain and typed replay before admission")
 require(picker, "if (releasedBatch(composer) == null) nonReplayable.add(batch)", "remember only non-retryable outcomes")
-require(picker, "batch in nonReplayable && releasedBatch(read) != null", "stale release is not a new disposition")
+restore = picker[picker.index("fun rejectsRestoration("):picker.index("fun blocksReplay(")]
+for step in ("if (releasedBatch(read) != null)", "if (batch in nonReplayable) return true", "val held = retained",
+             "held != null && releasedBatch(held) == batch", "held.attachments.toSet() == read.attachments.toSet()",
+             "retryBatch(read) == null", "return true"):
+    require(restore, step, "stale releases cannot displace a non-replayable or locally held disposition")
+    restore = restore.split(step, 1)[1]
+gate = picker[picker.index("fun canPick("):picker.index("fun canRemove(")]
+for needle in ("if (composer.isSending) return false", "val current = effective(composer)",
+               "fresh(current) || (retryOperation(current, fence) != null && unresolved(current).isNotEmpty())"):
+    require(gate, needle, "a released retry needs an eligible missing selection; fresh batches can grow")
+late = UI_TEST[UI_TEST.index("fun releasedReadStartedAfterSecondFailure"):UI_TEST.index("fun latestPickerWins")]
+for step in ('original.attachments.reversed()', 'InMemoryHermesUiRepository(initial)', 'owner.select(adapter, batch,',
+             'actions.sendDraft(intent, adapter)', 'val first = send(original)', 'retry.attachments.forEach { select(it) }',
+             'val latest = send(retry)', 'first.attachmentOperations.reversed()', 'repo.begin(ReadSessionIntent(',
+             'repo.apply(SessionReadSucceeded(', 'assertEquals(latest, read("late", first.copy()))', 'live === owner',
+             'assertEquals(batch, live.retryOperation(current, pickFence))', 'select(retry.attachments.first())',
+             'read("late-order"', 'select(retry.attachments.last())', 'read("late-text"', 'assertFalse(live.canPick(',
+             'assertTrue(live.canSend(', 'assertTrue(live.canDispatch(current, retry, exact.prepared))',
+             'assertFalse(live.canDispatch(current, retry, exact.prepared.reversed()))', 'live.editedText = "new edit"',
+             'AttachmentDeliveryResult.Uncertain(', 'AttachmentFailureCode.TURN_REJECTED', 'AttachmentDraftRetention.PRESERVED',
+             'assertEquals(settled, read("old-', 'assertFalse(live.canDispatch(latest,', 'assertEquals(2, submitted.size)'):
+    require(late, step, "post-disposition read and exact retry through the reattached repository owner")
+    late = late.split(step, 1)[1]
 require(picker, "takeUnless { it in nonReplayable }", "fence stale released picker requests")
 require(COORD, "if (blocksReplay(read, operation)) return false", "block stale prepared sends")
 fence = UI_TEST[UI_TEST.index("fun restoredUncertaintyFences"):UI_TEST.index("fun distinctPreservedDraft")]
