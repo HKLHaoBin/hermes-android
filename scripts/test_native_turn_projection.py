@@ -212,7 +212,23 @@ class ProjectionContract(unittest.TestCase):
         owns = PORT.split('private fun owns(result:', 1)[1].split('private fun resultKind(', 1)[0]
         self.assertRegex(owns, r'if \(result is StopResult\) \{\s*'
                          r'val send = activeOperations\[OperationKind.SEND\]\s*'
-                         r'if \(send\?\.projectionClaimed == true && send.token == stopTargetOperationToken\) return false')
+                         r'if \(send\?\.projectionClaimed == true &&\s*'
+                         r'\(send.token == stopTargetOperationToken \|\|\s*'
+                         r'\(stopTargetOperationToken == null && currentState.session\?\.running == true\)\)')
+
+    def test_running_history_without_token_keeps_detached_claim_until_idle(self):
+        case = TEST.split('fun runningHistoryWithoutTokenRetainsDetachedClaimUntilIdle()', 1)[1].split('@Test', 1)[0]
+        for step in ('SessionStatus.RUNNING, running = true', 'composer = ComposerState(isSending = true)',
+                     'SessionReadSucceeded(fence, "running-without-token", runningWithoutToken)',
+                     'StopIntent(fence, "default-stop")',
+                     'ApplyResult.REJECTED', 'assertSame(claimed, repo.state)',
+                     'assertNull(repo.prepareCandidate(fence, "next", "blocked"))',
+                     'SessionReadSucceeded(fence, "authoritative-idle", idle)',
+                     'repo.prepareCandidate(fence, "next", "available")',
+                     'StopIntent(fence, "known-stop", known.operationToken)',
+                     'StopIntent(fence, "ordinary-stop")'):
+            self.assertIn(step, case)
+            case = case.split(step, 1)[1]
 
     def test_close_advances_read_fence(self):
         detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]

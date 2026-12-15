@@ -604,6 +604,47 @@ class NativeTurnProjectionTest {
         assertFalse(candidate.isCurrent())
     }
 
+    @Test fun runningHistoryWithoutTokenRetainsDetachedClaimUntilIdle() = with(Fixture()) {
+        start().close()
+        val runningWithoutToken = SessionReadSnapshot(
+            SessionState(fence, status = SessionStatus.RUNNING, running = true),
+            composer = ComposerState(isSending = true),
+        )
+        assertTrue(repo.begin(ReadSessionIntent(fence, "running-without-token")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repo.apply(SessionReadSucceeded(fence, "running-without-token", runningWithoutToken)),
+        )
+        val claimed = repo.state
+        assertEquals(runningWithoutToken.messages, claimed.messages)
+        assertEquals(runningWithoutToken.composer, claimed.composer)
+        assertTrue(repo.begin(StopIntent(fence, "default-stop")))
+        assertEquals(
+            ApplyResult.REJECTED,
+            repo.apply(StopSucceeded(fence, "default-stop", stopped = true)),
+        )
+        assertSame(claimed, repo.state)
+        assertNull(repo.prepareCandidate(fence, "next", "blocked"))
+
+        val idle = SessionReadSnapshot(SessionState(fence, status = SessionStatus.READY))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "authoritative-idle")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repo.apply(SessionReadSucceeded(fence, "authoritative-idle", idle)),
+        )
+        assertTrue(requireNotNull(repo.prepareCandidate(fence, "next", "available")).isCurrent())
+
+        val known = intent.copy(operationToken = "known")
+        assertTrue(repo.begin(known))
+        assertTrue(repo.begin(StopIntent(fence, "known-stop", known.operationToken)))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "known-stop", stopped = true)))
+
+        val ordinary = intent.copy(operationToken = "ordinary")
+        assertTrue(repo.begin(ordinary))
+        assertTrue(repo.begin(StopIntent(fence, "ordinary-stop")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "ordinary-stop", stopped = true)))
+    }
+
     @Test fun onlyAuthoritativeHistoryRetiresTheDetachedOwner() = with(Fixture()) {
         start().close()
         val idle = SessionReadSnapshot(SessionState(fence, status = SessionStatus.READY))

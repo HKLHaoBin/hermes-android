@@ -868,7 +868,10 @@ class InMemoryHermesUiRepository(
         // A fresh STOP can still target a claimed SEND after its reader detaches.
         if (result is StopResult) {
             val send = activeOperations[OperationKind.SEND]
-            if (send?.projectionClaimed == true && send.token == stopTargetOperationToken) return false
+            if (send?.projectionClaimed == true &&
+                (send.token == stopTargetOperationToken ||
+                    (stopTargetOperationToken == null && currentState.session?.running == true))
+            ) return false
         }
         if (result is SendResult && (owner.projectionClaimed || !matchesActiveSend(result.operationToken))) return false
         return result !is StopResult || stopTargetOperationToken == currentState.composer.activeOperationToken
