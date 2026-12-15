@@ -218,10 +218,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     fun project(read: ComposerState): List<ComposerAttachmentState> {
         val composer = effective(read)
         val held = retained
-        // A retired retry is not a local delivery. The settled read owns the full batch and its order.
-        val released = if (held == null) null else releasedBatch(held)
-        if (held != null && released != null && settled(composer) && releasedBatch(composer) == null &&
-            boundBatch(composer) == released &&
+        // Reconciliation can update row status, references and order without changing the batch.
+        val heldBatch = if (held == null) null else boundBatch(held)
+        if (held != null && heldBatch != null && settled(composer) && releasedBatch(composer) == null &&
+            boundBatch(composer) == heldBatch &&
             composer.attachments.map { it.attachmentId }.toSet() == held.attachments.map { it.attachmentId }.toSet()
         ) return composer.attachments
         if (held != null && retryBatch(held) == null && held.attachmentOperations.toSet() == composer.attachmentOperations.toSet()) {

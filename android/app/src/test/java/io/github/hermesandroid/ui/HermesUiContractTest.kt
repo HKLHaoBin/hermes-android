@@ -1289,6 +1289,90 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun reconciledReadSupersedesLocalUncertaintyWithoutClearingOrReplayingAfterReattachment() {
+        val files = listOf(file("one"), file("two"))
+        val draft = AttachmentDraft(batch, "retained text", files)
+        val ids = files.map { it.identity }
+        val released = applyDraft(draft, draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(
+            batch, ids, AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN)))
+        val local = Picks().apply { files.forEach { add(it, released) } }
+        val prepared = local.files()
+        assertTrue(local.canDispatch(released, draft, prepared))
+
+        // Use the admitted metadata snapshot and the same typed result for the repository and local files.
+        val session = SessionState(pickFence)
+        val admitted = released.withAttachmentDraft(draft)
+        val repo = InMemoryHermesUiRepository(HermesUiState(session = session, composer = admitted))
+        val owner = repo.attachmentOwner.coordinator
+        val uncertain = draft.sendResult(pickFence,
+            AttachmentDeliveryResult.Uncertain(batch, ids, AttachmentFailureCode.TURN_UNCERTAIN))
+        assertTrue(repo.begin(SendMessageIntent(pickFence, batch.operationToken, draft.text)))
+        assertEquals(ApplyResult.APPLIED, repo.apply(uncertain))
+        local.finish(uncertain, false, draft.text)
+        val before = repo.state
+        local.rememberDisposition(before.composer)
+        val original = before.composer.attachments
+        assertEquals(2, original.size)
+        assertTrue(original.all { it.status == ComposerAttachmentStatus.UNCERTAIN && it.remoteReference == null })
+        assertEquals(original, local.project(ComposerState()))
+        assertEquals(original, local.project(released))
+
+        fun read(token: String, snapshot: ComposerState): ComposerState {
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, token)))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, token,
+                SessionReadSnapshot(session.copy(title = token), composer = snapshot))))
+            assertEquals(token, repo.state.session?.title)
+            val reattached = HermesChatActionDispatcher(repo, FailingModelPort)
+            assertTrue(reattached.attachmentsFor(pickFence) === owner)
+            return reattached.composerFor(before).also { local.rememberDisposition(it) }
+        }
+        assertEquals(original, local.project(read("omitted", ComposerState())))
+        assertEquals(original, local.project(read("stale", released)))
+        for (version in listOf("initial", "updated")) {
+            val receipts = ids.map { AttachmentUploadReceipt(batch, it, "$version-${it.attachmentId}", it.size, it.sha256) }
+            val confirmation = draft.sendResult(pickFence, AttachmentDeliveryResult.Confirmed(batch, ids, receipts,
+                AttachmentTurnReference(batch, ids, "turn"), AttachmentDraftRetention.PRESERVED))
+            assertFalse(confirmation.clearsDraft(draft))
+            val reconciled = admitted.afterAttachmentSend(confirmation)
+            assertEquals(before.composer.attachmentOperations, reconciled.attachmentOperations)
+            assertTrue(reconciled.attachmentOperations.all { it.remoteReference == null })
+            val reordered = reconciled.copy(attachments = reconciled.attachments.reversed(),
+                attachmentOperations = reconciled.attachmentOperations.reversed())
+            val current = read(version, reordered)
+            assertEquals(reordered, current)
+            val rows = local.project(current)
+            assertEquals(current.attachments, rows)
+            assertEquals(ids.reversed().map { it.attachmentId }, rows.map { it.attachmentId })
+            assertEquals(receipts.reversed().map { it.remoteReference }, rows.map { it.remoteReference })
+            assertTrue(rows.all { it.status == ComposerAttachmentStatus.CONFIRMED && it.failureCode == null })
+            assertEquals(draft.text, local.draftText(current))
+            assertEquals(files, local.files())
+            assertNull(local.retryOperation(current, pickFence))
+            assertFalse(local.canPick(current, pickFence))
+            assertFalse(local.canSend(current, batch))
+            assertFalse(local.canDispatch(current, draft, prepared))
+            assertFalse(local.canDispatch(current, null, null))
+            assertFalse(repo.begin(SendMessageIntent(pickFence, "plain", draft.text)))
+            assertEquals(rows, local.project(read("missing-$version", ComposerState())))
+            assertEquals(rows, local.project(read("released-$version", released)))
+            for (edit in listOf("my edit", "")) {
+                local.editedText = edit
+                assertEquals(edit, local.draftText(current))
+                assertEquals(rows, local.project(current))
+            }
+            local.editedText = null
+
+            // Neither a valid subset nor a different operation owns the complete local batch.
+            val subset = current.copy(attachments = rows.take(1), attachmentOperations = current.attachmentOperations.take(1))
+            val other = current.copy(attachmentOperations = current.attachmentOperations.map { it.copy(operationToken = "other") })
+            for (unmatched in listOf(subset, other)) {
+                assertTrue(local.project(unmatched).containsAll(original))
+                assertFalse(local.canDispatch(unmatched, draft, prepared))
+            }
+        }
+    }
+
+    @Test
     fun unacceptedPicksCannotPinThePreviousReleasedBatchAfterReattachment() {
         val files = listOf(file("one"), file("two"))
         val draft = AttachmentDraft(batch, "new text", files)

@@ -178,17 +178,37 @@ for step in ('picks.add(wrong, previous)', 'owner.pick(old,', 'ReadSessionIntent
     require(custody, step, "unaccepted attempts cannot pin a draft or release a real partial retry")
     custody = custody.split(step, 1)[1]
 projection = picker[picker.index("fun project("):picker.index("fun retryOperation(")]
-for needle in ("releasedBatch(held)", "settled(composer)", "releasedBatch(composer) == null",
-               "boundBatch(composer) == released", "held.attachments.map { it.attachmentId }.toSet()",
-               "return composer.attachments"):
-    require(projection[:projection.index("return selections.map")], needle, "show the full settled batch before local retries")
-rows = UI_TEST[UI_TEST.index("fun settledReadReplacesPartial"):UI_TEST.index("fun rejectedPickDoesNotOverride")]
+authoritative = projection[:projection.index("return composer.attachments\n")]
+if any(term in authoritative for term in ("releasedBatch(held)", "retryBatch(held)", "return selections.map")):
+    raise AssertionError("reconciliation must precede local fallback and cannot depend on the held retry state")
+for needle in ("boundBatch(held)", "heldBatch != null", "settled(composer)", "releasedBatch(composer) == null",
+               "boundBatch(composer) == heldBatch", "composer.attachments.map { it.attachmentId }.toSet() == "
+               "held.attachments.map { it.attachmentId }.toSet()"):
+    require(authoritative, needle, "only a complete settled match can replace local rows in repository order")
+rows = UI_TEST[UI_TEST.index("fun settledReadReplacesPartial"):UI_TEST.index("fun reconciledReadSupersedesLocal")]
 for step in ('picks.add(files.last(), before.composer)', 'read("settled", uncertain)',
              'picks.rememberDisposition(repo.state.composer)', 'actions.composerFor(before)',
              'assertEquals(uncertain.attachments, rows)', 'assertFalse(picks.canSend(current, batch))',
              'assertEquals(reordered.attachments, picks.project(reattached))',
              'assertEquals(uncertain.attachments, local.project(released))'):
     require(rows, step, "partial retry and completed local delivery project different owners")
+reconciliation = UI_TEST[UI_TEST.index("fun reconciledReadSupersedesLocal"):UI_TEST.index("fun unacceptedPicksCannotPin")]
+for step in ('listOf(file("one"), file("two"))', 'local.canDispatch(released, draft, prepared)',
+             'AttachmentDeliveryResult.Uncertain(', 'repo.apply(uncertain)', 'local.finish(uncertain, false, draft.text)',
+             'assertEquals(original, local.project(ComposerState()))', 'assertEquals(original, local.project(released))',
+             'repo.apply(SessionReadSucceeded(', 'reattached.attachmentsFor(pickFence) === owner',
+             'reattached.composerFor(before)', 'AttachmentDeliveryResult.Confirmed(', 'AttachmentDraftRetention.PRESERVED',
+             'assertFalse(confirmation.clearsDraft(draft))', 'admitted.afterAttachmentSend(confirmation)',
+             'reconciled.attachmentOperations.all { it.remoteReference == null }', 'reconciled.attachments.reversed()',
+             'val current = read(version, reordered)', 'assertEquals(reordered, current)', 'val rows = local.project(current)',
+             'assertEquals(current.attachments, rows)', 'rows.map { it.attachmentId }', 'rows.map { it.remoteReference }',
+             'ComposerAttachmentStatus.CONFIRMED', 'assertEquals(draft.text, local.draftText(current))',
+             'assertFalse(local.canPick(current, pickFence))', 'assertFalse(local.canDispatch(current, draft, prepared))',
+             'assertFalse(local.canDispatch(current, null, null))', 'assertFalse(repo.begin(SendMessageIntent(',
+             'local.project(read("missing-$version"', 'local.project(read("released-$version"',
+             'assertEquals(edit, local.draftText(current))', 'assertTrue(local.project(unmatched).containsAll(original))'):
+    require(reconciliation, step, "local uncertainty reconciles without clearing the draft or allowing replay")
+    reconciliation = reconciliation.split(step, 1)[1]
 rejected = UI_TEST[UI_TEST.index("fun rejectedPickDoesNotOverride"):UI_TEST.index("fun restoredUncertaintyFences")]
 for step in ('listOf(null, "edited", "")', 'picks.add(file("unrelated"), released)', 'assertNull(picks.operation)',
              'accepted.add(first, released)', 'assertEquals(priorEdit, accepted.editedText)',
