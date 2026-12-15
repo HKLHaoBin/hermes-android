@@ -363,6 +363,19 @@ class InMemoryHermesUiRepository(
     private var lastOperationSequence = emptyMap<OperationKind, Long>()
     private var stopTargetOperationToken: String? = null
 
+    // Removing a STOP owner does not recall its in-flight result. Keep unresolved tokens
+    // until generic settlement or a new session fence. Never evict a possibly live token:
+    // a full bucket requires exact requests, without disabling unrelated buckets.
+    private val unresolvedStops = mutableMapOf<Int, MutableSet<String>>()
+    private var genericStopAllowed = false
+
+    private companion object {
+        const val MAX_STOPS_PER_BUCKET = 32
+    }
+
+    private fun stopBucket(token: String): MutableSet<String> =
+        unresolvedStops.getOrPut(token.hashCode() and 0xff) { mutableSetOf() }
+
     override val state: HermesUiState
         get() = currentState
 
@@ -473,6 +486,10 @@ class InMemoryHermesUiRepository(
         if (intent is StopIntent) {
             val currentSend = currentState.composer.activeOperationToken
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
+            // Session rotation clears the sequence map. Reset lazily on the first admitted STOP.
+            if (OperationKind.STOP !in lastOperationSequence) unresolvedStops.clear()
+            val bucket = stopBucket(intent.operationToken)
+            genericStopAllowed = bucket.size < MAX_STOPS_PER_BUCKET && bucket.add(intent.operationToken)
             stopTargetOperationToken = intent.targetOperationToken ?: currentSend
         }
         // No earlier STOP can belong to this newly admitted send, even when a failed
@@ -667,7 +684,10 @@ class InMemoryHermesUiRepository(
             }
         }
         activeOperations -= resultKind(result)
-        if (result is StopResult) stopTargetOperationToken = null
+        if (result is StopResult) {
+            stopBucket(result.operationToken).remove(result.operationToken)
+            stopTargetOperationToken = null
+        }
         val providerUnsupportedResult = result is ThinkingLengthFailed &&
             result.error.code == HermesErrorCode.UNSUPPORTED
         return if (providerUnsupportedResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED
@@ -748,6 +768,7 @@ class InMemoryHermesUiRepository(
 
     private fun owns(result: HermesFeatureResult): Boolean {
         if (activeOperations[resultKind(result)]?.token != result.operationToken) return false
+        if (result is StopResult && !genericStopAllowed) return false
         if (result is SendResult && !matchesActiveSend(result.operationToken)) return false
         return result !is StopResult || stopTargetOperationToken == currentState.composer.activeOperationToken
     }

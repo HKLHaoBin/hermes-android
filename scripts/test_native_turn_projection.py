@@ -108,6 +108,34 @@ class ProjectionContract(unittest.TestCase):
             retry = retry.split(step, 1)[1]
         self.assertIn('genericStopNegativesStillSettleWithoutProjection', TEST)
 
+    def test_prebind_stop_reuse_requires_exact_request(self):
+        begin = PORT.split('override fun begin(', 1)[1].split('override fun apply(', 1)[0]
+        admitted = begin.rsplit('return false', 1)[1].split('val owner = OperationOwner', 1)[0]
+        self.assertIn('if (OperationKind.STOP !in lastOperationSequence) unresolvedStops.clear()', admitted)
+        self.assertIn('val bucket = stopBucket(intent.operationToken)', admitted)
+        self.assertIn('genericStopAllowed = bucket.size < MAX_STOPS_PER_BUCKET && bucket.add(intent.operationToken)', admitted)
+        owns = PORT.split('private fun owns(result:', 1)[1].split('private fun resultKind(', 1)[0]
+        self.assertIn('if (result is StopResult && !genericStopAllowed) return false', owns)
+        self.assertIn('stopTargetOperationToken == currentState.composer.activeOperationToken', owns)
+        self.assertEqual(1, PORT.count('remove(result.operationToken)'))
+        self.assertIn('stopBucket(result.operationToken).remove(result.operationToken)', PORT)
+        case = TEST.split('fun reusedStopBeforeRetryBindRejectsAllGenericOutcomes()', 1)[1].split('@Test', 1)[0]
+        for step in ('repo.begin(oldStop)', 'repo.apply(SendFailed(', 'repo.begin(retry)',
+                     'val currentStop = oldStop.copy()', 'repo.begin(currentStop)',
+                     'StopSucceeded(fence, oldStop.operationToken, stopped = true)',
+                     'StopFailed(fence, oldStop.operationToken, error)',
+                     'StopSucceeded(fence, oldStop.operationToken, stopped = false)',
+                     'ApplyResult.REJECTED, repo.apply(result)', 'assertSame(pending, repo.state)',
+                     'rejectStaleResults()', 'bind(retry, source = fresh)', 'rejectStaleResults()',
+                     'successor.stopUncertain(oldStop)', 'SessionStatus.RUNNING',
+                     'successor.stopUncertain(currentStop)', 'SessionStatus.STOPPING'):
+            self.assertIn(step, case)
+            case = case.split(step, 1)[1]
+        self.assertIn('unrelatedStopSettlesWithoutForgettingAnOutstandingToken', TEST)
+        self.assertIn('MAX_STOPS_PER_BUCKET = 32', PORT)
+        self.assertIn('unresolvedStops.getOrPut(token.hashCode() and 0xff)', PORT)
+        self.assertIn('fullStopBucketDoesNotEvictAnOlderRequestOrBlockOtherBuckets', TEST)
+
     def test_close_advances_read_fence(self):
         detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
         self.assertIn('val boundary = ++nextOperationSequence', detach)

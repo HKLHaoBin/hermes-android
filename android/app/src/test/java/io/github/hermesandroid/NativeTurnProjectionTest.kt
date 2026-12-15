@@ -255,6 +255,86 @@ class NativeTurnProjectionTest {
         assertSuccessorOwnsStop(oldStop)
     }
 
+    @Test fun reusedStopBeforeRetryBindRejectsAllGenericOutcomes() = with(Fixture()) {
+        assertTrue(repo.begin(intent))
+        val oldStop = StopIntent(fence, "stop", intent.operationToken)
+        assertTrue(repo.begin(oldStop))
+        val error = HermesFeatureError(HermesErrorCode.FAILED, "previous request failed")
+        assertEquals(ApplyResult.APPLIED, repo.apply(SendFailed(fence, intent.operationToken, error)))
+
+        val retry = intent.copy(text = "retry")
+        assertTrue(repo.begin(retry))
+        val currentStop = oldStop.copy()
+        assertTrue(repo.begin(currentStop))
+        val stale = listOf(
+            StopSucceeded(fence, oldStop.operationToken, stopped = true),
+            StopFailed(fence, oldStop.operationToken, error),
+            StopSucceeded(fence, oldStop.operationToken, stopped = false),
+        )
+        fun rejectStaleResults() {
+            val pending = repo.state
+            for (result in stale) {
+                assertEquals(ApplyResult.REJECTED, repo.apply(result))
+                assertSame(pending, repo.state)
+            }
+            assertTrue(repo.state.composer.isSending)
+            assertEquals(retry.operationToken, repo.state.composer.activeOperationToken)
+        }
+        rejectStaleResults()
+        val fresh = NativeTurnExchange.Admission(owner.copy(streamOwner = "retry"), "retry-reader")
+        val successor = requireNotNull(bind(retry, source = fresh))
+        rejectStaleResults()
+        successor.stopUncertain(oldStop)
+        assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
+        successor.stopUncertain(currentStop)
+        assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+        successor.close()
+    }
+
+    @Test fun unrelatedStopSettlesWithoutForgettingAnOutstandingToken() = with(Fixture()) {
+        assertTrue(repo.begin(intent))
+        val first = StopIntent(fence, "first", intent.operationToken)
+        assertTrue(repo.begin(first))
+        val next = intent.copy(operationToken = "next")
+        assertTrue(repo.begin(next))
+        assertTrue(repo.begin(StopIntent(fence, "unique", next.operationToken)))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "unique", stopped = true)))
+        assertFalse(repo.state.composer.isSending)
+        assertTrue(repo.begin(intent.copy()))
+        assertTrue(repo.begin(first.copy()))
+        val pending = repo.state
+        assertEquals(ApplyResult.REJECTED, repo.apply(StopSucceeded(fence, "first", stopped = true)))
+        assertSame(pending, repo.state)
+
+        val rotated = repo.replaceSession(fence.sessionId)
+        assertTrue(repo.begin(intent.copy(fence = rotated)))
+        assertTrue(repo.begin(first.copy(fence = rotated)))
+        assertEquals(ApplyResult.STALE_SESSION, repo.apply(StopSucceeded(fence, "first", stopped = true)))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(rotated, "first", stopped = true)))
+    }
+
+    @Test fun fullStopBucketDoesNotEvictAnOlderRequestOrBlockOtherBuckets() = with(Fixture()) {
+        assertTrue(repo.begin(intent))
+        val first = StopIntent(fence, "stop-A", intent.operationToken)
+        assertTrue(repo.begin(first))
+        // Vary only the high bits of the last character to fill the same bucket.
+        for (index in 1..32) {
+            val suffix = ('A'.code + (index shl 8)).toChar()
+            assertTrue(repo.begin(first.copy(operationToken = "stop-$suffix")))
+        }
+        assertTrue(repo.begin(first.copy(operationToken = "stop-B")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "stop-B", stopped = false)))
+        val current = first.copy()
+        assertTrue(repo.begin(current))
+        val before = repo.state
+        assertEquals(ApplyResult.REJECTED, repo.apply(StopSucceeded(fence, first.operationToken, stopped = true)))
+        assertSame(before, repo.state)
+        val binding = requireNotNull(bind())
+        binding.stopUncertain(current)
+        assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+        binding.close()
+    }
+
     @Test fun rejectedReplacementPreservesPreBindStop() = with(Fixture()) {
         assertTrue(repo.begin(intent))
         val stop = StopIntent(fence, "stop", intent.operationToken)
