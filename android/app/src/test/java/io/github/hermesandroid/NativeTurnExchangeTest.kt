@@ -21,6 +21,9 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.UUID
@@ -45,16 +48,44 @@ class NativeTurnExchangeTest {
     private val calls = CopyOnWriteArrayList<Connection>()
     private val posts = AtomicInteger()
     private val cancels = AtomicInteger()
+    private val sockets = CopyOnWriteArrayList<CancelSocket>()
+    private var response = framed(cancellation())
+    private var onConnect: () -> Unit = {}
+    private var afterWrite: () -> Unit = {}
+
+    private fun framed(body: String) = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n" +
+        "Content-Length: ${body.encodeToByteArray().size}\r\n\r\n$body"
+
+    private inner class CancelSocket : Socket() {
+        val sent = object : ByteArrayOutputStream() {
+            override fun write(bytes: ByteArray, off: Int, len: Int) {
+                cancels.incrementAndGet()
+                super.write(bytes, off, len)
+                afterWrite()
+            }
+        }
+        var closedByCall = false
+        override fun connect(endpoint: SocketAddress, timeout: Int) {
+            val address = endpoint as InetSocketAddress
+            check(address.address.hostAddress == "127.0.0.1" && address.port == admitted.port && timeout > 0)
+            onConnect()
+        }
+        override fun setSoTimeout(timeout: Int) { check(timeout > 0) }
+        override fun getOutputStream(): OutputStream = sent
+        override fun getInputStream(): InputStream = response.byteInputStream().also {
+            // Any internal retry of the lost-header case would see an apparently valid reply.
+            if (response.isEmpty()) response = framed(cancellation())
+        }
+        override fun close() { closedByCall = true }
+    }
 
     private inner class Connection(address: URL) : HttpURLConnection(address) {
         val root = address.path == "/"
-        val cancel = address.path == "/api/chat/cancel"
         val sent = ByteArrayOutputStream()
         var code = 200
         var declared: String? = null
         var bytes = when {
             root -> "csrfToken: '$csrf'"
-            cancel -> cancellation()
             else -> admission()
         }.encodeToByteArray()
         var beforeStatus: () -> Unit = {}
@@ -69,7 +100,6 @@ class NativeTurnExchangeTest {
             return sent
         }
         override fun getResponseCode(): Int {
-            if (cancel) cancels.incrementAndGet()
             beforeStatus()
             return code
         }
@@ -86,6 +116,7 @@ class NativeTurnExchangeTest {
         ownsSend = { f, token -> selected == f && activeSend == token },
         ownsStop = { it.fence == selected && it.operationToken == activeStop },
         admitted = admitted, runtime = { live }, onWorker = { worker },
+        timeoutMillis = 20_000L, cancelSocket = { CancelSocket().also { sockets.add(it) } },
         open = { endpoint -> Connection(endpoint).apply(configure).also { calls.add(it) } },
     )
 
@@ -112,8 +143,15 @@ class NativeTurnExchangeTest {
         assertSame(NotDispatched, wire.stop(stop, handle).outcome)
         assertEquals(1, posts.get())
         assertEquals(1, cancels.get())
-        assertEquals(listOf("GET", "POST", "GET"), calls.map { it.requestMethod })
-        assertEquals(listOf("/", "/api/chat/start", "/api/chat/cancel?stream_id=one%2F%26%2B%3F"), calls.map { it.url.file })
+        assertEquals(listOf("GET", "POST"), calls.map { it.requestMethod })
+        assertEquals(listOf("/", "/api/chat/start"), calls.map { it.url.file })
+        assertTrue(sockets.single().closedByCall)
+        val lines = sockets.single().sent.toString("UTF-8").split("\r\n")
+        assertTrue(lines.first() == "GET /api/chat/cancel?stream_id=one%2F%26%2B%3F HTTP/1.1")
+        assertTrue("Host: 127.0.0.1:8123" in lines && "Connection: close" in lines)
+        assertTrue("Cookie: ${admitted.webCookie.substringBefore(';')}" in lines)
+        assertTrue("X-Hermes-Session-Token: ${admitted.token}" in lines)
+        assertTrue("Origin: http://127.0.0.1:8123" in lines && "Referer: http://127.0.0.1:8123/" in lines)
         for (call in calls) {
             assertEquals("127.0.0.1", call.url.host)
             assertEquals(admitted.port, call.url.port)
@@ -177,12 +215,53 @@ class NativeTurnExchangeTest {
         }
     }
 
+    @Test fun lostHeadersNeverReplayCancel() {
+        response = ""
+        val wire = exchange()
+        val handle = wire.start(send).outcome as Admission
+        assertSame(Uncertain, wire.stop(stop, handle).outcome)
+        assertTrue(response.isNotEmpty())
+        assertSame(NotDispatched, wire.stop(stop, handle).outcome)
+        assertEquals(1, sockets.size)
+        assertEquals(1, cancels.get())
+        assertTrue(sockets.single().closedByCall)
+        assertEquals(2, calls.size)
+    }
+
+    @Test fun staleAfterConnectDoesNotWrite() {
+        onConnect = { activeStop = "retired" }
+        val wire = exchange()
+        val handle = wire.start(send).outcome as Admission
+        assertSame(NotDispatched, wire.stop(stop, handle).outcome)
+        assertEquals(0, cancels.get())
+        assertTrue(sockets.single().closedByCall)
+    }
+
+    @Test fun ambiguousFramingOrRedirectCannotAcknowledge() {
+        val ok = framed(cancellation())
+        for (bad in listOf(ok.dropLast(1), ok + "x", ok.replace("200 OK", "307 Redirect"),
+            ok.replace("200 OK", "2000 OK"), ok.replace("200 OK", "200 " + "a".repeat(32768)),
+            ok.replace("Content-Length: ", "Content-Length: 65537"),
+            ok.replace("Content-Length:", "Content-Length: 1\r\nContent-Length:"),
+            ok.replace("Content-Length:", "Transfer-Encoding: chunked\r\nContent-Length:"),
+            ok.replace("application/json", "text/html"), ok.replace("\r\n", "\n"))) {
+            response = bad
+            val wire = exchange()
+            val handle = wire.start(send).outcome as Admission
+            val before = cancels.get()
+            assertSame(Uncertain, wire.stop(stop, handle).outcome)
+            assertEquals(before + 1, cancels.get())
+            assertTrue(sockets.last().closedByCall)
+        }
+    }
+
     @Test fun malformedOrNegativeCancellationIsNotAcknowledgement() {
         val negative = cancellation(accepted = "false")
         for (reply in listOf(negative, cancellation(id = "wrong"), cancellation(ok = "false"),
             cancellation(accepted = "\"true\""), "{}", "{")) {
             val before = cancels.get()
-            val wire = exchange { if (cancel) bytes = reply.encodeToByteArray() }
+            response = framed(reply)
+            val wire = exchange()
             val handle = wire.start(send).outcome as Admission
             val expected = if (reply == negative) StopDeclined else Uncertain
             assertSame(expected, wire.stop(stop, handle).outcome)
@@ -200,7 +279,8 @@ class NativeTurnExchangeTest {
         assertSame(Uncertain, lost.start(send).outcome)
         assertSame(NotDispatched, lost.start(send).outcome)
         assertEquals(1, posts.get())
-        val wire = exchange { if (cancel) beforeStatus = { activeStop = "later" } }
+        afterWrite = { activeStop = "later" }
+        val wire = exchange()
         val handle = wire.start(send).outcome as Admission
         assertSame(Uncertain, wire.stop(stop, handle).outcome)
         assertSame(NotDispatched, wire.stop(stop.copy(operationToken = activeStop), handle).outcome)

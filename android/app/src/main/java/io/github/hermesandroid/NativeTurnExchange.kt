@@ -7,8 +7,12 @@ import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SessionFence
 import io.github.hermesandroid.ui.StopIntent
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
@@ -24,14 +28,25 @@ import java.util.concurrent.atomic.AtomicReference
  * against live state, without blocking. Retire ownsSend on replacement or termination, not on stop
  * acknowledgement. Recheck ownership on publication; never replay an uncertain mutation. */
 internal class NativeTurnExchange(
+    private val cancelSocket: () -> Socket,
     private val ownsSend: (SessionFence, String) -> Boolean,
     private val ownsStop: (StopIntent) -> Boolean,
-    private val admitted: HermesRuntime.Snapshot = HermesRuntime.snapshot,
-    private val runtime: () -> HermesRuntime.Snapshot = { HermesRuntime.snapshot },
-    private val timeoutMillis: Long = 20_000L,
-    private val onWorker: () -> Boolean = { Thread.currentThread() !== Looper.getMainLooper().thread },
-    private val open: (URL) -> HttpURLConnection = { it.openConnection(Proxy.NO_PROXY) as HttpURLConnection },
+    private val admitted: HermesRuntime.Snapshot,
+    private val runtime: () -> HermesRuntime.Snapshot,
+    private val timeoutMillis: Long,
+    private val onWorker: () -> Boolean,
+    private val open: (URL) -> HttpURLConnection,
 ) {
+    constructor(
+        ownsSend: (SessionFence, String) -> Boolean,
+        ownsStop: (StopIntent) -> Boolean,
+        admitted: HermesRuntime.Snapshot = HermesRuntime.snapshot,
+        runtime: () -> HermesRuntime.Snapshot = { HermesRuntime.snapshot },
+        timeoutMillis: Long = 20_000L,
+        onWorker: () -> Boolean = { Thread.currentThread() !== Looper.getMainLooper().thread },
+        open: (URL) -> HttpURLConnection = { it.openConnection(Proxy.NO_PROXY) as HttpURLConnection },
+    ) : this({ Socket(Proxy.NO_PROXY) }, ownsSend, ownsStop, admitted, runtime, timeoutMillis, onWorker, open)
+
     sealed interface Outcome
     object NotDispatched : Outcome
     object Uncertain : Outcome
@@ -90,7 +105,7 @@ internal class NativeTurnExchange(
 
         val result = runOnce(stopClaimed, { current(handle) && ownsStop(intent) }) { call, cookie ->
             val encoded = URLEncoder.encode(handle.streamId, "UTF-8")
-            val reply = decode(call.request(cookie, "/api/chat/cancel?stream_id=$encoded"))
+            val reply = decode(call.cancel(cookie, encoded))
             require(reply["stream_id"] == handle.streamId && reply["ok"] == true)
             checkEchoes(reply, owner, handle.streamId, token)
             if (reply["cancelled"] as Boolean) StopAcknowledged else StopDeclined
@@ -169,6 +184,7 @@ internal class NativeTurnExchange(
         private val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
         private val phase = AtomicReference(Phase.BEFORE)
         private val active = AtomicReference<HttpURLConnection?>()
+        private val cancelling = AtomicReference<Socket?>()
 
         fun remaining(): Long = (deadline - System.nanoTime()).also { check(it > 0 && phase.get() != Phase.CANCELLED) }
 
@@ -179,9 +195,13 @@ internal class NativeTurnExchange(
 
         fun abort(): Boolean {
             val previous = phase.getAndSet(Phase.CANCELLED)
+            val socket = cancelling.get()
             val connection = active.get()
-            if (connection != null) try {
-                cleanup.execute { connection.disconnect() }
+            if (socket != null || connection != null) try {
+                cleanup.execute {
+                    if (socket != null) runCatching { socket.close() }
+                    connection?.disconnect()
+                }
             } catch (_: RejectedExecutionException) {
                 // Worker still disconnects in finally, including aborts before socket creation.
             }
@@ -213,7 +233,7 @@ internal class NativeTurnExchange(
                     connection.setFixedLengthStreamingMode(body.size)
                 }
                 guard()
-                // Both outputStream (start) and responseCode (cancel GET) may put a mutation on wire.
+                // Opening the POST output stream can put a mutation on the wire.
                 if (path != "/") check(phase.compareAndSet(Phase.BEFORE, Phase.DISPATCHED))
                 if (body != null) {
                     connection.outputStream.use { output ->
@@ -246,6 +266,94 @@ internal class NativeTurnExchange(
                 connection.disconnect()
             }
         }
+
+        // Cancel is a mutation despite its verb. A pooled HTTP client can retry a GET on lost
+        // headers, so send exactly one request on a fresh direct socket and never reconnect.
+        fun cancel(cookie: String, encoded: String): String {
+            val host = "127.0.0.1:${admitted.port}"
+            val request = ("GET /api/chat/cancel?stream_id=$encoded HTTP/1.1\r\n" +
+                "Host: $host\r\nConnection: close\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n" +
+                "Cookie: $cookie\r\nX-Hermes-Session-Token: ${admitted.token}\r\n" +
+                "Origin: http://$host\r\nReferer: http://$host/\r\n\r\n").encodeToByteArray()
+            require(request.size <= MAX_HEADERS)
+            val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            val socket = cancelSocket()
+            cancelling.set(socket)
+            try {
+                guard()
+                socket.connect(InetSocketAddress(loopback, admitted.port), timeout(5_000))
+                socket.soTimeout = timeout(20_000)
+                val sink = socket.getOutputStream()
+                guard()
+                check(phase.compareAndSet(Phase.BEFORE, Phase.DISPATCHED))
+                sink.write(request)
+                guard()
+                return cancelReply(socket.getInputStream().buffered())
+            } finally {
+                cancelling.compareAndSet(socket, null)
+                socket.close()
+            }
+        }
+
+        private fun timeout(cap: Int) = TimeUnit.NANOSECONDS.toMillis(remaining()).toInt().coerceIn(1, cap)
+
+        // Accept only the fixed-length JSON response. No redirects, transfer codings, folded
+        // fields, conflicting delimiters or unbounded lines. EOF before a complete frame fails.
+        private fun cancelReply(input: InputStream): String {
+            var budget = MAX_HEADERS
+            fun octet(): Int {
+                require(--budget >= 0)
+                remaining()
+                return input.read().also { require(it >= 0) }
+            }
+            fun line(): String = buildString {
+                while (true) {
+                    val b = octet()
+                    if (b == 13) {
+                        require(octet() == 10)
+                        break
+                    }
+                    require(b == 9 || b in 32..126)
+                    append(b.toChar())
+                }
+            }
+            require(line().matches(Regex("HTTP/1\\.[01] 200 [\\t -~]*")))
+            var length: Int? = null
+            var json = false
+            while (true) {
+                val field = line()
+                if (field.isEmpty()) break
+                val split = field.indexOf(':')
+                require(split > 0)
+                val name = field.substring(0, split)
+                require(name.matches(FIELD_NAME))
+                val value = field.substring(split + 1).trim(' ', '\t')
+                when (name.lowercase()) {
+                    "transfer-encoding", "content-encoding" -> error("Unsupported coding")
+                    "content-length" -> {
+                        require(length == null && value.isNotEmpty() && value.all { it in '0'..'9' })
+                        length = value.toInt()
+                    }
+                    "content-type" -> {
+                        require(!json && value.substringBefore(';').trim().equals("application/json", true))
+                        json = true
+                    }
+                }
+            }
+            val size = requireNotNull(length)
+            require(json && size in 1..MAX_REPLY)
+            val body = ByteArray(size)
+            var offset = 0
+            while (offset < size) {
+                guard()
+                val count = input.read(body, offset, size - offset)
+                require(count > 0)
+                offset += count
+            }
+            guard()
+            require(input.read() == -1)
+            return body.decodeToString(throwOnInvalidSequence = true)
+        }
     }
 
     private fun header(text: String) = text.length in 1..4096 && text.all { it in '!'..'~' }
@@ -268,6 +376,8 @@ internal class NativeTurnExchange(
         const val MAX_BODY = 512 * 1024
         const val MAX_HTML = 2 * 1024 * 1024
         const val MAX_REPLY = 64 * 1024
+        const val MAX_HEADERS = 32 * 1024
+        val FIELD_NAME = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
         val CSRF_KEY = Regex("""\bcsrfToken\s*:\s*""")
         val CSRF_VALUE = Regex("""(["'])([^"']{1,4096})\1""")
         val network = pool("turn-exchange")
