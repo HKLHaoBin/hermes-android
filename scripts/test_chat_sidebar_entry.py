@@ -70,7 +70,14 @@ class ChatSidebarEntryTests(unittest.TestCase):
         self.assertIn("content = chatContent, ) HermesSessionInfoSidebarHost(", children)
 
     def test_chat_keeps_one_composition_site_across_width_and_visibility_changes(self) -> None:
-        self.assertIn("var draft by remember(state.composer.draftText)", self.root)
+        # The attachment composer now owns the draft. Keep its owner and value
+        # outside the width-dependent layout and the sidebar's visibility state.
+        before_chat = self.root.split("val chatContent:", 1)[0]
+        self.assertIn("val attachmentCoordinator = actions.attachmentsFor(state.sessionFence)", before_chat)
+        self.assertEqual(before_chat.count("val draft = "), 1)
+        self.assertNotRegex(before_chat, r"remember\([^)]*(sessionInfoOpen|maxWidth)")
+        self.assertNotRegex(before_chat.split("val draft = ", 1)[1].split("var actionError", 1)[0],
+                            r"sessionInfoOpen|maxWidth")
         self.assertEqual(self.root.count("chatContent"), 2)
         content, layout = self.root.split("BoxWithConstraints(", 1)
         self.assertIn("val chatContent: @Composable ColumnScope.() -> Unit = { ChatHeader(", content)

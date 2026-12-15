@@ -6,6 +6,7 @@ import io.github.hermesandroid.AttachmentDraftRetention
 import io.github.hermesandroid.AttachmentIdentityKey
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentSendRequest
+import io.github.hermesandroid.ui.chat.HermesComposerAttachmentCoordinator
 
 /** Stable, typed error information exposed to the presentation layer. */
 enum class HermesErrorCode {
@@ -300,9 +301,16 @@ enum class ApplyResult {
     REJECTED,
 }
 
+/** Opaque, live-session custody. Never copied into a UI snapshot. */
+class ComposerAttachmentOwner {
+    internal val coordinator = HermesComposerAttachmentCoordinator()
+}
+
 /** State holder boundary for a ViewModel or another presentation owner. */
 interface HermesUiRepository {
     val state: HermesUiState
+    /** Stable for this repository and generation only. */
+    val attachmentOwner: ComposerAttachmentOwner
 
     /** Replaces the session and returns a new generation fence. */
     fun replaceSession(
@@ -328,6 +336,8 @@ class InMemoryHermesUiRepository(
     private var nextGeneration = initialState.session?.generation ?: -1L
     private var currentState = initialState
     private var nextOperationSequence = 0L
+    private var lastAttachmentDispositionSequence = 0L
+    private var lastPlainClearanceSequence = 0L
     private var activeOperations = emptyMap<OperationKind, OperationOwner>()
     private var lastOperationSequence = emptyMap<OperationKind, Long>()
     private var stopTargetOperationToken: String? = null
@@ -335,10 +345,21 @@ class InMemoryHermesUiRepository(
     override val state: HermesUiState
         get() = currentState
 
+    override var attachmentOwner = ComposerAttachmentOwner()
+        private set
+
+    init {
+        attachmentOwner.coordinator.rememberDisposition(initialState.composer)
+    }
+
     override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val fence = SessionFence(sessionId, ++nextGeneration)
+        attachmentOwner.coordinator.release()
+        attachmentOwner = ComposerAttachmentOwner()
         nextOperationSequence = 0L
+        lastAttachmentDispositionSequence = 0L
+        lastPlainClearanceSequence = 0L
         activeOperations = emptyMap()
         lastOperationSequence = emptyMap()
         stopTargetOperationToken = null
@@ -370,6 +391,14 @@ class InMemoryHermesUiRepository(
             is StopIntent -> OperationKind.STOP
         }
         if (activeOperations[kind]?.token == intent.operationToken) return false
+        if (intent is SendMessageIntent && attachmentOwner.coordinator.blocksReplay(currentState.composer,
+                AttachmentOperation(intent.fence.sessionId, intent.operationToken))
+        ) return false
+        // A conflicting local pick masks retryOperation, but cannot release repository custody.
+        if (intent is SendMessageIntent && intent.attachmentOperation == null && intent.attachmentSendRequest == null &&
+            (attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null ||
+                (hasAttachmentCustody() && attachmentOwner.coordinator.operation != null))
+        ) return false
         if (intent is StopIntent) {
             val currentSend = currentState.composer.activeOperationToken
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
@@ -382,7 +411,7 @@ class InMemoryHermesUiRepository(
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null
             currentState = currentState.copy(
-                composer = currentState.composer.copy(
+                composer = currentState.composer.withAttachmentDraft(intent.attachmentSendRequest?.draft).copy(
                     isSending = true,
                     activeOperationToken = intent.operationToken,
                     attachmentOperation = if (replacesAttachmentState) {
@@ -421,6 +450,14 @@ class InMemoryHermesUiRepository(
             return ApplyResult.REJECTED
         }
 
+        // A read admitted during SEND can outlive its owner. Fence only the composer,
+        // using completion order because released retries reuse the operation token.
+        if (result is SendResult && hasAttachmentCustody()) {
+            lastAttachmentDispositionSequence = ++nextOperationSequence
+        } else if (result is SendSucceeded && result.message.attachmentBindings.isEmpty()) {
+            // Only a read admitted after plain clearance can supply the next draft.
+            lastPlainClearanceSequence = ++nextOperationSequence
+        }
         currentState = when (result) {
             is SessionReadSucceeded -> mergeSessionRead(result.snapshot, activeOperations[OperationKind.READ]!!.sequence)
             is SessionReadFailed -> if (hasNewerOperation(activeOperations[OperationKind.READ]!!.sequence)) {
@@ -465,13 +502,18 @@ class InMemoryHermesUiRepository(
                 val shouldClearPreparedAttachments = clearPreparedAttachments &&
                     !retainUnconfirmedAttachmentState &&
                     !retainMismatchedAttachmentState
+                val delivered = currentState.composer.afterAttachmentSend(result, shouldClearPreparedAttachments)
+                if (shouldClearPreparedAttachments && currentState.composer.attachments.isNotEmpty() &&
+                    delivered.attachments.isEmpty()
+                ) attachmentOwner.coordinator.recordClearance(result)
                 currentState.copy(
                     messages = currentState.messages + result.message,
                     session = currentState.session?.copy(
                         status = SessionStatus.READY,
                         running = false,
                     ),
-                    composer = currentState.composer.copy(
+                    composer = delivered.copy(
+                        draftText = if (result.message.attachmentBindings.isEmpty()) "" else delivered.draftText,
                         isSending = false,
                         activeOperationToken = null,
                         attachmentOperation = if (shouldClearPreparedAttachments) {
@@ -490,7 +532,7 @@ class InMemoryHermesUiRepository(
                 )
             }
             is SendFailed -> currentState.copy(
-                composer = currentState.composer.copy(
+                composer = currentState.composer.afterAttachmentSend(result).copy(
                     isSending = false,
                     activeOperationToken = null,
                     attachmentOperation = currentState.composer.attachmentOperation,
@@ -522,6 +564,9 @@ class InMemoryHermesUiRepository(
                 lastError = if (result.stopped) null else currentState.lastError,
             )
             is StopFailed -> currentState.copy(lastError = result.error)
+        }
+        if (result is SessionReadSucceeded || result is SendResult) {
+            attachmentOwner.coordinator.rememberDisposition(currentState.composer)
         }
         if (result is StopSucceeded && result.stopped) {
             stopTargetOperationToken?.let { target ->
@@ -555,7 +600,16 @@ class InMemoryHermesUiRepository(
     private fun mergeSessionRead(snapshot: SessionReadSnapshot, readSequence: Long): HermesUiState {
         fun newer(kind: OperationKind) = (lastOperationSequence[kind] ?: -1L) > readSequence
         val newerConversation = newer(OperationKind.SEND) || newer(OperationKind.STOP)
+        // A read can start after admission but before the send records its disposition.
+        val activeAttachmentSend = activeOperations[OperationKind.SEND]?.let { send ->
+            matchesActiveSend(send.token) && hasAttachmentCustody()
+        } == true
         val currentSession = currentState.session
+        // A text-only read may echo any earlier edit. It cannot clear an owned batch.
+        val current = currentState.composer
+        val incoming = snapshot.composer
+        val omittedAttachmentDraft = hasAttachmentCustody() && current.attachments.isNotEmpty() &&
+            incoming.attachments.isEmpty() && incoming.attachmentOperations.isEmpty() && incoming.attachmentOperation == null
         return currentState.copy(
             connection = currentState.connection,
             session = snapshot.session.copy(
@@ -571,7 +625,16 @@ class InMemoryHermesUiRepository(
             contextUsage = snapshot.contextUsage,
             workspace = snapshot.workspace,
             terminal = snapshot.terminal,
-            composer = if (newerConversation) currentState.composer else snapshot.composer,
+            // A stale failed batch cannot replace a later draft, including an in-flight plain send.
+            composer = if (activeAttachmentSend || newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer) ||
+                attachmentOwner.coordinator.rejectsRestoration(incoming) ||
+                lastAttachmentDispositionSequence > readSequence || lastPlainClearanceSequence > readSequence
+            ) {
+                current
+            } else if (omittedAttachmentDraft) {
+                // Refresh send availability without replacing the submitted text or ordered bindings.
+                current.copy(isSending = incoming.isSending, activeOperationToken = incoming.activeOperationToken)
+            } else incoming,
             lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,
         )
     }
