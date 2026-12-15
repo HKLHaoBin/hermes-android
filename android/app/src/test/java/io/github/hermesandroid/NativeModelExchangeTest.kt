@@ -112,6 +112,20 @@ class NativeModelExchangeTest {
     }
 
     @Test
+    fun emptyEffortClearsOnceButWhitespaceNeverDispatches() {
+        val wire = exchange()
+        assertTrue(wire.writeEffort(Operation(), model, " ") === Result.NotDispatched)
+        assertTrue(calls.isEmpty())
+        assertTrue(wire.writeEffort(Operation(), model, "") is Result.Decoded)
+        assertEquals(2, calls.size)
+        assertEquals(1, outputs.get())
+        assertRequest(calls[0], "GET", "/")
+        assertRequest(calls[1], "POST", "/api/reasoning")
+        val fields = SessionJson(calls[1].sent.toByteArray().decodeToString()).parse()
+        assertTrue(fields == mapOf("effort" to "", "model" to model.modelId, "provider" to model.providerId))
+    }
+
+    @Test
     fun decodedIsOwnedButNotPersistenceConfirmation() {
         val wire = exchange {
             if (!bootstrap) bytes = """{"session":{"session_id":"s","messages":[]}}""".encodeToByteArray()

@@ -124,7 +124,8 @@ internal class NativeModelExchange(
         val body = when (route) {
             Route.SESSION -> json("session_id" to field(sessionId, 1024), "model" to id, "model_provider" to provider)
             Route.DEFAULT -> json("model" to id, "provider" to provider)
-            Route.WRITE -> json("effort" to field(effort, 256), "model" to id, "provider" to provider)
+            // Only an explicit empty effort clears the override; "none" is a separate setting.
+            Route.WRITE -> json("effort" to (if (effort == "") "" else field(effort, 256)), "model" to id, "provider" to provider)
             Route.READ -> null
         }
         val path = if (route == Route.READ) {

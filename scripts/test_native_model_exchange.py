@@ -26,6 +26,16 @@ class ModelExchangeContract(unittest.TestCase):
         self.assertNotIn('NativeSessionCreator(', WIRE)
         self.assertNotIn('HermesFeaturePort', WIRE)
 
+    def test_only_explicit_empty_effort_bypasses_nonempty_validation(self):
+        self.assertIn('Route.WRITE -> json("effort" to (if (effort == "") "" else field(effort, 256))', WIRE)
+        self.assertIn('text.length in 1..limit && text.isNotBlank() && text.trim() == text', WIRE)
+        case = FIXTURE.split('fun emptyEffortClearsOnceButWhitespaceNeverDispatches()', 1)[1].split('@Test', 1)[0]
+        for marker in ('wire.writeEffort(Operation(), model, " ") === Result.NotDispatched',
+                       'assertTrue(calls.isEmpty())', 'wire.writeEffort(Operation(), model, "") is Result.Decoded',
+                       'assertEquals(1, outputs.get())', 'assertRequest(calls[1], "POST", "/api/reasoning")',
+                       'fields == mapOf("effort" to "", "model" to model.modelId, "provider" to model.providerId)'):
+            self.assertIn(marker, case)
+
     def test_auth_and_dispatch_fence(self):
         self.assertEqual(re.findall(r'https?://[^"\s]+', WIRE), ['http://127.0.0.1:${admitted.port}'])
         for header in ('Cookie', 'Origin', 'Referer', 'X-Hermes-Session-Token', 'X-Hermes-CSRF-Token'):
