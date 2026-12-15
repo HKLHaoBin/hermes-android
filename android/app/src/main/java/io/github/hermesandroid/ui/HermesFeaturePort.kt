@@ -348,6 +348,10 @@ class InMemoryHermesUiRepository(
     override var attachmentOwner = ComposerAttachmentOwner()
         private set
 
+    init {
+        attachmentOwner.coordinator.rememberDisposition(initialState.composer)
+    }
+
     override fun replaceSession(sessionId: String, title: String, profileId: String?): SessionFence {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val fence = SessionFence(sessionId, ++nextGeneration)
@@ -387,6 +391,9 @@ class InMemoryHermesUiRepository(
             is StopIntent -> OperationKind.STOP
         }
         if (activeOperations[kind]?.token == intent.operationToken) return false
+        if (intent is SendMessageIntent && attachmentOwner.coordinator.blocksReplay(currentState.composer,
+                AttachmentOperation(intent.fence.sessionId, intent.operationToken))
+        ) return false
         // A conflicting local pick masks retryOperation, but cannot release repository custody.
         if (intent is SendMessageIntent && intent.attachmentOperation == null && intent.attachmentSendRequest == null &&
             (attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null ||
@@ -558,6 +565,9 @@ class InMemoryHermesUiRepository(
             )
             is StopFailed -> currentState.copy(lastError = result.error)
         }
+        if (result is SessionReadSucceeded || result is SendResult) {
+            attachmentOwner.coordinator.rememberDisposition(currentState.composer)
+        }
         if (result is StopSucceeded && result.stopped) {
             stopTargetOperationToken?.let { target ->
                 if (activeOperations[OperationKind.SEND]?.token == target) {
@@ -617,6 +627,7 @@ class InMemoryHermesUiRepository(
             terminal = snapshot.terminal,
             // A stale failed batch cannot replace a later draft, including an in-flight plain send.
             composer = if (activeAttachmentSend || newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer) ||
+                attachmentOwner.coordinator.rejectsRestoration(incoming) ||
                 lastAttachmentDispositionSequence > readSequence || lastPlainClearanceSequence > readSequence
             ) {
                 current

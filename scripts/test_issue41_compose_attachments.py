@@ -151,8 +151,11 @@ require(send[:send.index("attachmentCoordinator.request(text)")],
         "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator", "reject stale owner before Send")
 require(COORD, "private var justCleared by mutableStateOf(false)", "observe explicit empty edits after clearance")
 draft_text = COORD[COORD.index("fun draftText("):COORD.index("var pickNotice")]
-for needle in ("justCleared", "retryBatch(composer)", "return composer.draftText", "editedText ?: composer.draftText"):
+for needle in ("justCleared && !composer.isSending && composer.activeOperationToken == null",
+               "return composer.draftText", "editedText ?: composer.draftText"):
     require(draft_text, needle, "only recover eligible text after implicit clearance")
+if any(term in draft_text for term in ("retryBatch(", "releasedBatch(", "failureCode", "ComposerAttachmentStatus.")):
+    raise AssertionError("retained draft visibility must not be gated on retry or selected failure categories")
 require(picker, "if (editedText == null || justCleared) editedText = draftText(composer)", "retain displayed retry text")
 require(draft_text, "boundBatch(composer)", "display preserved text independently of retry permission")
 require(draft_text, "!in clearedOperations", "do not recover a cleared operation")
@@ -190,6 +193,26 @@ require(applied, "delivered.attachments.isEmpty()\n                ) attachmentO
         "record only applied clearance")
 require(PORT, "newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer)", "protect repository custody")
 merge = PORT[PORT.index("private fun mergeSessionRead("):PORT.index("private fun hasNewerOperation(")]
+require(PORT, "rememberDisposition(initialState.composer)", "seed restored custody")
+require(PORT[PORT.index("currentState = when (result)"):PORT.index("activeOperations -= resultKind(result)")],
+        "rememberDisposition(currentState.composer)", "record only applied dispositions")
+require(merge, "attachmentOwner.coordinator.rejectsRestoration(incoming)", "do not regress an owned disposition")
+require(admission[:admission.index("val owner = OperationOwner")], "blocksReplay(currentState.composer,",
+        "reject plain and typed replay before admission")
+require(picker, "if (releasedBatch(composer) == null) nonReplayable.add(batch)", "remember only non-retryable outcomes")
+require(picker, "batch in nonReplayable && releasedBatch(read) != null", "stale release is not a new disposition")
+require(picker, "takeUnless { it in nonReplayable }", "fence stale released picker requests")
+require(COORD, "if (blocksReplay(read, operation)) return false", "block stale prepared sends")
+fence = UI_TEST[UI_TEST.index("fun restoredUncertaintyFences"):UI_TEST.index("fun distinctPreservedDraft")]
+for needle in ('read("restore", uncertain)', 'read("stale", released.copy())', 'assertEquals(uncertain, current)',
+               'listOf(current, released)', 'assertFalse(owner.canPick(snapshot, pickFence))', 'listOf(plain, typed)',
+               'assertTrue(picks.canDispatch(released, retry, prepared))', 'picks.rememberDisposition(current)',
+               'assertFalse(picks.canDispatch(released, retry, prepared))', 'assertFalse(repo.begin(intent))',
+               'assertEquals(next, owner.retryOperation(other, pickFence))'):
+    require(fence, needle, "fresh owner cannot replay an uncertain batch")
+for needle in ("CAPABILITY_REJECTED", "UPLOAD_REJECTED", "TURN_REJECTED", "ComposerAttachmentStatus.FAILED",
+               "assertEquals(restored, current)", "assertNull(live.retryOperation(current, pickFence))"):
+    require(disposition, needle, "terminal outcomes preserve text without replay")
 for needle in ("activeOperations[OperationKind.SEND]?.let", "matchesActiveSend(send.token) && hasAttachmentCustody()",
                "composer = if (activeAttachmentSend || newerConversation", "workspace = snapshot.workspace"):
     require(merge, needle, "keep owned attachment admission without suppressing the read")

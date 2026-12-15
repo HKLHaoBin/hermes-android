@@ -100,6 +100,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     private var retained by mutableStateOf<ComposerState?>(null)
     // Operation tombstones live only as long as this session owner, never retaining bytes.
     private val clearedOperations = mutableMapOf<AttachmentOperation, Set<String>>()
+    private val nonReplayable = mutableSetOf<AttachmentOperation>()
     private var localText by mutableStateOf<String?>(null)
     // An explicit empty edit changes this flag even when localText is already empty.
     private var justCleared by mutableStateOf(false)
@@ -114,14 +115,8 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         // The repository clears submitted plain text and fences reads older than that clearance.
         if (justCleared && !composer.isSending && composer.activeOperationToken == null) {
             if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText
-            val retry = retryBatch(composer)
-            if (retry != null && (operation == null || operation == retry)) return composer.draftText
-            // Showing a retained outcome does not grant permission to submit it again.
-            if (composer.attachments.all {
-                    it.status == ComposerAttachmentStatus.UNCERTAIN || it.status == ComposerAttachmentStatus.UNSUPPORTED ||
-                        it.status == ComposerAttachmentStatus.CONFIRMED
-                } && boundBatch(composer)?.let { it !in clearedOperations } == true
-            ) return composer.draftText
+            // The binding identifies submitted text; retry eligibility only controls dispatch.
+            if (settled(composer) && boundBatch(composer)?.let { it !in clearedOperations } == true) return composer.draftText
         }
         return editedText ?: composer.draftText
     }
@@ -154,6 +149,28 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         return clearedOperations[batch] == read.attachments.mapNotNull { it.attachmentId }.toSet()
     }
 
+    private fun settled(composer: ComposerState) = composer.attachments.none {
+        it.status == ComposerAttachmentStatus.PREPARING || it.status == ComposerAttachmentStatus.READY ||
+            it.status == ComposerAttachmentStatus.UPLOADING
+    }
+
+    // A restored outcome has no local selections. Remember its operation, not the files or text.
+    fun rememberDisposition(composer: ComposerState) {
+        if (!settled(composer)) return
+        val batch = boundBatch(composer) ?: return
+        if (releasedBatch(composer) == null) nonReplayable.add(batch)
+    }
+
+    fun rejectsRestoration(read: ComposerState): Boolean {
+        val batch = boundBatch(read) ?: return false
+        if (batch in nonReplayable && releasedBatch(read) != null) return true
+        return settled(read) && clearedOperations[batch] == read.attachments.mapNotNull { it.attachmentId }.toSet()
+    }
+
+    fun blocksReplay(composer: ComposerState, operation: AttachmentOperation?): Boolean =
+        (operation != null && (operation in nonReplayable || operation in clearedOperations)) ||
+            boundBatch(composer)?.let { it in nonReplayable } == true
+
     // Text alone cannot retire retained files. Never fill in a partial or conflicting batch.
     private fun effective(read: ComposerState): ComposerState {
         if (isClearedFailure(read)) return retained ?: ComposerState()
@@ -170,7 +187,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         if (held != null && (held.attachments != composer.attachments || held.draftText != composer.draftText ||
                 held.attachmentOperations != composer.attachmentOperations || held.attachmentOperation != composer.attachmentOperation)
         ) return null
-        return releasedBatch(composer)?.takeUnless { it in clearedOperations }
+        return releasedBatch(composer)?.takeUnless { it in clearedOperations }?.takeUnless { it in nonReplayable }
     }
 
     private fun releasedBatch(composer: ComposerState): AttachmentOperation? {
@@ -232,7 +249,8 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         prepare: () -> Pick<T>,
     ) {
         val composer = effective(read)
-        if (uri.isBlank() || composer.isSending || operation in clearedOperations || selections.any { it.operation != operation } ||
+        if (uri.isBlank() || composer.isSending || operation in clearedOperations || operation in nonReplayable ||
+            selections.any { it.operation != operation } ||
             (!fresh(composer) && retryBatch(composer) != operation)
         ) return
         val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
@@ -276,7 +294,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
 
     /** Never fall back to plain text when any visible or repository-owned item is missing. */
     fun canSend(read: ComposerState, operation: AttachmentOperation?): Boolean {
-        if (operation != null && operation in clearedOperations) return false
+        if (blocksReplay(read, operation)) return false
         val composer = effective(read)
         if (this.retained != null && retryBatch(composer) == null) return false
         if (unresolved(composer).isNotEmpty() || composer.isSending) return false
