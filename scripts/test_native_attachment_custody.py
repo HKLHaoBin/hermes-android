@@ -61,15 +61,29 @@ class NativeAttachmentCustodySource(unittest.TestCase):
 
     def test_first_publication_retry_is_before_admission_only(self):
         transaction = STORE.split('private fun <T> transaction', 1)[1].split('private fun commit', 1)[0]
-        self.assertIn('val first = guard.length() == 0L', transaction)
-        bootstrap = transaction.split('decode(state)', 1)[0]
-        self.assertIn('if (first) {', bootstrap)
-        self.assertIn('if (entries.all { it == "snapshot.next" }) commit(Snapshot())', bootstrap)
-        markers = ['guard.channel.lock()', 'if (first)', 'directory.list()', '"snapshot.next"',
-                   'commit(Snapshot())', 'decode(state)', 'guard.writeByte(1)', 'guard.fd.sync()', 'snapshot.action()']
+        bootstrap, admission = transaction.split('decode(state)', 1)
+        self.assertIn('check(guard.readInt() == BOOTSTRAPPING)', bootstrap)
+        self.assertIn('check(guard.read() == 1)', bootstrap)
+        self.assertIn('const val BOOTSTRAPPING = 0x01494E49', STORE)
+        self.assertIn('check(entries.singleOrNull() == state.name)', bootstrap)
+        self.assertIn('check(snapshot.drafts.isEmpty() && snapshot.slots.isEmpty())', admission)
+        markers = ['guard.channel.lock()', 'when (guard.length())', 'check(stores.isEmpty())',
+                   'guard.writeInt(BOOTSTRAPPING)', 'guard.fd.sync()', 'if (initializing)', 'directory.list()',
+                   'entries.all { it == BOOTSTRAP_STAGE }', 'commit(Snapshot(), bootstrap = true)',
+                   'decode(state)', 'guard.setLength(1L)', 'snapshot.action()']
         positions = [transaction.index(marker) for marker in markers]
         self.assertEqual(sorted(positions), positions)
-        self.assertEqual(transaction.count('commit(Snapshot())'), 1)
+        self.assertLess(admission.index('guard.fd.sync()'), admission.index('snapshot.action()'))
+        self.assertEqual(transaction.count('commit(Snapshot()'), 1)
+
+    def test_recreated_guard_cannot_reclassify_ordinary_staging(self):
+        bootstrap = STORE.split('guard.channel.lock().use {', 1)[1].split('decode(state)', 1)[0]
+        self.assertNotIn('entries.all { it == "snapshot.next" }', bootstrap)
+        self.assertIn('checkNotNull(root.list { _, name -> name == directory.name })', bootstrap)
+        self.assertIn('const val BOOTSTRAP_STAGE = "snapshot.bootstrap"', STORE)
+        self.assertIn('if (bootstrap) BOOTSTRAP_STAGE else "snapshot.next"', STORE)
+        self.assertIn('assertTrue(lock.delete())', FIXTURES)
+        self.assertIn('assertTrue(evidence.contentEquals(staging.readBytes()))', FIXTURES)
 
     def test_real_store_fixtures_present_not_executed(self):
         self.assertIn('NativeAttachmentCustody(folder.root)', FIXTURES)
@@ -81,6 +95,9 @@ class NativeAttachmentCustodySource(unittest.TestCase):
             'confirmedReferencesAndRetentionSurviveSeparateCommits',
             'turnSizeAndOrderSurviveReopenWithoutChangingUploadEvidence',
             'interruptedFirstPublicationCanRetryOnlyBeforeAdmission',
+            'firstPublicationInterruptedAfterRenameResumesWithoutReset',
+            'lostLockAndSnapshotCannotReplaceOrPromoteAnOrphanedDelivery',
+            'existingEmptyDirectoryDoesNotProveFirstUse',
             'failedPublicationLeavesTheDurableClaimInPlace',
             'corruptOversizedOrMissingSnapshotCannotAuthorizeAnotherClaim',
             'limitsRejectWithoutTruncationOrEviction',

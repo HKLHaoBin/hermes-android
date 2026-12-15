@@ -177,7 +177,7 @@ class NativeAttachmentCustodyTest {
     fun interruptedFirstPublicationCanRetryOnlyBeforeAdmission() {
         val interrupted = NativeAttachmentCustody(folder.root) { _, _ -> throw IOException() }
         val directory = File(folder.root, "attachment-custody")
-        val staging = File(directory, "snapshot.next")
+        val staging = File(directory, "snapshot.bootstrap")
         val state = File(directory, "snapshot")
         assertThrows(IOException::class.java) { interrupted.claim(op, ids, "failed") }
         assertFalse(state.exists())
@@ -189,12 +189,58 @@ class NativeAttachmentCustodyTest {
         RandomAccessFile(staging, "rw").use { it.setLength(1) }
         assertTrue(reopen().claim(op, ids, "owner") is AttachmentDeliveryClaim.Acquired)
         assertSame(AttachmentDeliveryClaim.InFlight, reopen().claim(op, ids, "later"))
-        // Identical orphan layout after admission must not reset the store.
+        // An ordinary orphan after admission must not reset the store.
+        assertFalse(staging.exists())
         assertThrows(IOException::class.java) { interrupted.save(confirmed(), "owner") }
-        assertTrue(staging.isFile)
+        assertTrue(File(directory, "snapshot.next").isFile)
         assertTrue(state.delete())
         assertThrows(Exception::class.java) { reopen().claim(op, ids, "later") }
         assertSame(NativeAttachmentCustody.DraftRead.Unavailable, reopen().readDraft(op.sessionId))
+        assertFalse(state.exists())
+    }
+
+    @Test
+    fun firstPublicationInterruptedAfterRenameResumesWithoutReset() {
+        val interrupted = NativeAttachmentCustody(folder.root) { next, target ->
+            Files.move(next.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            throw IOException()
+        }
+        assertThrows(IOException::class.java) { interrupted.claim(op, ids, "failed") }
+        val reader = NativeAttachmentCustody(folder.root) { _, _ -> error("unexpected publication") }
+        assertSame(NativeAttachmentCustody.DraftRead.Missing, reader.readDraft(op.sessionId))
+        assertTrue(reopen().claim(op, ids, "owner") is AttachmentDeliveryClaim.Acquired)
+        assertSame(AttachmentDeliveryClaim.InFlight, reopen().claim(op, ids, "later"))
+    }
+
+    @Test
+    fun lostLockAndSnapshotCannotReplaceOrPromoteAnOrphanedDelivery() {
+        val directory = File(folder.root, "attachment-custody")
+        val state = File(directory, "snapshot")
+        val staging = File(directory, "snapshot.next")
+        val lock = File(folder.root, "attachment-custody.lock")
+        assertTrue(reopen().claim(op, ids, "owner") is AttachmentDeliveryClaim.Acquired)
+        val interrupted = NativeAttachmentCustody(folder.root) { _, _ -> throw IOException() }
+        assertThrows(IOException::class.java) { interrupted.save(confirmed(), "owner") }
+        val evidence = staging.readBytes()
+        assertTrue(evidence.isNotEmpty())
+        assertTrue(state.delete())
+        assertTrue(lock.delete())
+        repeat(2) {
+            assertThrows(Exception::class.java) { reopen().claim(op, ids, "later") }
+            assertSame(NativeAttachmentCustody.DraftRead.Unavailable, reopen().readDraft(op.sessionId))
+            assertThrows(Exception::class.java) { reopen().save(draft) }
+            assertTrue(evidence.contentEquals(staging.readBytes()))
+            assertFalse(state.exists())
+        }
+    }
+
+    @Test
+    fun existingEmptyDirectoryDoesNotProveFirstUse() {
+        assertTrue(reopen().claim(op, ids, "owner") is AttachmentDeliveryClaim.Acquired)
+        val state = File(folder.root, "attachment-custody/snapshot")
+        assertTrue(state.delete())
+        assertTrue(File(folder.root, "attachment-custody.lock").delete())
+        assertThrows(Exception::class.java) { reopen().claim(op, ids, "later") }
         assertFalse(state.exists())
     }
 

@@ -149,21 +149,43 @@ class NativeAttachmentCustody internal constructor(
     private fun <T> transaction(action: Snapshot.() -> T): T = synchronized(processLock) {
         RandomAccessFile(File(root, "attachment-custody.lock"), "rw").use { guard ->
             guard.channel.lock().use {
-                // The guard is synced before the first action. Only before that boundary can
-                // an interrupted empty publication leave a directory with just staging data.
-                val first = guard.length() == 0L
-                if (first) {
+                // Opening rw recreates a lost lock. Never infer first use from its length:
+                // even an empty existing directory can belong to an admitted operation.
+                val initializing = when (guard.length()) {
+                    0L -> {
+                        val stores = checkNotNull(root.list { _, name -> name == directory.name })
+                        check(stores.isEmpty())
+                        guard.writeInt(BOOTSTRAPPING)
+                        guard.fd.sync()
+                        true
+                    }
+                    4L -> {
+                        check(guard.readInt() == BOOTSTRAPPING)
+                        true
+                    }
+                    1L -> {
+                        check(guard.read() == 1)
+                        false
+                    }
+                    else -> error("Invalid custody guard")
+                }
+                if (initializing) {
                     check(directory.mkdir() || directory.isDirectory)
                     val entries = checkNotNull(directory.list())
-                    if (entries.all { it == "snapshot.next" }) commit(Snapshot())
+                    // Only retry our own empty publication. A completed rename may also
+                    // have preceded interruption; validate that snapshot without rewriting it.
+                    if (entries.all { it == BOOTSTRAP_STAGE }) {
+                        commit(Snapshot(), bootstrap = true)
+                    } else {
+                        check(entries.singleOrNull() == state.name)
+                    }
                 }
-                // Never repair a failed decode or promote an orphan over an admitted claim.
                 val snapshot = decode(state)
-                if (first) {
-                    guard.writeByte(1)
+                if (initializing) {
+                    check(snapshot.drafts.isEmpty() && snapshot.slots.isEmpty())
+                    // Truncation alone switches the marker to the legacy ready byte.
+                    guard.setLength(1L)
                     guard.fd.sync()
-                } else {
-                    check(guard.length() == 1L && guard.read() == 1)
                 }
                 val result = snapshot.action()
                 if (snapshot.dirty) commit(snapshot)
@@ -172,9 +194,9 @@ class NativeAttachmentCustody internal constructor(
         }
     }
 
-    private fun commit(snapshot: Snapshot) {
+    private fun commit(snapshot: Snapshot, bootstrap: Boolean = false) {
         val bytes = encode(snapshot)
-        val next = File(directory, "snapshot.next")
+        val next = File(directory, if (bootstrap) BOOTSTRAP_STAGE else "snapshot.next")
         FileOutputStream(next).use { output ->
             output.write(bytes)
             output.write(digest(bytes))
@@ -184,6 +206,8 @@ class NativeAttachmentCustody internal constructor(
     }
 
     private companion object {
+        const val BOOTSTRAPPING = 0x01494E49 // big-endian: ready byte + INI
+        const val BOOTSTRAP_STAGE = "snapshot.bootstrap"
         val processLock = Any()
 
         fun syncDirectory(directory: File) {
