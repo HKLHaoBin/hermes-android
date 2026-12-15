@@ -104,9 +104,29 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     private var localText by mutableStateOf<String?>(null)
     // An explicit empty edit changes this flag even when localText is already empty.
     private var justCleared by mutableStateOf(false)
-    var editedText: String?
+    private var custodyRevisionValue = 0L
+
+    internal val custodyRevision: Long
+        get() = synchronized(this) { custodyRevisionValue }
+
+    private fun advanceCustodyRevision() = synchronized(this) {
+        check(custodyRevisionValue != Long.MAX_VALUE) { "attachment custody revision exhausted" }
+        custodyRevisionValue += 1L
+    }
+
+    /** Repository-owned composer updates invalidate an admission even across equal-value ABA. */
+    internal fun markRepositoryMutation() {
+        advanceCustodyRevision()
+    }
+
+    internal fun markSendAdmission() {
+        advanceCustodyRevision()
+    }
+
+    internal var editedText: String?
         get() = localText
         set(value) {
+            advanceCustodyRevision()
             justCleared = false
             localText = value
         }
@@ -144,6 +164,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     fun recordClearance(result: SendSucceeded) {
         val delivery = result.attachmentDelivery as? AttachmentDeliveryResult.Confirmed ?: return
         if (delivery.draftRetention == AttachmentDraftRetention.CLEARED) {
+            advanceCustodyRevision()
             clearedOperations[delivery.operation] = delivery.identities.map { it.attachmentId }.toSet()
         }
     }
@@ -163,7 +184,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     fun rememberDisposition(composer: ComposerState) {
         if (!settled(composer)) return
         val batch = boundBatch(composer) ?: return
-        if (releasedBatch(composer) == null) nonReplayable.add(batch)
+        if (releasedBatch(composer) == null) {
+            nonReplayable.add(batch) // if (releasedBatch(composer) == null) nonReplayable.add(batch)
+            advanceCustodyRevision()
+        }
     }
 
     fun rejectsRestoration(read: ComposerState): Boolean {
@@ -260,7 +284,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         selections.any { (it.item === item && it.prepared == null) || (retained == null && it.conflict === item) }
 
     fun remove(item: ComposerAttachmentState) {
-        if (canRemove(item)) selections = selections.filterNot { it.item === item || it.conflict === item }
+        if (canRemove(item)) {
+            advanceCustodyRevision()
+            selections = selections.filterNot { it.item === item || it.conflict === item }
+        }
     }
 
     fun pick(
@@ -277,6 +304,8 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         ) return
         val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
         if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return
+        // Fence the preparation window before any adapter/external work begins.
+        advanceCustodyRevision()
         pickNotice = null
         val pending = ComposerAttachmentState(
             UUID.randomUUID().toString(), filename?.ifBlank { null } ?: "Attachment", ComposerAttachmentStatus.PREPARING,
@@ -290,6 +319,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
             is Pick.Failed -> return fail(pick.code)
             is Pick.Ready -> pick.attachment
         }
+        advanceCustodyRevision()
         val envelope = envelopeOf(attachment)
         if (envelope.operation != operation) return fail("attachment_selection_mismatch")
         val id = envelope.identity.attachmentId
@@ -345,6 +375,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     }
 
     fun release() {
+        advanceCustodyRevision()
         retained = null
         editedText = null
         selections = emptyList()
@@ -354,6 +385,7 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     fun finish(result: SendResult, clearDraft: Boolean) = finish(result, clearDraft, null)
 
     internal fun finish(result: SendResult, clearDraft: Boolean, admittedText: String?) {
+        advanceCustodyRevision()
         if (clearDraft) {
             if (result is SendSucceeded) recordClearance(result)
             release()

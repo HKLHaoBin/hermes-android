@@ -332,9 +332,27 @@ interface HermesUiRepository {
 interface ConditionalSessionRepository : HermesUiRepository {
     fun prepareCandidate(original: SessionFence, candidateId: String, token: String): CandidateRead?
 
+    /**
+     * Captures the exact repository state before a New/create dispatch. Unlike
+     * [prepareCandidate], [original] may be null for a genuinely absent session.
+     * The returned handle is the only authority allowed to adopt the first read.
+     */
+    fun prepareInitialAdmission(
+        original: SessionFence?,
+        candidateId: String,
+        token: String,
+    ): InitialAdmission?
+
     interface CandidateRead {
         val intent: ReadSessionIntent
         fun isCurrent(): Boolean
+        fun commit(result: SessionReadSucceeded): Boolean
+    }
+
+    interface InitialAdmission {
+        val intent: ReadSessionIntent
+        fun isCurrent(): Boolean
+        fun invalidate()
         fun commit(result: SessionReadSucceeded): Boolean
     }
 }
@@ -369,6 +387,7 @@ class InMemoryHermesUiRepository(
     private var lastOperationSequence = emptyMap<OperationKind, Long>()
     private var stopTargetOperationToken: String? = null
     private var refresh: ModelInventoryRepository.Refresh? = null
+    private var initialAdmission: ConditionalSessionRepository.InitialAdmission? = null
     // Null means legacy history semantics. Completion order is independent of operation begins:
     // neither a refresh nor a confirmation may take READ ownership or reorder unrelated errors.
     private var inventorySequence: Long? = null
@@ -482,7 +501,79 @@ class InMemoryHermesUiRepository(
         }.takeIf { it.isCurrent() }
     }
 
+    @Synchronized
+    override fun prepareInitialAdmission(
+        original: SessionFence?,
+        candidateId: String,
+        token: String,
+    ): ConditionalSessionRepository.InitialAdmission? {
+        if (candidateId.length !in 1..1024 || candidateId.isBlank() ||
+            candidateId == original?.sessionId || token.isBlank() || nextGeneration == Long.MAX_VALUE ||
+            currentState.sessionFence != original ||
+            OperationKind.SEND in activeOperations || currentState.composer.isSending ||
+            currentState.composer.activeOperationToken != null
+        ) return null
+
+        val originalGeneration = nextGeneration
+        val sendSequence = lastOperationSequence[OperationKind.SEND]
+        val owner = attachmentOwner
+        val custodyRevision = owner.coordinator.custodyRevision
+        val target = SessionFence(candidateId, originalGeneration + 1L)
+        val handle = object : ConditionalSessionRepository.InitialAdmission {
+            private var consumed = false
+
+            override val intent = ReadSessionIntent(target, token)
+
+            private fun proofIsCurrent(): Boolean =
+                !consumed && initialAdmission === this && currentState.sessionFence == original &&
+                    nextGeneration == originalGeneration &&
+                    lastOperationSequence[OperationKind.SEND] == sendSequence &&
+                    OperationKind.SEND !in activeOperations && !currentState.composer.isSending &&
+                    currentState.composer.activeOperationToken == null &&
+                    attachmentOwner === owner && owner.coordinator.custodyRevision == custodyRevision
+
+            override fun isCurrent(): Boolean = synchronized(this@InMemoryHermesUiRepository) {
+                proofIsCurrent()
+            }
+
+            override fun invalidate(): Unit = synchronized(this@InMemoryHermesUiRepository) {
+                if (initialAdmission === this) initialAdmission = null
+            }
+
+            override fun commit(result: SessionReadSucceeded): Boolean = synchronized(this@InMemoryHermesUiRepository) {
+                if (!proofIsCurrent() || result.fence != intent.fence ||
+                    result.operationToken != intent.operationToken ||
+                    result.snapshot.session.fence != intent.fence
+                ) return@synchronized false
+                val history = result.snapshot
+                val ready = HermesUiState(
+                    connection = currentState.connection,
+                    session = history.session,
+                    messages = history.messages,
+                    models = history.models,
+                    contextUsage = history.contextUsage,
+                    workspace = history.workspace,
+                    terminal = history.terminal,
+                    composer = history.composer,
+                )
+                val custody = ComposerAttachmentOwner()
+                custody.coordinator.rememberDisposition(ready.composer)
+                consumed = true
+                if (initialAdmission === this) initialAdmission = null
+                nextGeneration = intent.fence.generation
+                rotateSession(custody)
+                currentState = ready
+                true
+            }
+        }
+        // Replacing a checkpoint is itself serialized with all repository writers.
+        initialAdmission?.invalidate()
+        initialAdmission = handle
+        return handle.takeIf { it.isCurrent() }
+    }
+
     private fun rotateSession(custody: ComposerAttachmentOwner) {
+        initialAdmission = null
         refresh = null
         inventorySequence = null
         confirmedAt.clear()
@@ -550,6 +641,8 @@ class InMemoryHermesUiRepository(
         lastOperationSequence += kind to owner.sequence
         if (conflictsWithInventory(kind)) refresh = null
         if (intent is SendMessageIntent) {
+            initialAdmission = null
+            attachmentOwner.coordinator.markSendAdmission()
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null
             currentState = currentState.copy(
