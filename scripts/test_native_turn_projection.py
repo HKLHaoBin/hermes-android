@@ -195,6 +195,25 @@ class ProjectionContract(unittest.TestCase):
         self.assertIn('if (owner.token != result.operationToken) return false', owns)
         self.assertIn('if (result is SendResult && (owner.projectionClaimed || !matchesActiveSend(result.operationToken))) return false', owns)
 
+    def test_detached_stop_checks_the_targeted_send_claim(self):
+        case = TEST.split('fun freshGenericStopsCannotSettleADetachedProjection()', 1)[1].split('@Test', 1)[0]
+        for step in ('for (explicit in listOf(false, true))', 'val binding = start()', 'NativeTurnEvent.Delta(',
+                     'drain()', 'binding.close()', 'StopSucceeded(fence, "confirmed", stopped = true)',
+                     'StopSucceeded(fence, "declined", stopped = false)', 'StopFailed(fence, "failed",',
+                     'for (result in outcomes)', 'StopIntent(fence, result.operationToken, intent.operationToken)',
+                     'else StopIntent(fence, result.operationToken)', 'assertTrue(repo.begin(stop))',
+                     'ApplyResult.REJECTED, repo.apply(result)', 'assertSame(pending, repo.state)',
+                     'assertSame(history, repo.state.messages.first())', 'assertFalse(repo.begin(intent.copy()))',
+                     'ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "refresh", fresh))',
+                     'ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "other-stop", stopped = true))',
+                     'ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "ordinary-stop", stopped = true))'):
+            self.assertIn(step, case)
+            case = case.split(step, 1)[1]
+        owns = PORT.split('private fun owns(result:', 1)[1].split('private fun resultKind(', 1)[0]
+        self.assertRegex(owns, r'if \(result is StopResult\) \{\s*'
+                         r'val send = activeOperations\[OperationKind.SEND\]\s*'
+                         r'if \(send\?\.projectionClaimed == true && send.token == stopTargetOperationToken\) return false')
+
     def test_close_advances_read_fence(self):
         detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
         self.assertIn('val boundary = ++nextOperationSequence', detach)

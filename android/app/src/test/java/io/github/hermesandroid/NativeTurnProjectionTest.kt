@@ -525,6 +525,53 @@ class NativeTurnProjectionTest {
         }
     }
 
+    @Test fun freshGenericStopsCannotSettleADetachedProjection() {
+        for (explicit in listOf(false, true)) with(Fixture()) {
+            val binding = start()
+            emit(NativeTurnEvent.Delta(0, "partial"))
+            drain()
+            val pending = repo.state
+            binding.close()
+            val outcomes = listOf(
+                StopSucceeded(fence, "confirmed", stopped = true),
+                StopSucceeded(fence, "declined", stopped = false),
+                StopFailed(fence, "failed", HermesFeatureError(HermesErrorCode.FAILED, "stop failed")),
+            )
+            for (result in outcomes) {
+                val stop = if (explicit) StopIntent(fence, result.operationToken, intent.operationToken)
+                    else StopIntent(fence, result.operationToken)
+                assertTrue(repo.begin(stop))
+                assertEquals(ApplyResult.REJECTED, repo.apply(result))
+                assertSame(pending, repo.state)
+                assertSame(history, repo.state.messages.first())
+                assertEquals(MessageStatus.STREAMING, repo.state.messages.first().status)
+                assertEquals("partial", repo.state.messages.last().text)
+                assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
+                assertEquals(intent.text, repo.state.composer.draftText)
+                assertTrue(repo.state.composer.isSending)
+                assertEquals(intent.operationToken, repo.state.composer.activeOperationToken)
+                assertFalse(repo.begin(intent.copy()))
+            }
+
+            // A fresh read can identify a different active send without replacing the old local owner.
+            val fresh = SessionReadSnapshot(
+                SessionState(fence, status = SessionStatus.RUNNING, running = true),
+                composer = ComposerState(isSending = true, activeOperationToken = "other"),
+            )
+            assertTrue(repo.begin(ReadSessionIntent(fence, "refresh")))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "refresh", fresh)))
+            assertEquals(fresh.composer, repo.state.composer)
+            assertTrue(repo.begin(StopIntent(fence, "other-stop", "other")))
+            assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "other-stop", stopped = true)))
+            assertFalse(repo.state.composer.isSending)
+
+            assertTrue(repo.begin(intent.copy(operationToken = "ordinary")))
+            assertTrue(repo.begin(StopIntent(fence, "ordinary-stop")))
+            assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "ordinary-stop", stopped = true)))
+            assertNull(repo.state.composer.activeOperationToken)
+        }
+    }
+
     @Test fun closeFencesOnlyReadsAlreadyBegun() = with(Fixture()) {
         val binding = start()
         emit(NativeTurnEvent.Delta(0, "partial"))
