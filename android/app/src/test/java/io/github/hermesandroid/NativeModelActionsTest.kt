@@ -59,6 +59,7 @@ class NativeModelActionsTest {
     private val repository = InMemoryHermesUiRepository(live)
     private var current = true
     private var unavailable = false
+    private var notDispatched = false
     private var uncertain = false
     private var ignoreWrite = false
     private var effort = "high"
@@ -73,6 +74,7 @@ class NativeModelActionsTest {
 
     private fun post(op: NativeModelExchange.Operation, change: () -> Unit): Wire {
         check(!onOwner)
+        if (notDispatched) return Wire.NotDispatched
         writes++
         if (uncertain) return Wire.Uncertain
         if (!ignoreWrite) change()
@@ -102,7 +104,7 @@ class NativeModelActionsTest {
         { unavailable && it == b }, { current }, { onOwner })
 
     private fun record(ticket: Ticket, outcome: Outcome<*>) {
-        check(onOwner && ticket.state == State.COMPLETED)
+        check(onOwner && ticket.state == State.PENDING && actions.busy())
         results.add(outcome)
     }
     private fun work() {
@@ -125,6 +127,7 @@ class NativeModelActionsTest {
         assertTrue(actions.busy())
         assertTrue(results.isEmpty())
         owner.step()
+        assertEquals(State.COMPLETED, ticket.state)
         assertEquals(Write.CONFIRMED, results.single().write)
         assertEquals(ModelSelectionSucceeded(fence, selection.operationToken, b), results.single().result)
         assertEquals(b, repository.state.models.currentModel)
@@ -172,10 +175,124 @@ class NativeModelActionsTest {
         assertEquals(Problem.MISMATCH, results.single().problem)
         assertEquals(Write.UNCONFIRMED, results.single().write)
         assertEquals(a, repository.state.models.currentModel)
+        assertFenced()
+        val recovery = actions.refresh(ReadSessionIntent(fence, "late"), a, ::record) as Ticket
+        work()
+        actions.invalidate(recovery)
+        owner.step()
+        assertEquals(State.STALE, recovery.state)
+        assertFenced()
+        recoverAndChangeDefault()
+    }
+
+    private fun assertFenced() {
+        val attempt = actions.setDefaultModel(default, ::record) as Refused
+        assertEquals(NativeActionQueue.Refusal.DENIED, attempt.reason)
+        assertTrue(worker.tasks.isEmpty())
+        assertEquals(1, writes)
+    }
+
+    private fun recoverAndChangeDefault() {
+        uncertain = false
+        ignoreWrite = false
+        val read = actions.refresh(ReadSessionIntent(fence, "recover"), a, ::record) as Ticket
+        finish()
+        assertEquals(State.COMPLETED, read.state)
+        assertTrue(results.last().result is NativeModelReadResult.Loaded)
+        assertEquals(1, writes)
         actions.setDefaultModel(default, ::record)
         finish()
-        assertEquals(Problem.REFRESH_REQUIRED, results.last().problem)
+        assertEquals(Write.CONFIRMED, results.last().write)
+        assertEquals(2, writes)
+    }
+
+    @Test fun rejectedRecoveryPostKeepsUncertainWriteFenced() {
+        uncertain = true
+        actions.selectModel(selection, a, ::record)
+        finish()
+        assertEquals(Write.UNCERTAIN, results.single().write)
+        owner.reject = true
+        val read = actions.refresh(ReadSessionIntent(fence, "rejected"), a, ::record) as Ticket
+        work()
+        owner.reject = false
+        actions.settle()
+        assertEquals(State.LOST, read.state)
+        assertEquals(Write.NONE, read.write)
+        assertFenced()
+        val invalidated = actions.refresh(ReadSessionIntent(fence, "withdraw"), a) { ticket, _ ->
+            actions.invalidate(ticket)
+        } as Ticket
+        finish()
+        assertEquals(State.STALE, invalidated.state)
+        assertFenced()
+        recoverAndChangeDefault()
+    }
+
+    @Test fun throwingWriteAndRecoveryCallbacksRequireMatchingOwnerRead() {
+        var nested: NativeModelActions.Admission? = null
+        val write = actions.setThinkingLength(thinking, a) { _, _ ->
+            nested = actions.setDefaultModel(default, ::record)
+            error("owner failed")
+        } as Ticket
+        finish()
+        assertEquals(NativeActionQueue.Refusal.BUSY, (nested as Refused).reason)
+        assertEquals(NativeActionQueue.Status.CALLBACK_FAILED, write.scheduled?.status)
+        assertEquals(State.LOST, write.state)
+        assertEquals(Write.CONFIRMED, write.write)
+        assertFenced()
+        nested = null
+        val read = actions.refresh(ReadSessionIntent(fence, "throw"), a) { _, _ ->
+            nested = actions.setDefaultModel(default, ::record)
+            error("publication failed")
+        } as Ticket
+        finish()
+        assertEquals(NativeActionQueue.Refusal.BUSY, (nested as Refused).reason)
+        assertEquals(State.LOST, read.state)
+        assertFenced()
+        catalog = catalog.copy(currentModel = b)
+        actions.refresh(ReadSessionIntent(fence, "other-pair"), a, ::record)
+        finish()
+        assertFenced()
+        catalog = catalog.copy(currentModel = a)
+        recoverAndChangeDefault()
+    }
+
+    @Test fun synchronousCompletionPreservesExplicitNonDispatchAndDefaultRecovery() {
+        val inlineWorker = Executor { command ->
+            onOwner = false
+            try { command.run() } finally { onOwner = true }
+        }
+        val inlineOwner = Executor { command ->
+            val prior = onOwner
+            onOwner = true
+            try { command.run() } finally { onOwner = prior }
+        }
+        val immediate = NativeActionQueue(inlineWorker, inlineOwner, { onOwner }, { live.sessionFence })
+        val binding = NativeModelActions(preferences, immediate, repository, { live },
+            { unavailable && it == b }, { current }, { onOwner })
+        notDispatched = true
+        val refused = binding.selectModel(SelectModelIntent(fence, "not-sent", b), a) { _, _ ->
+            error("no dispatch")
+        } as Ticket
+        assertEquals(State.LOST, refused.state)
+        assertEquals(Problem.NOT_DISPATCHED, refused.problem)
+        assertEquals(Write.NONE, refused.write)
+        assertEquals(0, writes)
+        notDispatched = false
+        val changed = binding.setDefaultModel(default) { _, _ -> error("lost default") } as Ticket
+        assertEquals(State.LOST, changed.state)
+        assertEquals(Write.CONFIRMED, changed.write)
+        assertTrue(binding.selectModel(selection, a, ::record) is Refused)
+        missingEffort = true // a listed default reconciles independently of reasoning
+        val read = binding.refresh(ReadSessionIntent(fence, "default-read"), a) { _, result ->
+            assertTrue(binding.busy())
+            assertEquals(Problem.UNKNOWN, result.problem)
+        } as Ticket
+        assertEquals(State.COMPLETED, read.state)
         assertEquals(1, writes)
+        val next = binding.selectModel(selection, a) { _, result -> assertEquals(Write.CONFIRMED, result.write) } as Ticket
+        assertEquals(State.COMPLETED, next.state)
+        assertEquals(2, writes)
     }
 
     @Test fun providerAndSendingRejectWithoutIo() {

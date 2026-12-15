@@ -50,7 +50,7 @@ internal class NativeModelActions(
     class Refused(val reason: Refusal) : Admission
     enum class State { PENDING, COMPLETED, STALE, LOST, CLOSED }
 
-    /** Keep until settlement. A completed callback can carry a failure; only CONFIRMED proves a write. */
+    /** Pending through the callback. Completion means delivery; only CONFIRMED proves a write. */
     class Ticket internal constructor(internal val intent: HermesFeatureIntent, internal val selected: ModelRef?) : Admission {
         internal var scheduled: NativeActionQueue.Ticket? = null
         @Volatile internal var valid = true
@@ -67,7 +67,8 @@ internal class NativeModelActions(
     private var sequence = 0L
     private var active: Ticket? = null
     private var closed = false
-    // A lost delivery can follow a successful worker readback. Preferences cannot see that loss.
+    // The worker may reconcile before its read reaches this owner. Retain the original subject
+    // across failed or interrupted reads, even when the mutation's diagnostic was delivered.
     private var lost: Ticket? = null
 
     fun refresh(intent: ReadSessionIntent, selected: ModelRef?, done: (Ticket, Outcome<NativeModelReadResult>) -> Unit) =
@@ -120,10 +121,24 @@ internal class NativeModelActions(
                     if (!accepted || !ticket.valid || !runtimeCurrent() || repository.state.sessionFence != intent.fence) {
                         retire(ticket, State.STALE)
                     } else {
-                        if (delivery !is NativeActionQueue.Outcome.Returned && outcome.write != Write.NONE) lost = ticket
-                        if (result is NativeModelReadResult.Loaded && reconciles(result, outcome)) lost = null
-                        retire(ticket, State.COMPLETED)
-                        done(ticket, outcome)
+                        val recovery = result is NativeModelReadResult.Loaded && reconciles(result, outcome)
+                        // Hold the reservation through publication, even for inline executors where
+                        // ticket.scheduled is not assigned yet. A callback can invalidate or close.
+                        try {
+                            done(ticket, outcome)
+                            if (active !== ticket) return@submitModel
+                            if (!ticket.valid || !runtimeCurrent() || snapshot()?.sessionFence != intent.fence ||
+                                repository.state.sessionFence != intent.fence
+                            ) {
+                                retire(ticket, State.STALE)
+                            } else {
+                                if (recovery) lost = null
+                                retire(ticket, State.COMPLETED)
+                            }
+                        } finally {
+                            // Propagate callback failures to the queue without losing write evidence.
+                            if (active === ticket) retire(ticket, State.LOST)
+                        }
                     }
                 }
             }
@@ -182,7 +197,11 @@ internal class NativeModelActions(
     private fun retire(ticket: Ticket, state: State) {
         ticket.valid = false
         ticket.state = state
-        if (state != State.COMPLETED && ticket.write != Write.NONE) lost = ticket
+        when (ticket.write) {
+            Write.UNCERTAIN, Write.UNCONFIRMED -> lost = ticket
+            Write.CONFIRMED -> if (state != State.COMPLETED) lost = ticket
+            Write.NONE -> Unit
+        }
         active = null
     }
 

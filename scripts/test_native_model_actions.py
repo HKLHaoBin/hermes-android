@@ -52,6 +52,16 @@ class NativeModelActionSource(unittest.TestCase):
         self.assertEqual(1, ACTIONS.count('work(action, request)'))
         self.assertLess(ACTIONS.index('active?.valid = false'), ACTIONS.index('queue.close()'))
 
+    def test_recovery_requires_successful_owner_delivery(self):
+        callback = ACTIONS.split('onComplete = { delivery ->', 1)[1].split('if (admission is', 1)[0]
+        self.assertLess(callback.index('done(ticket, outcome)'), callback.index('lost = null'))
+        self.assertLess(callback.index('done(ticket, outcome)'), callback.index('retire(ticket, State.COMPLETED)'))
+        self.assertIn('retire(ticket, State.LOST)', callback)
+        self.assertNotIn('delivery !is NativeActionQueue.Outcome.Returned', callback)
+        retire = ACTIONS.split('private fun retire(', 1)[1].split('private fun interrupted(', 1)[0]
+        for marker in ('Write.UNCERTAIN', 'Write.UNCONFIRMED', 'Write.CONFIRMED', 'lost = ticket'):
+            self.assertIn(marker, retire)
+
     def test_stepped_fixtures_use_production_owner_and_adapter(self):
         for marker in ('NativeModelPreferences(', 'NativeActionQueue(worker, owner',
                        'NativeModelActions(preferences, queue', 'InMemoryHermesUiRepository(', 'Wire.Decoded('):
@@ -62,6 +72,9 @@ class NativeModelActionSource(unittest.TestCase):
                      'wrongProviderReadbackIsUnconfirmedNotSuccess', 'providerAndSendingRejectWithoutIo',
                      'staleSelectionAndReplacedRuntimeCannotPublish', 'latePostCannotReachNextGeneration',
                      'uncertainWriteCannotReplayEvenAfterReconciliation',
+                     'rejectedRecoveryPostKeepsUncertainWriteFenced',
+                     'throwingWriteAndRecoveryCallbacksRequireMatchingOwnerRead',
+                     'synchronousCompletionPreservesExplicitNonDispatchAndDefaultRecovery',
                      'rejectedWorkerAndLostOwnerPostSettleDifferently',
                      'invalidateExactTicketAndCloseSuppressQueuedAndPostedCallbacks'):
             self.assertIn(case, cases)
