@@ -116,11 +116,12 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     fun draftText(composer: ComposerState): String = displayedText(effective(composer))
 
     private fun displayedText(composer: ComposerState): String {
-        // The repository clears submitted plain text and fences reads older than that clearance.
-        if (justCleared && !composer.isSending && composer.activeOperationToken == null) {
-            if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText
-            // The binding identifies submitted text; retry eligibility only controls dispatch.
+        if (justCleared) {
+            // An availability refresh cannot hide the submitted text of a different retained batch.
             if (settled(composer) && boundBatch(composer)?.let { it !in clearedOperations } == true) return composer.draftText
+            if (!composer.isSending && composer.activeOperationToken == null) {
+                if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText
+            }
         }
         return editedText ?: composer.draftText
     }

@@ -151,9 +151,13 @@ require(send[:send.index("attachmentCoordinator.request(text)")],
         "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator", "reject stale owner before Send")
 require(COORD, "private var justCleared by mutableStateOf(false)", "observe explicit empty edits after clearance")
 draft_text = COORD[COORD.index("fun draftText("):COORD.index("var pickNotice")]
-for needle in ("justCleared && !composer.isSending && composer.activeOperationToken == null",
-               "return composer.draftText", "editedText ?: composer.draftText"):
-    require(draft_text, needle, "only recover eligible text after implicit clearance")
+bound_text, plain_text = draft_text.split("if (!composer.isSending && composer.activeOperationToken == null)", 1)
+require(bound_text, "if (justCleared) {", "leave explicit edits alone")
+require(bound_text, "if (settled(composer) && boundBatch(composer)?.let { it !in clearedOperations } == true) "
+        "return composer.draftText", "settled retained text is independent of availability")
+if any(term in bound_text for term in ("isSending", "activeOperationToken", "fresh(", "canSend(")):
+    raise AssertionError("availability only gates plain text recovery")
+require(plain_text, "return editedText ?: composer.draftText", "keep genuine edits including empty")
 if any(term in draft_text for term in ("retryBatch(", "releasedBatch(", "failureCode", "ComposerAttachmentStatus.")):
     raise AssertionError("retained draft visibility must not be gated on retry or selected failure categories")
 pick = picker[picker.index("fun pick("):]
@@ -305,8 +309,35 @@ for step in steps:
 require(admission[:admission.index("val owner = OperationOwner")],
         "attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null",
         "reject plain admission before recording ownership")
-require(draft_text, "if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText",
+require(plain_text, "if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText",
         "admit authoritative plain draft only after implicit clearance")
+busy = UI_TEST[UI_TEST.index("fun distinctPreservedDraft"):UI_TEST.index("fun localReadyConflictNeeds")]
+for step in ('owner.finish(cleared', 'composer = restored', 'listOf(null, "edited", "")',
+             'ComposerState(isSending = true)', 'ComposerState(isSending = true, activeOperationToken = "busy")',
+             'ComposerState(activeOperationToken = "busy")', 'repo.apply(SessionReadSucceeded(', 'composer = flags.copy(',
+             'HermesChatActionDispatcher(repo, FailingModelPort)', 'attached === owner', 'recreated.composerFor(repo.state)',
+             'restored.copy(isSending = flags.isSending, activeOperationToken = flags.activeOperationToken)',
+             'assertEquals(edit ?: draft.text, attached.draftText(updated))', 'attached.project(updated)',
+             'assertFalse(attached.canSend(updated, batch))', 'assertFalse(attached.canDispatch(updated, null, null))',
+             'attached.draftText(flags.copy(', 'attached.draftText(stale.copy('):
+    require(busy, step, "availability refresh preserves bound text without changing admission")
+    busy = busy.split(step, 1)[1]
+for needle in ('var actionError by remember(state.sessionFence, attachmentCoordinator)',
+               'attachmentCoordinator.pickNotice ?: composerActionNotice(actionError, attachmentState)',
+               'val attachmentState = attachmentCoordinator.project(composer)', 'when (actions.stop(intent))',
+               'actionError = "Stop rejected by the current session state."', 'actionError = "Send deferred:',
+               'actionError = "Send rejected: provider unavailable."'):
+    require(SHELL, needle, "session-scoped action notices and current attachment projection")
+rejection = send.split('HermesChatActionResult.REJECTED ->', 1)[1]
+require(rejection, 'actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState))',
+        "use post-dispatch state rather than the pre-send composition")
+if rejection.count('actionError =') != 1 or 'Send rejected by' in rejection:
+    raise AssertionError("do not persist generic rejection for uncertain delivery")
+for needle in ('val actionError = rejectedSendNotice(draft, before.composer)', 'assertNull(actionError)',
+               'assertEquals(rejection, rejectedSendNotice(draft, released))', 'composerActionNotice(actionError, local.project(',
+               'assertNull(composerActionNotice(actionError, rows))', 'assertEquals(rejection, composerActionNotice(rejection, rows))',
+               'assertEquals(HermesChatActionResult.REJECTED, outcome.action)', 'rejectedSendNotice(send.attachmentSendRequest?.draft,'):
+    require(UI_TEST, needle, "applied uncertainty is not a sticky rejection after reconciliation")
 require(applied, 'draftText = if (result.message.attachmentBindings.isEmpty()) "" else delivered.draftText',
         "do not re-display a plain draft immediately after success")
 recovery = UI_TEST[UI_TEST.index("fun restoredBatchSurvivesOmittedComposer"):UI_TEST.index("fun consecutivePublicTextSends")]

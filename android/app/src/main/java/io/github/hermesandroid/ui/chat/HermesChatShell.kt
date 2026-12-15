@@ -47,6 +47,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.ComposerAttachmentState
+import io.github.hermesandroid.ui.ComposerAttachmentStatus
+import io.github.hermesandroid.ui.ComposerState
+import io.github.hermesandroid.AttachmentDraft
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.MessageRole
@@ -82,7 +85,7 @@ fun HermesChatShell(
         ?: remember(actions, state.sessionFence) { HermesComposerAttachmentCoordinator() }
     val composer = actions.composerFor(state)
     val draft = attachmentCoordinator.draftText(composer)
-    var actionError by remember { mutableStateOf<String?>(null) }
+    var actionError by remember(state.sessionFence, attachmentCoordinator) { mutableStateOf<String?>(null) }
     var operationSequence by remember { mutableStateOf(0L) }
     var sessionInfoOpen by remember(state.sessionFence) { mutableStateOf(false) }
     val session = state.session
@@ -96,7 +99,7 @@ fun HermesChatShell(
 
     val colors = tokens.colors
     val surface = tokens.surfaces.surfaceFor(reducedTransparency)
-    val errorText = attachmentCoordinator.pickNotice ?: actionError
+    val errorText = attachmentCoordinator.pickNotice ?: composerActionNotice(actionError, attachmentState)
         ?: composer.error
         ?: state.lastError?.message
         ?: state.connection.error
@@ -202,7 +205,7 @@ fun HermesChatShell(
                         actionError = "Send rejected because the session changed."
                     }
                     HermesChatActionResult.REJECTED -> {
-                        actionError = "Send rejected by the current session state."
+                        actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState))
                     }
                 }
             },
@@ -290,6 +293,26 @@ fun HermesChatShell(
 }
 
 private fun nextOperationToken(prefix: String, sequence: Long): String = "compose-$prefix-$sequence"
+
+// REJECTED also represents an applied SendFailed. Let the projected rows own uncertainty
+// only when the repository recorded it for the entire submitted operation.
+internal fun rejectedSendNotice(draft: AttachmentDraft?, composer: ComposerState): String? {
+    if (draft != null) {
+        val ids = draft.attachments.map { it.identity.attachmentId }.toSet()
+        val bindings = composer.attachmentOperations
+        if (ids.isNotEmpty() && bindings.size == ids.size && composer.attachments.size == ids.size &&
+            bindings.all { it.sessionId == draft.operation.sessionId && it.operationToken == draft.operation.operationToken } &&
+            bindings.map { it.attachmentId }.toSet() == ids && composer.attachments.map { it.attachmentId }.toSet() == ids &&
+            composer.attachments.all { it.status == ComposerAttachmentStatus.UNCERTAIN }
+        ) return null
+    }
+    return "Send rejected by the current session state."
+}
+
+internal fun composerActionNotice(actionError: String?, rows: List<ComposerAttachmentState>): String? =
+    actionError ?: if (rows.any { it.status == ComposerAttachmentStatus.UNCERTAIN }) {
+        "Attachment delivery is uncertain. Draft retained."
+    } else null
 
 @Composable
 private fun ChatHeader(
