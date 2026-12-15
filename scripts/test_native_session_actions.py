@@ -130,6 +130,29 @@ class SessionActionsTests(unittest.TestCase):
         self.assertIn("Candidate(result.sessionId, original, true)", after)
         self.assertNotRegex(actions, r"replaceSession\(|HttpURLConnection|SendMessageIntent|SharedPreferences")
 
+    def test_listed_creation_with_prior_selection_uses_conditional_history(self):
+        actions = source("NativeSessionActions.kt")
+        self.assertEqual(actions.count("owner.admitListedCandidate("), 1)
+        read = actions.split("private fun onRead(", 1)[1].split("private fun admitCreated(", 1)[0]
+        self.assertIn("listed && pending.created && original != null", read)
+        self.assertIn("admitCreated(pending, original)", read)
+        self.assertIn("read.listing is ReadPhase.Failed && pending.created", read)
+        self.assertIn("shownCandidate !== candidate", actions)
+        self.assertIn("shownCandidate?.history ?: history", actions)
+        admission = actions.split("private fun admitCreated(", 1)[1].split("fun dispatch(", 1)[0]
+        self.assertNotRegex(admission, r"owner\.(select|refreshHistory|refreshList)\(|startCreate\(")
+        self.assertIn("candidate === attempt", admission)
+        self.assertIn("writes.status === seen", admission)
+        self.assertIn("!stopped() && !busy()", admission)
+        self.assertIn("is CandidateResult.Adopted", admission)
+        self.assertIn("is CandidateResult.ReadFailed", admission)
+        self.assertIn("Creation.CreatedUnverified", admission)
+        self.assertIn("if (!accepted", admission)
+        retry = actions.split("Intent.RetryHistory ->", 1)[1].split("is Intent.Select ->", 1)[0]
+        self.assertIn("Phase.Failed", retry)
+        self.assertIn("admitCreated(pending, original)", retry)
+        self.assertNotRegex(retry, r"startCreate\(|owner\.(select|refreshList)\(")
+
     def test_list_first_and_history_admission(self):
         actions = source("NativeSessionActions.kt")
         self.assertNotRegex(actions, r"owner\.refreshList\([^)]+\)")

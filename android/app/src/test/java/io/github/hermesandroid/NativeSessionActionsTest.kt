@@ -4,6 +4,7 @@ import io.github.hermesandroid.NativeSessionCreator.Result
 import io.github.hermesandroid.ui.ApplyResult
 import io.github.hermesandroid.ui.HermesErrorCode
 import io.github.hermesandroid.ui.HermesFeatureError
+import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.InMemoryHermesUiRepository
 import io.github.hermesandroid.ui.SendFailed
 import io.github.hermesandroid.ui.SendMessageIntent
@@ -20,6 +21,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,6 +38,8 @@ class NativeSessionActionsTest {
     private var live = true
     private var failList = false
     private var failHistory = false
+    private var rejectRead = false
+    private var duringRead: (String) -> Unit = {}
     private var reject = false
     private var create: (Long) -> Result = { Result.Created(it, generation, "B") }
 
@@ -43,13 +47,14 @@ class NativeSessionActionsTest {
 
     private fun bind(
         restored: String? = null,
-        repository: InMemoryHermesUiRepository = this.repository,
+        repository: HermesUiRepository = this.repository,
     ): NativeSessionActions {
         val owner = NativeSessionOwner(
-            repository, Executor { tasks.add(it) }, { live },
+            repository, Executor { if (rejectRead) throw RejectedExecutionException() else tasks.add(it) }, { live },
             { if (failList) NativeSessionListResult.Failed(failure) else NativeSessionListResult.Loaded(rows) },
             { intent ->
                 reads.add(intent.sessionId)
+                duringRead(intent.sessionId)
                 if (failHistory) SessionReadFailed(intent.fence, intent.operationToken, failure)
                 else SessionReadSucceeded(
                     intent.fence, intent.operationToken,
@@ -112,6 +117,153 @@ class NativeSessionActionsTest {
         assertEquals("B", actions.state.selected?.sessionId)
         assertEquals(listOf("B", "B"), reads)
         assertEquals(listOf(1L), writes)
+    }
+
+    @Test
+    fun failedCreatedHistoryKeepsAAndRetryAdoptsBWithoutAnotherCreation() {
+        val actions = bind("A")
+        next(); next()
+        val original = requireNotNull(actions.state.selected)
+        val before = repository.state
+        val custody = repository.attachmentOwner
+        custody.coordinator.editedText = "local edit"
+        val published = mutableListOf<HermesSessionActions>()
+        actions.observe { published.add(it) }
+        actions.dispatch(Intent.New)
+        next(); next() // Created and listed, but B's history has not committed.
+        assertSame(before, repository.state)
+        assertEquals(original, actions.state.selected)
+        assertEquals(Phase.Loading, actions.state.history)
+        assertEquals(Creation.CheckingList, actions.state.creation)
+        failHistory = true
+        next()
+        main.removeAt(0).run()
+        val failed = published.last()
+        assertEquals(Phase.Failed, failed.history)
+        assertEquals(Creation.CreatedUnverified, failed.creation)
+        assertEquals(original, failed.selected)
+        assertSame(before, repository.state)
+        assertSame(custody, repository.attachmentOwner)
+        assertEquals("local edit", custody.coordinator.draftText(before.composer))
+        assertEquals(listOf("A", "B"), reads)
+        assertTrue(tasks.isEmpty())
+
+        failHistory = false
+        failed.dispatch(Intent.RetryHistory)
+        actions.dispatch(Intent.RetryHistory)
+        assertSame(before, repository.state)
+        assertEquals(original, actions.state.selected)
+        assertEquals(Phase.Loading, actions.state.history)
+        next()
+        main.removeAt(0).run()
+        val adopted = published.last()
+        assertEquals("B", adopted.selected?.sessionId)
+        assertEquals(repository.state.sessionFence, adopted.selected)
+        assertEquals(Phase.Empty, adopted.history)
+        assertEquals(Creation.Idle, adopted.creation)
+        assertEquals(listOf("A", "B", "B"), reads)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun synchronousCandidateFailureCannotRetryOverNewerSelection() {
+        val actions = bind("A")
+        next(); next()
+        val original = actions.state.selected
+        actions.dispatch(Intent.New)
+        next()
+        rejectRead = true // Reject the history enqueue inside the successful list callback.
+        next()
+        val failed = actions.state
+        assertEquals(original, failed.selected)
+        assertEquals(Phase.Failed, failed.history)
+        assertEquals(Creation.CreatedUnverified, failed.creation)
+        rejectRead = false
+        failHistory = true
+        actions.dispatch(Intent.Select("A"))
+        next()
+        failed.dispatch(Intent.RetryHistory)
+        assertTrue(tasks.isEmpty())
+        assertEquals(listOf("A", "A"), reads)
+        assertEquals(listOf(1L), writes)
+    }
+
+    @Test
+    fun unsupportedCandidateAdmissionNeverFallsBackToDestructiveSelection() {
+        val plain = object : HermesUiRepository by repository {}
+        val actions = bind("A", plain)
+        next(); next()
+        val original = actions.state.selected
+        val before = repository.state
+        actions.dispatch(Intent.New)
+        next(); next()
+        assertSame(before, repository.state)
+        assertEquals(original, actions.state.selected)
+        assertEquals(Creation.CreatedUnverified, actions.state.creation)
+        assertEquals(listOf("A"), reads)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun sameFenceReselectionDuringCandidateReadWins() {
+        val actions = bind("A")
+        next(); next()
+        val original = requireNotNull(actions.state.selected)
+        duringRead = { if (it == "B") actions.dispatch(Intent.Select("A")) }
+        actions.dispatch(Intent.New)
+        next(); next(); next(); next()
+        assertEquals(original, actions.state.selected)
+        assertEquals(original, repository.state.sessionFence)
+        assertEquals(listOf("A", "B", "A"), reads)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun listRejectionAndHiddenRefreshRetireTheHistoryRetry() {
+        val actions = bind("A")
+        next(); next()
+        val original = requireNotNull(actions.state.selected)
+        failHistory = true
+        actions.dispatch(Intent.New)
+        next(); next(); next()
+        val failed = actions.state
+        assertEquals(Phase.Failed, failed.history)
+        rejectRead = true
+        actions.dispatch(Intent.RetryList)
+        assertEquals(Phase.Failed, actions.state.listing)
+        assertEquals(Phase.Empty, actions.state.history)
+        rejectRead = false
+        rows.removeAt(1)
+        actions.dispatch(Intent.RetryList)
+        next()
+        failed.dispatch(Intent.RetryHistory)
+        assertEquals(Creation.CreatedNotListed, actions.state.creation)
+        assertEquals(original, actions.state.selected)
+        assertEquals(listOf("A", "B"), reads)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun sendDuringCandidateReadRetiresAutoSelectionEvenAfterSendSettles() {
+        val actions = bind("A")
+        next(); next()
+        val original = requireNotNull(actions.state.selected)
+        duringRead = {
+            synchronized(repository) {
+                assertTrue(repository.begin(SendMessageIntent(original, "send", "test")))
+                actions.repositoryChanged()
+                assertEquals(ApplyResult.APPLIED, repository.apply(SendFailed(original, "send", failure)))
+                actions.repositoryChanged()
+            }
+        }
+        actions.dispatch(Intent.New)
+        next(); next(); next()
+        assertEquals(original, actions.state.selected)
+        assertEquals(Creation.CreatedUnverified, actions.state.creation)
+        assertEquals(listOf("A", "B"), reads)
+        assertTrue(tasks.isEmpty())
     }
 
     @Test

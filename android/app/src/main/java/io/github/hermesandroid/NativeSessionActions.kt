@@ -3,6 +3,7 @@ package io.github.hermesandroid
 import android.os.Handler
 import android.os.Looper
 import io.github.hermesandroid.NativeSessionCreator.Result
+import io.github.hermesandroid.NativeSessionOwner.CandidateResult
 import io.github.hermesandroid.NativeSessionOwner.Phase as ReadPhase
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.SessionFence
@@ -52,7 +53,12 @@ internal class NativeSessionActions(
         }
     }
 
-    private class Candidate(val id: String, val original: SessionFence?, val created: Boolean)
+    private data class Candidate(
+        val id: String,
+        val original: SessionFence?,
+        val created: Boolean,
+        val history: Phase? = null,
+    )
 
     // Only the worker settles an admitted write. A newer choice can revoke selection independently.
     private class PendingCreate(val ticket: Long, val original: SessionFence?) {
@@ -126,6 +132,8 @@ internal class NativeSessionActions(
         val read = owner.state
         val stopped = stopped()
         val history = if (stopped) Phase.Idle else read.history.presentation()
+        // The retry control describes B's read, but selection still follows A's admitted history.
+        val shownCandidate = candidate
         val ticket = operation
         val shown = catalog
         val enabled = !stopped && !busy()
@@ -136,7 +144,7 @@ internal class NativeSessionActions(
             catalog = if (stopped) Catalog(emptyList()) else catalog,
             selected = read.selected?.takeIf { history == Phase.Ready || history == Phase.Empty },
             listing = if (stopped) Phase.Idle else read.listing.presentation(),
-            history = history,
+            history = if (stopped) Phase.Idle else shownCandidate?.history ?: history,
             creation = if (stopped) Creation.Idle else creation,
             stopped = stopped,
             busy = busy(),
@@ -148,6 +156,7 @@ internal class NativeSessionActions(
                     when {
                         intent == Intent.New && !(current && allowNew) -> Unit
                         intent == Intent.RetryList && !(current && allowRefresh) -> Unit
+                        intent == Intent.RetryHistory && shownCandidate !== candidate -> Unit
                         intent == Intent.New || intent == Intent.RetryList -> dispatch(intent, snapshot)
                         else -> dispatch(intent)
                     }
@@ -212,15 +221,62 @@ internal class NativeSessionActions(
                     candidate = null
                     if (pending.created) creation = Creation.CreatedUnverified
                 }
-                read.listing is ReadPhase.Failed -> if (pending.created) creation = Creation.CreatedUnverified
+                read.listing == ReadPhase.Loading && pending.history != null -> {
+                    // A new listing supersedes the owner's candidate read, which then completes silently.
+                    candidate = pending.copy(history = null)
+                    creation = Creation.CheckingList
+                }
+                read.listing is ReadPhase.Failed && pending.created -> {
+                    // Queue rejection can skip the Loading notification entirely.
+                    candidate = pending.copy(history = null)
+                    creation = Creation.CreatedUnverified
+                }
                 fresh -> {
                     val listed = catalog.rows.any { it.id == pending.id }
-                    // A hidden created session can be checked again by explicit refresh only.
-                    if (listed || !pending.created) candidate = null
-                    if (pending.created) creation = if (listed) Creation.Idle else Creation.CreatedNotListed
-                    if (listed) owner.select(pending.id)
+                    val original = read.selected
+                    when {
+                        listed && pending.created && original != null -> admitCreated(pending, original)
+                        pending.created && !listed -> creation = Creation.CreatedNotListed
+                        else -> {
+                            candidate = null
+                            if (pending.created) creation = Creation.Idle
+                            if (listed) owner.select(pending.id)
+                        }
+                    }
                 }
             }
+        }
+        publish()
+    }
+
+    // Called under the repository monitor. Install the attempt before the owner can reject
+    // the enqueue synchronously. Only the owner can commit the matching history and fence.
+    private fun admitCreated(pending: Candidate, original: SessionFence) {
+        val attempt = pending.copy(history = Phase.Loading)
+        candidate = attempt
+        creation = Creation.CheckingList
+        fun currentChoice() = candidate === attempt && writes.status === seen && !stopped() && !busy()
+        val accepted = owner.admitListedCandidate(attempt.id, original, ::currentChoice) { result ->
+            if (!currentChoice()) return@admitListedCandidate
+            when (result) {
+                is CandidateResult.Adopted -> {
+                    candidate = null
+                    creation = Creation.Idle
+                }
+                is CandidateResult.ReadFailed -> {
+                    candidate = attempt.copy(history = Phase.Failed)
+                    creation = Creation.CreatedUnverified
+                }
+                CandidateResult.Rejected -> {
+                    candidate = attempt.copy(history = null)
+                    creation = Creation.CreatedUnverified
+                }
+            }
+            publish()
+        }
+        if (!accepted && currentChoice()) {
+            candidate = attempt.copy(history = null)
+            creation = Creation.CreatedUnverified
         }
         publish()
     }
@@ -239,9 +295,17 @@ internal class NativeSessionActions(
                 reconciling = if (creation == Creation.Uncertain) operation else null
                 owner.refreshList()
             }
-            Intent.RetryHistory -> if (read.selected != null && read.history is ReadPhase.Failed) {
-                retireChoice()
-                owner.refreshHistory()
+            Intent.RetryHistory -> {
+                val pending = candidate
+                val original = read.selected ?: return@synchronized
+                if (pending != null && pending.history == Phase.Failed) {
+                    if (read.listing == ReadPhase.Ready && pending.original == original) {
+                        admitCreated(pending, original)
+                    }
+                } else if (pending?.history == null && read.history is ReadPhase.Failed) {
+                    retireChoice()
+                    owner.refreshHistory()
+                }
             }
             is Intent.Select -> {
                 if (intent.id.length !in 1..1024 || read.listing != ReadPhase.Ready ||
