@@ -1,5 +1,7 @@
 package io.github.hermesandroid.ui
 
+import android.net.Uri
+import io.github.hermesandroid.AttachmentCapabilityAdapter
 import io.github.hermesandroid.AttachmentDeliveryResult
 import io.github.hermesandroid.AttachmentDraft
 import io.github.hermesandroid.AttachmentDraftRetention
@@ -7,8 +9,11 @@ import io.github.hermesandroid.AttachmentEnvelope
 import io.github.hermesandroid.AttachmentFailureCode
 import io.github.hermesandroid.AttachmentIdentity
 import io.github.hermesandroid.AttachmentOperation
+import io.github.hermesandroid.AttachmentPreparationResult
+import io.github.hermesandroid.AttachmentSendRequest
 import io.github.hermesandroid.AttachmentTurnReference
 import io.github.hermesandroid.AttachmentUploadReceipt
+import io.github.hermesandroid.PreparedAttachment
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertFalse
@@ -1932,6 +1937,110 @@ class HermesUiContractTest {
         val retry = draft.copy(text = "latest edit")
         assertFalse(picks.canDispatch(echo, draft, picks.files()))
         assertTrue(picks.canDispatch(echo, retry, picks.files()))
+    }
+
+    @Test
+    fun admittedTextSurvivesMissingMetadataWithoutBecomingAnEdit() {
+        val item = file("one")
+        val draft = AttachmentDraft(batch, "  admitted text  ", listOf(item))
+        val failure = draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch, listOf(item.identity),
+            AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN))
+        val released = applyDraft(draft, failure)
+        val other = released.copy(draftText = "another draft", attachmentOperations = released.attachmentOperations.map {
+            it.copy(operationToken = "other")
+        })
+        for (initial in listOf(ComposerState(draftText = draft.text), released)) {
+            for (edit in listOf(null, "later edit", "")) {
+                val picks = Picks().apply { add(item, initial) }
+                val (submitted, prepared) = requireNotNull(picks.request(picks.draftText(initial)))
+                assertTrue(picks.canDispatch(initial, submitted, prepared))
+                assertEquals(draft, submitted)
+                if (edit != null) picks.editedText = edit
+                picks.finish(failure, false, submitted.text)
+                assertEquals(edit, picks.editedText)
+                assertEquals(batch, picks.retryOperation(released, pickFence))
+                assertEquals(edit ?: submitted.text, picks.draftText(ComposerState()))
+                assertEquals(edit ?: other.draftText, picks.draftText(other))
+                assertFalse(picks.canDispatch(other, submitted, prepared))
+                assertFalse(picks.canDispatch(other, null, null))
+            }
+        }
+    }
+
+    @Test
+    fun attachmentDispatchDoesNotShadowAnotherBoundDraftAfterReattachment() {
+        // PreparedAttachment validates a real content Uri; the Android JVM stub cannot parse one.
+        org.junit.Assume.assumeTrue("requires Android Uri implementation", android.os.Build.VERSION.SDK_INT > 0)
+        val item = file("one")
+        val draft = AttachmentDraft(batch, "  restored text  ", listOf(item))
+        val released = applyDraft(draft, draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(batch,
+            listOf(item.identity), AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN)))
+        val next = batch.copy(operationToken = "other")
+        val second = file("two").let { it.copy(operation = next, identity = it.identity.copy(operation = next)) }
+        val other = AttachmentDraft(next, "other text", listOf(second))
+        val rejection = other.sendResult(pickFence, AttachmentDeliveryResult.Rejected(next,
+            listOf(second.identity), AttachmentFailureCode.TURN_REJECTED))
+        val terminal = ComposerState(attachmentOperations = listOf(
+            AttachmentOperationBinding(next.sessionId, next.operationToken, second.identity.attachmentId),
+        )).withAttachmentDraft(other).afterAttachmentSend(rejection)
+        val session = SessionState(pickFence)
+        val initial = HermesUiState(session = session, composer = released)
+        for (edit in listOf(null, "edited", "")) {
+            val repo = InMemoryHermesUiRepository(initial)
+            val actions = HermesChatActionDispatcher(repo, FailingModelPort)
+            val owner = requireNotNull(actions.attachmentsFor(pickFence))
+            var sends = 0
+            val adapter = object : AttachmentCapabilityAdapter {
+                override fun prepare(operation: AttachmentOperation, uri: Uri) =
+                    AttachmentPreparationResult.Ready(operation, PreparedAttachment(item, uri, "one".toByteArray()))
+
+                override fun send(request: AttachmentSendRequest): AttachmentDeliveryResult {
+                    sends++
+                    assertTrue(repo.state.composer.isSending)
+                    assertEquals(request.draft.text, repo.state.composer.draftText)
+                    assertEquals(edit?.takeIf { it.isNotEmpty() }, owner.editedText)
+                    return AttachmentDeliveryResult.Uncertain(batch, listOf(item.identity), AttachmentFailureCode.TURN_UNCERTAIN)
+                }
+            }
+            owner.select(adapter, batch, "content://picker/one", released)
+            if (!edit.isNullOrEmpty()) owner.editedText = edit
+            fun intent(text: String) = SendMessageIntent(pickFence, batch.operationToken, text,
+                attachmentSendRequest = requireNotNull(owner.request(text)))
+            val send = intent(owner.draftText(released))
+            val prior = owner.editedText
+            assertEquals(HermesChatActionResult.DEFERRED, actions.sendDraft(send, null).action)
+            assertEquals(prior, owner.editedText)
+            assertEquals(HermesChatActionResult.REJECTED, actions.sendDraft(intent("stale"), adapter).action)
+            assertEquals(prior, owner.editedText)
+            assertEquals(0, sends)
+            val outcome = actions.sendDraft(send, adapter)
+            assertEquals(1, sends)
+            assertFalse(outcome.clearDraft)
+            assertEquals(ComposerAttachmentStatus.UNCERTAIN, repo.state.composer.attachments.single().status)
+            assertEquals(prior, owner.editedText)
+            fun read(token: String, state: ComposerState) {
+                assertTrue(repo.begin(ReadSessionIntent(pickFence, token)))
+                assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, token,
+                    SessionReadSnapshot(session, composer = state))))
+            }
+            read("omitted", ComposerState())
+            val recreated = HermesChatActionDispatcher(repo, FailingModelPort)
+            val held = requireNotNull(recreated.attachmentsFor(pickFence))
+            assertTrue(held === owner)
+            assertEquals(send.text, held.draftText(ComposerState()))
+            assertEquals(send.text, held.draftText(recreated.composerFor(initial)))
+            if (edit == "") held.editedText = ""
+            read("next", terminal)
+            val reattached = HermesChatActionDispatcher(repo, FailingModelPort)
+            val live = requireNotNull(reattached.attachmentsFor(pickFence))
+            val current = reattached.composerFor(initial)
+            assertTrue(live === owner)
+            assertEquals(terminal, current)
+            assertEquals(edit ?: other.text, live.draftText(current))
+            assertFalse(live.canDispatch(current, null, null))
+            assertEquals(HermesChatActionResult.REJECTED, reattached.sendDraft(send, adapter).action)
+            assertEquals(1, sends)
+        }
     }
 
     @Test

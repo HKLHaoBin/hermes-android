@@ -172,7 +172,6 @@ fun HermesChatShell(
                     !attachmentCoordinator.canSend(current, attachmentCoordinator.operation)
                 ) return@send
                 operationSequence += 1
-                attachmentCoordinator.editedText = text
                 val request = attachmentCoordinator.request(text)
                 val intent = SendMessageIntent(
                     fence = currentSession.fence,

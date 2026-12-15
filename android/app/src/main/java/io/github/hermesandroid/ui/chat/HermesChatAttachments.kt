@@ -339,7 +339,9 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         pickNotice = null
     }
 
-    fun finish(result: SendResult, clearDraft: Boolean) {
+    fun finish(result: SendResult, clearDraft: Boolean) = finish(result, clearDraft, null)
+
+    internal fun finish(result: SendResult, clearDraft: Boolean, admittedText: String?) {
         if (clearDraft) {
             if (result is SendSucceeded) recordClearance(result)
             release()
@@ -353,8 +355,9 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
             is SendFailed -> result.attachmentDelivery
         }
         selections = selections.map { it.copy(item = it.item.afterDelivery(delivery), retryOf = null) }
+        // The submitted text belongs to this batch, not to the user's live edit slot.
         retained = ComposerState(
-            draftText = retained?.let { displayedText(it) } ?: editedText.orEmpty(),
+            draftText = admittedText ?: retained?.let { displayedText(it) } ?: editedText.orEmpty(),
             attachments = selections.map { it.item },
             attachmentOperations = selections.map {
                 AttachmentOperationBinding(it.operation.sessionId, it.operation.operationToken, it.item.attachmentId)

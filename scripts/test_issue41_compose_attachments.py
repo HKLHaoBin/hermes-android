@@ -85,7 +85,7 @@ for needle in ("!canSend(composer, draft?.operation)", "prepared.size != selecti
     require(batch, needle, "exact live prepared batch")
 for needle in ("AttachmentFeaturePort(featurePort, adapter)", gate,
                "action == HermesChatActionResult.APPLIED", "result.clearsDraft(request?.draft)",
-               "coordinator.finish(result, clearDraft)"):
+               "coordinator.finish(result, clearDraft, request?.draft?.text)"):
     require(dispatch, needle, "repository admission and custody")
 if not (dispatch.index(gate) < dispatch.index("repository.begin(intent)") <
         dispatch.index("port.send(intent)") < dispatch.index("repository.apply(result)")):
@@ -218,7 +218,8 @@ for needle in ('listOf(null, "", "my edit")', 'assertEquals("", picks.draftText(
     require(restored, needle, "clearance versus explicit edit across recovery and re-pick")
 require(COORD, "editedText ?: composer.draftText", "empty edit survives recreation")
 require(batch, "draft.text != draftText(composer)", "reject stale text with retained files")
-require(dispatch, "if (request != null || clearDraft) coordinator.finish(result, clearDraft)", "plain and attachment clearance")
+require(dispatch, "if (request != null || clearDraft) coordinator.finish(result, clearDraft, request?.draft?.text)",
+        "plain and attachment clearance")
 require(COORD, 'if (clearDraft) {\n            if (result is SendSucceeded) recordClearance(result)\n'
                '            release()\n            editedText = ""\n            justCleared = true', "clear edits only when confirmed")
 for needle in ("held.attachments != composer.attachments", "held.draftText != composer.draftText",
@@ -320,7 +321,28 @@ for needle in ("minOf(120.dp, maxHeight / 4)", "LazyColumn(", ".heightIn(max = l
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
-require(dispatch, "coordinator.editedText = request.draft.text", "retain admitted attachment draft")
+require(SHELL, "onDraftChanged = {\n                attachmentCoordinator.editedText = it", "user owns text edits")
+if SHELL.count("editedText") != 1 or "editedText" in send or "editedText" in HOST:
+    raise AssertionError("Send must not promote submitted text to an edit, even when deferred or rejected")
+if dispatch.count("coordinator.finish(") != 1 or dispatch.index("coordinator.finish(") < dispatch.index("repository.apply(result)"):
+    raise AssertionError("only finalize admitted text after result application")
+finish = COORD[COORD.index("fun finish("):COORD.index("internal fun SendResult.clearsDraft")]
+require(finish, "retained = ComposerState(\n            draftText = admittedText ?: ", "bind exact text to retained files")
+if "editedText =" in finish.split("pickNotice = null", 1)[1] or "localText =" in finish:
+    raise AssertionError("non-clearing delivery cannot replace explicit edits")
+ownership = UI_TEST[UI_TEST.index("fun admittedTextSurvives"):UI_TEST.index("fun admittedPlainDraftAfterClearance")]
+for step in ('picks.finish(failure, false, submitted.text)', 'assertEquals(edit, picks.editedText)',
+             'assertEquals(batch, picks.retryOperation(released, pickFence))', 'fun attachmentDispatchDoesNotShadow',
+             'owner.select(adapter, batch,', 'actions.sendDraft(send, null)', 'actions.sendDraft(intent("stale"), adapter)',
+             'assertEquals(0, sends)', 'val outcome = actions.sendDraft(send, adapter)', 'assertEquals(1, sends)',
+             'assertFalse(outcome.clearDraft)', 'assertEquals(ComposerAttachmentStatus.UNCERTAIN,',
+             'assertEquals(prior, owner.editedText)', 'read("omitted", ComposerState())', 'assertTrue(held === owner)',
+             'assertEquals(send.text, held.draftText(ComposerState()))', 'if (edit == "") held.editedText = ""',
+             'read("next", terminal)', 'val reattached = HermesChatActionDispatcher(repo, FailingModelPort)',
+             'assertEquals(terminal, current)', 'assertEquals(edit ?: other.text, live.draftText(current))',
+             'reattached.sendDraft(send, adapter)', 'assertEquals(1, sends)'):
+    require(ownership, step, "dispatch retains the admitted draft without shadowing a later binding")
+    ownership = ownership.split(step, 1)[1]
 for needle in ("sameSessionReadsCannotLoseReleasedBatchOrReplayUncertainRetry", "consecutivePublicTextSendsRespectExplicitEditsAndPendingPicks",
                "clearedRetryRejectsStaleCustodyButAllowsPlainSendAndNewPick", "latestPickerWinsInBothCallbackOrdersWithinOneBatch",
                'assertEquals(ComposerState(), read("stale", failed.copy()))', 'actions.send(SendMessageIntent(pickFence, "plain", "next"))',

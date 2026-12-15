@@ -90,7 +90,6 @@ class HermesChatActionDispatcher(
             !coordinator.canDispatch(repository.state.composer, request?.draft, request?.prepared) ||
             !repository.begin(intent)
         ) return ChatSendOutcome(HermesChatActionResult.REJECTED)
-        if (request != null) coordinator.editedText = request.draft.text
         val result = port.send(intent)
         val action = repository.apply(result).toChatResult(result.error)
         val composer = repository.state.composer
@@ -98,7 +97,7 @@ class HermesChatActionDispatcher(
             result.fence == intent.fence && result.operationToken == intent.operationToken &&
             composer.attachmentOperation == null && composer.attachmentOperations.isEmpty() && composer.attachments.isEmpty() &&
             result.clearsDraft(request?.draft)
-        if (request != null || clearDraft) coordinator.finish(result, clearDraft)
+        if (request != null || clearDraft) coordinator.finish(result, clearDraft, request?.draft?.text)
         return ChatSendOutcome(action, clearDraft)
     }
 
