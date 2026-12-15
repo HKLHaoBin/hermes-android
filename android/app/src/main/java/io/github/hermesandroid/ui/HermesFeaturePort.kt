@@ -270,20 +270,35 @@ data class SendFailed(
     }
 }
 
-sealed interface StopResult : HermesFeatureResult
+sealed interface StopResult : HermesFeatureResult {
+    /** The exact STOP request that produced this result, when the adapter can retain it. */
+    val stopIntent: StopIntent?
+}
 
 data class StopSucceeded(
     override val fence: SessionFence,
     override val operationToken: String,
     val stopped: Boolean,
+    /** The exact STOP request that produced this result, when the adapter can retain it. */
+    override val stopIntent: StopIntent? = null,
 ) : StopResult {
     override val error: HermesFeatureError? = null
+
+    init {
+        stopIntent?.let { request ->
+            require(request.fence == fence && request.operationToken == operationToken) {
+                "stop result request does not match the result operation"
+            }
+        }
+    }
 }
 
 data class StopFailed(
     override val fence: SessionFence,
     override val operationToken: String,
     override val error: HermesFeatureError,
+    /** The exact STOP request that produced this result, when the adapter can retain it. */
+    override val stopIntent: StopIntent? = null,
 ) : StopResult
 
 /** Runtime adapter boundary. It contains no Android, WebView, credential, or transport API. */
@@ -364,6 +379,8 @@ class InMemoryHermesUiRepository(
         val request: HermesFeatureIntent?,
         // Local detach ends observation, not the claim on this particular SEND.
         val projectionClaimed: Boolean = false,
+        // A token reused while an earlier STOP is unresolved needs exact request identity.
+        val requiresExactStopIntent: Boolean = false,
     )
 
     internal class TurnSlot(
@@ -568,6 +585,7 @@ class InMemoryHermesUiRepository(
             (attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null ||
                 (hasAttachmentCustody() && attachmentOwner.coordinator.operation != null))
         ) return false
+        var requiresExactStopIntent = false
         if (intent is StopIntent) {
             val currentSend = currentState.composer.activeOperationToken
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
@@ -577,6 +595,7 @@ class InMemoryHermesUiRepository(
             if (unresolvedStops.size >= MAX_UNRESOLVED_STOPS && intent.operationToken !in unresolvedStops) {
                 return false
             }
+            requiresExactStopIntent = intent.operationToken in unresolvedStops
             genericStopAllowed = unresolvedStops.add(intent.operationToken)
             stopTargetOperationToken = intent.targetOperationToken ?: currentSend
         }
@@ -592,7 +611,12 @@ class InMemoryHermesUiRepository(
             intent is SendMessageIntent && intent.attachmentOperation == null && intent.attachmentSendRequest == null -> intent
             else -> null
         }
-        val owner = OperationOwner(intent.operationToken, ++nextOperationSequence, request)
+        val owner = OperationOwner(
+            token = intent.operationToken,
+            sequence = ++nextOperationSequence,
+            request = request,
+            requiresExactStopIntent = requiresExactStopIntent,
+        )
         activeOperations += kind to owner
         lastOperationSequence += kind to owner.sequence
         if (conflictsWithInventory(kind)) refresh = null
@@ -864,7 +888,7 @@ class InMemoryHermesUiRepository(
     private fun owns(result: HermesFeatureResult): Boolean {
         val owner = activeOperations[resultKind(result)] ?: return false
         if (owner.token != result.operationToken) return false
-        if (result is StopResult && !genericStopAllowed) return false
+        if (result is StopResult && !genericStopAllowed && result.stopIntent == null) return false
         // A fresh STOP can still target a claimed SEND after its reader detaches.
         if (result is StopResult) {
             val send = activeOperations[OperationKind.SEND]
@@ -872,6 +896,9 @@ class InMemoryHermesUiRepository(
                 (send.token == stopTargetOperationToken ||
                     (stopTargetOperationToken == null && currentState.session?.running == true))
             ) return false
+            val request = owner.request as? StopIntent
+            if (owner.requiresExactStopIntent && result.stopIntent !== request) return false
+            if (result.stopIntent != null && result.stopIntent !== request) return false
         }
         if (result is SendResult && (owner.projectionClaimed || !matchesActiveSend(result.operationToken))) return false
         return result !is StopResult || stopTargetOperationToken == currentState.composer.activeOperationToken

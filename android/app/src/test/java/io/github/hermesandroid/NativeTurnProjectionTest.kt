@@ -673,6 +673,48 @@ class NativeTurnProjectionTest {
         assertEquals(ApplyResult.REJECTED, repo.apply(late))
     }
 
+    @Test fun lateUnresolvedStopCannotSettleReusedSuccessorStopAfterIdleRetirement() = with(Fixture()) {
+        val original = start()
+        val stopA = StopIntent(fence, "stop", intent.operationToken)
+        assertTrue(repo.begin(stopA))
+        original.close()
+
+        val idle = SessionReadSnapshot(SessionState(fence, status = SessionStatus.READY))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "authoritative-idle")))
+        assertEquals(
+            ApplyResult.APPLIED,
+            repo.apply(SessionReadSucceeded(fence, "authoritative-idle", idle)),
+        )
+
+        // The successor deliberately reuses both the SEND and STOP tokens.
+        val successorIntent = intent.copy(text = "successor")
+        assertTrue(repo.begin(successorIntent))
+        val successorAdmission = NativeTurnExchange.Admission(
+            owner.copy(streamOwner = "successor"),
+            "successor-reader",
+        )
+        val successor = requireNotNull(bind(successorIntent, source = successorAdmission))
+        emit(NativeTurnEvent.Delta(0, "partial"))
+        drain()
+
+        val stopB = StopIntent(fence, stopA.operationToken, successorIntent.operationToken)
+        assertTrue(repo.begin(stopB))
+        successor.stopUncertain(stopB)
+        val beforeLateA = repo.state
+        val lateA = StopSucceeded(fence, stopA.operationToken, stopped = true, stopIntent = stopA)
+        assertEquals(ApplyResult.REJECTED, repo.apply(lateA))
+        assertSame(beforeLateA, repo.state)
+        assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+        assertEquals(MessageStatus.STREAMING, repo.state.messages.last().status)
+        assertEquals(successorIntent.operationToken, repo.state.composer.activeOperationToken)
+
+        assertEquals(
+            ApplyResult.APPLIED,
+            repo.apply(StopSucceeded(fence, stopB.operationToken, stopped = true, stopIntent = stopB)),
+        )
+        successor.close()
+    }
+
     @Test fun reconciliationCannotRetireNewerOrUnprojectedSends() = with(Fixture()) {
         start().close()
         val idle = SessionReadSnapshot(SessionState(fence, status = SessionStatus.READY))

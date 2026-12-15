@@ -130,7 +130,7 @@ class ProjectionContract(unittest.TestCase):
         self.assertIn('if (OperationKind.STOP !in lastOperationSequence) unresolvedStops.clear()', stop)
         self.assertEqual(1, PORT.count('unresolvedStops.clear()'))
         owns = PORT.split('private fun owns(result:', 1)[1].split('private fun resultKind(', 1)[0]
-        self.assertIn('if (result is StopResult && !genericStopAllowed) return false', owns)
+        self.assertIn('if (result is StopResult && !genericStopAllowed && result.stopIntent == null) return false', owns)
         self.assertIn('stopTargetOperationToken == currentState.composer.activeOperationToken', owns)
         self.assertEqual(1, PORT.count('remove(result.operationToken)'))
 
@@ -148,6 +148,24 @@ class ProjectionContract(unittest.TestCase):
             case = case.split(step, 1)[1]
         self.assertIn('unrelatedStopSettlesWithoutForgettingAnOutstandingToken', TEST)
         self.assertIn('fullStopBucketDoesNotEvictAnOlderRequestOrBlockOtherBuckets', TEST)
+
+    def test_idle_retirement_binds_reused_stop_results_to_exact_request(self):
+        stop_result = PORT.split('data class StopSucceeded(', 1)[1].split(') : StopResult', 1)[0]
+        failed_result = PORT.split('data class StopFailed(', 1)[1].split(') : StopResult', 1)[0]
+        self.assertIn('val stopIntent: StopIntent? = null', stop_result)
+        self.assertIn('val stopIntent: StopIntent? = null', failed_result)
+        owner = PORT.split('private data class OperationOwner(', 1)[1].split(')', 1)[0]
+        self.assertIn('val requiresExactStopIntent: Boolean = false', owner)
+        begin = PORT.split('override fun begin(', 1)[1].split('override fun apply(', 1)[0]
+        self.assertIn('requiresExactStopIntent = intent.operationToken in unresolvedStops', begin)
+        owns = PORT.split('private fun owns(result:', 1)[1].split('private fun resultKind(', 1)[0]
+        self.assertIn('owner.requiresExactStopIntent && result.stopIntent !== request', owns)
+        for marker in ('lateUnresolvedStopCannotSettleReusedSuccessorStopAfterIdleRetirement',
+                       'authoritative-idle', 'val stopA = StopIntent',
+                       'val stopB = StopIntent(fence, stopA.operationToken',
+                       'stopIntent = stopA', 'assertSame(beforeLateA, repo.state)',
+                       'stopIntent = stopB'):
+            self.assertIn(marker, TEST)
 
     def test_fresh_colliding_stop_settles_and_global_capacity_rejects_before_publication(self):
         case = TEST.split('fun freshThirtyThirdCollidingStopSettlesBeforeReplacement()', 1)[1].split('@Test', 1)[0]
