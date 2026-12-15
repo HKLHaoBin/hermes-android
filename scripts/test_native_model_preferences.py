@@ -37,6 +37,22 @@ class PreferenceBoundary(unittest.TestCase):
         self.assertEqual(ADAPTER.count("send(operation)"), 1)
         self.assertNotRegex(ADAPTER, r"\b(repeat|while|retry)\s*\(")
 
+    def test_effort_readback_requires_known_value_before_mismatch(self):
+        body = ADAPTER.split("val after = effort(installed, target)", 1)[1].split("ThinkingLengthSucceeded(", 1)[0]
+        guard = "if (after.current !is NativeReasoningOptions.Current.Known) reject(Problem.UNKNOWN)"
+        self.assertIn(guard, body)
+        self.assertLess(body.index(guard), body.index("NativeReasoningOptions.confirm(request, after)"))
+        self.assertIn("!= NativeReasoningOptions.Confirmation.MATCH", body)
+        self.assertIn("reject(Problem.MISMATCH)", body)
+        for name, problem in (("retainedThinkingValueIsNotReadback", "UNKNOWN"),
+                              ("missingEffortCannotConfirmClear", "UNKNOWN"),
+                              ("unusableCapabilitiesCannotProveMismatch", "UNKNOWN"),
+                              ("knownDifferentEffortIsMismatch", "MISMATCH")):
+            case = FIXTURE.split(f"fun {name}()", 1)[1].split("\n    }", 1)[0]
+            self.assertIn("adapter.setThinkingLength(", case)
+            self.assertIn(f"assertEquals(Problem.{problem}, outcome.problem)", case)
+            self.assertIn("assertEquals(Write.UNCONFIRMED, outcome.write)", case)
+
     def test_admission_and_uncertainty(self):
         for marker in ("!onWorker()", "!runtimeCurrent()", "session.fence != request.fence",
                        "reply.operationToken != request.operationToken", "state.composer.isSending",

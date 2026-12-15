@@ -47,6 +47,8 @@ class NativeModelPreferencesTest {
         models = catalog.copy(thinkingLength = ThinkingLength.LONG),
     )
     private var effort = "high"
+    private var omitEffort = false
+    private var levels = listOf("low", "high")
     private var effortFailed = false
     private var sequence = 0L
     private var configured = true
@@ -88,8 +90,9 @@ class NativeModelPreferencesTest {
             assertTrue(operations.add(op))
             assertEquals(catalog.currentModel, target)
             calls.add("effort")
-            if (effortFailed) Wire.ReadFailed else Wire.Decoded(owner, op, mapOf("supports_reasoning_effort" to true,
-                "supported_efforts" to listOf("low", "high"), "reasoning_effort" to effort))
+            val status = mutableMapOf<String, Any>("supports_reasoning_effort" to true, "supported_efforts" to levels)
+            if (!omitEffort) status["reasoning_effort"] = effort
+            if (effortFailed) Wire.ReadFailed else Wire.Decoded(owner, op, status)
         },
         writeEffort = { op, target, value ->
             assertEquals(a, target)
@@ -160,9 +163,36 @@ class NativeModelPreferencesTest {
     fun retainedThinkingValueIsNotReadback() {
         onPost = { effort = "unknown" }
         val outcome = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "high", ThinkingLength.LONG), ticket())
-        assertEquals(Problem.MISMATCH, outcome.problem)
+        assertEquals(Problem.UNKNOWN, outcome.problem)
         assertEquals(Write.UNCONFIRMED, outcome.write)
         assertNull(outcome.projection)
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.setDefaultModel(defaultIntent, ticket()).problem)
+    }
+
+    @Test
+    fun missingEffortCannotConfirmClear() {
+        onPost = { omitEffort = true }
+        val outcome = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "clear", ThinkingLength.AUTO), ticket())
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(listOf("models", "effort", "set:", "models", "effort"), calls)
+    }
+
+    @Test
+    fun unusableCapabilitiesCannotProveMismatch() {
+        onPost = { levels = emptyList() }
+        val outcome = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "low", ThinkingLength.SHORT), ticket())
+        assertEquals(Problem.UNKNOWN, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+    }
+
+    @Test
+    fun knownDifferentEffortIsMismatch() {
+        onPost = { effort = "low" }
+        val outcome = adapter.setThinkingLength(SetThinkingLengthIntent(fence, "high", ThinkingLength.LONG), ticket())
+        assertEquals(Problem.MISMATCH, outcome.problem)
+        assertEquals(Write.UNCONFIRMED, outcome.write)
+        assertEquals(Problem.REFRESH_REQUIRED, adapter.setDefaultModel(defaultIntent, ticket()).problem)
     }
 
     @Test

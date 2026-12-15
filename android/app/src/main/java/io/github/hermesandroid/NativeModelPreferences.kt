@@ -145,6 +145,7 @@ internal class NativeModelPreferences(
             val installed = load()
             if (installed.currentModel != target) reject(Problem.MISMATCH)
             val after = effort(installed, target) ?: reject(Problem.UNKNOWN)
+            if (after.current !is NativeReasoningOptions.Current.Known) reject(Problem.UNKNOWN)
             if (NativeReasoningOptions.confirm(request, after) != NativeReasoningOptions.Confirmation.MATCH) {
                 reject(Problem.MISMATCH)
             }
