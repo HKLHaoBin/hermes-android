@@ -1227,6 +1227,120 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun settledReadReplacesPartialRetryRowsInRepositoryOrderAfterReattachment() {
+        val files = listOf(file("one"), file("two"))
+        val draft = AttachmentDraft(batch, "submitted", files)
+        val ids = files.map { it.identity }
+        val released = applyDraft(draft, draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(
+            batch, ids, AttachmentFailureCode.DRAFT_SAVE_FAILED, draftRetention = AttachmentDraftRetention.UNKNOWN)))
+        val result = draft.sendResult(pickFence,
+            AttachmentDeliveryResult.Uncertain(batch, ids, AttachmentFailureCode.TURN_UNCERTAIN))
+        val uncertain = applyDraft(draft, result)
+        val session = SessionState(pickFence)
+        val repo = InMemoryHermesUiRepository(HermesUiState(session = session))
+        fun read(token: String, composer: ComposerState) {
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, token)))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, token,
+                SessionReadSnapshot(session, composer = composer))))
+        }
+        read("released", released)
+        val before = repo.state
+        val owner = repo.attachmentOwner.coordinator
+        // Exercise the same selection rules with verified envelopes instead of Android Uri.
+        val picks = Picks()
+        picks.add(files.last(), before.composer)
+        assertEquals(listOf(ComposerAttachmentStatus.FAILED, ComposerAttachmentStatus.READY),
+            picks.project(before.composer).map { it.status })
+        assertTrue(picks.canPick(before.composer, pickFence))
+        assertFalse(picks.canSend(before.composer, batch))
+        read("settled", uncertain)
+        picks.rememberDisposition(repo.state.composer)
+        for (action in listOf("reattach", "stale")) {
+            if (action == "stale") read(action, released.copy())
+            val actions = HermesChatActionDispatcher(repo, FailingModelPort)
+            assertTrue(actions.attachmentsFor(pickFence) === owner)
+            val current = actions.composerFor(before)
+            assertEquals(uncertain, current)
+            val rows = picks.project(current)
+            assertEquals(uncertain.attachments, rows)
+            assertEquals(ids.map { it.attachmentId }, rows.map { it.attachmentId })
+            assertTrue(rows.all { it.status == ComposerAttachmentStatus.UNCERTAIN })
+            assertFalse(picks.canPick(current, pickFence))
+            assertFalse(picks.canSend(current, batch))
+            assertFalse(picks.canDispatch(current, null, null))
+            assertEquals(listOf(files.last()), picks.files())
+        }
+        val reordered = uncertain.copy(attachments = uncertain.attachments.reversed(),
+            attachmentOperations = uncertain.attachmentOperations.reversed())
+        read("reordered", reordered)
+        val reattached = HermesChatActionDispatcher(repo, FailingModelPort).composerFor(before)
+        assertEquals(reordered.attachments, picks.project(reattached))
+        assertFalse(picks.canSend(reattached, batch))
+        // A completed local delivery still takes precedence over an old released snapshot.
+        val local = Picks().apply { files.forEach { add(it, released) } }
+        assertTrue(local.canDispatch(released, draft, local.files()))
+        local.finish(result, false)
+        assertEquals(uncertain.attachments, local.project(released))
+    }
+
+    @Test
+    fun rejectedPickDoesNotOverrideAnotherRestoredDraftAfterReattachment() {
+        val first = file("first")
+        val draft = AttachmentDraft(batch, "first text", listOf(first))
+        val released = applyDraft(draft, draft.sendResult(pickFence, AttachmentDeliveryResult.Rejected(
+            batch, listOf(first.identity), AttachmentFailureCode.DRAFT_SAVE_FAILED,
+            draftRetention = AttachmentDraftRetention.UNKNOWN)))
+        val next = batch.copy(operationToken = "other")
+        val second = file("second").let { it.copy(operation = next, identity = it.identity.copy(operation = next)) }
+        val other = AttachmentDraft(next, "second text", listOf(second))
+        val rejected = other.sendResult(pickFence, AttachmentDeliveryResult.Rejected(next,
+            listOf(second.identity), AttachmentFailureCode.TURN_REJECTED))
+        val terminal = ComposerState(attachmentOperations = listOf(
+            AttachmentOperationBinding(next.sessionId, next.operationToken, second.identity.attachmentId),
+        )).withAttachmentDraft(other).afterAttachmentSend(rejected)
+        val session = SessionState(pickFence)
+        for (cleared in listOf(false, true)) for (edit in listOf(null, "edited", "")) {
+            val before = HermesUiState(session = session, composer = released)
+            val repo = InMemoryHermesUiRepository(before)
+            val owner = repo.attachmentOwner.coordinator
+            val picks = Picks()
+            if (cleared) {
+                val success = SendSucceeded(pickFence, "previous", MessageState("sent", MessageRole.USER, "sent"))
+                picks.finish(success, success.clearsDraft(null))
+                owner.finish(success, success.clearsDraft(null))
+            }
+            if (edit != null) {
+                picks.editedText = edit
+                owner.editedText = edit
+            }
+            assertEquals(edit ?: draft.text, picks.draftText(released))
+            val priorEdit = picks.editedText
+            picks.add(file("unrelated"), released)
+            assertTrue(picks.pickNotice != null)
+            assertEquals(priorEdit, picks.editedText)
+            assertNull(picks.operation)
+            assertEquals(released.attachments, picks.project(released))
+            assertTrue(picks.canPick(released, pickFence))
+            owner.pick(batch, "content://picker/unavailable", "unavailable", released) { Pick.Failed("read") }
+            assertTrue(repo.begin(ReadSessionIntent(pickFence, "other-draft")))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(pickFence, "other-draft",
+                SessionReadSnapshot(session, composer = terminal))))
+            val actions = HermesChatActionDispatcher(repo, FailingModelPort)
+            val live = requireNotNull(actions.attachmentsFor(pickFence))
+            assertTrue(live === owner)
+            val current = actions.composerFor(before)
+            assertEquals(terminal, current)
+            picks.rememberDisposition(current)
+            assertEquals(edit ?: other.text, picks.draftText(current))
+            assertEquals(edit ?: other.text, live.draftText(current))
+            assertEquals(terminal.attachments, picks.project(current))
+            assertFalse(picks.canPick(current, pickFence))
+            assertFalse(picks.canSend(current, next))
+            assertFalse(live.canDispatch(current, null, null))
+        }
+    }
+
+    @Test
     fun restoredUncertaintyFencesLaterReleasedSnapshotWithoutLocalSelections() {
         val draft = AttachmentDraft(batch, "submitted", listOf(file("one"), file("two")))
         val ids = draft.attachments.map { it.identity }

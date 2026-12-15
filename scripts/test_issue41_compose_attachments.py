@@ -157,6 +157,27 @@ for needle in ("justCleared && !composer.isSending && composer.activeOperationTo
 if any(term in draft_text for term in ("retryBatch(", "releasedBatch(", "failureCode", "ComposerAttachmentStatus.")):
     raise AssertionError("retained draft visibility must not be gated on retry or selected failure categories")
 require(picker, "if (editedText == null || justCleared) editedText = draftText(composer)", "retain displayed retry text")
+pick = picker[picker.index("fun pick("):]
+if not (pick.index("snapshot.filename != envelope.filename") < pick.index("selections = base\n") <
+        pick.index("editedText = draftText(composer)") < pick.index("Selection(operation, ready")):
+    raise AssertionError("a rejected file must not commit the displayed draft as an edit")
+projection = picker[picker.index("fun project("):picker.index("fun retryOperation(")]
+for needle in ("releasedBatch(held)", "settled(composer)", "releasedBatch(composer) == null",
+               "boundBatch(composer) == released", "held.attachments.map { it.attachmentId }.toSet()",
+               "return composer.attachments"):
+    require(projection[:projection.index("return selections.map")], needle, "show the full settled batch before local retries")
+rows = UI_TEST[UI_TEST.index("fun settledReadReplacesPartial"):UI_TEST.index("fun rejectedPickDoesNotOverride")]
+for step in ('picks.add(files.last(), before.composer)', 'read("settled", uncertain)',
+             'picks.rememberDisposition(repo.state.composer)', 'actions.composerFor(before)',
+             'assertEquals(uncertain.attachments, rows)', 'assertFalse(picks.canSend(current, batch))',
+             'assertEquals(reordered.attachments, picks.project(reattached))',
+             'assertEquals(uncertain.attachments, local.project(released))'):
+    require(rows, step, "partial retry and completed local delivery project different owners")
+rejected = UI_TEST[UI_TEST.index("fun rejectedPickDoesNotOverride"):UI_TEST.index("fun restoredUncertaintyFences")]
+for step in ('listOf(null, "edited", "")', 'picks.add(file("unrelated"), released)', 'assertNull(picks.operation)',
+             'actions.composerFor(before)', 'assertEquals(edit ?: other.text, picks.draftText(current))',
+             'assertEquals(edit ?: other.text, live.draftText(current))', 'assertFalse(picks.canSend(current, next))'):
+    require(rejected, step, "rejected picks preserve real edits without shadowing a restored draft")
 require(draft_text, "boundBatch(composer)", "display preserved text independently of retry permission")
 require(draft_text, "!in clearedOperations", "do not recover a cleared operation")
 for needle in ("retryOf == null", "item.status == ComposerAttachmentStatus.READY", "it.conflict === item",

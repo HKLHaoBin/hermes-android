@@ -214,6 +214,12 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     fun project(read: ComposerState): List<ComposerAttachmentState> {
         val composer = effective(read)
         val held = retained
+        // A retired retry is not a local delivery. The settled read owns the full batch and its order.
+        val released = if (held == null) null else releasedBatch(held)
+        if (held != null && released != null && settled(composer) && releasedBatch(composer) == null &&
+            boundBatch(composer) == released &&
+            composer.attachments.map { it.attachmentId }.toSet() == held.attachments.map { it.attachmentId }.toSet()
+        ) return composer.attachments
         if (held != null && retryBatch(held) == null && held.attachmentOperations.toSet() == composer.attachmentOperations.toSet()) {
             return selections.map { it.item }
         }
@@ -257,7 +263,6 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
         if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return
         if (retained == null && bindings.isNotEmpty()) {
             retained = composer.copy(attachments = composer.attachments.toList(), attachmentOperations = composer.attachmentOperations.toList())
-            if (editedText == null || justCleared) editedText = draftText(composer)
         }
         pickNotice = null
         val pending = ComposerAttachmentState(
@@ -289,6 +294,10 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
             return
         }
         val ready = ComposerAttachmentState(id, envelope.filename, ComposerAttachmentStatus.READY, attachmentId = id)
+        // Only an accepted re-pick needs a text fallback. A failed attempt is not an edit.
+        if (snapshot != null) {
+            if (editedText == null || justCleared) editedText = draftText(composer)
+        }
         selections = base.filterNot { it === existing } + Selection(operation, ready, uri, attachment, snapshot)
     }
 
