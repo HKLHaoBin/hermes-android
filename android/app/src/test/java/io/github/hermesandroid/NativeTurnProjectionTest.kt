@@ -482,6 +482,49 @@ class NativeTurnProjectionTest {
         successor.close()
     }
 
+    @Test fun closedProjectionRejectsDelayedGenericResultsForReusedSend() {
+        for (success in listOf(true, false)) with(Fixture()) {
+            assertTrue(repo.begin(intent))
+            val late = if (success) {
+                SendSucceeded(fence, intent.operationToken, MessageState("late", MessageRole.ASSISTANT, "old reply"))
+            } else {
+                SendFailed(fence, intent.operationToken, HermesFeatureError(HermesErrorCode.FAILED, "old failure"))
+            }
+            assertTrue(repo.begin(intent.copy(operationToken = "middle")))
+            val successor = intent.copy(text = "successor")
+            assertTrue(repo.begin(successor))
+            val binding = requireNotNull(bind(successor))
+            emit(NativeTurnEvent.Delta(0, "partial"))
+            drain()
+            val pending = repo.state
+            binding.close()
+            assertSame(pending, repo.state)
+            assertEquals(ApplyResult.REJECTED, repo.apply(late))
+            assertSame(pending, repo.state)
+            assertEquals("partial", repo.state.messages.last().text)
+            assertEquals(successor.text, repo.state.composer.draftText)
+            assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
+            assertTrue(repo.state.composer.isSending)
+            assertEquals(successor.operationToken, repo.state.composer.activeOperationToken)
+            assertFalse(repo.begin(successor.copy()))
+
+            assertTrue(repo.begin(ReadSessionIntent(fence, "fresh")))
+            val idle = SessionReadSnapshot(SessionState(fence, status = SessionStatus.READY))
+            assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "fresh", idle)))
+            assertEquals(SessionStatus.READY, repo.state.session?.status)
+            assertEquals(ComposerState(), repo.state.composer)
+            assertTrue(repo.state.messages.isEmpty())
+
+            val ordinary = intent.copy(operationToken = "ordinary", text = "next")
+            assertTrue(repo.begin(ordinary))
+            val reply = MessageState("new", MessageRole.ASSISTANT, "new reply")
+            assertEquals(ApplyResult.APPLIED, repo.apply(SendSucceeded(fence, ordinary.operationToken, reply)))
+            assertEquals(listOf(reply), repo.state.messages)
+            assertFalse(repo.state.composer.isSending)
+            assertNull(repo.state.composer.activeOperationToken)
+        }
+    }
+
     @Test fun closeFencesOnlyReadsAlreadyBegun() = with(Fixture()) {
         val binding = start()
         emit(NativeTurnEvent.Delta(0, "partial"))

@@ -172,6 +172,29 @@ class ProjectionContract(unittest.TestCase):
             begin = begin.split(step, 1)[1]
         self.assertIn('unresolvedStops.remove(result.operationToken)', PORT)
 
+    def test_close_does_not_restore_generic_send_settlement(self):
+        case = TEST.split('fun closedProjectionRejectsDelayedGenericResultsForReusedSend()', 1)[1].split('@Test', 1)[0]
+        for step in ('for (success in listOf(true, false)) with(Fixture())', 'repo.begin(intent)',
+                     'SendSucceeded(fence, intent.operationToken,', 'SendFailed(fence, intent.operationToken,',
+                     'repo.begin(intent.copy(operationToken = "middle"))', 'val successor = intent.copy(text = "successor")',
+                     'repo.begin(successor)', 'bind(successor)', 'binding.close()', 'assertSame(pending, repo.state)',
+                     'ApplyResult.REJECTED, repo.apply(late)', 'assertSame(pending, repo.state)',
+                     'assertFalse(repo.begin(successor.copy()))', 'repo.begin(ReadSessionIntent(fence, "fresh"))',
+                     'ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "fresh", idle))',
+                     'repo.begin(ordinary)', 'ApplyResult.APPLIED, repo.apply(SendSucceeded(fence, ordinary.operationToken, reply))'):
+            self.assertIn(step, case)
+            case = case.split(step, 1)[1]
+        owner = PORT.split('private data class OperationOwner(', 1)[1].split(')', 1)[0]
+        self.assertIn('val projectionClaimed: Boolean = false', owner)
+        claim = PORT.split('internal fun projectTurn(', 1)[1].split('projected = slot', 1)[0]
+        self.assertIn('OperationKind.SEND to send.copy(request = null, projectionClaimed = true)', claim)
+        detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
+        self.assertNotIn('projectionClaimed', detach)
+        owns = PORT.split('private fun owns(result:', 1)[1].split('private fun resultKind(', 1)[0]
+        self.assertIn('val owner = activeOperations[resultKind(result)] ?: return false', owns)
+        self.assertIn('if (owner.token != result.operationToken) return false', owns)
+        self.assertIn('if (result is SendResult && (owner.projectionClaimed || !matchesActiveSend(result.operationToken))) return false', owns)
+
     def test_close_advances_read_fence(self):
         detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
         self.assertIn('val boundary = ++nextOperationSequence', detach)

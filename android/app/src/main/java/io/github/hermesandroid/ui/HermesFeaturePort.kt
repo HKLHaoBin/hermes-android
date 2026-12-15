@@ -342,7 +342,13 @@ class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
 ) : ConditionalSessionRepository {
     private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
-    private data class OperationOwner(val token: String, val sequence: Long, val request: HermesFeatureIntent?)
+    private data class OperationOwner(
+        val token: String,
+        val sequence: Long,
+        val request: HermesFeatureIntent?,
+        // Local detach ends observation, not the claim on this particular SEND.
+        val projectionClaimed: Boolean = false,
+    )
 
     internal class TurnSlot(
         val intent: SendMessageIntent,
@@ -722,7 +728,7 @@ class InMemoryHermesUiRepository(
                 attachmentOwner.coordinator.operation != null ||
                 history.any { it.id == slot.userId || it.id == slot.assistantId }
             ) return false
-            activeOperations += OperationKind.SEND to send.copy(request = null)
+            activeOperations += OperationKind.SEND to send.copy(request = null, projectionClaimed = true)
             projected = slot
             history + MessageState(slot.userId, MessageRole.USER, intent.text) + turn.assistant
         } else {
@@ -768,9 +774,10 @@ class InMemoryHermesUiRepository(
     }
 
     private fun owns(result: HermesFeatureResult): Boolean {
-        if (activeOperations[resultKind(result)]?.token != result.operationToken) return false
+        val owner = activeOperations[resultKind(result)] ?: return false
+        if (owner.token != result.operationToken) return false
         if (result is StopResult && !genericStopAllowed) return false
-        if (result is SendResult && !matchesActiveSend(result.operationToken)) return false
+        if (result is SendResult && (owner.projectionClaimed || !matchesActiveSend(result.operationToken))) return false
         return result !is StopResult || stopTargetOperationToken == currentState.composer.activeOperationToken
     }
 
