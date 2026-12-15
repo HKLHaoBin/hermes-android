@@ -213,6 +213,65 @@ class Receipts(unittest.TestCase):
         self.assertEqual(self.upload(), (500, {'status': 'uncertain'}))
         self.assertEqual(self.upload()[0], 409)
 
+    def test_distinct_uploads_converge_on_missing_inbox(self):
+        from threading import Event
+
+        other = self.data + b'!'
+        digest = hashlib.sha256(other).hexdigest()
+        second = dict(self.row, size=len(other), sha256=digest, attachment_id=digest)
+        self.assertEqual(self.preflight(self.row, second)[0], 200)
+        parent = self.state / 'attachments'
+        self.assertFalse(parent.exists())
+
+        # Hold the first creator after its missing-parent observation. The
+        # second either contends on the actual service lock or also observes
+        # the missing parent. Never use a sleep to select the interleaving.
+        observed = Event()
+        converged = Event()
+        create_lock = getattr(self.service, '_create_lock', None)
+        if create_lock is not None:
+            class ObservedLock:
+                def __enter__(self):
+                    if not create_lock.acquire(blocking=False):
+                        converged.set()
+                        create_lock.acquire()
+
+                def __exit__(self, *exc):
+                    create_lock.release()
+
+            self.enterContext(patch.object(self.service, '_create_lock', ObservedLock()))
+
+        def create(root, dest):
+            # Model the pinned openat branch's non-idempotent mkdir even
+            # on Windows, then delegate exclusive leaf creation as usual.
+            if not parent.exists():
+                if observed.is_set():
+                    converged.set()
+                observed.set()
+                if not converged.wait(5):
+                    raise TimeoutError('uploads did not converge')
+                parent.mkdir()
+            return self.fs['open_anchored_create_fd'](root, dest)
+
+        self.io.open_anchored_create_fd = create
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.upload)
+            self.assertTrue(observed.wait(5))
+            next_upload = pool.submit(self.upload, second, other)
+            results = [first.result(), next_upload.result()]
+        self.assertTrue(converged.is_set())
+        self.assertEqual(sorted(code for code, _ in results), [200, 200])
+        refs = set()
+        for (_, receipt), row, data in zip(results, (self.row, second), (self.data, other)):
+            self.assertEqual(receipt['status'], 'confirmed')
+            self.assertEqual(receipt['envelope'], row)
+            self.assertEqual(receipt['confirmed_sha256'], row['sha256'])
+            ref = receipt['remote_reference']
+            refs.add(ref)
+            self.assertTrue((parent / 'sid' / ref).read_bytes() == data)
+            self.assertEqual(self.upload(row, data)[0], 409)
+        self.assertEqual(len(refs), 2)
+
     def test_concurrent_duplicate_has_one_winner(self):
         self.assertEqual(self.preflight()[0], 200)
         with ThreadPoolExecutor(2) as pool:

@@ -20,6 +20,7 @@ _FILE_LIMIT = min(20_000_000, MAX_UPLOAD_BYTES - 8192)
 _FIELDS = {'schema_version', 'session_id', 'operation_token', 'filename', 'mime',
            'size', 'sha256', 'attachment_id'}
 _lock = threading.Lock()
+_create_lock = threading.Lock()
 _pending = {}
 
 
@@ -188,8 +189,13 @@ def _admit(operation, owner, rows, uploading):
 
 
 def _persist(dest, content, row):
+    # The pinned helper creates missing parents with a check then mkdir.
+    # Even different sessions share the first parent. Serialize only the
+    # anchored walk and exclusive create, never retry an ambiguous failure.
+    with _create_lock:
+        fd = workspace.open_anchored_create_fd(STATE_DIR, dest)
     # Hold the writer through readback so a replacement cannot reuse its inode.
-    with os.fdopen(workspace.open_anchored_create_fd(STATE_DIR, dest), 'wb') as writer:
+    with os.fdopen(fd, 'wb') as writer:
         if writer.write(content) != len(content):
             raise OSError('short write')
         writer.flush()
