@@ -30,7 +30,7 @@ class NativeSessionOwnerSourceTests(unittest.TestCase):
         self.assertNotIn("CallerRunsPolicy", OWNER)
         self.assertIn("submit({ ticket == listGeneration }, listSessions,", OWNER)
         self.assertIn("submitHistory(intent, { ticket == readGeneration })", OWNER)
-        self.assertEqual(OWNER.count("submitHistory("), 3)  # manual, listed and declaration
+        self.assertEqual(OWNER.count("submitHistory("), 3)  # manual, conditional and declaration
         shared = OWNER.split("private fun submitHistory(", 1)[1].split("private fun <T> submit(", 1)[0]
         self.assertIn("submit(owns, { readSession(intent) }, failure, finish)", shared)
         self.assertNotIn("listSessions()", OWNER)
