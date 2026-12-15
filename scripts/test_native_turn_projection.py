@@ -90,6 +90,24 @@ class ProjectionContract(unittest.TestCase):
                        'assertSame(before, repo.state)', 'repo.begin(currentStop)', 'successor.stopUncertain(currentStop)'):
             self.assertIn(marker, retry)
 
+    def test_projected_stop_rejects_token_only_results_before_settlement(self):
+        apply = PORT.split('override fun apply(result: HermesFeatureResult)', 1)[1]
+        admission = apply.split('if (!owns(result))', 1)[0]
+        self.assertRegex(admission, r'if \(projected != null && \(result is SendResult \|\| result is StopResult\)\)'
+                         r'\s*\{\s*return ApplyResult.REJECTED\s*\}')
+        self.assertNotRegex(admission, r'currentState =|activeOperations -=|stopTargetOperationToken =')
+        retry = TEST.split('private fun Fixture.assertSuccessorOwnsStop(', 1)[1].split('@Test', 1)[0]
+        steps = ('val currentStop = oldStop.copy()', 'repo.begin(currentStop)',
+                 'StopFailed(fence, oldStop.operationToken, staleError)',
+                 'StopSucceeded(fence, oldStop.operationToken, stopped = false)',
+                 'ApplyResult.REJECTED, repo.apply(failure)', 'assertSame(pending, repo.state)',
+                 'ApplyResult.REJECTED, repo.apply(declined)', 'assertSame(pending, repo.state)',
+                 'successor.stopUncertain(currentStop)', 'assertEquals(SessionStatus.STOPPING,')
+        for step in steps:
+            self.assertIn(step, retry)
+            retry = retry.split(step, 1)[1]
+        self.assertIn('genericStopNegativesStillSettleWithoutProjection', TEST)
+
     def test_close_advances_read_fence(self):
         detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
         self.assertIn('val boundary = ++nextOperationSequence', detach)

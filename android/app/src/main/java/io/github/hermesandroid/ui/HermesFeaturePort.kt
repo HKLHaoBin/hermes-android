@@ -468,8 +468,8 @@ class InMemoryHermesUiRepository(
 
     override fun apply(result: HermesFeatureResult): ApplyResult {
         if (!isCurrent(result.fence)) return ApplyResult.STALE_SESSION
-        // An acknowledgement must not run the generic append or stop-all-streaming path.
-        if (projected != null && (result is SendResult || result is StopSucceeded && result.stopped)) {
+        // Generic results carry reusable tokens, not the exact requests owned by the projection.
+        if (projected != null && (result is SendResult || result is StopResult)) {
             return ApplyResult.REJECTED
         }
         if (!owns(result)) {

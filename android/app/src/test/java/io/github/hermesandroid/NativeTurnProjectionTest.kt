@@ -25,6 +25,7 @@ import io.github.hermesandroid.ui.SessionReadSnapshot
 import io.github.hermesandroid.ui.SessionReadSucceeded
 import io.github.hermesandroid.ui.SessionState
 import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.StopFailed
 import io.github.hermesandroid.ui.StopIntent
 import io.github.hermesandroid.ui.StopSucceeded
 import io.github.hermesandroid.ui.WorkspaceState
@@ -282,11 +283,33 @@ class NativeTurnProjectionTest {
         assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
         val currentStop = oldStop.copy()
         assertTrue(repo.begin(currentStop))
+        val pending = repo.state
+        val staleError = HermesFeatureError(HermesErrorCode.FAILED, "previous stop failed")
+        val failure = StopFailed(fence, oldStop.operationToken, staleError)
+        val declined = StopSucceeded(fence, oldStop.operationToken, stopped = false)
+        assertEquals(ApplyResult.REJECTED, repo.apply(failure))
+        assertSame(pending, repo.state)
+        assertEquals(ApplyResult.REJECTED, repo.apply(declined))
+        assertSame(pending, repo.state)
+        assertEquals(pending.lastError, repo.state.lastError)
         successor.stopUncertain(oldStop)
         assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
         successor.stopUncertain(currentStop)
         assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
         successor.close()
+    }
+
+    @Test fun genericStopNegativesStillSettleWithoutProjection() = with(Fixture()) {
+        assertTrue(repo.begin(intent))
+        val stop = StopIntent(fence, "stop", intent.operationToken)
+        val error = HermesFeatureError(HermesErrorCode.FAILED, "stop failed")
+        assertTrue(repo.begin(stop))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopFailed(fence, stop.operationToken, error)))
+        assertEquals(error, repo.state.lastError)
+        assertTrue(repo.begin(stop.copy()))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, stop.operationToken, stopped = false)))
+        assertTrue(repo.state.composer.isSending)
+        assertTrue(repo.begin(stop.copy()))
     }
 
     @Test fun queuedOldCloseCannotDiscardSuccessorStop() = with(Fixture()) {
