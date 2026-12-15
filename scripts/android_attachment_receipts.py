@@ -1,4 +1,5 @@
 """Android-only v1 preflight and single-file receipts. No turn authority."""
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -151,6 +152,7 @@ def _request(handler, path):
 def _storage():
     # Do not use the pathname-only compatibility branch of the workspace API.
     _require(workspace._DIR_FD_OK and workspace._O_NOFOLLOW and workspace._O_DIRECTORY
+             and getattr(os, 'O_NONBLOCK', 0) and getattr(os, 'O_NOFOLLOW', 0)
              and not os.getenv('HERMES_WEBUI_ATTACHMENT_DIR') and _FILE_LIMIT > 0, 503)
     _require(STATE_DIR.is_dir() and STATE_DIR.resolve(strict=True) == STATE_DIR, 503)
 
@@ -188,12 +190,7 @@ def _admit(operation, owner, rows, uploading):
         del entry[2][digest]
 
 
-def _persist(dest, content, row):
-    # The pinned helper creates missing parents with a check then mkdir.
-    # Even different sessions share the first parent. Serialize only the
-    # anchored walk and exclusive create, never retry an ambiguous failure.
-    with _create_lock:
-        fd = workspace.open_anchored_create_fd(STATE_DIR, dest)
+def _persist(fd, dest, content, row):
     # Hold the writer through readback so a replacement cannot reuse its inode.
     with os.fdopen(fd, 'wb') as writer:
         if writer.write(content) != len(content):
@@ -205,9 +202,19 @@ def _persist(dest, content, row):
             raise OSError('invalid file')
         saved = hashlib.sha256()
         size = 0
-        with os.fdopen(workspace.open_anchored_fd(STATE_DIR, dest, want_dir=False), 'rb') as reader:
-            if not os.path.samestat(original, os.fstat(reader.fileno())):
+        # The pinned helper opens leaves in blocking mode. Anchor the parent
+        # with it, then open the leaf nonblocking in case it became a FIFO.
+        with ExitStack() as handles:
+            parent = workspace.open_anchored_fd(STATE_DIR, dest.parent, want_dir=True)
+            handles.callback(os.close, parent)
+            # _storage requires both platform flags; never substitute zero.
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW') | getattr(os, 'O_NONBLOCK')
+            leaf = os.open(dest.name, flags, dir_fd=parent)
+            handles.callback(os.close, leaf)
+            reopened = os.fstat(leaf)
+            if not stat.S_ISREG(reopened.st_mode) or not os.path.samestat(original, reopened):
                 raise OSError('replaced')
+            reader = handles.enter_context(os.fdopen(leaf, 'rb', closefd=False))
             while chunk := reader.read(65536):
                 size += len(chunk)
                 if size > row['size']:
@@ -236,8 +243,16 @@ def _dispatch(handler, path):
     scope = {'session_id': sid, 'operation_token': token}
     if content is None:
         return 200, dict(scope, status='supported', attachments=rows)
+    # Shared parents require serialized anchored creation. Recheck the exact
+    # admission owner after waiting, while denial is still free of file effects.
+    with _create_lock:
+        _require(_owner(handler, sid) == owner, 403)
+        try:
+            fd = workspace.open_anchored_create_fd(STATE_DIR, dest)
+        except Exception:
+            return 500, {'status': 'uncertain'}
     try:
-        size, digest = _persist(dest, content, rows[0])
+        size, digest = _persist(fd, dest, content, rows[0])
         if _owner(handler, sid) != owner:
             raise Denied()
     except Exception:

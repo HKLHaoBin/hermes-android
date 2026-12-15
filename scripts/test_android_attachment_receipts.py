@@ -100,6 +100,27 @@ class Receipts(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, modules))
         self.enterContext(patch.dict(os.environ, HERMES_ANDROID_WEBVIEW='1', HERMES_WEBUI_ATTACHMENT_DIR=''))
         spec.loader.exec_module(self.service)
+        if not self.fs['_DIR_FD_OK']:
+            # Windows fixture only: stand in for a directory handle with the
+            # exact synthetic inbox. Do not patch the process-wide os module.
+            inbox = self.state / 'attachments/sid'
+            api_os = NS(**vars(os))
+            api_os.O_NOFOLLOW, api_os.O_NONBLOCK = 0x20000, 0x800
+
+            def parent(root, path, *, want_dir):
+                self.assertEqual((root, path, want_dir), (self.state, inbox, True))
+                return inbox
+
+            def read_leaf(name, flags, *, dir_fd):
+                self.assertIs(dir_fd, inbox)
+                self.assertEqual(Path(name).name, name)
+                self.assertEqual(flags, os.O_RDONLY | api_os.O_NOFOLLOW | api_os.O_NONBLOCK)
+                return self.fs['open_anchored_fd'](self.state, inbox / name, want_dir=False)
+
+            self.io.open_anchored_fd = parent
+            api_os.open = read_leaf
+            api_os.close = lambda fd: None if fd is inbox else os.close(fd)
+            self.enterContext(patch.object(self.service, 'os', api_os))
         self.data = secrets.token_bytes(137) + b'\r\n'
         digest = hashlib.sha256(self.data).hexdigest()
         self.row = dict(session_id='sid', operation_token='op', schema_version=1,
@@ -204,13 +225,108 @@ class Receipts(unittest.TestCase):
         self.assertEqual(self.upload()[0], 409)
         self.assertEqual(parent.stat().st_size, 0)
 
+    def _change_owner_while_waiting(self, *, deleted):
+        from threading import Event
+
+        self.assertEqual(self.preflight()[0], 200)
+        lock = self.service._create_lock
+        waiting = Event()
+
+        class WaitingLock:
+            def __enter__(self):
+                waiting.set()
+                if not lock.acquire(timeout=5):
+                    raise TimeoutError('creation lock not released')
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        with patch.object(self.service, '_create_lock', WaitingLock()), ThreadPoolExecutor(1) as pool:
+            with lock:
+                request = pool.submit(self.upload)
+                self.assertTrue(waiting.wait(5))
+                if deleted:
+                    self.enterContext(patch.object(self.service, 'get_session_profile_readonly', side_effect=KeyError))
+                else:
+                    # Still visible, but no longer the exact admitted owner.
+                    self.active = self.profile = 'transferred'
+            result = request.result(timeout=5)
+        self.assertFalse(list(self.state.iterdir()))
+        self.assertEqual(result, (404 if deleted else 403, {'status': 'rejected'}))
+        if not deleted:
+            self.active = self.profile = 'default'
+            self.assertEqual(self.upload()[0], 409)
+
+    def test_deleted_while_waiting_cannot_create(self):
+        self._change_owner_while_waiting(deleted=True)
+
+    def test_transferred_while_waiting_cannot_create(self):
+        self._change_owner_while_waiting(deleted=False)
+
+    def test_owner_change_after_create_still_prevents_confirmation(self):
+        self.assertEqual(self.preflight()[0], 200)
+        create = self.io.open_anchored_create_fd
+
+        def transfer(root, dest):
+            fd = create(root, dest)
+            self.active = self.profile = 'transferred'
+            return fd
+
+        self.io.open_anchored_create_fd = transfer
+        self.assertEqual(self.upload(), (500, {'status': 'uncertain'}))
+
+    def test_missing_nonblock_is_unsupported_before_effects(self):
+        api_os = NS(**vars(self.service.os))
+        del api_os.O_NONBLOCK
+        with patch.object(self.service, 'os', api_os):
+            self.assertEqual(self.preflight(), (503, {'status': 'unsupported'}))
+        self.assertFalse(list(self.state.iterdir()))
+
+    def test_replaced_fifo_requires_nonblocking_anchored_open(self):
+        self.assertEqual(self.preflight()[0], 200)
+        api_os = NS(**vars(self.service.os))
+        opened = []
+        flags_seen = []
+
+        def replaced(leaf, flags, *, dir_fd):
+            flags_seen.append(flags)
+            if not flags & api_os.O_NONBLOCK or not flags & api_os.O_NOFOLLOW:
+                raise OSError('unsafe leaf open')  # Never let the test itself block.
+            if hasattr(os, 'mkfifo') and os.open in os.supports_dir_fd:
+                os.unlink(leaf, dir_fd=dir_fd)
+                os.mkfifo(leaf, dir_fd=dir_fd)
+                fd = os.open(leaf, flags, dir_fd=dir_fd)
+            else:
+                fd, writer = os.pipe()  # Windows: synthetic nonregular leaf.
+                os.close(writer)
+            opened.append(fd)
+            return fd
+
+        api_os.open = replaced
+        with patch.object(self.service, 'os', api_os):
+            result = self.upload()
+        self.assertEqual(len(flags_seen), 1)
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(result, (500, {'status': 'uncertain'}))
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+        self.assertEqual(self.upload()[0], 409)
+
     def test_wrong_persisted_bytes_never_confirm(self):
         self.assertEqual(self.preflight()[0], 200)
-        def corrupt(root, dest, *, want_dir):
-            dest.write_bytes(bytes(len(self.data)))
-            return self.fs['open_anchored_fd'](root, dest, want_dir=want_dir)
-        self.io.open_anchored_fd = corrupt
-        self.assertEqual(self.upload(), (500, {'status': 'uncertain'}))
+        api_os = NS(**vars(self.service.os))
+        open_leaf = api_os.open
+        corrupted = []
+
+        def corrupt(name, flags, *, dir_fd):
+            (self.state / 'attachments/sid' / name).write_bytes(bytes(len(self.data)))
+            corrupted.append(name)
+            return open_leaf(name, flags, dir_fd=dir_fd)
+
+        api_os.open = corrupt
+        with patch.object(self.service, 'os', api_os):
+            self.assertEqual(self.upload(), (500, {'status': 'uncertain'}))
+        self.assertEqual(len(corrupted), 1)
         self.assertEqual(self.upload()[0], 409)
 
     def test_distinct_uploads_converge_on_missing_inbox(self):
