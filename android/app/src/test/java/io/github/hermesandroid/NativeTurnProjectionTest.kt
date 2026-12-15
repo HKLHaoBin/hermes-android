@@ -1,0 +1,272 @@
+package io.github.hermesandroid
+
+import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.AttachmentOperationBinding
+import io.github.hermesandroid.ui.ComposerState
+import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.InMemoryHermesUiRepository
+import io.github.hermesandroid.ui.MessageRole
+import io.github.hermesandroid.ui.MessageState
+import io.github.hermesandroid.ui.MessageStatus
+import io.github.hermesandroid.ui.ModelRef
+import io.github.hermesandroid.ui.ModelSelectionSucceeded
+import io.github.hermesandroid.ui.NativeTurn
+import io.github.hermesandroid.ui.NativeTurnEvent
+import io.github.hermesandroid.ui.NativeTurnOwner
+import io.github.hermesandroid.ui.ReadSessionIntent
+import io.github.hermesandroid.ui.SelectModelIntent
+import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.SendSucceeded
+import io.github.hermesandroid.ui.SessionFence
+import io.github.hermesandroid.ui.SessionReadSnapshot
+import io.github.hermesandroid.ui.SessionReadSucceeded
+import io.github.hermesandroid.ui.SessionState
+import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.StopIntent
+import io.github.hermesandroid.ui.StopSucceeded
+import io.github.hermesandroid.ui.WorkspaceState
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NativeTurnProjectionTest {
+    private class Fixture {
+        val fence = SessionFence("session", 3L)
+        val intent = SendMessageIntent(fence, "send", "question")
+        val owner = NativeTurnOwner(fence, intent.operationToken, "local")
+        val admission = NativeTurnExchange.Admission(owner, "reader")
+        val history = MessageState("old", MessageRole.ASSISTANT, "previous", MessageStatus.STREAMING)
+        val repo = InMemoryHermesUiRepository(HermesUiState(
+            session = SessionState(fence), messages = listOf(history), composer = ComposerState(intent.text),
+        ))
+        val lane = ConcurrentLinkedQueue<() -> Unit>()
+        var live = true
+        var sameEdit = true
+        var changes = 0
+        var closes = 0
+        lateinit var reduced: NativeTurn
+        lateinit var offer: (NativeTurn) -> Unit
+
+        fun bind(send: SendMessageIntent = intent, failImmediately: Boolean = false): NativeTurnProjection? {
+            val reader = NativeTurnProjection.Reader({ initial, callback ->
+                assertFalse(Thread.holdsLock(repo))
+                reduced = initial
+                offer = callback
+                if (failImmediately) emit(NativeTurnEvent.Failed)
+            }, {
+                assertFalse(Thread.holdsLock(repo))
+                closes++
+            })
+            return NativeTurnProjection.bind(repo, send, admission, reader, { live }, { sameEdit },
+                { lane.add(it) }, { changes++ })
+        }
+
+        fun start(): NativeTurnProjection {
+            assertTrue(repo.begin(intent))
+            return requireNotNull(bind())
+        }
+
+        fun emit(event: NativeTurnEvent) {
+            reduced = reduced.reduce(owner, event)
+            offer(reduced)
+        }
+
+        fun drain() {
+            while (true) (lane.poll() ?: return).invoke()
+        }
+    }
+
+    @Test fun onePairUntilDefinitiveCompletion() = with(Fixture()) {
+        start()
+        val ids = repo.state.messages.map { it.id }
+        assertEquals(3, ids.toSet().size)
+        assertEquals(MessageRole.USER, repo.state.messages[1].role)
+        assertEquals(intent.text, repo.state.messages[1].text)
+        assertEquals(MessageRole.ASSISTANT, repo.state.messages.last().role)
+        assertTrue(repo.state.composer.isSending)
+        assertEquals(intent.text, repo.state.composer.draftText)
+        assertEquals(ApplyResult.REJECTED, repo.apply(SendSucceeded(fence, "send", history)))
+        emit(NativeTurnEvent.Delta(0, "a"))
+        emit(NativeTurnEvent.Delta(1, "b"))
+        assertEquals(1, lane.size)
+        drain()
+        assertEquals("ab", repo.state.messages.last().text)
+        repeat(2) {
+            emit(NativeTurnEvent.Done("ab"))
+            drain()
+            assertEquals(MessageStatus.STREAMING, repo.state.messages.last().status)
+            assertTrue(repo.state.composer.isSending)
+            assertEquals("send", repo.state.composer.activeOperationToken)
+            assertEquals(intent.text, repo.state.composer.draftText)
+        }
+        val late = reduced.reduce(owner, NativeTurnEvent.Failed)
+        emit(NativeTurnEvent.Completed("ab"))
+        offer(late)
+        drain()
+        val settled = repo.state
+        assertEquals(ids, settled.messages.map { it.id })
+        assertSame(history, settled.messages.first())
+        assertEquals("ab", settled.messages.last().text)
+        assertEquals(MessageStatus.COMPLETE, settled.messages.last().status)
+        assertEquals(SessionStatus.READY, settled.session?.status)
+        assertEquals(ComposerState(), settled.composer)
+        offer(reduced)
+        offer(late)
+        drain()
+        assertSame(settled, repo.state)
+        assertEquals(1, closes)
+        assertEquals(4, changes)
+    }
+
+    @Test fun uncertainStopSticksUntilMatchingEnd() {
+        for (event in listOf(NativeTurnEvent.Interrupted, NativeTurnEvent.Failed, NativeTurnEvent.Completed())) {
+            with(Fixture()) {
+                val binding = start()
+                val stop = StopIntent(fence, "stop", "send")
+                assertTrue(repo.begin(stop))
+                binding.stopUncertain(stop.copy())
+                assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
+                binding.stopUncertain(stop)
+                assertEquals(ApplyResult.REJECTED, repo.apply(StopSucceeded(fence, "stop", true)))
+                emit(NativeTurnEvent.Delta(0, "partial"))
+                drain()
+                emit(NativeTurnEvent.Done())
+                drain()
+                assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+                assertTrue(repo.state.composer.isSending)
+                assertEquals(intent.text, repo.state.composer.draftText)
+                val late = reduced.reduce(owner, NativeTurnEvent.Completed())
+                emit(event)
+                drain()
+                val settled = repo.state
+                offer(late)
+                binding.stopUncertain(stop)
+                drain()
+                assertSame(settled, repo.state)
+                assertEquals(reduced.assistant, settled.messages.last())
+                assertEquals("partial", settled.messages.last().text)
+                assertEquals(reduced.sessionStatus, settled.session?.status)
+                assertFalse(settled.composer.isSending)
+                assertNull(settled.composer.activeOperationToken)
+                assertEquals(if (event is NativeTurnEvent.Completed) "" else intent.text, settled.composer.draftText)
+                assertSame(history, settled.messages.first())
+                assertTrue(repo.begin(intent.copy()))
+                assertTrue(repo.begin(stop.copy()))
+            }
+        }
+    }
+
+    @Test fun rejectedSubscriptionPublishesFailureOnOwnerOnly() = with(Fixture()) {
+        assertTrue(repo.begin(intent))
+        requireNotNull(bind(failImmediately = true))
+        assertTrue(repo.state.composer.isSending)
+        drain()
+        assertEquals(MessageStatus.FAILED, repo.state.messages.last().status)
+        assertEquals(SessionStatus.ERROR, repo.state.session?.status)
+        assertEquals(intent.text, repo.state.composer.draftText)
+        assertEquals(1, closes)
+    }
+
+    @Test fun admissionAndSnapshotIdentityAreExact() = with(Fixture()) {
+        assertNull(bind())
+        assertTrue(repo.begin(intent))
+        assertNull(bind(intent.copy()))
+        val binding = requireNotNull(bind())
+        assertNull(bind())
+        val before = repo.state
+        for (foreign in listOf(owner.copy(streamOwner = "other"), owner.copy(operationToken = "other"),
+            owner.copy(fence = fence.copy(generation = 4L)))) {
+            offer(NativeTurn.pending(foreign, reduced.assistant.id).reduce(foreign, NativeTurnEvent.Completed()))
+        }
+        offer(NativeTurn.pending(owner, "wrong-row").reduce(owner, NativeTurnEvent.Completed()))
+        drain()
+        assertSame(before, repo.state)
+        emit(NativeTurnEvent.Completed())
+        live = false
+        drain()
+        assertSame(before, repo.state)
+        assertEquals(0, changes)
+        binding.close()
+        live = true
+        assertNull(bind())
+    }
+
+    @Test fun delayedCompletionAfterReplacementOrCloseCannotRetireSuccessor() {
+        for (mode in listOf("session", "operation", "close")) with(Fixture()) {
+            val binding = start()
+            emit(NativeTurnEvent.Completed("late"))
+            when (mode) {
+                "session" -> repo.replaceSession(fence.sessionId)
+                "operation" -> {
+                    assertTrue(repo.begin(intent.copy(operationToken = "next")))
+                    assertTrue(repo.begin(intent))
+                }
+                else -> binding.close()
+            }
+            val before = repo.state
+            drain()
+            binding.close()
+            assertSame(before, repo.state)
+            assertEquals(0, changes)
+            assertEquals(1, closes)
+        }
+    }
+
+    @Test fun overlappingReadsAndEditsDoNotRollBackTheConversation() = with(Fixture()) {
+        start()
+        val first = ReadSessionIntent(fence, "first")
+        val snapshot = SessionReadSnapshot(SessionState(fence), workspace = WorkspaceState(displayName = "fresh"))
+        assertTrue(repo.begin(first))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "first", snapshot)))
+        assertTrue(repo.state.composer.isSending)
+        assertEquals("fresh", repo.state.workspace.displayName)
+        assertTrue(repo.begin(ReadSessionIntent(fence, "second")))
+        val model = ModelRef("selected")
+        assertTrue(repo.begin(SelectModelIntent(fence, "model", model)))
+        assertEquals(ApplyResult.APPLIED, repo.apply(ModelSelectionSucceeded(fence, "model", model)))
+        emit(NativeTurnEvent.Completed("fallback"))
+        sameEdit = false
+        repo.attachmentOwner.coordinator.editedText = "new edit"
+        drain()
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "second", snapshot)))
+        assertEquals("fallback", repo.state.messages.last().text)
+        assertEquals(model, repo.state.models.currentModel)
+        assertEquals(intent.text, repo.state.composer.draftText)
+        assertEquals("new edit", repo.attachmentOwner.coordinator.draftText(repo.state.composer))
+        assertTrue(repo.begin(ReadSessionIntent(fence, "fresh")))
+        assertEquals(ApplyResult.APPLIED, repo.apply(SessionReadSucceeded(fence, "fresh", snapshot)))
+        assertTrue(repo.state.messages.isEmpty())
+    }
+
+    @Test fun attachmentSendCannotClaimPlainSlot() = with(Fixture()) {
+        val attached = intent.copy(attachmentOperation = AttachmentOperationBinding(fence.sessionId, "send"))
+        assertTrue(repo.begin(attached))
+        val before = repo.state
+        assertNull(bind(attached))
+        assertNull(bind(intent))
+        assertSame(before, repo.state)
+        assertEquals(attached.attachmentOperation, repo.state.composer.attachmentOperation)
+    }
+
+    @Test fun readerDoesNotWaitForRepositoryMonitor() = with(Fixture()) {
+        val binding = start()
+        val posted = CountDownLatch(1)
+        synchronized(repo) {
+            Thread {
+                emit(NativeTurnEvent.Completed())
+                posted.countDown()
+            }.start()
+            assertTrue(posted.await(3, TimeUnit.SECONDS))
+        }
+        binding.close()
+        drain()
+        assertEquals(0, changes)
+        assertEquals(1, closes)
+    }
+}
