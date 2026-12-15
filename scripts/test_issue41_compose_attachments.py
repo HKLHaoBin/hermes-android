@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Focused Issue #41 Compose attachment source contract checks."""
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+JAVA = ROOT / "android/app/src/main/java/io/github/hermesandroid"
+ATTACH = (JAVA / "AttachmentCapabilityAdapter.kt").read_text(encoding="utf-8")
+STATE = (JAVA / "ui/HermesUiState.kt").read_text(encoding="utf-8")
+PORT = (JAVA / "ui/HermesFeaturePort.kt").read_text(encoding="utf-8")
+HOST = (JAVA / "ui/chat/HermesChatHost.kt").read_text(encoding="utf-8")
+SHELL = (JAVA / "ui/chat/HermesChatShell.kt").read_text(encoding="utf-8")
+COORD = (JAVA / "ui/chat/HermesChatAttachments.kt").read_text(encoding="utf-8")
+UI_TEST = (ROOT / "android/app/src/test/java/io/github/hermesandroid/ui/HermesUiContractTest.kt").read_text(encoding="utf-8")
+
+
+def require(text: str, needle: str, label: str) -> None:
+    if needle not in text:
+        raise AssertionError(f"{label}: missing {needle!r}")
+
+
+for state in ("PREPARING", "READY", "UPLOADING", "CONFIRMED", "FAILED", "UNCERTAIN", "UNSUPPORTED"):
+    require(STATE, state, "composer state")
+for needle in ("HermesChatAttachmentHost", "requestContentUri", "HermesChatAttachmentAdapter"):
+    require(HOST + COORD, needle, "typed picker seam")
+require(ATTACH, "AttachmentCapabilityAdapter", "typed adapter contract")
+picker = COORD[COORD.index("fun select("):COORD.index("fun canSend(")]
+for needle in ("adapter.prepare(operation, contentUri)", "it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED",
+               "prepared.attachment", "envelope.operation != operation", "ComposerAttachmentStatus.READY",
+               "attachment.sourceUri != contentUri", "Selection(operation, ready, uri, attachment, snapshot)"):
+    require(picker, needle, "retryable picker preparation")
+if ".send(" in picker or "delivery_requires_send_turn_boundary" in COORD:
+    raise AssertionError("selection must retain Ready bytes without submitting or fabricating failure")
+for needle in ("mutableStateOf(emptyList<Selection<T>>())", "unresolved(composer) + selections.map",
+               "unresolved(composer).isNotEmpty()", "it.operation != operation",
+               "it.item.status != ComposerAttachmentStatus.READY", "retained.map { it.attachmentId }.toSet() == ids.toSet()",
+               "readyAttachments() = selections.map", "readyBatch(text, ::AttachmentSendRequest)",
+               "val batch = operation ?: return null", "val prepared = readyAttachments()",
+               "build(AttachmentDraft(batch, text, prepared.map(envelopeOf)), prepared)"):
+    require(COORD, needle, "observable all-or-nothing selection")
+for needle in ("val id = envelope.identity.attachmentId", "base.singleOrNull { it.item.attachmentId == id }",
+               "existing?.item?.status == ComposerAttachmentStatus.READY", "bindings.none { it.attachmentId == id }",
+               "composer.attachments.isNotEmpty() && snapshot == null", "it.operation == retry && it.retryOf == item",
+               "it.failureCode != AttachmentFailureCode.DRAFT_SAVE_FAILED.value", "retryBatch(composer) != operation",
+               "it.sessionId == fence.sessionId", "bindings.map { it.attachmentId }.toSet() != ids",
+               "it.item === item && it.prepared == null", "if (canRemove(item))"):
+    require(picker, needle, "content identity and local-only removal")
+admission = PORT[PORT.index("override fun begin("):PORT.index("override fun apply(")]
+require(admission, "withAttachmentDraft(intent.attachmentSendRequest?.draft)", "snapshot admitted batch")
+applied = PORT[PORT.index("currentState = when (result)"):PORT.index("is StopSucceeded -> currentState.copy")]
+require(applied, "afterAttachmentSend(result, shouldClearPreparedAttachments)", "verified clearance")
+require(applied, "afterAttachmentSend(result).copy(", "failed presentation")
+snapshot = STATE[STATE.index("internal fun ComposerState.withAttachmentDraft"):STATE.index("data class HermesUiState")]
+for needle in ("draftText = draft.text", "ComposerAttachmentState(id, envelope.filename", "it.operationToken != result.operationToken",
+               "result.message.text == draftText", "delivery is AttachmentDeliveryResult.Confirmed", "attachments = emptyList()",
+               "ComposerAttachmentStatus.UNCERTAIN", "ComposerAttachmentStatus.FAILED"):
+    require(snapshot, needle, "recreatable composer metadata")
+for needle in ("is AttachmentDeliveryResult.Rejected ->", "delivery.code == AttachmentFailureCode.DRAFT_SAVE_FAILED",
+               "delivery.draftRetention != AttachmentDraftRetention.UNKNOWN", "delivery.uploadReceipts.isNotEmpty()",
+               "if (unverifiedRelease) ComposerAttachmentStatus.UNCERTAIN else ComposerAttachmentStatus.FAILED"):
+    require(snapshot, needle, "only released draft save may retry")
+for kind, status in (("Unsupported", "UNSUPPORTED"), ("Uncertain", "UNCERTAIN")):
+    require(snapshot, f"is AttachmentDeliveryResult.{kind} -> copy(status = ComposerAttachmentStatus.{status}, failureCode = delivery.code.value)",
+            "typed retained delivery outcome")
+require(picker, "is AttachmentPreparationResult.Unsupported -> Pick.Failed(prepared.code.value)", "recoverable local preparation")
+require(SHELL, "attachment.status.name.lowercase()", "visible delivery status")
+require(SHELL, "attachment.failureCode?.let", "visible delivery reason")
+if any(value in snapshot for value in ("sourceUri", "PreparedAttachment", "ByteArray")):
+    raise AssertionError("do not capture URI or bytes in the repository snapshot")
+port = COORD[COORD.index("internal class AttachmentFeaturePort"):COORD.index("internal fun AttachmentDraft.sendResult")]
+require(COORD, "typealias HermesChatAttachmentAdapter = AttachmentCapabilityAdapter", "native adapter")
+require(port, "intent.attachmentSendRequest ?: return delegate.send(intent)", "plain-only delegation")
+if port.count("adapter.send(request)") != 1 or port.count(".send(") != 2:
+    raise AssertionError("one native owner, no second feature send")
+for needle in ("delivery.operation != operation", "delivery.identities.toSet() != expected",
+               "receipts.map { it.identity }.toSet() != expected", "val bindings = receipts.map",
+               "delivery.turnReference.turnId", "attachmentDelivery = delivery", "is AttachmentDeliveryResult.Uncertain",
+               "confirmed.draftRetention == AttachmentDraftRetention.CLEARED", "confirmed.operation == draft.operation",
+               "attachmentDelivery == null && message.attachmentBindings.isEmpty()"):
+    require(COORD, needle, "native result and retention")
+dispatch = HOST[HOST.index("internal fun sendDraft"):HOST.index("    fun stop(")]
+gate = "!coordinator.canDispatch(repository.state.composer, request?.draft, request?.prepared)"
+batch = COORD[COORD.index("fun canDispatch("):COORD.index("fun release()")]
+for needle in ("!canSend(composer, draft?.operation)", "prepared.size != selections.size",
+               "live[it] === prepared[it]", "draft.attachments == live.map(envelopeOf)"):
+    require(batch, needle, "exact live prepared batch")
+for needle in ("AttachmentFeaturePort(featurePort, adapter)", gate,
+               "action == HermesChatActionResult.APPLIED", "result.clearsDraft(request?.draft)",
+               "coordinator.finish(result, clearDraft, request?.draft?.text)"):
+    require(dispatch, needle, "repository admission and custody")
+if not (dispatch.index(gate) < dispatch.index("repository.begin(intent)") <
+        dispatch.index("port.send(intent)") < dispatch.index("repository.apply(result)")):
+    raise AssertionError("typed send must be admitted before submission and applied afterwards")
+for needle in ("ComposerAttachmentStatus.CONFIRMED", "ComposerAttachmentStatus.UNCERTAIN"):
+    require(STATE + COORD + SHELL, needle, "delivery state handling")
+for needle in (
+    "attachmentOperation",
+    "attachmentSendRequest",
+    "AttachmentOperation(fence.sessionId, operationToken)",
+    "remoteReference",
+):
+    require(PORT + STATE, needle, "typed send fencing")
+for needle in ("internal val coordinator = HermesComposerAttachmentCoordinator()", "override var attachmentOwner = ComposerAttachmentOwner()",
+               "attachmentOwner.coordinator.release()", "attachmentOwner = ComposerAttachmentOwner()"):
+    require(PORT, needle, "repository-owned live custody")
+require(HOST, "it.state.sessionFence == fence }?.attachmentOwner?.coordinator", "owner and generation")
+require(dispatch, "val coordinator = attachmentsFor(intent.fence)", "authoritative admission")
+require(COORD, "get() = selections.map { it.operation }.distinct().singleOrNull()", "operation follows prepared batch")
+for needle in ("attachmentCoordinator.project(composer)", "hermes-chat-attachment",
+               "val draft = attachmentCoordinator.draftText(composer)", "attachmentCoordinator.editedText = it",
+               "val text = attachmentCoordinator.draftText(current)",
+               "val attachmentCoordinator = actions.attachmentsFor(state.sessionFence)", "rememberUpdatedState(state)",
+               "onDispose { pendingPick.cancel() }", "attachmentCoordinator.request(text)",
+               "actions.composerFor(state)", "attachmentCoordinator.canSend(current, attachmentCoordinator.operation)",
+               "attachmentCoordinator.retryOperation(current, currentSession.fence)", "attachmentCoordinator.canPick(",
+               "onRemove = attachmentCoordinator::remove", "if (canRemove(attachment))", "onClick = { onRemove(attachment) }",
+               "attachmentSendRequest = request", "latestActions.sendDraft(", "if (outcome.clearDraft)"):
+    require(SHELL, needle, "Compose attachment wiring")
+require(SHELL, "remember(attachmentCoordinator) { PendingAttachmentPick() }", "composition-owned picker")
+availability = SHELL[SHELL.index("canPick = "):SHELL.index("onPickAttachment = pick@")]
+require(" ".join(availability.split()),
+        "canPick = session != null && attachmentHost?.adapter != null && "
+        "actions.attachmentsFor(session.fence) === attachmentCoordinator && "
+        "attachmentCoordinator.canPick(composer, session.fence),", "live picker host, adapter and owner")
+require(SHELL, 'tag = "hermes-chat-attachment",\n                enabled = canPick,', "picker button availability")
+launch = SHELL[SHELL.index("onPickAttachment = pick@"):SHELL.index("host.requestContentUri")]
+for guard in ("val host = latestHost ?: return@pick", "host.adapter == null",
+              "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator",
+              "!attachmentCoordinator.canPick(current, currentSession.fence)"):
+    require(launch, guard, "recheck availability at launch")
+require(SHELL, "val request = pendingPick.begin(operation)\n                host.requestContentUri", "per-launch identity")
+require(COORD, "Request(operation).also { pending = it }", "fresh request within a batch")
+require(COORD, "if (pending !== request) return false\n        pending = null\n        return true", "only consume latest")
+require(COORD, "fun cancel() { pending = null }", "invalidate outstanding picker")
+callback = SHELL[SHELL.index("host.requestContentUri"):SHELL.index("private fun nextOperationToken")]
+require(callback, "attachmentCoordinator.select(adapter, request.operation, uri, current)", "request-owned operation")
+for guard in ("latestState.sessionFence != currentSession.fence", "!latestActions.isCurrent(currentSession.fence)",
+              "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator",
+              "!pendingPick.consume(request)", "latestActions.composerFor(latestState) != current"):
+    if callback.index(guard) > callback.index("attachmentCoordinator.select("):
+        raise AssertionError("revalidate the picker fence before reading the URI")
+send = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
+send_gate = SHELL[SHELL.index("val canSend = "):SHELL.index("val chatContent:")]
+require(" ".join(send_gate.split()),
+        "val canSend = session != null && draft.isNotBlank() && "
+        "actions.attachmentsFor(session.fence) === attachmentCoordinator && "
+        "attachmentCoordinator.canSend(composer, attachmentCoordinator.operation) && "
+        "(attachmentState.isEmpty() || attachmentHost?.adapter != null)", "fallback coordinator cannot enable Send")
+require(SHELL, "canSend = canSend,", "pass Send availability to composer")
+require(SHELL, 'tag = "hermes-chat-send",\n                enabled = canSend,', "gate the Send control")
+require(send[:send.index("attachmentCoordinator.request(text)")],
+        "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator", "reject stale owner before Send")
+require(COORD, "private var justCleared by mutableStateOf(false)", "observe explicit empty edits after clearance")
+draft_text = COORD[COORD.index("fun draftText("):COORD.index("var pickNotice")]
+bound_text, plain_text = draft_text.split("if (!composer.isSending && composer.activeOperationToken == null)", 1)
+require(bound_text, "if (justCleared) {", "leave explicit edits alone")
+require(bound_text, "if (settled(composer) && boundBatch(composer)?.let { it !in clearedOperations } == true) "
+        "return composer.draftText", "settled retained text is independent of availability")
+if any(term in bound_text for term in ("isSending", "activeOperationToken", "fresh(", "canSend(")):
+    raise AssertionError("availability only gates plain text recovery")
+require(plain_text, "return editedText ?: composer.draftText", "keep genuine edits including empty")
+if any(term in draft_text for term in ("retryBatch(", "releasedBatch(", "failureCode", "ComposerAttachmentStatus.")):
+    raise AssertionError("retained draft visibility must not be gated on retry or selected failure categories")
+pick = picker[picker.index("fun pick("):]
+if any(term in pick for term in ("editedText", "localText", "justCleared")):
+    raise AssertionError("neither rejected nor accepted picks own the explicit edit slot")
+if not (pick.count("retained = ") == 1 and
+        pick.index("is Pick.Failed -> return fail") < pick.index("snapshot.filename != envelope.filename") <
+        pick.index("selections = base\n") < pick.index("val ready = ComposerAttachmentState") <
+        pick.index("retained = composer.copy") < pick.index("Selection(operation, ready")):
+    raise AssertionError("only a validated retry file may acquire draft custody")
+require(pick, "retained == null && snapshot != null", "never replace a real prior hold")
+require(draft_text, "effective(composer)", "resolve fallback from the same bound snapshot as the files")
+custody = UI_TEST[UI_TEST.index("fun unacceptedPicksCannotPin"):UI_TEST.index("fun rejectedPickDoesNotOverride")]
+for step in ('picks.add(wrong, previous)', 'owner.pick(old,', 'ReadSessionIntent(pickFence, "restore-next")',
+             'actions.composerFor(before)', 'live.remove(failed)', 'assertEquals(batch, live.retryOperation(current, pickFence))',
+             'assertTrue(picks.canPick(current, pickFence))', 'assertFalse(repo.begin(plain))', 'picks.add(files.first(), current)',
+             'picks.remove(picks.project(current).single', 'assertEquals(batch, picks.retryOperation(ComposerState(), pickFence))',
+             'assertFalse(picks.canSend(current, batch))', 'assertFalse(picks.canDispatch(current, null, null))',
+             'picks.add(files.last(), current)', 'assertTrue(picks.canDispatch(current, draft, picks.files()))',
+             'assertFalse(picks.canDispatch(current, draft, picks.files().reversed()))', 'picks.finish(failure, false)',
+             'assertEquals(draft.text, picks.draftText(ComposerState()))'):
+    require(custody, step, "unaccepted attempts cannot pin a draft or release a real partial retry")
+    custody = custody.split(step, 1)[1]
+projection = picker[picker.index("fun project("):picker.index("fun retryOperation(")]
+authoritative = projection[:projection.index("return composer.attachments\n")]
+if any(term in authoritative for term in ("releasedBatch(held)", "retryBatch(held)", "return selections.map")):
+    raise AssertionError("reconciliation must precede local fallback and cannot depend on the held retry state")
+for needle in ("boundBatch(held)", "heldBatch != null", "settled(composer)", "releasedBatch(composer) == null",
+               "boundBatch(composer) == heldBatch", "composer.attachments.map { it.attachmentId }.toSet() == "
+               "held.attachments.map { it.attachmentId }.toSet()"):
+    require(authoritative, needle, "only a complete settled match can replace local rows in repository order")
+rows = UI_TEST[UI_TEST.index("fun settledReadReplacesPartial"):UI_TEST.index("fun reconciledReadSupersedesLocal")]
+for step in ('picks.add(files.last(), before.composer)', 'read("settled", uncertain)',
+             'picks.rememberDisposition(repo.state.composer)', 'actions.composerFor(before)',
+             'assertEquals(uncertain.attachments, rows)', 'assertFalse(picks.canSend(current, batch))',
+             'assertEquals(reordered.attachments, picks.project(reattached))',
+             'assertEquals(uncertain.attachments, local.project(released))'):
+    require(rows, step, "partial retry and completed local delivery project different owners")
+reconciliation = UI_TEST[UI_TEST.index("fun reconciledReadSupersedesLocal"):UI_TEST.index("fun unacceptedPicksCannotPin")]
+for step in ('listOf(file("one"), file("two"))', 'local.canDispatch(released, draft, prepared)',
+             'AttachmentDeliveryResult.Uncertain(', 'repo.apply(uncertain)', 'local.finish(uncertain, false, draft.text)',
+             'assertEquals(original, local.project(ComposerState()))', 'assertEquals(original, local.project(released))',
+             'repo.apply(SessionReadSucceeded(', 'reattached.attachmentsFor(pickFence) === owner',
+             'reattached.composerFor(before)', 'AttachmentDeliveryResult.Confirmed(', 'AttachmentDraftRetention.PRESERVED',
+             'assertFalse(confirmation.clearsDraft(draft))', 'admitted.afterAttachmentSend(confirmation)',
+             'reconciled.attachmentOperations.all { it.remoteReference == null }', 'reconciled.attachments.reversed()',
+             'val current = read(version, reordered)', 'assertEquals(reordered, current)', 'val rows = local.project(current)',
+             'assertEquals(current.attachments, rows)', 'rows.map { it.attachmentId }', 'rows.map { it.remoteReference }',
+             'ComposerAttachmentStatus.CONFIRMED', 'assertEquals(draft.text, local.draftText(current))',
+             'assertFalse(local.canPick(current, pickFence))', 'assertFalse(local.canDispatch(current, draft, prepared))',
+             'assertFalse(local.canDispatch(current, null, null))', 'assertFalse(repo.begin(SendMessageIntent(',
+             'local.project(read("missing-$version"', 'local.project(read("released-$version"',
+             'assertEquals(edit, local.draftText(current))', 'assertTrue(local.project(unmatched).containsAll(original))'):
+    require(reconciliation, step, "local uncertainty reconciles without clearing the draft or allowing replay")
+    reconciliation = reconciliation.split(step, 1)[1]
+rejected = UI_TEST[UI_TEST.index("fun rejectedPickDoesNotOverride"):UI_TEST.index("fun restoredUncertaintyFences")]
+for step in ('listOf(null, "edited", "")', 'picks.add(file("unrelated"), released)', 'assertNull(picks.operation)',
+             'accepted.add(first, released)', 'assertEquals(priorEdit, accepted.editedText)',
+             'assertEquals(edit ?: draft.text, accepted.draftText(ComposerState()))',
+             'assertEquals(edit ?: other.text, accepted.draftText(current))',
+             'assertFalse(accepted.canDispatch(current, draft, accepted.files()))',
+             'actions.composerFor(before)', 'assertEquals(edit ?: other.text, picks.draftText(current))',
+             'assertEquals(edit ?: other.text, live.draftText(current))', 'assertFalse(picks.canSend(current, next))'):
+    require(rejected, step, "rejected picks preserve real edits without shadowing a restored draft")
+require(draft_text, "boundBatch(composer)", "display preserved text independently of retry permission")
+require(draft_text, "!in clearedOperations", "do not recover a cleared operation")
+for needle in ("retryOf == null", "item.status == ComposerAttachmentStatus.READY", "it.conflict === item",
+               "retained == null", "it.conflict ?: it.item"):
+    require(picker, needle, "only a live local conflict can be removed")
+require(admission, "hasAttachmentCustody() && attachmentOwner.coordinator.operation != null", "no plain conflict admission")
+disposition = UI_TEST[UI_TEST.index("fun distinctPreservedDraft"):UI_TEST.index("fun clearanceAllowsAnotherReleasedDraft")]
+for needle in ("AttachmentDeliveryResult.Uncertain", "AttachmentDeliveryResult.Unsupported", "AttachmentDraftRetention.PRESERVED",
+               "live === owner", "assertEquals(edit ?: draft.text, live.draftText(current))", "assertFalse(live.canSend(current, batch))",
+               "localReadyConflictNeedsExplicitRemoval", "assertFalse(repo.begin(plain))", "picks.remove(conflicts.first().copy())",
+               "assertEquals(batch, picks.retryOperation(recreated, pickFence))", "assertTrue(picks.canDispatch(recreated, draft, picks.files()))",
+               "assertFalse(picks.canDispatch(recreated, draft, draft.attachments))"):
+    require(disposition, needle, "recover the retained draft without replay or merging local files")
+restored = UI_TEST[UI_TEST.index("fun clearanceAllowsAnotherReleasedDraft"):UI_TEST.index("fun readAdmittedDuringAttachmentRetry")]
+for needle in ('listOf(null, "", "my edit")', 'assertEquals("", picks.draftText(failed))',
+               'assertEquals("restored", picks.draftText(current))', "picks.add(replacement, current)",
+               "assertEquals(expected, picks.draftText(ComposerState()))", "picks.canDispatch(current, retry, picks.files())"):
+    require(restored, needle, "clearance versus explicit edit across recovery and re-pick")
+require(COORD, "editedText ?: composer.draftText", "empty edit survives recreation")
+require(batch, "draft.text != draftText(composer)", "reject stale text with retained files")
+require(dispatch, "if (request != null || clearDraft) coordinator.finish(result, clearDraft, request?.draft?.text)",
+        "plain and attachment clearance")
+require(COORD, 'if (clearDraft) {\n            if (result is SendSucceeded) recordClearance(result)\n'
+               '            release()\n            editedText = ""\n            justCleared = true', "clear edits only when confirmed")
+for needle in ("held.attachments != composer.attachments", "held.draftText != composer.draftText",
+               "held.attachmentOperations != composer.attachmentOperations", "return held.copy(isSending = read.isSending)",
+               "retryBatch(effective(composer))", "operation in clearedOperations", "takeUnless { it in clearedOperations }",
+               "clearedOperations[delivery.operation] = delivery.identities.map { it.attachmentId }.toSet()",
+               "val batch = releasedBatch(read) ?: return false", "delivery.draftRetention == AttachmentDraftRetention.CLEARED",
+               "clearedOperations[batch] == read.attachments.mapNotNull { it.attachmentId }.toSet()",
+               "if (isClearedFailure(read)) return retained ?: ComposerState()",
+               "retained = null", "justCleared || editedText == null || editedText == text"):
+    require(COORD, needle, "session owner disposition survives later reads")
+require(applied, "delivered.attachments.isEmpty()\n                ) attachmentOwner.coordinator.recordClearance(result)",
+        "record only applied clearance")
+require(PORT, "newerConversation || attachmentOwner.coordinator.isClearedFailure(snapshot.composer)", "protect repository custody")
+merge = PORT[PORT.index("private fun mergeSessionRead("):PORT.index("private fun hasNewerOperation(")]
+require(PORT, "rememberDisposition(initialState.composer)", "seed restored custody")
+require(PORT[PORT.index("currentState = when (result)"):PORT.index("activeOperations -= resultKind(result)")],
+        "rememberDisposition(currentState.composer)", "record only applied dispositions")
+require(merge, "attachmentOwner.coordinator.rejectsRestoration(incoming)", "do not regress an owned disposition")
+require(admission[:admission.index("val owner = OperationOwner")], "blocksReplay(currentState.composer,",
+        "reject plain and typed replay before admission")
+require(picker, "if (releasedBatch(composer) == null) nonReplayable.add(batch)", "remember only non-retryable outcomes")
+restore = picker[picker.index("fun rejectsRestoration("):picker.index("fun blocksReplay(")]
+for step in ("if (releasedBatch(read) != null)", "if (batch in nonReplayable) return true", "val held = retained",
+             "held != null && releasedBatch(held) == batch", "held.attachments.toSet() == read.attachments.toSet()",
+             "retryBatch(read) == null", "return true"):
+    require(restore, step, "stale releases cannot displace a non-replayable or locally held disposition")
+    restore = restore.split(step, 1)[1]
+gate = picker[picker.index("fun canPick("):picker.index("fun canRemove(")]
+for needle in ("if (composer.isSending) return false", "val current = effective(composer)",
+               "fresh(current) || (retryOperation(current, fence) != null && unresolved(current).isNotEmpty())"):
+    require(gate, needle, "a released retry needs an eligible missing selection; fresh batches can grow")
+late = UI_TEST[UI_TEST.index("fun releasedReadStartedAfterSecondFailure"):UI_TEST.index("fun latestPickerWins")]
+for step in ('original.attachments.reversed()', 'InMemoryHermesUiRepository(initial)', 'owner.select(adapter, batch,',
+             'actions.sendDraft(intent, adapter)', 'val first = send(original)', 'retry.attachments.forEach { select(it) }',
+             'val latest = send(retry)', 'first.attachmentOperations.reversed()', 'repo.begin(ReadSessionIntent(',
+             'repo.apply(SessionReadSucceeded(', 'assertEquals(latest, read("late", first.copy()))', 'live === owner',
+             'assertEquals(batch, live.retryOperation(current, pickFence))', 'select(retry.attachments.first())',
+             'read("late-order"', 'select(retry.attachments.last())', 'read("late-text"', 'assertFalse(live.canPick(',
+             'assertTrue(live.canSend(', 'assertTrue(live.canDispatch(current, retry, exact.prepared))',
+             'assertFalse(live.canDispatch(current, retry, exact.prepared.reversed()))', 'live.editedText = "new edit"',
+             'AttachmentDeliveryResult.Uncertain(', 'AttachmentFailureCode.TURN_REJECTED', 'AttachmentDraftRetention.PRESERVED',
+             'assertEquals(settled, read("old-', 'assertFalse(live.canDispatch(latest,', 'assertEquals(2, submitted.size)'):
+    require(late, step, "post-disposition read and exact retry through the reattached repository owner")
+    late = late.split(step, 1)[1]
+require(picker, "takeUnless { it in nonReplayable }", "fence stale released picker requests")
+require(COORD, "if (blocksReplay(read, operation)) return false", "block stale prepared sends")
+fence = UI_TEST[UI_TEST.index("fun restoredUncertaintyFences"):UI_TEST.index("fun distinctPreservedDraft")]
+for needle in ('read("restore", uncertain)', 'read("stale", released.copy())', 'assertEquals(uncertain, current)',
+               'listOf(current, released)', 'assertFalse(owner.canPick(snapshot, pickFence))', 'listOf(plain, typed)',
+               'assertTrue(picks.canDispatch(released, retry, prepared))', 'picks.rememberDisposition(current)',
+               'assertFalse(picks.canDispatch(released, retry, prepared))', 'assertFalse(repo.begin(intent))',
+               'assertEquals(next, owner.retryOperation(other, pickFence))'):
+    require(fence, needle, "fresh owner cannot replay an uncertain batch")
+for needle in ("CAPABILITY_REJECTED", "UPLOAD_REJECTED", "TURN_REJECTED", "ComposerAttachmentStatus.FAILED",
+               "assertEquals(restored, current)", "assertNull(live.retryOperation(current, pickFence))"):
+    require(disposition, needle, "terminal outcomes preserve text without replay")
+for needle in ("activeOperations[OperationKind.SEND]?.let", "matchesActiveSend(send.token) && hasAttachmentCustody()",
+               "composer = if (activeAttachmentSend || newerConversation", "workspace = snapshot.workspace"):
+    require(merge, needle, "keep owned attachment admission without suppressing the read")
+require(PORT, "if (result is SendResult && hasAttachmentCustody()) {\n            lastAttachmentDispositionSequence = ++nextOperationSequence",
+        "sequence the owned attachment disposition")
+require(merge, "lastAttachmentDispositionSequence > readSequence", "protect only overlapping reads")
+require(merge, "omittedAttachmentDraft", "retain repository custody before first re-pick")
+require(merge, "lastPlainClearanceSequence > readSequence", "ignore reads that predate plain clearance")
+require(UI_TEST, 'assertEquals(restoredPlain, read("cleared-failure", failed))', "stale failure cannot overwrite a new plain draft")
+omission = merge[merge.index("val omittedAttachmentDraft"):merge.index("return currentState.copy(")]
+effective = COORD[COORD.index("private fun effective("):COORD.index("private fun retryBatch(")]
+for region, source in ((omission, "incoming"), (effective, "read")):
+    for field in ("attachments.isEmpty()", "attachmentOperations.isEmpty()", "attachmentOperation == null"):
+        require(region, f"{source}.{field}", "never fill partial or conflicting attachment metadata")
+    if "draftText" in region or "editedText" in region:
+        raise AssertionError("text echoes cannot authorize attachment clearance")
+require(omission, "hasAttachmentCustody() && current.attachments.isNotEmpty()", "preserve only an owned batch")
+require(merge, "else if (omittedAttachmentDraft)", "handle omission after active and stale reads")
+echo = UI_TEST[UI_TEST.index("fun delayedTextOnlyEchoCannotRelease"):UI_TEST.index("fun admittedPlainDraftAfterClearance")]
+steps = ('complete("restore", failed)', 'owner.editedText = "first edit"', 'ReadSessionIntent(pickFence, "delayed")',
+         'assertEquals("first edit", echo.draftText)', 'owner.editedText = "latest edit"', 'complete("delayed", echo)',
+         'assertEquals(failed.attachments, owner.project(current))', 'assertEquals("latest edit", owner.draftText(current))',
+         'assertNull(owner.operation)', 'assertTrue(owner.canPick(current, pickFence))', 'assertFalse(repo.begin(plain))',
+         'actions.send(plain)', 'complete("again", echo)', 'assertTrue(picks.canDispatch(echo, retry, picks.files()))')
+for step in steps:
+    require(echo, step, "delayed first edit cannot drop files or admit a plain send")
+    echo = echo.split(step, 1)[1]
+require(admission[:admission.index("val owner = OperationOwner")],
+        "attachmentOwner.coordinator.retryOperation(currentState.composer, intent.fence) != null",
+        "reject plain admission before recording ownership")
+require(plain_text, "if (fresh(composer) && composer.draftText.isNotBlank()) return composer.draftText",
+        "admit authoritative plain draft only after implicit clearance")
+busy = UI_TEST[UI_TEST.index("fun distinctPreservedDraft"):UI_TEST.index("fun localReadyConflictNeeds")]
+for step in ('owner.finish(cleared', 'composer = restored', 'listOf(null, "edited", "")',
+             'ComposerState(isSending = true)', 'ComposerState(isSending = true, activeOperationToken = "busy")',
+             'ComposerState(activeOperationToken = "busy")', 'repo.apply(SessionReadSucceeded(', 'composer = flags.copy(',
+             'HermesChatActionDispatcher(repo, FailingModelPort)', 'attached === owner', 'recreated.composerFor(repo.state)',
+             'restored.copy(isSending = flags.isSending, activeOperationToken = flags.activeOperationToken)',
+             'assertEquals(edit ?: draft.text, attached.draftText(updated))', 'attached.project(updated)',
+             'assertFalse(attached.canSend(updated, batch))', 'assertFalse(attached.canDispatch(updated, null, null))',
+             'attached.draftText(flags.copy(', 'attached.draftText(stale.copy('):
+    require(busy, step, "availability refresh preserves bound text without changing admission")
+    busy = busy.split(step, 1)[1]
+for needle in ('var actionError by remember(state.sessionFence, attachmentCoordinator)',
+               'attachmentCoordinator.pickNotice ?: composerActionNotice(actionError, attachmentState)',
+               'val attachmentState = attachmentCoordinator.project(composer)', 'when (actions.stop(intent))',
+               'actionError = "Stop rejected by the current session state."', 'actionError = "Send deferred:',
+               'actionError = "Send rejected: provider unavailable."'):
+    require(SHELL, needle, "session-scoped action notices and current attachment projection")
+rejection = send.split('HermesChatActionResult.REJECTED ->', 1)[1]
+require(rejection, 'actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState))',
+        "use post-dispatch state rather than the pre-send composition")
+if rejection.count('actionError =') != 1 or 'Send rejected by' in rejection:
+    raise AssertionError("do not persist generic rejection for uncertain delivery")
+for needle in ('val actionError = rejectedSendNotice(draft, before.composer)', 'assertNull(actionError)',
+               'assertEquals(rejection, rejectedSendNotice(draft, released))', 'composerActionNotice(actionError, local.project(',
+               'assertNull(composerActionNotice(actionError, rows))', 'assertEquals(rejection, composerActionNotice(rejection, rows))',
+               'assertEquals(HermesChatActionResult.REJECTED, outcome.action)', 'rejectedSendNotice(send.attachmentSendRequest?.draft,'):
+    require(UI_TEST, needle, "applied uncertainty is not a sticky rejection after reconciliation")
+require(applied, 'draftText = if (result.message.attachmentBindings.isEmpty()) "" else delivered.draftText',
+        "do not re-display a plain draft immediately after success")
+recovery = UI_TEST[UI_TEST.index("fun restoredBatchSurvivesOmittedComposer"):UI_TEST.index("fun consecutivePublicTextSends")]
+for needle in ('read("restore", SessionReadSnapshot(session, composer = failed))', 'read("omitted", SessionReadSnapshot(session,',
+               'read("empty", SessionReadSnapshot(session, composer = ComposerState()))', "assertEquals(failed, repo.state.composer)",
+               "assertEquals(failed.attachments, owner.project(current))", "actions.send(plain)", "assertFalse(repo.begin(plain))",
+               "owner.pick(batch,", "fun admittedPlainDraftAfterClearance", 'listOf(null, "changed", "")',
+               'assertEquals(edit ?: "new draft", text)', "actions.send(stale)", 'assertEquals("", owner.draftText(repo.state.composer))'):
+    require(recovery, needle, "repository restoration and dispatch through the same session owner")
+overlap = UI_TEST[UI_TEST.index("fun lateReadCannotRollBackAnEditedOrReorderedRetry"):UI_TEST.index("fun latestPickerWins")]
+for needle in ('original.copy(text = "edited")', "original.attachments.reversed()", 'ReadSessionIntent(pickFence, "overlap")',
+               "repo.apply(secondFailure)", "picks.finish(secondFailure, false)", "composer = failed.copy()",
+               "assertEquals(snapshot.workspace, repo.state.workspace)", "assertEquals(latest, current)",
+               "assertTrue(picks.canPick(current, pickFence))", "assertFalse(picks.canSend(current, batch))",
+               "assertFalse(picks.canDispatch(current, original, prepared))", "assertTrue(picks.canDispatch(current, draft, prepared))",
+               'val later = latest.copy(draftText = "later")', "assertEquals(later, repo.state.composer)",
+               "assertFalse(picks.canDispatch(repo.state.composer, draft, prepared))"):
+    require(overlap, needle, "released retry fails again before stale read returns")
+retry = UI_TEST[UI_TEST.index("fun readAdmittedDuringAttachmentRetry"):UI_TEST.index("fun latestPickerWins")]
+for needle in ('repo.begin(ReadSessionIntent(pickFence, "during-retry"))', "if (readFirst)",
+               "assertEquals(uploading, repo.state.composer)", "assertTrue(owner.isClearedFailure(failed))",
+               "if (!readFirst) applyRead()", "actions.send(SendMessageIntent(", "owner.pick(next,"):
+    require(retry, needle, "both retry/read completion orders")
+composer = SHELL[SHELL.index("private fun Composer("):SHELL.index("private fun ActionButton(")]
+region, controls = composer.split("\n        Row(", 1)
+for needle in ("minOf(120.dp, maxHeight / 4)", "LazyColumn(", ".heightIn(max = listLimit)",
+               "items(attachmentState) { attachment ->", "attachment.filename.take(96)", "maxLines = 2",
+               "TextOverflow.Ellipsis", "attachment.status.name.lowercase()", "if (canRemove(attachment))",
+               "hermes-chat-attachment-${attachment.selectionId}", "hermes-chat-remove-${attachment.selectionId}",
+               "onClick = { onRemove(attachment) }"):
+    require(region, needle, "bounded scrolling attachment rows with removal")
+for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
+    require(controls, needle, "composer controls outside the attachment list")
+require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
+require(SHELL, "onDraftChanged = {\n                attachmentCoordinator.editedText = it", "user owns text edits")
+if SHELL.count("editedText") != 1 or "editedText" in send or "editedText" in HOST:
+    raise AssertionError("Send must not promote submitted text to an edit, even when deferred or rejected")
+if dispatch.count("coordinator.finish(") != 1 or dispatch.index("coordinator.finish(") < dispatch.index("repository.apply(result)"):
+    raise AssertionError("only finalize admitted text after result application")
+finish = COORD[COORD.index("fun finish("):COORD.index("internal fun SendResult.clearsDraft")]
+require(finish, "retained = ComposerState(\n            draftText = admittedText ?: ", "bind exact text to retained files")
+if "editedText =" in finish.split("pickNotice = null", 1)[1] or "localText =" in finish:
+    raise AssertionError("non-clearing delivery cannot replace explicit edits")
+ownership = UI_TEST[UI_TEST.index("fun admittedTextSurvives"):UI_TEST.index("fun admittedPlainDraftAfterClearance")]
+for step in ('picks.finish(failure, false, submitted.text)', 'assertEquals(edit, picks.editedText)',
+             'assertEquals(batch, picks.retryOperation(released, pickFence))', 'fun attachmentDispatchDoesNotShadow',
+             'owner.select(adapter, batch,', 'actions.sendDraft(send, null)', 'actions.sendDraft(intent("stale"), adapter)',
+             'assertEquals(0, sends)', 'val outcome = actions.sendDraft(send, adapter)', 'assertEquals(1, sends)',
+             'assertFalse(outcome.clearDraft)', 'assertEquals(ComposerAttachmentStatus.UNCERTAIN,',
+             'assertEquals(prior, owner.editedText)', 'read("omitted", ComposerState())', 'assertTrue(held === owner)',
+             'assertEquals(send.text, held.draftText(ComposerState()))', 'if (edit == "") held.editedText = ""',
+             'read("next", terminal)', 'val reattached = HermesChatActionDispatcher(repo, FailingModelPort)',
+             'assertEquals(terminal, current)', 'assertEquals(edit ?: other.text, live.draftText(current))',
+             'reattached.sendDraft(send, adapter)', 'assertEquals(1, sends)'):
+    require(ownership, step, "dispatch retains the admitted draft without shadowing a later binding")
+    ownership = ownership.split(step, 1)[1]
+for needle in ("sameSessionReadsCannotLoseReleasedBatchOrReplayUncertainRetry", "consecutivePublicTextSendsRespectExplicitEditsAndPendingPicks",
+               "clearedRetryRejectsStaleCustodyButAllowsPlainSendAndNewPick", "latestPickerWinsInBothCallbackOrdersWithinOneBatch",
+               'assertEquals(ComposerState(), read("stale", failed.copy()))', 'actions.send(SendMessageIntent(pickFence, "plain", "next"))',
+               "assertTrue(picks.canSend(refresh, next))", "if (oldFirst) assertFalse(pending.consume(old))", "assertTrue(pending.consume(latest))",
+               'read("old", failed.copy())', "assertTrue(picks.canDispatch(empty, draft, picks.files()))",
+               "assertFalse(picks.canDispatch(stale, draft, picks.files()))", 'error("confirmed replay")'):
+    require(UI_TEST, needle, "owner read and dispatcher regressions")
+if "firstOrNull" in send or "localDraft" in SHELL or send.index("if (outcome.clearDraft)") > send.index("pendingPick.cancel()"):
+    raise AssertionError("do not drop selections or clear based on APPLIED alone")
+for needle in ("remoteReference", "currentOperationAttachmentBindingIsAccepted",
+               "preSendCustodySurvivesDispatcherRecreationButNotOwnerOrGenerationChange",
+               "firstSendUsesReadyBatchWithoutCompositionTokenOrAdmittedSnapshot",
+               "dispatchRequiresTheEntireLivePreparedBatchBeforeAdmission",
+               "composeSendProjectsEveryReceiptAndRequiresExactClearedDelivery",
+               "retainedSelectionsBlockPlainSendAndSessionReplacementInvalidatesPicker",
+               "differentUrisWithDuplicateBytesKeepFirstReadySelection", "uncertainDraftSurvivesRecreationWithoutReplay",
+               "invalidPickCanBeRemovedWithoutLosingReplacementOrText",
+               "unsupportedDeliverySurvivesRecreationWithoutRepickOrSend",
+               "unsupportedPreparationAllowsRemovalOrSameUriRetry",
+               "cachedDeliveryRejectionsCannotBeRepickedOrResent", "picks.canDispatch(refresh, retry, picks.files())",
+               "assertFalse(picks.canDispatch(changed, retry, picks.files()))",
+               "rejectedBatchIgnoresExtraPicksAndConfirmedRetryStaysClearedAfterRecreation",
+               "ordinaryTextDispatchClearsTheLocalDraft"):
+    require(UI_TEST, needle, "typed UI attachment contract")
+for needle in ("AttachmentDeliveryClaim.Existing", "AttachmentDeliveryState.CONFIRMED", "AttachmentDeliveryState.UNCERTAIN"):
+    require(ATTACH, needle, "adapter custody contract")
+if "ACTION_OPEN_DOCUMENT" in (HOST + SHELL + COORD) or "ContentResolver" in (HOST + SHELL + COORD):
+    raise AssertionError("Compose layer must use the typed picker seam, not platform picker/runtime calls")
+if any(call in HOST + SHELL + COORD for call in (".deliver(", ".upload(", "submitTurn(")) or ".send(" in callback:
+    raise AssertionError("no direct transport or picker submission")
+
+print("ISSUE41_STATIC_OK prepare_only_picker all_ready_send native_owner confirmed_cleared_retention session_fence")
