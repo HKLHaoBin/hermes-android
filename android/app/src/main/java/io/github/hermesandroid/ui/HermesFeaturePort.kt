@@ -711,7 +711,8 @@ class InMemoryHermesUiRepository(
             composer.attachments.isNotEmpty() || turn.assistant.id != slot.assistantId
         ) return false
         if (stop != null && (activeOperations[OperationKind.STOP]?.request !== stop ||
-                stop.targetOperationToken != send.token || stopTargetOperationToken != send.token)) return false
+                stopTargetOperationToken != send.token ||
+                (stop.targetOperationToken != null && stop.targetOperationToken != send.token))) return false
 
         val history = currentState.messages
         val first = projected == null

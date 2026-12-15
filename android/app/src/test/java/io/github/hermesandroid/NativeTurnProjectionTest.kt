@@ -132,6 +132,30 @@ class NativeTurnProjectionTest {
         assertEquals(4, changes)
     }
 
+    @Test fun defaultTargetStopUsesOnlyTheExactAdmittedRequest() = with(Fixture()) {
+        val binding = start()
+        val previous = StopIntent(fence, "previous")
+        assertTrue(repo.begin(previous))
+        val stop = StopIntent(fence, "stop")
+        assertTrue(repo.begin(stop))
+        val running = repo.state
+        assertEquals(SessionStatus.RUNNING, running.session?.status)
+        val mismatch = StopIntent(fence, "wrong", "other-send")
+        assertFalse(repo.begin(mismatch))
+        binding.stopUncertain(mismatch)
+        binding.stopUncertain(previous)
+        binding.stopUncertain(stop.copy())
+        assertEquals(ApplyResult.REJECTED, repo.apply(StopSucceeded(fence, "stop", true)))
+        assertSame(running, repo.state)
+
+        binding.stopUncertain(stop)
+        assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+        assertTrue(repo.state.composer.isSending)
+        assertEquals(intent.operationToken, repo.state.composer.activeOperationToken)
+        assertEquals(intent.text, repo.state.composer.draftText)
+        binding.close()
+    }
+
     @Test fun uncertainStopSticksUntilMatchingEnd() {
         for (event in listOf(NativeTurnEvent.Interrupted, NativeTurnEvent.Failed, NativeTurnEvent.Completed())) {
             with(Fixture()) {

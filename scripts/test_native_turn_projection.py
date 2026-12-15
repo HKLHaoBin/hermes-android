@@ -49,6 +49,22 @@ class ProjectionContract(unittest.TestCase):
         self.assertIn('val newerConversation = projected != null ||', PORT)
         self.assertIn('detachTurn(slot)', hook.split('if (!turn.running)', 1)[1])
 
+    def test_default_target_stop_uses_captured_send_and_exact_request(self):
+        begin = PORT.split('override fun begin(', 1)[1].split('override fun apply(', 1)[0]
+        self.assertIn('stopTargetOperationToken = intent.targetOperationToken ?: currentSend', begin)
+        hook = PORT.split('internal fun projectTurn(', 1)[1].split('val history =', 1)[0]
+        self.assertIn('activeOperations[OperationKind.STOP]?.request !== stop', hook)
+        self.assertIn('stopTargetOperationToken != send.token', hook)
+        self.assertIn('stop.targetOperationToken != null && stop.targetOperationToken != send.token', hook)
+        case = TEST.split('fun defaultTargetStopUsesOnlyTheExactAdmittedRequest()', 1)[1].split('@Test', 1)[0]
+        for step in ('val binding = start()', 'repo.begin(previous)', 'val stop = StopIntent(fence, "stop")',
+                     'assertTrue(repo.begin(stop))', 'assertFalse(repo.begin(mismatch))',
+                     'binding.stopUncertain(mismatch)', 'binding.stopUncertain(previous)',
+                     'binding.stopUncertain(stop.copy())', 'assertSame(running, repo.state)',
+                     'binding.stopUncertain(stop)', 'assertEquals(SessionStatus.STOPPING,'):
+            self.assertIn(step, case)
+            case = case.split(step, 1)[1]
+
     def test_detach_retires_only_the_matching_stop(self):
         detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
         self.assertIn('if (projected !== slot) return', detach)
