@@ -358,7 +358,23 @@ class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
 ) : ConditionalSessionRepository, ModelInventoryRepository {
     private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
-    private data class OperationOwner(val token: String, val sequence: Long)
+    private data class OperationOwner(
+        val token: String,
+        val sequence: Long,
+        val request: HermesFeatureIntent?,
+        // Local detach ends observation, not the claim on this particular SEND.
+        val projectionClaimed: Boolean = false,
+    )
+
+    internal class TurnSlot(
+        val intent: SendMessageIntent,
+        val owner: NativeTurnOwner,
+        val userId: String,
+        val assistantId: String,
+        val enqueueClose: () -> Unit,
+    )
+
+    private var projected: TurnSlot? = null
 
     private var nextGeneration = initialState.session?.generation ?: -1L
     private var currentState = initialState
@@ -373,6 +389,16 @@ class InMemoryHermesUiRepository(
     // neither a refresh nor a confirmation may take READ ownership or reorder unrelated errors.
     private var inventorySequence: Long? = null
     private val confirmedAt = mutableMapOf<OperationKind, Long>()
+
+    // Removing a STOP owner does not recall its in-flight result. Keep unresolved tokens
+    // until generic settlement or a new session fence. Share capacity across all tokens;
+    // only reuse of an unresolved token requires the exact projected request.
+    private val unresolvedStops = mutableSetOf<String>()
+    private var genericStopAllowed = false
+
+    private companion object {
+        const val MAX_UNRESOLVED_STOPS = 8192
+    }
 
     @get:Synchronized
     override val state: HermesUiState
@@ -486,6 +512,8 @@ class InMemoryHermesUiRepository(
         refresh = null
         inventorySequence = null
         confirmedAt.clear()
+        projected?.enqueueClose?.invoke()
+        projected = null
         attachmentOwner.coordinator.release()
         attachmentOwner = custody
         nextOperationSequence = 0L
@@ -543,13 +571,36 @@ class InMemoryHermesUiRepository(
         if (intent is StopIntent) {
             val currentSend = currentState.composer.activeOperationToken
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
+            // Session rotation clears the sequence map. Reset lazily on the first admitted STOP.
+            if (OperationKind.STOP !in lastOperationSequence) unresolvedStops.clear()
+            // Do not displace the current owner or forget an outstanding request to make room.
+            if (unresolvedStops.size >= MAX_UNRESOLVED_STOPS && intent.operationToken !in unresolvedStops) {
+                return false
+            }
+            genericStopAllowed = unresolvedStops.add(intent.operationToken)
             stopTargetOperationToken = intent.targetOperationToken ?: currentSend
         }
-        val owner = OperationOwner(intent.operationToken, ++nextOperationSequence)
+        // No earlier STOP can belong to this newly admitted send, even when a failed
+        // send already released its owner and the retry reuses its token.
+        if (intent is SendMessageIntent) {
+            activeOperations -= OperationKind.STOP
+            stopTargetOperationToken = null
+        }
+        // Keep exact request identity only for plain sends and stops, never prepared files.
+        val request = when {
+            intent is StopIntent -> intent
+            intent is SendMessageIntent && intent.attachmentOperation == null && intent.attachmentSendRequest == null -> intent
+            else -> null
+        }
+        val owner = OperationOwner(intent.operationToken, ++nextOperationSequence, request)
         activeOperations += kind to owner
         lastOperationSequence += kind to owner.sequence
         if (conflictsWithInventory(kind)) refresh = null
         if (intent is SendMessageIntent) {
+            projected?.let { previous ->
+                previous.enqueueClose()
+                projected = null
+            }
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null
             currentState = currentState.copy(
@@ -583,6 +634,10 @@ class InMemoryHermesUiRepository(
     @Synchronized
     override fun apply(result: HermesFeatureResult): ApplyResult {
         if (!isCurrent(result.fence)) return ApplyResult.STALE_SESSION
+        // Generic results carry reusable tokens, not the exact requests owned by the projection.
+        if (projected != null && (result is SendResult || result is StopResult)) {
+            return ApplyResult.REJECTED
+        }
         if (!owns(result)) {
             return ApplyResult.REJECTED
         }
@@ -723,15 +778,102 @@ class InMemoryHermesUiRepository(
             }
         }
         activeOperations -= resultKind(result)
-        if (result is StopResult) stopTargetOperationToken = null
+        if (result is StopResult) {
+            unresolvedStops.remove(result.operationToken)
+            stopTargetOperationToken = null
+        }
         val providerUnsupportedResult = result is ThinkingLengthFailed &&
             result.error.code == HermesErrorCode.UNSUPPORTED
         return if (providerUnsupportedResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED
     }
 
+    /** Called on the shared repository monitor. One claim per begin, even after local detach. */
+    internal fun projectTurn(
+        slot: TurnSlot,
+        turn: NativeTurn,
+        ownsDraft: Boolean,
+        stop: StopIntent? = null,
+        claim: Boolean = false,
+    ): Boolean {
+        val send = activeOperations[OperationKind.SEND] ?: return false
+        val intent = slot.intent
+        val session = currentState.session ?: return false
+        val composer = currentState.composer
+        if (turn.owner != slot.owner || turn.owner.fence != session.fence || intent.fence != session.fence ||
+            turn.owner.operationToken != send.token || intent.operationToken != send.token ||
+            !composer.isSending || !matchesActiveSend(send.token) || hasAttachmentCustody() ||
+            composer.attachments.isNotEmpty() || turn.assistant.id != slot.assistantId
+        ) return false
+        if (stop != null && (activeOperations[OperationKind.STOP]?.request !== stop ||
+                stopTargetOperationToken != send.token ||
+                (stop.targetOperationToken != null && stop.targetOperationToken != send.token))) return false
+
+        val history = currentState.messages
+        val first = projected == null
+        if (first != claim) return false
+        val messages = if (first) {
+            if (send.request !== intent || !turn.running || stop != null ||
+                attachmentOwner.coordinator.operation != null ||
+                history.any { it.id == slot.userId || it.id == slot.assistantId }
+            ) return false
+            activeOperations += OperationKind.SEND to send.copy(request = null, projectionClaimed = true)
+            projected = slot
+            history + MessageState(slot.userId, MessageRole.USER, intent.text) + turn.assistant
+        } else {
+            if (projected !== slot || history.lastOrNull()?.id != slot.assistantId) return false
+            history.dropLast(1) + turn.assistant
+        }
+        val complete = turn.assistant.status == MessageStatus.COMPLETE
+        val failed = turn.assistant.status == MessageStatus.FAILED
+        val draft = when {
+            !ownsDraft || attachmentOwner.coordinator.operation != null -> composer.draftText
+            first -> intent.text
+            complete && composer.draftText == intent.text -> ""
+            else -> composer.draftText
+        }
+        currentState = currentState.copy(
+            messages = messages,
+            session = session.copy(status = turn.sessionStatus, running = turn.running),
+            composer = composer.copy(
+                draftText = draft,
+                isSending = turn.running,
+                activeOperationToken = send.token.takeIf { turn.running },
+                error = if (failed) "Reply stream failed." else composer.error,
+            ),
+        )
+        if (!turn.running) {
+            detachTurn(slot)
+            activeOperations -= OperationKind.SEND
+        }
+        return true
+    }
+
+    internal fun detachTurn(slot: TurnSlot) {
+        if (projected !== slot) return
+        projected = null
+        if (stopTargetOperationToken == slot.owner.operationToken) {
+            activeOperations -= OperationKind.STOP
+            stopTargetOperationToken = null
+        }
+        // Fence overlapping reads on both local close and terminal delivery. Only a
+        // terminal turn retires SEND; a later explicit read can reconcile local close.
+        val boundary = ++nextOperationSequence
+        lastOperationSequence += OperationKind.SEND to boundary
+    }
+
     private fun owns(result: HermesFeatureResult): Boolean {
-        if (activeOperations[resultKind(result)]?.token != result.operationToken) return false
-        if (result is SendResult && !matchesActiveSend(result.operationToken)) return false
+        val owner = activeOperations[resultKind(result)] ?: return false
+        if (owner.token != result.operationToken) return false
+        if (result is StopResult && !genericStopAllowed) return false
+        // A fresh STOP can still target a claimed SEND after its reader detaches.
+        if (result is StopResult) {
+            val send = activeOperations[OperationKind.SEND]
+            if (send?.projectionClaimed == true &&
+                (send.token == stopTargetOperationToken ||
+                    (stopTargetOperationToken == null && currentState.session?.running == true))
+            ) return false
+        }
+        if (result is SendResult && (owner.projectionClaimed || !matchesActiveSend(result.operationToken))) return false
         return result !is StopResult || stopTargetOperationToken == currentState.composer.activeOperationToken
     }
 
@@ -764,7 +906,7 @@ class InMemoryHermesUiRepository(
 
     private fun mergeSessionRead(snapshot: SessionReadSnapshot, readSequence: Long): HermesUiState {
         fun newer(kind: OperationKind) = (lastOperationSequence[kind] ?: -1L) > readSequence
-        val newerConversation = newer(OperationKind.SEND) || newer(OperationKind.STOP)
+        val newerConversation = projected != null || newer(OperationKind.SEND) || newer(OperationKind.STOP)
         // A read can start after admission but before the send records its disposition.
         val activeAttachmentSend = activeOperations[OperationKind.SEND]?.let { send ->
             matchesActiveSend(send.token) && hasAttachmentCustody()
@@ -795,9 +937,29 @@ class InMemoryHermesUiRepository(
             } else if (omittedAttachmentDraft) {
                 // Refresh send availability without replacing the submitted text or ordered bindings.
                 current.copy(isSending = incoming.isSending, activeOperationToken = incoming.activeOperationToken)
-            } else incoming,
+            } else {
+                reconcileDetachedSend(snapshot, readSequence)
+                incoming
+            },
             lastError = if (newerConversation || newer(OperationKind.MODEL) || newer(OperationKind.DEFAULT) || newer(OperationKind.THINKING)) currentState.lastError else null,
         )
+    }
+
+    // Only reached when a fresh history read replaces the composer, not on a protected fallback.
+    private fun reconcileDetachedSend(snapshot: SessionReadSnapshot, readSequence: Long) {
+        val send = activeOperations[OperationKind.SEND] ?: return
+        if (!send.projectionClaimed || send.sequence >= readSequence) return
+        val target = snapshot.composer.activeOperationToken
+        if (target == send.token) return
+        // Native history can report a running turn without identifying its operation.
+        if (target == null && (snapshot.composer.isSending || snapshot.session.running ||
+                snapshot.session.status == SessionStatus.RUNNING || snapshot.session.status == SessionStatus.STOPPING)
+        ) return
+        activeOperations -= OperationKind.SEND
+        if (stopTargetOperationToken == send.token) {
+            activeOperations -= OperationKind.STOP
+            stopTargetOperationToken = null
+        }
     }
 
     private fun hasNewerOperation(readSequence: Long): Boolean =
