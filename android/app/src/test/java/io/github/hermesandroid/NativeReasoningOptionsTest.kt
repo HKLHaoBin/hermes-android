@@ -105,6 +105,23 @@ class NativeReasoningOptionsTest {
         val late = NativeReasoningOptions.project(switched, second, status())
         assertEquals(Current.Unavailable, late.current)
         assertEquals(base.availableModels, late.inventory.availableModels)
+
+        val independent = previous.copy(currentModel = other.ref)
+        val stale = NativeReasoningOptions.project(independent, second, status("low"))
+        assertEquals(independent.copy(availableModels = base.availableModels), stale.inventory)
+        assertEquals(setOf(MEDIUM), stale.inventory.availableModels.last().supportedThinkingLengths)
+        assertEquals(Current.Unavailable, stale.current)
+        assertTrue(stale.choices.isEmpty())
+        assertFalse(stale.canClear)
+        assertNull(NativeReasoningOptions.resolve(other.ref, stale, MEDIUM))
+        assertNull(NativeReasoningOptions.resolve(second, stale, SHORT))
+
+        val noEfforts = status("", emptyList<String>()) + ("supports_reasoning_effort" to false)
+        val unsupported = NativeReasoningOptions.project(independent, other.ref, noEfforts)
+        assertTrue(unsupported.inventory.availableModels.last().supportedThinkingLengths.isEmpty())
+        assertEquals(Current.Unavailable, unsupported.current)
+        assertNull(NativeReasoningOptions.resolve(other.ref, unsupported, MEDIUM))
+
         val fresh = NativeReasoningOptions.project(switched, first, status("medium", listOf("medium")))
         assertEquals(setOf(MEDIUM), fresh.inventory.availableModels[0].supportedThinkingLengths)
         assertEquals(base.availableModels.drop(1), fresh.inventory.availableModels.drop(1))

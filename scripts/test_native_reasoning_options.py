@@ -35,6 +35,24 @@ class NativeReasoningOptionsSourceTest(unittest.TestCase):
             self.assertIn(marker, source)
         self.assertNotRegex(source, r"supports_thinking_toggle|show_reasoning|java\.(?:io|net)\.|\bandroidx?\.")
 
+    def test_late_reply_preserves_independent_selection_fixture(self):
+        source = kotlin(SRC / "main" / PACKAGE / "NativeReasoningOptions.kt")
+        self.assertIn("requested == selected && option.ref == selected -> choices", source)
+        self.assertIn("prior is ProjectedChoices -> emptySet()", source)
+        tests = kotlin(SRC / "test" / PACKAGE / "NativeReasoningOptionsTest.kt")
+        body = tests.partition("fun modelChangeDropsOldEnrichmentEvenOnLateReply() {")[2].partition("\n    }")[0]
+        for marker in (
+            "val independent = previous.copy(currentModel = other.ref)",
+            "val stale = NativeReasoningOptions.project(independent, second,",
+            "assertEquals(independent.copy(availableModels = base.availableModels), stale.inventory)",
+            "assertEquals(setOf(MEDIUM), stale.inventory.availableModels.last().supportedThinkingLengths)",
+            "assertTrue(stale.choices.isEmpty())",
+            "assertNull(NativeReasoningOptions.resolve(other.ref, stale, MEDIUM))",
+            "val unsupported = NativeReasoningOptions.project(independent, other.ref,",
+            "assertTrue(unsupported.inventory.availableModels.last().supportedThinkingLengths.isEmpty())",
+        ):
+            self.assertIn(marker, body)
+
     def test_kotlin_cases_exercise_the_production_api(self):
         tests = kotlin(SRC / "test" / PACKAGE / "NativeReasoningOptionsTest.kt")
         self.assertNotRegex(tests, r"\b(?:object|class|val|typealias)\s+NativeReasoningOptions\b")

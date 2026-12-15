@@ -64,7 +64,8 @@ internal object NativeReasoningOptions {
         val options = inventory.availableModels.map { option ->
             val prior = option.supportedThinkingLengths
             val next = when {
-                option.ref == selected -> choices
+                // Only a reply for the selection can replace its independent capabilities.
+                requested == selected && option.ref == selected -> choices
                 prior is ProjectedChoices -> emptySet()
                 else -> Collections.unmodifiableSet(prior.toSet())
             }
