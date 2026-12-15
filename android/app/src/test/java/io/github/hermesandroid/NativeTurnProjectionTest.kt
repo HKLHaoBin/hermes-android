@@ -313,6 +313,57 @@ class NativeTurnProjectionTest {
         assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(rotated, "first", stopped = true)))
     }
 
+    @Test fun freshThirtyThirdCollidingStopSettlesBeforeReplacement() {
+        for (stopped in listOf(true, false, null)) with(Fixture()) {
+            assertTrue(repo.begin(intent))
+            // Distinct tokens with the same low hash byte as stop-A.
+            fun token(index: Int) = "stop-" + ('A'.code + (index shl 8)).toChar()
+            repeat(32) { assertTrue(repo.begin(StopIntent(fence, token(it), intent.operationToken))) }
+            val fresh = token(32)
+            val failure = HermesFeatureError(HermesErrorCode.FAILED, "stop failed")
+            val result = if (stopped == null) StopFailed(fence, fresh, failure)
+                else StopSucceeded(fence, fresh, stopped)
+            assertTrue(repo.begin(StopIntent(fence, fresh, intent.operationToken)))
+            assertEquals(ApplyResult.APPLIED, repo.apply(result))
+            assertEquals(ApplyResult.REJECTED, repo.apply(result))
+            if (stopped == true) {
+                assertFalse(repo.state.composer.isSending)
+                assertNull(repo.state.composer.activeOperationToken)
+                assertTrue(repo.begin(intent.copy()))
+            } else {
+                assertTrue(repo.state.composer.isSending)
+                assertEquals(intent.operationToken, repo.state.composer.activeOperationToken)
+                assertEquals(if (stopped == null) failure else null, repo.state.lastError)
+                assertFalse(repo.begin(intent.copy()))
+            }
+        }
+    }
+
+    @Test fun fullStopHistoryRejectsOnlyNewTokensWithoutDisplacingCurrentOwner() = with(Fixture()) {
+        assertTrue(repo.begin(intent))
+        val first = StopIntent(fence, "stop-0", intent.operationToken)
+        repeat(8192) { assertTrue(repo.begin(first.copy(operationToken = "stop-$it"))) }
+        val overflow = first.copy(operationToken = "overflow")
+        val pending = repo.state
+        assertFalse(repo.begin(overflow))
+        assertSame(pending, repo.state)
+        assertEquals(ApplyResult.REJECTED, repo.apply(StopSucceeded(fence, "overflow", stopped = true)))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "stop-8191", stopped = false)))
+        assertTrue(repo.begin(overflow))
+        assertEquals(ApplyResult.APPLIED, repo.apply(StopSucceeded(fence, "overflow", stopped = false)))
+        assertTrue(repo.begin(first.copy(operationToken = "refill")))
+        val reused = first.copy()
+        assertTrue(repo.begin(reused))
+        assertFalse(repo.begin(overflow.copy()))
+        assertEquals(ApplyResult.REJECTED, repo.apply(StopSucceeded(fence, first.operationToken, stopped = true)))
+        val binding = requireNotNull(bind())
+        binding.stopUncertain(first)
+        assertEquals(SessionStatus.RUNNING, repo.state.session?.status)
+        binding.stopUncertain(reused)
+        assertEquals(SessionStatus.STOPPING, repo.state.session?.status)
+        binding.close()
+    }
+
     @Test fun fullStopBucketDoesNotEvictAnOlderRequestOrBlockOtherBuckets() = with(Fixture()) {
         assertTrue(repo.begin(intent))
         val first = StopIntent(fence, "stop-A", intent.operationToken)

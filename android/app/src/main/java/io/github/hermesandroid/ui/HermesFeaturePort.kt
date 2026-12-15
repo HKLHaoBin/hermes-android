@@ -364,17 +364,14 @@ class InMemoryHermesUiRepository(
     private var stopTargetOperationToken: String? = null
 
     // Removing a STOP owner does not recall its in-flight result. Keep unresolved tokens
-    // until generic settlement or a new session fence. Never evict a possibly live token:
-    // a full bucket requires exact requests, without disabling unrelated buckets.
-    private val unresolvedStops = mutableMapOf<Int, MutableSet<String>>()
+    // until generic settlement or a new session fence. Share capacity across all tokens;
+    // only reuse of an unresolved token requires the exact projected request.
+    private val unresolvedStops = mutableSetOf<String>()
     private var genericStopAllowed = false
 
     private companion object {
-        const val MAX_STOPS_PER_BUCKET = 32
+        const val MAX_UNRESOLVED_STOPS = 8192
     }
-
-    private fun stopBucket(token: String): MutableSet<String> =
-        unresolvedStops.getOrPut(token.hashCode() and 0xff) { mutableSetOf() }
 
     override val state: HermesUiState
         get() = currentState
@@ -488,8 +485,11 @@ class InMemoryHermesUiRepository(
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
             // Session rotation clears the sequence map. Reset lazily on the first admitted STOP.
             if (OperationKind.STOP !in lastOperationSequence) unresolvedStops.clear()
-            val bucket = stopBucket(intent.operationToken)
-            genericStopAllowed = bucket.size < MAX_STOPS_PER_BUCKET && bucket.add(intent.operationToken)
+            // Do not displace the current owner or forget an outstanding request to make room.
+            if (unresolvedStops.size >= MAX_UNRESOLVED_STOPS && intent.operationToken !in unresolvedStops) {
+                return false
+            }
+            genericStopAllowed = unresolvedStops.add(intent.operationToken)
             stopTargetOperationToken = intent.targetOperationToken ?: currentSend
         }
         // No earlier STOP can belong to this newly admitted send, even when a failed
@@ -685,7 +685,7 @@ class InMemoryHermesUiRepository(
         }
         activeOperations -= resultKind(result)
         if (result is StopResult) {
-            stopBucket(result.operationToken).remove(result.operationToken)
+            unresolvedStops.remove(result.operationToken)
             stopTargetOperationToken = null
         }
         val providerUnsupportedResult = result is ThinkingLengthFailed &&

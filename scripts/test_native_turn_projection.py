@@ -110,15 +110,14 @@ class ProjectionContract(unittest.TestCase):
 
     def test_prebind_stop_reuse_requires_exact_request(self):
         begin = PORT.split('override fun begin(', 1)[1].split('override fun apply(', 1)[0]
-        admitted = begin.rsplit('return false', 1)[1].split('val owner = OperationOwner', 1)[0]
-        self.assertIn('if (OperationKind.STOP !in lastOperationSequence) unresolvedStops.clear()', admitted)
-        self.assertIn('val bucket = stopBucket(intent.operationToken)', admitted)
-        self.assertIn('genericStopAllowed = bucket.size < MAX_STOPS_PER_BUCKET && bucket.add(intent.operationToken)', admitted)
+        stop = begin.split('if (intent is StopIntent) {', 1)[1].split('\n        }', 1)[0]
+        self.assertIn('if (OperationKind.STOP !in lastOperationSequence) unresolvedStops.clear()', stop)
+        self.assertEqual(1, PORT.count('unresolvedStops.clear()'))
         owns = PORT.split('private fun owns(result:', 1)[1].split('private fun resultKind(', 1)[0]
         self.assertIn('if (result is StopResult && !genericStopAllowed) return false', owns)
         self.assertIn('stopTargetOperationToken == currentState.composer.activeOperationToken', owns)
         self.assertEqual(1, PORT.count('remove(result.operationToken)'))
-        self.assertIn('stopBucket(result.operationToken).remove(result.operationToken)', PORT)
+
         case = TEST.split('fun reusedStopBeforeRetryBindRejectsAllGenericOutcomes()', 1)[1].split('@Test', 1)[0]
         for step in ('repo.begin(oldStop)', 'repo.apply(SendFailed(', 'repo.begin(retry)',
                      'val currentStop = oldStop.copy()', 'repo.begin(currentStop)',
@@ -132,9 +131,30 @@ class ProjectionContract(unittest.TestCase):
             self.assertIn(step, case)
             case = case.split(step, 1)[1]
         self.assertIn('unrelatedStopSettlesWithoutForgettingAnOutstandingToken', TEST)
-        self.assertIn('MAX_STOPS_PER_BUCKET = 32', PORT)
-        self.assertIn('unresolvedStops.getOrPut(token.hashCode() and 0xff)', PORT)
         self.assertIn('fullStopBucketDoesNotEvictAnOlderRequestOrBlockOtherBuckets', TEST)
+
+    def test_fresh_colliding_stop_settles_and_global_capacity_rejects_before_publication(self):
+        case = TEST.split('fun freshThirtyThirdCollidingStopSettlesBeforeReplacement()', 1)[1].split('@Test', 1)[0]
+        for step in ('listOf(true, false, null)', 'index shl 8', 'repeat(32)', 'val fresh = token(32)',
+                     'StopFailed(fence, fresh, failure)', 'StopSucceeded(fence, fresh, stopped)',
+                     'repo.begin(StopIntent(fence, fresh, intent.operationToken))',
+                     'ApplyResult.APPLIED, repo.apply(result)', 'ApplyResult.REJECTED, repo.apply(result)',
+                     'assertFalse(repo.state.composer.isSending)', 'assertTrue(repo.begin(intent.copy()))'):
+            self.assertIn(step, case)
+            case = case.split(step, 1)[1]
+        self.assertIn('fullStopHistoryRejectsOnlyNewTokensWithoutDisplacingCurrentOwner', TEST)
+        self.assertNotIn('stopBucket(', PORT.split('private var stopTargetOperationToken:', 1)[1].split('override val state:', 1)[0])
+        self.assertIn('private val unresolvedStops = mutableSetOf<String>()', PORT)
+        self.assertIn('const val MAX_UNRESOLVED_STOPS = 8192', PORT)
+        begin = PORT.split('override fun begin(', 1)[1].split('override fun apply(', 1)[0]
+        for step in ('intent.targetOperationToken != currentSend) return false', 'unresolvedStops.clear()',
+                     'unresolvedStops.size >= MAX_UNRESOLVED_STOPS && intent.operationToken !in unresolvedStops',
+                     'return false', 'genericStopAllowed = unresolvedStops.add(intent.operationToken)',
+                     'stopTargetOperationToken = intent.targetOperationToken', '++nextOperationSequence',
+                     'activeOperations += kind to owner'):
+            self.assertIn(step, begin)
+            begin = begin.split(step, 1)[1]
+        self.assertIn('unresolvedStops.remove(result.operationToken)', PORT)
 
     def test_close_advances_read_fence(self):
         detach = PORT.split('internal fun detachTurn(', 1)[1].split('private fun owns(', 1)[0]
