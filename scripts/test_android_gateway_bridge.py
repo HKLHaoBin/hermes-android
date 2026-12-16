@@ -1942,6 +1942,25 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(events[0][2]["scope"], "auxiliary_title")
         self.assertTrue(events[0][2]["suppressed"])
 
+    def test_auxiliary_nested_message_401_is_suppressed_without_secret_leak(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        self.assertTrue(bridge._dispatch_session_sse(
+            "title_status",
+            json.dumps({"error": {"message": "Unauthorized (HTTP 401) [title-secret]"}}),
+            "sid-1",
+        ))
+        self.assertEqual([event[0] for event in events], ["provider.auth"])
+        self.assertEqual(events[0][2]["scope"], "auxiliary_title")
+        self.assertTrue(events[0][2]["suppressed"])
+        self.assertNotIn("title-secret", json.dumps(events, ensure_ascii=False))
+
     def test_non_image_upload_produces_agent_reference_text(self):
         handler = types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123),

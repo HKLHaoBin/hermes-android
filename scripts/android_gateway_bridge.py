@@ -194,11 +194,11 @@ def _is_provider_auth_failure(payload: dict[str, Any], event_name: str | None = 
                 if isinstance(nested, str):
                     if _PROVIDER_AUTH_ERROR_TEXT_RE.search(nested):
                         return True
-                    if event_name in _PROVIDER_AUTH_PRIMARY_EVENTS and _PROVIDER_AUTH_HTTP_401_RE.search(nested):
+                    if event_name in _PROVIDER_AUTH_EVENTS and _PROVIDER_AUTH_HTTP_401_RE.search(nested):
                         return True
     message = payload.get("message")
     if (
-        event_name in _PROVIDER_AUTH_PRIMARY_EVENTS
+        event_name in _PROVIDER_AUTH_EVENTS
         and isinstance(message, str)
         and (
             _PROVIDER_AUTH_ERROR_TEXT_RE.search(message)
