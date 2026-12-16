@@ -81,6 +81,31 @@ function composer(rpc) {
   return {ctx, chat, ui, calls, removed, errors, file};
 }
 
+function providerAuthHarness({streamId = null, retiredStreamId = null} = {}) {
+  const chat = {sid: 'sid-1', storedId: 'sid-1', streamId,
+    retiredStreamId, retiredStreamIds: new Set(retiredStreamId ? [retiredStreamId] : []),
+    streamFenceGenerations: new Map()};
+  const banners = [], listeners = [];
+  const ctx = {chat, console, banners, gw: {eventListeners: {add: f => listeners.push(f)}},
+    showSetupBanner: (...args) => banners.push(args)};
+  vm.createContext(ctx);
+  vm.runInContext(['let providerAuthRequired = false;',
+    between('  const GLOBAL_EVENTS = new Set(', '  async function recoverSessionFromStream('),
+    between('  gw.eventListeners.add(ev => {', '  // ───────────────────────────── server → client questions')].join('\n'), ctx);
+  return {emit: event => listeners[0](event), banners};
+}
+
+test('provider.auth fences stale owners while preserving ownerless primary/auxiliary behavior', () => {
+  const h = providerAuthHarness({streamId: 'active', retiredStreamId: 'retired'});
+  assert.equal(h.emit({type: 'provider.auth', session_id: 'other', payload: {setup_required: true}}), false);
+  assert.equal(h.emit({type: 'provider.auth', session_id: 'sid-1', stream_id: 'retired', payload: {setup_required: true}}), false);
+  assert.equal(h.banners.length, 0);
+  assert.equal(h.emit({type: 'provider.auth', payload: {setup_required: true}}), true);
+  assert.equal(h.banners.length, 1);
+  assert.equal(h.emit({type: 'provider.auth', payload: {setup_required: true, suppressed: true}}), true);
+  assert.equal(h.banners.length, 1);
+});
+
 test('uncertain active steer keeps running and the exact text/file draft, with no automatic resend', async () => {
   const h = composer(async method => {
     if (method === 'file.attach') return {path: '/ws/note.md', ref_text: 'file: /ws/note.md'};
@@ -509,12 +534,19 @@ function completionFixture() {
     seg: null, segText: '', allText: ['done'], reason: null, reasonText: '',
     statusEl: null, completed: false, completionPayload: null,
   };
+  const rendered = [];
   const ctx = {
     chat: {turn, streamId: 'stream-1'},
+    providerAuthRequired: false,
     beginTurn: () => ctx.chat.turn,
     clearStatus() {}, sealSegment() {}, appendText() {}, appendReasoning() {},
     textOf: value => String(value || ''),
-    el: () => ({style: {}, childNodes: [], appendChild() {}, textContent: '', onclick: null}),
+    el: () => {
+      const node = {style: {}, childNodes: [], appendChild() {}, textContent: '', onclick: null};
+      rendered.push(node);
+      return node;
+    },
+    showSetupBanner() {},
     copy() {}, bridge: null, scrollToBottom() {},
     retireStream(id) { ctx.retired = id; ctx.chat.streamId = null; },
     setRunning(value) { ctx.running = value; },
@@ -525,6 +557,7 @@ function completionFixture() {
   const end = source.indexOf('  // Rebuild a transcript', start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(source.slice(start, end) + '\nthis.onComplete = onComplete;', ctx);
+  ctx.rendered = rendered;
   return ctx;
 }
 
@@ -547,6 +580,13 @@ test('a confirmed cancelled completion is terminal even without a separate strea
   assert.equal(ctx.chat.streamId, null);
   assert.equal(ctx.running, false);
   assert.equal(ctx.drained, 1);
+});
+
+test('setup-required completion renders the sanitized provider auth message', () => {
+  const ctx = completionFixture();
+  const message = '服务商认证失败（HTTP 401），已停止重试。';
+  ctx.onComplete({status: 'error', terminal: true, setup_required: true, message});
+  assert.ok(ctx.rendered.some(node => node.textContent === '⚠ ' + message));
 });
 
 function sessionsFixture(snapshot) {
