@@ -127,7 +127,11 @@ class SessionActionsTests(unittest.TestCase):
         self.assertIn("result is Result.Uncertain -> Creation.Uncertain", after)
         self.assertIn("outcome == Creation.CreatedUnverified && result is Result.Created", after)
         self.assertIn("else -> creation = outcome", after)
-        self.assertIn("Candidate(result.sessionId, original, true, priorSelection)", after)
+        candidate = after.split("candidate = Candidate(", 1)[1].split("owner.refreshList()", 1)[0]
+        self.assertIn("result.sessionId, original, true, priorSelection", candidate)
+        self.assertIn("creatorTicket = ticket", candidate)
+        self.assertIn("createdResult = result", candidate)
+        self.assertIn("custodyRevision = write.custodyRevision", candidate)
         self.assertNotRegex(actions, r"replaceSession\(|HttpURLConnection|SendMessageIntent|SharedPreferences")
 
     def test_forgotten_prior_selection_is_not_an_empty_start(self):
@@ -164,6 +168,43 @@ class SessionActionsTests(unittest.TestCase):
         self.assertIn("Phase.Failed", retry)
         self.assertIn("admitCreated(pending, original)", retry)
         self.assertNotRegex(retry, r"startCreate\(|owner\.(select|refreshList)\(")
+
+    def test_initial_candidate_listed_promotion_precedes_one_shot_fallback(self):
+        actions = source("NativeSessionActions.kt")
+        fresh = actions.split("val listed = catalog.rows.any", 1)[1].split(
+            "private fun admitCreated(", 1
+        )[0]
+        listed_start = fresh.index("listed && pending.created && original != null")
+        initial_start = fresh.index("pending.created && pending.initialAdmission")
+        self.assertLess(listed_start, initial_start)
+        listed = fresh[listed_start:fresh.index("pending.created && original == null")]
+        self.assertIn("pending.priorSelection == original && read.selected == original", listed)
+        self.assertIn("admitCreated(pending, original)", listed)
+        self.assertNotIn("owner.invalidateInitialAdmission()", listed)
+        self.assertNotIn("original == null", listed)
+        fallback = fresh[initial_start:]
+        self.assertIn("owner.invalidateInitialAdmission()", fallback)
+        self.assertNotIn("admitCreated(pending, original)", fallback)
+        self.assertIn("pending.created && !listed && !pending.historyAttempted", fresh)
+        admission = actions.split("private fun admitCreated(", 1)[1].split(
+            "fun dispatch(", 1
+        )[0]
+        self.assertIn("initialAdmission = false", admission)
+
+    def test_null_origin_never_bypasses_safe_initial_admission(self):
+        actions = source("NativeSessionActions.kt")
+        fresh = actions.split("val listed = catalog.rows.any", 1)[1].split(
+            "private fun admitCreated(", 1
+        )[0]
+        null_initial = fresh.index("pending.created && original == null && !pending.historyAttempted")
+        null_failed = fresh.index("pending.created && original == null ->")
+        ordinary_fallback = fresh.index("else -> {")
+        self.assertLess(null_initial, null_failed)
+        self.assertLess(null_failed, ordinary_fallback)
+        self.assertIn("admitInitialCreated(pending, original)", fresh[null_initial:null_failed])
+        self.assertIn("owner.invalidateInitialAdmission()", fresh[null_failed:ordinary_fallback])
+        self.assertIn("candidate = pending.copy(history = null)", fresh[null_failed:ordinary_fallback])
+        self.assertNotIn("owner.select(pending.id)", fresh[null_initial:ordinary_fallback])
 
     def test_list_first_and_history_admission(self):
         actions = source("NativeSessionActions.kt")
