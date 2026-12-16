@@ -95,6 +95,14 @@ class NativeSessionFirstUseSourceTests(unittest.TestCase):
         self.assertIn("candidate = pending.copy(history = null)", fresh[null_failed:fallback])
         self.assertNotIn("owner.select(pending.id)", fresh[null_initial:fallback])
 
+    def test_existing_selection_keeps_hidden_creation_unlisted(self):
+        actions = read(MAIN / "NativeSessionActions.kt")
+        fresh = actions.split("val listed = catalog.rows.any", 1)[1].split(
+            "private fun admitCreated(", 1
+        )[0]
+        self.assertIn("pending.created && !listed -> creation = Creation.CreatedNotListed", fresh)
+        self.assertNotIn("pending.created && !listed && !pending.historyAttempted", fresh)
+
     def test_initial_admission_late_callbacks_are_invalidated_by_generation_or_retirement(self):
         owner = read(MAIN / "NativeSessionOwner.kt")
         self.assertIn("ticket == candidateGeneration && exact() && admission.isCurrent()", owner)

@@ -298,12 +298,6 @@ internal class NativeSessionActions(
                             candidate = pending.copy(history = null)
                             creation = Creation.CreatedUnverified
                         }
-                        pending.created && !listed && !pending.historyAttempted &&
-                            original != null && pending.priorSelection == original &&
-                            read.selected == original -> {
-                            admitInitialCreated(pending, original)
-                        }
-                        pending.created && !listed && !pending.historyAttempted -> creation = Creation.CreatedUnverified
                         pending.created && !listed -> creation = Creation.CreatedNotListed
                         else -> {
                             candidate = null

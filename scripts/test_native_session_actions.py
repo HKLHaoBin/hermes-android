@@ -185,7 +185,11 @@ class SessionActionsTests(unittest.TestCase):
         fallback = fresh[initial_start:]
         self.assertIn("owner.invalidateInitialAdmission()", fallback)
         self.assertNotIn("admitCreated(pending, original)", fallback)
-        self.assertIn("pending.created && !listed && !pending.historyAttempted", fresh)
+        self.assertIn("pending.created && !listed -> creation = Creation.CreatedNotListed", fresh)
+        self.assertNotIn(
+            "pending.created && !listed && !pending.historyAttempted",
+            fresh,
+        )
         admission = actions.split("private fun admitCreated(", 1)[1].split(
             "fun dispatch(", 1
         )[0]
