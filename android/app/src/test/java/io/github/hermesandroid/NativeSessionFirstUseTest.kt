@@ -74,7 +74,16 @@ class NativeSessionFirstUseTest {
         val before = repository.state
         assertFalse(handle.commit(history(handle).copy(operationToken = "wrong")))
         assertSame(before, repository.state)
-        assertFalse(handle.commit(history(handle).copy(fence = SessionFence("other", 0L))))
+        val mismatchedFence = SessionFence("other", 0L)
+        val mismatched = SessionReadSucceeded(
+            mismatchedFence,
+            handle.intent.operationToken,
+            SessionReadSnapshot(
+                SessionState(mismatchedFence, status = SessionStatus.READY),
+                listOf(MessageState("history", MessageRole.USER, "mismatched")),
+            ),
+        )
+        assertFalse(handle.commit(mismatched))
         assertSame(before, repository.state)
         handle.invalidate()
         assertFalse(handle.commit(history(handle)))
