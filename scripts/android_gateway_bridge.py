@@ -41,6 +41,17 @@ _PROVIDER_AUTH_FAILURE_CODE = "provider_auth_terminal"
 _PROVIDER_AUTH_FAILURE_MESSAGE = (
     "服务商认证失败（HTTP 401），已停止重试。请打开服务商设置检查配置后再试。"
 )
+_PROVIDER_AUTH_CODES = frozenset({
+    "401", "auth_error", "authentication_error", "authentication_failed",
+    "credential_error", "invalid_api_key", "invalid_api_token",
+    "invalid_credentials", "provider_auth_terminal", "unauthorized",
+    "unauthorised",
+})
+_PROVIDER_AUTH_ERROR_TEXT_RE = re.compile(
+    r"(?:\bHTTP\s*401\b.*\b(?:authenticat|unauthori[sz]ed|api\s*key|credential)"
+    r"|\b401\s+(?:unauthori[sz]ed)\b)",
+    re.IGNORECASE,
+)
 _PROVIDER_AUTH_AUXILIARY_EVENTS = frozenset({"title", "title_status"})
 _PROVIDER_AUTH_PRIMARY_EVENTS = frozenset({"error", "apperror", "stream_end"})
 _PROVIDER_AUTH_EVENTS = _PROVIDER_AUTH_AUXILIARY_EVENTS | _PROVIDER_AUTH_PRIMARY_EVENTS
@@ -135,13 +146,46 @@ def _http_status(payload: dict[str, Any]) -> int | None:
     return None
 
 
-def _is_provider_auth_failure(payload: dict[str, Any]) -> bool:
+def _is_provider_auth_failure(payload: dict[str, Any], event_name: str | None = None) -> bool:
     if _http_status(payload) == 401:
         return True
-    for key in ("error", "message", "failure", "reason", "text"):
+    for key in ("status", "code", "error_code", "failure_code", "reason_code"):
         value = payload.get(key)
-        if isinstance(value, str) and re.search(r"\b(?:HTTP\s*)?401\b", value, re.IGNORECASE):
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value == 401:
             return True
+        if isinstance(value, str):
+            normalized = re.sub(r"[\s-]+", "_", value.strip().lower())
+            if normalized in _PROVIDER_AUTH_CODES:
+                return True
+    for key in ("error", "failure", "exception"):
+        value = payload.get(key)
+        if isinstance(value, str) and _PROVIDER_AUTH_ERROR_TEXT_RE.search(value):
+            return True
+        if (
+            event_name in _PROVIDER_AUTH_AUXILIARY_EVENTS
+            and isinstance(value, str)
+            and re.search(r"\bHTTP\s*401\b", value, re.IGNORECASE)
+        ):
+            return True
+        if isinstance(value, dict):
+            if _http_status(value) == 401:
+                return True
+            for nested_key in ("status", "code", "error_code", "failure_code", "reason_code"):
+                nested = value.get(nested_key)
+                if isinstance(nested, bool):
+                    continue
+                if isinstance(nested, int) and nested == 401:
+                    return True
+                if isinstance(nested, str):
+                    normalized = re.sub(r"[\s-]+", "_", nested.strip().lower())
+                    if normalized in _PROVIDER_AUTH_CODES:
+                        return True
+            for nested_key in ("error", "failure", "exception", "message"):
+                nested = value.get(nested_key)
+                if isinstance(nested, str) and _PROVIDER_AUTH_ERROR_TEXT_RE.search(nested):
+                    return True
     return False
 
 
@@ -770,10 +814,14 @@ class _GatewayBridge:
         self.session_stream_connections: dict[str, http.client.HTTPConnection] = {}
         self.session_stream_session_id: str | None = None
         self.provider_auth_lock = threading.Lock()
-        self.provider_auth_events: set[tuple[str, str]] = set()
+        self.provider_auth_events: set[tuple[str, str, str]] = set()
 
-    def _provider_auth_event_is_new(self, session_id: str, scope: str) -> bool:
-        key = (str(session_id), scope)
+    def _provider_auth_event_is_new(
+        self, session_id: str, scope: str, stream_id: str | None = None,
+    ) -> bool:
+        if not stream_id:
+            return True
+        key = (str(session_id), scope, str(stream_id))
         with self.provider_auth_lock:
             if key in self.provider_auth_events:
                 return False
@@ -792,7 +840,7 @@ class _GatewayBridge:
         session_request_id: int | None = None, suppressed: bool = False,
         completion: bool = False,
     ) -> bool:
-        if not self._provider_auth_event_is_new(session_id, scope):
+        if not self._provider_auth_event_is_new(session_id, scope, stream_id):
             return False
         payload = _provider_auth_event_payload(scope, suppressed=suppressed)
         if stream_id:
@@ -1702,7 +1750,7 @@ class _GatewayBridge:
             payload["_gateway_session_request_id"] = str(session_request_id)
         provider_auth = (
             event_name in _PROVIDER_AUTH_EVENTS
-            and _is_provider_auth_failure(payload)
+            and _is_provider_auth_failure(payload, event_name)
         )
         provider_scope = _provider_auth_scope(event_name, payload) if provider_auth else None
         # Keep the owner check and UI emission in one critical section. A
@@ -2549,7 +2597,7 @@ class _GatewayBridge:
                 payload["text"] = text
         provider_auth = (
             event_name in _PROVIDER_AUTH_EVENTS
-            and _is_provider_auth_failure(payload)
+            and _is_provider_auth_failure(payload, event_name)
         )
         provider_scope = _provider_auth_scope(event_name, payload) if provider_auth else None
         provider_auxiliary = provider_auth and provider_scope == "auxiliary_title"

@@ -534,12 +534,19 @@ function completionFixture() {
     seg: null, segText: '', allText: ['done'], reason: null, reasonText: '',
     statusEl: null, completed: false, completionPayload: null,
   };
+  const rendered = [];
   const ctx = {
     chat: {turn, streamId: 'stream-1'},
+    providerAuthRequired: false,
     beginTurn: () => ctx.chat.turn,
     clearStatus() {}, sealSegment() {}, appendText() {}, appendReasoning() {},
     textOf: value => String(value || ''),
-    el: () => ({style: {}, childNodes: [], appendChild() {}, textContent: '', onclick: null}),
+    el: () => {
+      const node = {style: {}, childNodes: [], appendChild() {}, textContent: '', onclick: null};
+      rendered.push(node);
+      return node;
+    },
+    showSetupBanner() {},
     copy() {}, bridge: null, scrollToBottom() {},
     retireStream(id) { ctx.retired = id; ctx.chat.streamId = null; },
     setRunning(value) { ctx.running = value; },
@@ -550,6 +557,7 @@ function completionFixture() {
   const end = source.indexOf('  // Rebuild a transcript', start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(source.slice(start, end) + '\nthis.onComplete = onComplete;', ctx);
+  ctx.rendered = rendered;
   return ctx;
 }
 
@@ -572,6 +580,13 @@ test('a confirmed cancelled completion is terminal even without a separate strea
   assert.equal(ctx.chat.streamId, null);
   assert.equal(ctx.running, false);
   assert.equal(ctx.drained, 1);
+});
+
+test('setup-required completion renders the sanitized provider auth message', () => {
+  const ctx = completionFixture();
+  const message = '服务商认证失败（HTTP 401），已停止重试。';
+  ctx.onComplete({status: 'error', terminal: true, setup_required: true, message});
+  assert.ok(ctx.rendered.some(node => node.textContent === '⚠ ' + message));
 });
 
 function sessionsFixture(snapshot) {

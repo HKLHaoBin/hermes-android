@@ -1752,11 +1752,14 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         })
         self.assertTrue(bridge._dispatch_sse("error", raw_error, "sid-1", "stream-1"))
         self.assertTrue(bridge._dispatch_sse("error", raw_error, "sid-1", "stream-1"))
+        self.assertTrue(bridge._dispatch_sse("error", raw_error, "sid-1", "stream-2"))
         provider_events = [event for event in events if event[0] == "provider.auth"]
         completions = [event for event in events if event[0] == "message.complete"]
-        self.assertEqual(len(provider_events), 1)
-        self.assertEqual(len(completions), 1)
-        for payload in (provider_events[0][2], completions[0][2]):
+        self.assertEqual(len(provider_events), 2)
+        self.assertEqual(len(completions), 2)
+        self.assertEqual([event[2]["stream_id"] for event in provider_events], ["stream-1", "stream-2"])
+        for event in provider_events + completions:
+            payload = event[2]
             self.assertEqual(payload["code"], "provider_auth_terminal")
             self.assertEqual(payload["http_status"], 401)
             self.assertFalse(payload["retryable"])
@@ -1766,7 +1769,53 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             serialized = json.dumps(payload, ensure_ascii=False)
             self.assertNotIn("sk-secret-should-not-leak", serialized)
             self.assertNotIn("request body secret", serialized)
-        self.assertIn("stream-1", bridge.stream_terminal)
+        self.assertEqual(bridge.stream_terminal, {"stream-1", "stream-2"})
+
+    def test_standalone_401_answer_text_is_not_provider_auth(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        for index, event_name in enumerate(("stream_end", "error", "apperror"), start=1):
+            for field in ("text", "error"):
+                with self.subTest(event_name=event_name, field=field):
+                    events.clear()
+                    self.assertTrue(bridge._dispatch_sse(
+                        event_name,
+                        json.dumps({field: "The answer contains standalone 401 as plain text."}),
+                        "sid-1",
+                        f"ordinary-{index}-{field}",
+                    ))
+                    self.assertEqual([event[0] for event in events], ["message.complete"])
+                    self.assertFalse(any(event[2].get("provider_auth_failure") for event in events))
+
+    def test_primary_session_provider_auth_deduplicates_one_stream_but_not_the_next(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        for stream_id in ("session-stream-1", "session-stream-1", "session-stream-2"):
+            self.assertTrue(bridge._dispatch_session_sse(
+                "error",
+                json.dumps({"stream_id": stream_id, "error": "HTTP 401: Unauthorized"}),
+                "sid-1",
+            ))
+        self.assertEqual(
+            [event[0] for event in events],
+            ["provider.auth", "message.complete", "provider.auth", "message.complete"],
+        )
+        self.assertEqual(
+            [event[2]["stream_id"] for event in events if event[0] == "provider.auth"],
+            ["session-stream-1", "session-stream-2"],
+        )
 
     def test_auxiliary_title_401_is_suppressed_and_distinct_from_primary(self):
         handler = types.SimpleNamespace(
