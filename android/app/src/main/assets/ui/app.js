@@ -801,6 +801,10 @@
       box.style.color = 'var(--err)';
       box.textContent = '⚠ ' + why;
       turn.wrap.appendChild(box);
+      if (completion.setup_required === true) {
+        providerAuthRequired = true;
+        showSetupBanner('服务商认证失败', why);
+      }
     } else if (completion.status === 'interrupted') {
       turn.wrap.appendChild(el('div', 'meta', '已中断'));
     } else if (completion.warning) {
@@ -961,6 +965,13 @@
   gw.eventListeners.add(ev => {
     const type = ev.type;
     const p = ev.payload || {};
+    if (type === 'provider.auth') {
+      if (p.suppressed !== true && p.setup_required === true) {
+        providerAuthRequired = true;
+        showSetupBanner('服务商认证失败', p.message || '请打开服务商设置检查 API Key 和认证配置后再试。');
+      }
+      return true;
+    }
     const streamAnnouncement = type === 'server_turn_started';
     if (!GLOBAL_EVENTS.has(type) && ev.session_id && ev.session_id !== chat.sid) {
       if (type === 'session.title' && p.session_id === chat.storedId) setTitle(p.title);
@@ -2711,6 +2722,7 @@
   let reconnectDelay = 800;
   let connectedToken = '';
   let setupChecked = false;
+  let providerAuthRequired = false;
 
   function scheduleReconnect() {
     if (reconnectTimer) return;
@@ -2830,27 +2842,31 @@
   });
   renderThemePicker();
 
+  function showSetupBanner(heading, detail) {
+    ui.banner.innerHTML = '';
+    const text = el('div', 'banner-text');
+    text.appendChild(el('strong', null, heading));
+    text.appendChild(el('span', null, detail));
+    ui.banner.appendChild(text);
+    const go = el('button', 'primary', '去配置');
+    go.type = 'button';
+    go.onclick = () => { showView('console', '/?panel=settings'); ui.banner.hidden = true; };
+    ui.banner.appendChild(go);
+    const x = el('button', 'banner-close', '×');
+    x.type = 'button';
+    x.setAttribute('aria-label', '关闭');
+    x.onclick = () => { ui.banner.hidden = true; };
+    ui.banner.appendChild(x);
+    ui.banner.hidden = false;
+  }
+
   async function checkSetup() {
     try {
       const r = await gw.request('setup.status', {}, 20000);
       console.log('HERMES_SETUP_STATUS provider_configured=' + (r && r.provider_configured));
       if (r && r.provider_configured === false) {
-        ui.banner.innerHTML = '';
-        const text = el('div', 'banner-text');
-        text.appendChild(el('strong', null, '还没有配置 AI 模型'));
-        text.appendChild(el('span', null, '在控制台添加服务商和 API Key 后即可对话'));
-        ui.banner.appendChild(text);
-        const go = el('button', 'primary', '去配置');
-        go.type = 'button';
-        go.onclick = () => { showView('console', '/?panel=settings'); ui.banner.hidden = true; };
-        ui.banner.appendChild(go);
-        const x = el('button', 'banner-close', '×');
-        x.type = 'button';
-        x.setAttribute('aria-label', '关闭');
-        x.onclick = () => { ui.banner.hidden = true; };
-        ui.banner.appendChild(x);
-        ui.banner.hidden = false;
-      } else {
+        showSetupBanner('还没有配置 AI 模型', '在控制台添加服务商和 API Key 后即可对话');
+      } else if (!providerAuthRequired) {
         ui.banner.hidden = true;
       }
     } catch (_) { /* older backends: skip the hint */ }
