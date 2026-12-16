@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Source-only checks for the Compose root and route-specific Back dispatch (#58)."""
+"""Source-only checks for Issue #42's Compose/console Activity ownership."""
 
 import unittest
 from pathlib import Path
@@ -26,6 +26,28 @@ class ComposeActivityOwnerTest(unittest.TestCase):
         create = method("onCreate")
         self.assertLess(create.index("super.onCreate(savedInstanceState)"), create.index("chatView = ComposeView(this)"))
         self.assertIn("setContentView(FrameLayout(this).apply { addView(chatView, -1, -1) addView(web, -1, -1)", create)
+
+    def test_primary_launcher_owns_compose_and_console_route_owns_webview(self):
+        create = method("onCreate")
+        self.assertIn("onOpenConsole = ::showConsoleRoute", create)
+        self.assertLess(create.index("addView(chatView, -1, -1)"), create.index("addView(web, -1, -1)"))
+        self.assertIn("showChatRoute()", create)
+        self.assertIn("window.hermesOpenConsole", ACTIVITY)
+        self.assertIn("private fun showConsoleRoute()", ACTIVITY)
+
+        chat = method("showChatRoute")
+        self.assertIn("consoleVisible = false", chat)
+        self.assertIn("chatView.visibility = View.VISIBLE", chat)
+        self.assertIn("web.visibility = View.GONE", chat)
+
+        console = method("showConsoleRoute")
+        self.assertIn("consoleVisible = true", console)
+        self.assertIn("chatView.visibility = View.GONE", console)
+        self.assertIn("web.visibility = View.VISIBLE", console)
+
+    def test_issue_111_model_binding_remains_outside_this_launcher_wiring(self):
+        self.assertNotIn("NativeModelControlBinding", ACTIVITY)
+        self.assertNotIn("NativeModelActions", ACTIVITY)
 
     def test_chat_handlers_share_a_scoped_dispatcher_with_a_background_fallback(self):
         self.assertIn(
