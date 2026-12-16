@@ -370,7 +370,8 @@ internal class NativeSessionActions(
                     if (!pending.initialAdmission && read.listing == ReadPhase.Ready && pending.original == original) {
                         admitCreated(pending, original)
                     }
-                } else if (pending?.history == null && !pending.initialAdmission && read.history is ReadPhase.Failed) {
+                } else if (pending != null && pending.history == null && !pending.initialAdmission &&
+                    read.history is ReadPhase.Failed) {
                     retireChoice()
                     owner.refreshHistory()
                 }

@@ -163,6 +163,7 @@ class NativeSessionActionsTest {
         val actions = bind()
         next()
         actions.dispatch(Intent.New)
+        next()
         val custody = repository.attachmentOwner
         custody.coordinator.editedText = "changed"
         next()
