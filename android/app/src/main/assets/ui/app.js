@@ -965,13 +965,6 @@
   gw.eventListeners.add(ev => {
     const type = ev.type;
     const p = ev.payload || {};
-    if (type === 'provider.auth') {
-      if (p.suppressed !== true && p.setup_required === true) {
-        providerAuthRequired = true;
-        showSetupBanner('服务商认证失败', p.message || '请打开服务商设置检查 API Key 和认证配置后再试。');
-      }
-      return true;
-    }
     const streamAnnouncement = type === 'server_turn_started';
     if (!GLOBAL_EVENTS.has(type) && ev.session_id && ev.session_id !== chat.sid) {
       if (type === 'session.title' && p.session_id === chat.storedId) setTitle(p.title);
@@ -982,6 +975,13 @@
       isRetiredStream(ev.stream_id)
       || (chat.streamId && ev.stream_id !== chat.streamId)
     )) return false;
+    if (type === 'provider.auth') {
+      if (p.suppressed !== true && p.setup_required === true) {
+        providerAuthRequired = true;
+        showSetupBanner('服务商认证失败', p.message || '请打开服务商设置检查 API Key 和认证配置后再试。');
+      }
+      return true;
+    }
     if (ev.stream_id && type !== 'session.recovery' && type !== 'session.title' && !streamAnnouncement) {
       if (!chat.streamId || chat.streamId !== ev.stream_id) {
         chat.executionGeneration = null;

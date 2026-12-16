@@ -81,6 +81,31 @@ function composer(rpc) {
   return {ctx, chat, ui, calls, removed, errors, file};
 }
 
+function providerAuthHarness({streamId = null, retiredStreamId = null} = {}) {
+  const chat = {sid: 'sid-1', storedId: 'sid-1', streamId,
+    retiredStreamId, retiredStreamIds: new Set(retiredStreamId ? [retiredStreamId] : []),
+    streamFenceGenerations: new Map()};
+  const banners = [], listeners = [];
+  const ctx = {chat, console, banners, gw: {eventListeners: {add: f => listeners.push(f)}},
+    showSetupBanner: (...args) => banners.push(args)};
+  vm.createContext(ctx);
+  vm.runInContext(['let providerAuthRequired = false;',
+    between('  const GLOBAL_EVENTS = new Set(', '  async function recoverSessionFromStream('),
+    between('  gw.eventListeners.add(ev => {', '  // ───────────────────────────── server → client questions')].join('\n'), ctx);
+  return {emit: event => listeners[0](event), banners};
+}
+
+test('provider.auth fences stale owners while preserving ownerless primary/auxiliary behavior', () => {
+  const h = providerAuthHarness({streamId: 'active', retiredStreamId: 'retired'});
+  assert.equal(h.emit({type: 'provider.auth', session_id: 'other', payload: {setup_required: true}}), false);
+  assert.equal(h.emit({type: 'provider.auth', session_id: 'sid-1', stream_id: 'retired', payload: {setup_required: true}}), false);
+  assert.equal(h.banners.length, 0);
+  assert.equal(h.emit({type: 'provider.auth', payload: {setup_required: true}}), true);
+  assert.equal(h.banners.length, 1);
+  assert.equal(h.emit({type: 'provider.auth', payload: {setup_required: true, suppressed: true}}), true);
+  assert.equal(h.banners.length, 1);
+});
+
 test('uncertain active steer keeps running and the exact text/file draft, with no automatic resend', async () => {
   const h = composer(async method => {
     if (method === 'file.attach') return {path: '/ws/note.md', ref_text: 'file: /ws/note.md'};
