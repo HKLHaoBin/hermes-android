@@ -67,6 +67,41 @@ class NativeSessionFirstUseSourceTests(unittest.TestCase):
         ):
             self.assertIn(marker, actions_test + first_use_test)
 
+    def test_later_list_promotes_non_null_first_use_before_one_shot_retirement(self):
+        actions = read(MAIN / "NativeSessionActions.kt")
+        fresh = actions.split("val listed = catalog.rows.any", 1)[1].split(
+            "private fun admitCreated(", 1
+        )[0]
+        listed = fresh.index("listed && pending.created && original != null")
+        initial = fresh.index("pending.created && pending.initialAdmission")
+        self.assertLess(listed, initial)
+        self.assertIn("admitCreated(pending, original)", fresh[listed:initial])
+        self.assertNotIn("owner.invalidateInitialAdmission()", fresh[listed:fresh.index(
+            "pending.created && original == null"
+        )])
+        retired = fresh[initial:]
+        self.assertIn("owner.invalidateInitialAdmission()", retired)
+        self.assertNotIn("admitCreated(pending, original)", retired)
+
+    def test_null_first_use_listed_row_fails_closed_without_unsafe_selection(self):
+        actions = read(MAIN / "NativeSessionActions.kt")
+        fresh = actions.split("val listed = catalog.rows.any", 1)[1].split(
+            "private fun admitCreated(", 1
+        )[0]
+        null_initial = fresh.index("pending.created && original == null && !pending.historyAttempted")
+        null_failed = fresh.index("pending.created && original == null ->")
+        fallback = fresh.index("else -> {")
+        self.assertIn("admitInitialCreated(pending, original)", fresh[null_initial:null_failed])
+        self.assertIn("candidate = pending.copy(history = null)", fresh[null_failed:fallback])
+        self.assertNotIn("owner.select(pending.id)", fresh[null_initial:fallback])
+
+    def test_initial_admission_late_callbacks_are_invalidated_by_generation_or_retirement(self):
+        owner = read(MAIN / "NativeSessionOwner.kt")
+        self.assertIn("ticket == candidateGeneration && exact() && admission.isCurrent()", owner)
+        self.assertIn("admission.invalidate()", owner)
+        self.assertIn("if (initialAdmissionHandle === admission) initialAdmissionHandle = null", owner)
+        self.assertIn("owner.invalidateInitialAdmission()", read(MAIN / "NativeSessionActions.kt"))
+
 
 if __name__ == "__main__":
     unittest.main()

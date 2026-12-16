@@ -266,26 +266,41 @@ internal class NativeSessionActions(
                     val listed = catalog.rows.any { it.id == pending.id }
                     val original = pending.original
                     when {
-                        pending.created && pending.initialAdmission -> {
-                            // A first-use attempt is one-shot. A later list may observe the
-                            // server row, but it must not turn a failed/stale read into a second
-                            // history request or an implicit selection.
-                            owner.invalidateInitialAdmission()
-                            candidate = pending.copy(history = null)
-                            creation = Creation.CreatedUnverified
-                        }
                         listed && pending.created && original != null -> {
                             // A list can forget the selection without releasing its draft. Only
                             // an uninterrupted admission may authorize a conditional switch.
                             if (pending.priorSelection == original && read.selected == original) {
+                                // This is an explicit handoff from the one-shot path. The listed
+                                // admission's generation guard retires its late callback.
                                 admitCreated(pending, original)
                             } else {
                                 creation = Creation.CreatedUnverified
                             }
                         }
+                        pending.created && original == null && !pending.historyAttempted &&
+                            pending.priorSelection == null && read.selected == null -> {
+                            // Null-origin creation has no listed conditional path. Reuse the
+                            // repository-owned initial admission instead of selecting a row.
+                            admitInitialCreated(pending, original)
+                        }
+                        pending.created && original == null -> {
+                            // A spent or refused null-origin admission fails closed; it must not
+                            // fall through to the ordinary listed-row selection path.
+                            owner.invalidateInitialAdmission()
+                            candidate = pending.copy(history = null)
+                            creation = Creation.CreatedUnverified
+                        }
+                        pending.created && pending.initialAdmission -> {
+                            // An exact listed promotion is handled above. A later unlisted or
+                            // already-attempted list cannot reuse the one-shot admission, so
+                            // retire it without a second history request or an implicit selection.
+                            owner.invalidateInitialAdmission()
+                            candidate = pending.copy(history = null)
+                            creation = Creation.CreatedUnverified
+                        }
                         pending.created && !listed && !pending.historyAttempted &&
-                            ((original == null && pending.priorSelection == null && read.selected == null) ||
-                                (original != null && pending.priorSelection == original && read.selected == original)) -> {
+                            original != null && pending.priorSelection == original &&
+                            read.selected == original -> {
                             admitInitialCreated(pending, original)
                         }
                         pending.created && !listed && !pending.historyAttempted -> creation = Creation.CreatedUnverified
@@ -305,7 +320,7 @@ internal class NativeSessionActions(
     // Called under the repository monitor. Install the attempt before the owner can reject
     // the enqueue synchronously. Only the owner can commit the matching history and fence.
     private fun admitCreated(pending: Candidate, original: SessionFence) {
-        val attempt = pending.copy(history = Phase.Loading)
+        val attempt = pending.copy(history = Phase.Loading, initialAdmission = false)
         candidate = attempt
         creation = Creation.CheckingList
         fun currentChoice() = candidate === attempt && writes.status === seen && !stopped() && !busy()
