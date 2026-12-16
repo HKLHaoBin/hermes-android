@@ -1793,6 +1793,28 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
                     self.assertEqual([event[0] for event in events], ["message.complete"])
                     self.assertFalse(any(event[2].get("provider_auth_failure") for event in events))
 
+    def test_primary_message_only_provider_auth_is_terminal_sanitized_and_non_retryable(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        raw_message = "HTTP 401: invalid token [provider-secret]"
+        self.assertTrue(bridge._dispatch_sse(
+            "apperror", json.dumps({"message": raw_message}), "sid-1", "message-only-1",
+        ))
+        provider = next(event[2] for event in events if event[0] == "provider.auth")
+        completion = next(event[2] for event in events if event[0] == "message.complete")
+        for payload in (provider, completion):
+            self.assertTrue(payload["terminal"])
+            self.assertFalse(payload["retryable"])
+            self.assertTrue(payload["setup_required"])
+            self.assertEqual(payload["code"], "provider_auth_terminal")
+            self.assertNotIn(raw_message, json.dumps(payload, ensure_ascii=False))
+
     def test_primary_session_provider_auth_deduplicates_one_stream_but_not_the_next(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123),

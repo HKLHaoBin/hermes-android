@@ -48,7 +48,7 @@ _PROVIDER_AUTH_CODES = frozenset({
     "unauthorised",
 })
 _PROVIDER_AUTH_ERROR_TEXT_RE = re.compile(
-    r"(?:\bHTTP\s*401\b.*\b(?:authenticat|unauthori[sz]ed|api\s*key|credential)"
+    r"(?:\bHTTP\s*401\b.*\b(?:authenticat|unauthori[sz]ed|api\s*key|credential|invalid\s+(?:api\s*)?(?:key|token))"
     r"|\b401\s+(?:unauthori[sz]ed)\b)",
     re.IGNORECASE,
 )
@@ -186,6 +186,13 @@ def _is_provider_auth_failure(payload: dict[str, Any], event_name: str | None = 
                 nested = value.get(nested_key)
                 if isinstance(nested, str) and _PROVIDER_AUTH_ERROR_TEXT_RE.search(nested):
                     return True
+    message = payload.get("message")
+    if (
+        event_name in _PROVIDER_AUTH_PRIMARY_EVENTS
+        and isinstance(message, str)
+        and _PROVIDER_AUTH_ERROR_TEXT_RE.search(message)
+    ):
+        return True
     return False
 
 
