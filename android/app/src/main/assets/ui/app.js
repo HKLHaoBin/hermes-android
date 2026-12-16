@@ -796,7 +796,8 @@
     }
     const completion = Object.assign({}, turn.completionPayload || {}, p || {});
     if (completion.status === 'error') {
-      const why = completion.error || completion.failure_reason || completion.warning || '本轮对话出错';
+      const why = completion.error || completion.message || completion.failure_reason
+        || completion.warning || '本轮对话出错';
       const box = el('div', 'body');
       box.style.color = 'var(--err)';
       box.textContent = '⚠ ' + why;
