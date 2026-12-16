@@ -43,20 +43,39 @@ internal class NativeTurnProjection(
         val owner = admission.owner
         if (owner.fence != intent.fence || owner.operationToken != intent.operationToken) return false
         if (owner.streamOwner.isBlank() || admission.streamId.isBlank()) return false
-        val duplicateOperation = synchronized(lock) {
-            val current = active
-            current != null &&
-                current.owner.fence == owner.fence &&
-                current.owner.operationToken == owner.operationToken
+        val observed = synchronized(lock) { active }
+        var expectedActive = observed
+        if (observed != null &&
+            observed.owner.fence == owner.fence &&
+            observed.owner.operationToken == owner.operationToken
+        ) {
+            if (observed.handle.isCurrent()) return false
+            val stale = synchronized(lock) {
+                if (active !== observed) {
+                    null
+                } else {
+                    active = null
+                    observed
+                }
+            }
+            if (stale == null) return false
+            expectedActive = null
+            retire(stale)
         }
-        if (duplicateOperation) return false
         val stream = exchange.stream(admission) ?: return false
-        val previous = synchronized(lock) {
-            val current = active
-            active = null
-            current
+        val claimed = synchronized(lock) {
+            if (active !== expectedActive) {
+                false
+            } else {
+                active = null
+                true
+            }
         }
-        previous?.let(::retire)
+        if (!claimed) {
+            stream.close()
+            return false
+        }
+        expectedActive?.let(::retire)
         val handle = repository.prepareTurn(intent, owner.streamOwner)
         if (handle == null) {
             stream.close()

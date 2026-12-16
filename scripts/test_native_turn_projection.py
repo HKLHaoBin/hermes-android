@@ -216,6 +216,7 @@ class NativeTurnProjectionSourceTests(unittest.TestCase):
         for case in (
             "fun admittedReplyProjectsOnceAndSucceedsOnlyAtCompleted()",
             "fun secondAdmissionForActiveOperationCannotReplaceOriginalProjection()",
+            "fun staleProjectionAllowsSameTokenRetryWithoutLettingLateFirstCallbackSettleIt()",
             "fun failedAndInterruptedRepliesStayFailuresAndPreserveDraft()",
             "fun uncertainStopNeverSettlesOrClearsTheDraft()",
             "fun failedSendStopCannotFollowRetry()",
@@ -238,6 +239,7 @@ class NativeTurnProjectionSourceTests(unittest.TestCase):
             "NativeTurnState(",
             "NativeTurnOwner(fence, send.operationToken, \"stream-owner\")",
             "NativeTurnOwner(fence, send.operationToken, \"different-stream-owner\")",
+            "NativeTurnOwner(fence, send.operationToken, \"retry-stream-owner\")",
             "queuedAfterClose()",
             "queuedAfterReplace()",
             'replaceSession("replacement")',

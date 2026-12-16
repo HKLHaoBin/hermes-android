@@ -24,6 +24,7 @@ import io.github.hermesandroid.ui.StopSucceeded
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -147,6 +148,18 @@ class NativeTurnProjectionTest {
             val receipt = exchange.start(send)
             return receipt.outcome as NativeTurnExchange.Admission
         }
+
+        fun retryAdmission(): NativeTurnExchange.Admission {
+            val admission = NativeTurnExchange.Admission(
+                NativeTurnOwner(fence, send.operationToken, "retry-stream-owner"),
+                "stream-2",
+            )
+            NativeTurnExchange::class.java.getDeclaredField("issued").apply {
+                isAccessible = true
+                set(exchange, admission)
+            }
+            return admission
+        }
     }
 
     @Test
@@ -228,6 +241,47 @@ class NativeTurnProjectionTest {
         assertEquals(MessageStatus.COMPLETE, completed.messages.last().status)
         assertFalse(completed.composer.isSending)
         assertEquals("", completed.composer.draftText)
+        h.binding.close()
+    }
+
+    @Test
+    fun staleProjectionAllowsSameTokenRetryWithoutLettingLateFirstCallbackSettleIt() {
+        val h = Harness(token("first") + end, repository())
+        val first = h.admit()
+        assertTrue(h.binding.attach(send, first))
+        h.lane.runNext()
+        val staleFirstCallback = h.lane.take()
+        assertEquals(MessageStatus.STREAMING, h.repo.state.messages.last().status)
+
+        assertTrue(h.repo.begin(StopIntent(fence, "stop-2", send.operationToken)))
+        assertEquals(ApplyResult.APPLIED, h.repo.apply(StopSucceeded(fence, "stop-2", stopped = true)))
+        assertEquals(MessageStatus.STOPPED, h.repo.state.messages.last().status)
+        assertFalse(h.repo.state.composer.isSending)
+
+        val retry = SendMessageIntent(fence, send.operationToken, "prompt")
+        assertTrue(h.repo.begin(retry))
+        val second = h.retryAdmission()
+        assertNotEquals(first.owner.streamOwner, second.owner.streamOwner)
+        assertTrue(h.binding.attach(retry, second))
+        val afterRetry = h.repo.state
+        val retryUserId = "turn-user-${second.owner.streamOwner}"
+        val retryAssistantId = "turn-assistant-${second.owner.streamOwner}"
+        assertEquals(1, afterRetry.messages.count { it.id == retryUserId })
+        assertEquals(1, afterRetry.messages.count { it.id == retryAssistantId })
+        assertEquals(MessageStatus.PENDING, afterRetry.messages.last().status)
+
+        staleFirstCallback()
+        assertEquals(afterRetry, h.repo.state)
+
+        h.lane.runNext()
+        h.lane.runNext()
+        val completed = h.repo.state
+        assertEquals(1, completed.messages.count { it.id == retryUserId })
+        assertEquals(1, completed.messages.count { it.id == retryAssistantId })
+        assertEquals(MessageStatus.COMPLETE, completed.messages.last().status)
+        assertEquals("first", completed.messages.last().text)
+        assertEquals(MessageStatus.STOPPED, completed.messages[1].status)
+        assertFalse(completed.composer.isSending)
         h.binding.close()
     }
 
