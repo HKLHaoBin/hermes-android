@@ -971,6 +971,13 @@
       isRetiredStream(ev.stream_id)
       || (chat.streamId && ev.stream_id !== chat.streamId)
     )) return false;
+    if (type === 'provider.auth') {
+      if (p.suppressed !== true && p.setup_required === true) {
+        providerAuthRequired = true;
+        showSetupBanner('服务商认证失败', p.message || '请打开服务商设置检查 API Key 和认证配置后再试。');
+      }
+      return true;
+    }
     if (ev.stream_id && type !== 'session.recovery' && type !== 'session.title' && !streamAnnouncement) {
       if (!chat.streamId || chat.streamId !== ev.stream_id) {
         chat.executionGeneration = null;
