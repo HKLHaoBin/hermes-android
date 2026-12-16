@@ -1846,6 +1846,33 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
                     if leaked_text != "HTTP 401":
                         self.assertNotIn(leaked_text, json.dumps(payload, ensure_ascii=False))
 
+    def test_primary_nested_bare_http_401_is_terminal_sanitized_and_hides_secret(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        self.assertTrue(bridge._dispatch_sse(
+            "error",
+            json.dumps({"error": {"message": "Unauthorized (HTTP 401) [nested-secret]"}}),
+            "sid-1",
+            "nested-bare-401",
+        ))
+        for event_type in ("provider.auth", "message.complete"):
+            payload = next(event[2] for event in events if event[0] == event_type)
+            self.assertTrue(payload["terminal"])
+            self.assertFalse(payload["retryable"])
+            self.assertTrue(payload["setup_required"])
+            self.assertEqual(payload["code"], "provider_auth_terminal")
+            self.assertEqual(
+                payload["message"],
+                "服务商认证失败（HTTP 401），已停止重试。请打开服务商设置检查配置后再试。",
+            )
+            self.assertNotIn("nested-secret", json.dumps(payload, ensure_ascii=False))
+
     def test_primary_session_provider_auth_deduplicates_one_stream_but_not_the_next(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123),

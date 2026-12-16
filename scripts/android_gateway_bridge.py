@@ -191,8 +191,11 @@ def _is_provider_auth_failure(payload: dict[str, Any], event_name: str | None = 
                         return True
             for nested_key in ("error", "failure", "exception", "message"):
                 nested = value.get(nested_key)
-                if isinstance(nested, str) and _PROVIDER_AUTH_ERROR_TEXT_RE.search(nested):
-                    return True
+                if isinstance(nested, str):
+                    if _PROVIDER_AUTH_ERROR_TEXT_RE.search(nested):
+                        return True
+                    if event_name in _PROVIDER_AUTH_PRIMARY_EVENTS and _PROVIDER_AUTH_HTTP_401_RE.search(nested):
+                        return True
     message = payload.get("message")
     if (
         event_name in _PROVIDER_AUTH_PRIMARY_EVENTS
