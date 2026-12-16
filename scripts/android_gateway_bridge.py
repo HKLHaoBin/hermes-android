@@ -52,6 +52,10 @@ _PROVIDER_AUTH_ERROR_TEXT_RE = re.compile(
     r"|\b401\s+(?:unauthori[sz]ed)\b)",
     re.IGNORECASE,
 )
+_PROVIDER_AUTH_HTTP_401_RE = re.compile(
+    r"(?:\bHTTP\s*401\b|\bunauthori[sz]ed\b.*\bHTTP\s*401\b)",
+    re.IGNORECASE,
+)
 _PROVIDER_AUTH_AUXILIARY_EVENTS = frozenset({"title", "title_status"})
 _PROVIDER_AUTH_PRIMARY_EVENTS = frozenset({"error", "apperror", "stream_end"})
 _PROVIDER_AUTH_EVENTS = _PROVIDER_AUTH_AUXILIARY_EVENTS | _PROVIDER_AUTH_PRIMARY_EVENTS
@@ -161,8 +165,11 @@ def _is_provider_auth_failure(payload: dict[str, Any], event_name: str | None = 
                 return True
     for key in ("error", "failure", "exception"):
         value = payload.get(key)
-        if isinstance(value, str) and _PROVIDER_AUTH_ERROR_TEXT_RE.search(value):
-            return True
+        if isinstance(value, str):
+            if _PROVIDER_AUTH_ERROR_TEXT_RE.search(value):
+                return True
+            if event_name in _PROVIDER_AUTH_PRIMARY_EVENTS and _PROVIDER_AUTH_HTTP_401_RE.search(value):
+                return True
         if (
             event_name in _PROVIDER_AUTH_AUXILIARY_EVENTS
             and isinstance(value, str)
@@ -190,7 +197,10 @@ def _is_provider_auth_failure(payload: dict[str, Any], event_name: str | None = 
     if (
         event_name in _PROVIDER_AUTH_PRIMARY_EVENTS
         and isinstance(message, str)
-        and _PROVIDER_AUTH_ERROR_TEXT_RE.search(message)
+        and (
+            _PROVIDER_AUTH_ERROR_TEXT_RE.search(message)
+            or _PROVIDER_AUTH_HTTP_401_RE.search(message)
+        )
     ):
         return True
     return False

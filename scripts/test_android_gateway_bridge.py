@@ -1815,6 +1815,37 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
             self.assertEqual(payload["code"], "provider_auth_terminal")
             self.assertNotIn(raw_message, json.dumps(payload, ensure_ascii=False))
 
+    def test_primary_bare_http_401_fields_are_terminal_sanitized_and_non_retryable(self):
+        for field, raw_message, leaked_text in (
+            ("error", "HTTP 401", "HTTP 401"),
+            ("message", "Unauthorized (HTTP 401) [provider-secret]", "provider-secret"),
+        ):
+            with self.subTest(field=field):
+                bridge = _GatewayBridge(types.SimpleNamespace(
+                    server=types.SimpleNamespace(server_port=19123),
+                    headers={"Cookie": "hermes_session=[REDACTED]"},
+                ))
+                events = []
+                bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+                    (event_type, session_id, payload)
+                )
+                self.assertTrue(bridge._dispatch_sse(
+                    "error", json.dumps({field: raw_message}), "sid-1", "bare-401-" + field,
+                ))
+                provider = next(event[2] for event in events if event[0] == "provider.auth")
+                completion = next(event[2] for event in events if event[0] == "message.complete")
+                for payload in (provider, completion):
+                    self.assertTrue(payload["terminal"])
+                    self.assertFalse(payload["retryable"])
+                    self.assertTrue(payload["setup_required"])
+                    self.assertEqual(payload["code"], "provider_auth_terminal")
+                    self.assertEqual(
+                        payload["message"],
+                        "服务商认证失败（HTTP 401），已停止重试。请打开服务商设置检查配置后再试。",
+                    )
+                    if leaked_text != "HTTP 401":
+                        self.assertNotIn(leaked_text, json.dumps(payload, ensure_ascii=False))
+
     def test_primary_session_provider_auth_deduplicates_one_stream_but_not_the_next(self):
         bridge = _GatewayBridge(types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123),
