@@ -303,6 +303,35 @@ enum class ApplyResult {
     REJECTED,
 }
 
+/** Transport-free snapshot of one admitted native text turn crossing the repository seam. */
+data class NativeTurnState(
+    val fence: SessionFence,
+    val operationToken: String,
+    val streamOwner: String,
+    val assistant: MessageState,
+    val running: Boolean,
+    val sessionStatus: SessionStatus,
+) {
+    init {
+        require(operationToken.isNotBlank()) { "turn operationToken must not be blank" }
+        require(streamOwner.isNotBlank()) { "turn streamOwner must not be blank" }
+        require(assistant.role == MessageRole.ASSISTANT) { "turn assistant message must be assistant" }
+        require(assistant.attachmentBindings.isEmpty()) { "text turn assistant cannot carry attachments" }
+        require(running == (assistant.status == MessageStatus.PENDING || assistant.status == MessageStatus.STREAMING)) {
+            "turn running must match the assistant status"
+        }
+        if (running) {
+            require(sessionStatus == SessionStatus.RUNNING || sessionStatus == SessionStatus.STOPPING) {
+                "running turn session status must be RUNNING or STOPPING"
+            }
+        } else {
+            require(sessionStatus == SessionStatus.READY || sessionStatus == SessionStatus.ERROR) {
+                "settled turn session status must be READY or ERROR"
+            }
+        }
+    }
+}
+
 /** Opaque, live-session custody. Never copied into a UI snapshot. */
 class ComposerAttachmentOwner {
     internal val coordinator = HermesComposerAttachmentCoordinator()
@@ -371,10 +400,36 @@ interface ModelInventoryRepository : HermesUiRepository {
     }
 }
 
+/**
+ * Optional lane for projecting one admitted plain-text reply stream into the native chat
+ * repository. A [Turn] handle is single-use, exact-send and stream-owner bound, and every
+ * write rechecks ownership under the repository monitor. Detach and close are local only.
+ */
+interface NativeTurnRepository : HermesUiRepository {
+    /** Reserves projection for the active plain-text send, or null when not admissible. */
+    fun prepareTurn(intent: SendMessageIntent, streamOwner: String): Turn?
+
+    interface Turn {
+        val userMessageId: String
+        val assistantMessageId: String
+
+        fun isCurrent(): Boolean
+
+        /** Projects a running snapshot without settling the send or clearing composer state. */
+        fun project(snapshot: NativeTurnState): Boolean
+
+        /** Settles this exact turn once from its terminal snapshot. */
+        fun settle(snapshot: NativeTurnState): ApplyResult
+
+        /** Detaches locally without changing repository state. */
+        fun detach()
+    }
+}
+
 /** In-memory repository for contract tests and for adapters during integration. */
 class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
-) : ConditionalSessionRepository, ModelInventoryRepository {
+) : ConditionalSessionRepository, ModelInventoryRepository, NativeTurnRepository {
     private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
     private data class OperationOwner(val token: String, val sequence: Long)
 
@@ -388,6 +443,7 @@ class InMemoryHermesUiRepository(
     private var stopTargetOperationToken: String? = null
     private var refresh: ModelInventoryRepository.Refresh? = null
     private var initialAdmission: ConditionalSessionRepository.InitialAdmission? = null
+    private var activeTurn: TurnHandle? = null
     // Null means legacy history semantics. Completion order is independent of operation begins:
     // neither a refresh nor a confirmation may take READ ownership or reorder unrelated errors.
     private var inventorySequence: Long? = null
@@ -574,6 +630,7 @@ class InMemoryHermesUiRepository(
 
     private fun rotateSession(custody: ComposerAttachmentOwner) {
         initialAdmission = null
+        activeTurn = null
         refresh = null
         inventorySequence = null
         confirmedAt.clear()
@@ -642,6 +699,7 @@ class InMemoryHermesUiRepository(
         if (conflictsWithInventory(kind)) refresh = null
         if (intent is SendMessageIntent) {
             initialAdmission = null
+            activeTurn = null
             attachmentOwner.coordinator.markSendAdmission()
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null
@@ -743,7 +801,7 @@ class InMemoryHermesUiRepository(
                     delivered.attachments.isEmpty()
                 ) attachmentOwner.coordinator.recordClearance(result)
                 currentState.copy(
-                    messages = currentState.messages + result.message,
+                    messages = upsertMessage(currentState.messages, result.message),
                     session = currentState.session?.copy(
                         status = SessionStatus.READY,
                         running = false,
@@ -791,7 +849,9 @@ class InMemoryHermesUiRepository(
                     attachmentOperations = currentState.composer.attachmentOperations,
                 ),
                 messages = if (result.stopped) currentState.messages.map { message ->
-                    if (message.status == MessageStatus.STREAMING) {
+                    if (message.status == MessageStatus.PENDING ||
+                        message.status == MessageStatus.STREAMING
+                    ) {
                         message.copy(status = MessageStatus.STOPPED)
                     } else {
                         message
@@ -814,9 +874,19 @@ class InMemoryHermesUiRepository(
                     activeOperations -= OperationKind.SEND
                 }
             }
+            activeTurn = null
         }
         activeOperations -= resultKind(result)
         if (result is StopResult) stopTargetOperationToken = null
+        if (result is SendResult) {
+            if (stopTargetOperationToken == result.operationToken) {
+                // Retire an unresolved STOP aimed at this settled send; a later same-token
+                // retry must not inherit its result.
+                stopTargetOperationToken = null
+                activeOperations -= OperationKind.STOP
+            }
+            activeTurn = null
+        }
         val providerUnsupportedResult = result is ThinkingLengthFailed &&
             result.error.code == HermesErrorCode.UNSUPPORTED
         return if (providerUnsupportedResult) ApplyResult.UNSUPPORTED else ApplyResult.APPLIED
@@ -825,7 +895,10 @@ class InMemoryHermesUiRepository(
     private fun owns(result: HermesFeatureResult): Boolean {
         if (activeOperations[resultKind(result)]?.token != result.operationToken) return false
         if (result is SendResult && !matchesActiveSend(result.operationToken)) return false
-        return result !is StopResult || stopTargetOperationToken == currentState.composer.activeOperationToken
+        return result !is StopResult || (
+            stopTargetOperationToken != null &&
+                stopTargetOperationToken == currentState.composer.activeOperationToken
+            )
     }
 
     private fun resultKind(result: HermesFeatureResult): OperationKind = when (result) {
@@ -906,6 +979,175 @@ class InMemoryHermesUiRepository(
     private fun hasAttachmentCustody(): Boolean =
         currentState.composer.attachmentOperation != null ||
             currentState.composer.attachmentOperations.isNotEmpty()
+
+    private fun upsertMessage(messages: List<MessageState>, message: MessageState): List<MessageState> =
+        if (messages.any { it.id == message.id }) {
+            messages.map { existing -> if (existing.id == message.id) message else existing }
+        } else messages + message
+
+    @Synchronized
+    override fun prepareTurn(intent: SendMessageIntent, streamOwner: String): NativeTurnRepository.Turn? {
+        if (activeTurn != null || !isCurrent(intent.fence)) return null
+        if (intent.attachmentOperation != null || intent.attachmentSendRequest != null) return null
+        if (streamOwner.length !in 1..1024 || streamOwner != streamOwner.trim() ||
+            streamOwner.any { it.isISOControl() }
+        ) return null
+        if (activeOperations[OperationKind.SEND]?.token != intent.operationToken) return null
+        if (!matchesActiveSend(intent.operationToken)) return null
+        if (hasAttachmentCustody() || currentState.composer.attachments.isNotEmpty()) return null
+        val userMessageId = "turn-user-$streamOwner"
+        val assistantMessageId = "turn-assistant-$streamOwner"
+        if (currentState.messages.any { it.id == userMessageId || it.id == assistantMessageId }) return null
+        return TurnHandle(intent, streamOwner, userMessageId, assistantMessageId).also { activeTurn = it }
+    }
+
+    private fun turnSendCurrent(handle: TurnHandle): Boolean =
+        activeTurn === handle &&
+            isCurrent(handle.intent.fence) &&
+            activeOperations[OperationKind.SEND]?.token == handle.intent.operationToken &&
+            matchesActiveSend(handle.intent.operationToken) &&
+            !hasAttachmentCustody() &&
+            currentState.composer.attachments.isEmpty()
+
+    private fun turnMatches(handle: TurnHandle, snapshot: NativeTurnState): Boolean =
+        snapshot.fence == handle.intent.fence &&
+            snapshot.operationToken == handle.intent.operationToken &&
+            snapshot.streamOwner == handle.streamOwner &&
+            snapshot.assistant.id == handle.assistantMessageId
+
+    private fun projectTurn(handle: TurnHandle, snapshot: NativeTurnState): Boolean {
+        if (!turnSendCurrent(handle)) {
+            if (activeTurn === handle) activeTurn = null
+            return false
+        }
+        if (!turnMatches(handle, snapshot) || !snapshot.running) {
+            if (activeTurn === handle) activeTurn = null
+            return false
+        }
+        val current = currentState
+        val session = current.session
+        if (session == null || session.fence != handle.intent.fence) {
+            activeTurn = null
+            return false
+        }
+        val messages = current.messages
+        if (!handle.projected) {
+            if (messages.any { it.id == handle.userMessageId || it.id == handle.assistantMessageId }) {
+                activeTurn = null
+                return false
+            }
+            val user = MessageState(handle.userMessageId, MessageRole.USER, handle.intent.text, MessageStatus.COMPLETE)
+            currentState = current.copy(
+                messages = messages + user + snapshot.assistant,
+                session = session.copy(status = snapshot.sessionStatus, running = snapshot.running),
+            )
+            handle.projected = true
+            return true
+        }
+        if (messages.count { it.id == handle.userMessageId } != 1 ||
+            messages.count { it.id == handle.assistantMessageId } != 1
+        ) {
+            activeTurn = null
+            return false
+        }
+        val user = messages.first { it.id == handle.userMessageId }
+        val assistant = messages.first { it.id == handle.assistantMessageId }
+        if (user.role != MessageRole.USER || assistant.role != MessageRole.ASSISTANT ||
+            user.text != handle.intent.text
+        ) {
+            activeTurn = null
+            return false
+        }
+        currentState = current.copy(
+            messages = messages.map { if (it.id == handle.assistantMessageId) snapshot.assistant else it },
+            session = session.copy(status = snapshot.sessionStatus, running = snapshot.running),
+        )
+        return true
+    }
+
+    private fun settleTurn(handle: TurnHandle, snapshot: NativeTurnState): ApplyResult {
+        if (activeTurn !== handle) return ApplyResult.REJECTED
+        if (!turnSendCurrent(handle) || !turnMatches(handle, snapshot)) {
+            if (activeTurn === handle) activeTurn = null
+            return ApplyResult.REJECTED
+        }
+        if (snapshot.running || !handle.projected) {
+            if (activeTurn === handle) activeTurn = null
+            return ApplyResult.REJECTED
+        }
+        val messages = currentState.messages
+        if (messages.count { it.id == handle.userMessageId } != 1 ||
+            messages.count { it.id == handle.assistantMessageId } != 1
+        ) {
+            activeTurn = null
+            return ApplyResult.REJECTED
+        }
+        return when (snapshot.assistant.status) {
+            MessageStatus.COMPLETE -> {
+                val result = apply(
+                    SendSucceeded(handle.intent.fence, handle.intent.operationToken, snapshot.assistant),
+                )
+                if (result != ApplyResult.APPLIED) activeTurn = null
+                result
+            }
+            MessageStatus.FAILED, MessageStatus.STOPPED -> {
+                val interrupted = snapshot.assistant.status == MessageStatus.STOPPED
+                val error = HermesFeatureError(
+                    HermesErrorCode.FAILED,
+                    if (interrupted) "Reply interrupted" else "Reply failed",
+                )
+                val result = apply(
+                    SendFailed(handle.intent.fence, handle.intent.operationToken, error),
+                )
+                if (result != ApplyResult.APPLIED) {
+                    activeTurn = null
+                    return result
+                }
+                val updated = currentState
+                val stillProjected = updated.messages.count { it.id == handle.assistantMessageId } == 1
+                currentState = updated.copy(
+                    messages = if (stillProjected) updated.messages.map {
+                        if (it.id == handle.assistantMessageId) snapshot.assistant else it
+                    } else updated.messages,
+                    session = updated.session?.let { session ->
+                        if (session.fence == handle.intent.fence) {
+                            session.copy(status = snapshot.sessionStatus, running = false)
+                        } else session
+                    },
+                )
+                ApplyResult.APPLIED
+            }
+            else -> {
+                activeTurn = null
+                ApplyResult.REJECTED
+            }
+        }
+    }
+
+    private inner class TurnHandle(
+        val intent: SendMessageIntent,
+        val streamOwner: String,
+        override val userMessageId: String,
+        override val assistantMessageId: String,
+    ) : NativeTurnRepository.Turn {
+        var projected = false
+
+        override fun isCurrent(): Boolean = synchronized(this@InMemoryHermesUiRepository) {
+            turnSendCurrent(this)
+        }
+
+        override fun project(snapshot: NativeTurnState): Boolean =
+            synchronized(this@InMemoryHermesUiRepository) { projectTurn(this, snapshot) }
+
+        override fun settle(snapshot: NativeTurnState): ApplyResult =
+            synchronized(this@InMemoryHermesUiRepository) { settleTurn(this, snapshot) }
+
+        override fun detach() {
+            synchronized(this@InMemoryHermesUiRepository) {
+                if (activeTurn === this) activeTurn = null
+            }
+        }
+    }
 
 }
 
