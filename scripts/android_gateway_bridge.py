@@ -37,6 +37,13 @@ _RETRYABLE_PROMPT_409_CODES = frozenset({
     "gateway_run_unavailable",
     "gateway_approval_in_progress",
 })
+_PROVIDER_AUTH_FAILURE_CODE = "provider_auth_terminal"
+_PROVIDER_AUTH_FAILURE_MESSAGE = (
+    "服务商认证失败（HTTP 401），已停止重试。请打开服务商设置检查配置后再试。"
+)
+_PROVIDER_AUTH_AUXILIARY_EVENTS = frozenset({"title", "title_status"})
+_PROVIDER_AUTH_PRIMARY_EVENTS = frozenset({"error", "apperror", "stream_end"})
+_PROVIDER_AUTH_EVENTS = _PROVIDER_AUTH_AUXILIARY_EVENTS | _PROVIDER_AUTH_PRIMARY_EVENTS
 _ATTACHMENT_SCHEMA_VERSION = 1
 _ATTACHMENT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -106,6 +113,62 @@ class BridgeHttpError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.data = data if isinstance(data, dict) else {}
+
+
+def _http_status(payload: dict[str, Any]) -> int | None:
+    for key in ("http_status", "status_code", "status"):
+        value = payload.get(key)
+        if isinstance(value, bool):
+            continue
+        try:
+            status = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 100 <= status <= 599:
+            return status
+    for key in ("error", "failure", "exception"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            status = _http_status(nested)
+            if status is not None:
+                return status
+    return None
+
+
+def _is_provider_auth_failure(payload: dict[str, Any]) -> bool:
+    if _http_status(payload) == 401:
+        return True
+    for key in ("error", "message", "failure", "reason", "text"):
+        value = payload.get(key)
+        if isinstance(value, str) and re.search(r"\b(?:HTTP\s*)?401\b", value, re.IGNORECASE):
+            return True
+    return False
+
+
+def _provider_auth_scope(event_name: str, payload: dict[str, Any]) -> str:
+    if event_name in _PROVIDER_AUTH_AUXILIARY_EVENTS:
+        return "auxiliary_title"
+    for key in ("scope", "source", "kind", "operation"):
+        value = str(payload.get(key) or "").strip().lower()
+        if value in {"title", "title_generation", "auxiliary_title", "auxiliary"}:
+            return "auxiliary_title"
+    return "primary"
+
+
+def _provider_auth_event_payload(scope: str, *, suppressed: bool = False) -> dict[str, Any]:
+    return {
+        "code": _PROVIDER_AUTH_FAILURE_CODE,
+        "http_status": 401,
+        "provider_auth_failure": True,
+        "terminal": True,
+        "retryable": False,
+        "setup_required": True,
+        "status": "error",
+        "stream_end": True,
+        "scope": scope,
+        "suppressed": suppressed,
+        "message": _PROVIDER_AUTH_FAILURE_MESSAGE,
+    }
 
 
 class _StaleStreamDelivery(RuntimeError):
@@ -706,6 +769,45 @@ class _GatewayBridge:
         self.session_stream_installed_request_id = 0
         self.session_stream_connections: dict[str, http.client.HTTPConnection] = {}
         self.session_stream_session_id: str | None = None
+        self.provider_auth_lock = threading.Lock()
+        self.provider_auth_events: set[tuple[str, str]] = set()
+
+    def _provider_auth_event_is_new(self, session_id: str, scope: str) -> bool:
+        key = (str(session_id), scope)
+        with self.provider_auth_lock:
+            if key in self.provider_auth_events:
+                return False
+            self.provider_auth_events.add(key)
+            return True
+
+    def _provider_auth_error(self, scope: str = "primary") -> BridgeHttpError:
+        return BridgeHttpError(
+            401,
+            _PROVIDER_AUTH_FAILURE_MESSAGE,
+            _provider_auth_event_payload(scope),
+        )
+
+    def _emit_provider_auth_event(
+        self, session_id: str, scope: str, *, stream_id: str | None = None,
+        session_request_id: int | None = None, suppressed: bool = False,
+        completion: bool = False,
+    ) -> bool:
+        if not self._provider_auth_event_is_new(session_id, scope):
+            return False
+        payload = _provider_auth_event_payload(scope, suppressed=suppressed)
+        if stream_id:
+            payload["stream_id"] = stream_id
+        self._fenced_session_event(
+            "provider.auth", session_id, payload, session_request_id,
+        )
+        if completion and scope == "primary" and not suppressed:
+            completion_payload = _provider_auth_event_payload("primary")
+            if stream_id:
+                completion_payload["stream_id"] = stream_id
+            self._fenced_session_event(
+                "message.complete", session_id, completion_payload, session_request_id,
+            )
+        return True
 
     def _send(self, frame: dict[str, Any]) -> None:
         delivery = getattr(self.stream_delivery, "metadata", None)
@@ -1598,6 +1700,11 @@ class _GatewayBridge:
         payload.setdefault("session_id", session_id)
         if session_request_id is not None:
             payload["_gateway_session_request_id"] = str(session_request_id)
+        provider_auth = (
+            event_name in _PROVIDER_AUTH_EVENTS
+            and _is_provider_auth_failure(payload)
+        )
+        provider_scope = _provider_auth_scope(event_name, payload) if provider_auth else None
         # Keep the owner check and UI emission in one critical section. A
         # replacement may wait for this event, but it cannot retire the token
         # between the check and _event (including server_turn_started recovery).
@@ -1610,6 +1717,16 @@ class _GatewayBridge:
                 self.session_stream_owner_generations.get(session_id) != generation
             ):
                 return False
+            if provider_auth:
+                self._emit_provider_auth_event(
+                    session_id,
+                    str(provider_scope or "primary"),
+                    stream_id=str(payload.get("stream_id") or "") or None,
+                    session_request_id=session_request_id,
+                    suppressed=provider_scope == "auxiliary_title",
+                    completion=provider_scope == "primary",
+                )
+                return True
             # The persistent channel owns the session-wide event namespace.
             self._event(event_name, session_id, payload)
         return True
@@ -2430,6 +2547,12 @@ class _GatewayBridge:
             text = _done_text(payload)
             if text:
                 payload["text"] = text
+        provider_auth = (
+            event_name in _PROVIDER_AUTH_EVENTS
+            and _is_provider_auth_failure(payload)
+        )
+        provider_scope = _provider_auth_scope(event_name, payload) if provider_auth else None
+        provider_auxiliary = provider_auth and provider_scope == "auxiliary_title"
         mapping = {
             "token": "message.delta",
             "interim_assistant": "message.interim",
@@ -2465,6 +2588,13 @@ class _GatewayBridge:
         elif event_name in {"cancel", "error", "apperror"}:
             payload["terminal"] = True
         recovery_control = event_name == "apperror" and payload.get("recovery_control") is True
+        if provider_auxiliary and not recovery_control:
+            self._emit_provider_auth_event(
+                session_id, "auxiliary_title", stream_id=stream_id,
+                session_request_id=session_request_id, suppressed=True,
+                completion=False,
+            )
+            return False
         if stream_id and event_name in {"stream_end", "cancel", "error", "apperror"} and not recovery_control:
             with self.stream_lock:
                 if stream_id in self.stream_terminal:
@@ -2531,6 +2661,13 @@ class _GatewayBridge:
                 session_request_id=session_request_id,
             )
             return False
+        if provider_auth:
+            self._emit_provider_auth_event(
+                session_id, str(provider_scope or "primary"), stream_id=stream_id,
+                session_request_id=session_request_id, suppressed=False,
+                completion=True,
+            )
+            return True
         mapped = mapping.get(event_name)
         if mapped:
             if event_name == "tool" and "tool_id" not in payload and payload.get("tid") is not None:
