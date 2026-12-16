@@ -1736,6 +1736,83 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         self.assertEqual(events[-1][0], "session.recovery")
         self.assertNotIn("stream-1", bridge.stream_terminal)
 
+    def test_provider_auth_401_is_terminal_sanitized_and_deduplicated(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        raw_error = json.dumps({
+            "error": "HTTP 401: Authentication Fails (key sk-secret-should-not-leak)",
+            "text": "request body secret",
+        })
+        self.assertTrue(bridge._dispatch_sse("error", raw_error, "sid-1", "stream-1"))
+        self.assertTrue(bridge._dispatch_sse("error", raw_error, "sid-1", "stream-1"))
+        provider_events = [event for event in events if event[0] == "provider.auth"]
+        completions = [event for event in events if event[0] == "message.complete"]
+        self.assertEqual(len(provider_events), 1)
+        self.assertEqual(len(completions), 1)
+        for payload in (provider_events[0][2], completions[0][2]):
+            self.assertEqual(payload["code"], "provider_auth_terminal")
+            self.assertEqual(payload["http_status"], 401)
+            self.assertFalse(payload["retryable"])
+            self.assertTrue(payload["terminal"])
+            self.assertTrue(payload["setup_required"])
+            self.assertEqual(payload["scope"], "primary")
+            serialized = json.dumps(payload, ensure_ascii=False)
+            self.assertNotIn("sk-secret-should-not-leak", serialized)
+            self.assertNotIn("request body secret", serialized)
+        self.assertIn("stream-1", bridge.stream_terminal)
+
+    def test_auxiliary_title_401_is_suppressed_and_distinct_from_primary(self):
+        handler = types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        )
+        bridge = _GatewayBridge(handler)
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        self.assertFalse(bridge._dispatch_sse(
+            "title_status",
+            json.dumps({"session_id": "sid-1", "error": "HTTP 401"}),
+            "sid-1", "stream-1",
+        ))
+        self.assertEqual([event[0] for event in events], ["provider.auth"])
+        self.assertEqual(events[0][2]["scope"], "auxiliary_title")
+        self.assertTrue(events[0][2]["suppressed"])
+        self.assertNotIn("stream-1", bridge.stream_terminal)
+        self.assertTrue(bridge._dispatch_sse(
+            "error",
+            json.dumps({"http_status": 401, "message": "HTTP 401"}),
+            "sid-1", "stream-1",
+        ))
+        scopes = [(event[2].get("scope"), event[2].get("suppressed")) for event in events]
+        self.assertIn(("auxiliary_title", True), scopes)
+        self.assertIn(("primary", False), scopes)
+        self.assertEqual(sum(1 for event in events if event[0] == "message.complete"), 1)
+
+    def test_session_stream_provider_auth_is_suppressed_after_owner_check(self):
+        bridge = _GatewayBridge(types.SimpleNamespace(
+            server=types.SimpleNamespace(server_port=19123),
+            headers={"Cookie": "hermes_session=[REDACTED]"},
+        ))
+        events = []
+        bridge._event = lambda event_type, session_id=None, payload=None: events.append(
+            (event_type, session_id, payload)
+        )
+        self.assertTrue(bridge._dispatch_session_sse(
+            "title_status", json.dumps({"error": "HTTP 401"}), "sid-1",
+        ))
+        self.assertEqual([event[0] for event in events], ["provider.auth"])
+        self.assertEqual(events[0][2]["scope"], "auxiliary_title")
+        self.assertTrue(events[0][2]["suppressed"])
+
     def test_non_image_upload_produces_agent_reference_text(self):
         handler = types.SimpleNamespace(
             server=types.SimpleNamespace(server_port=19123),
