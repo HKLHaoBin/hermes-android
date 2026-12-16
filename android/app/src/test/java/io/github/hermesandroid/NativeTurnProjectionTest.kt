@@ -202,6 +202,36 @@ class NativeTurnProjectionTest {
     }
 
     @Test
+    fun secondAdmissionForActiveOperationCannotReplaceOriginalProjection() {
+        val h = Harness(token("original") + done + end, repository())
+        val first = h.admit()
+        assertTrue(h.binding.attach(send, first))
+
+        val second = NativeTurnExchange.Admission(
+            NativeTurnOwner(fence, send.operationToken, "different-stream-owner"),
+            "stream-2",
+        )
+        val beforeRejected = h.repo.state
+        assertFalse(h.binding.attach(send, second))
+        assertEquals(beforeRejected, h.repo.state)
+        assertEquals(2, h.repo.state.messages.size)
+        assertEquals(send.operationToken, h.repo.state.composer.activeOperationToken)
+
+        h.lane.runNext()
+        h.lane.runNext()
+        h.lane.runNext()
+        val completed = h.repo.state
+        assertEquals(2, completed.messages.size)
+        assertEquals(1, completed.messages.count { it.role == MessageRole.USER })
+        assertEquals(1, completed.messages.count { it.role == MessageRole.ASSISTANT })
+        assertEquals("original", completed.messages.last().text)
+        assertEquals(MessageStatus.COMPLETE, completed.messages.last().status)
+        assertFalse(completed.composer.isSending)
+        assertEquals("", completed.composer.draftText)
+        h.binding.close()
+    }
+
+    @Test
     fun failedAndInterruptedRepliesStayFailuresAndPreserveDraft() {
         for ((terminal, expected) in listOf("error" to MessageStatus.FAILED, "cancel" to MessageStatus.STOPPED)) {
             val h = Harness(token("partial") + event(terminal), repository())

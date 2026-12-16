@@ -43,11 +43,13 @@ internal class NativeTurnProjection(
         val owner = admission.owner
         if (owner.fence != intent.fence || owner.operationToken != intent.operationToken) return false
         if (owner.streamOwner.isBlank() || admission.streamId.isBlank()) return false
-        val duplicate = synchronized(lock) {
+        val duplicateOperation = synchronized(lock) {
             val current = active
-            current != null && current.owner == owner && current.intent == intent
+            current != null &&
+                current.owner.fence == owner.fence &&
+                current.owner.operationToken == owner.operationToken
         }
-        if (duplicate) return false
+        if (duplicateOperation) return false
         val stream = exchange.stream(admission) ?: return false
         val previous = synchronized(lock) {
             val current = active

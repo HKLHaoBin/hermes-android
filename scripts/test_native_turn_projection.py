@@ -215,6 +215,7 @@ class NativeTurnProjectionSourceTests(unittest.TestCase):
     def test_fixtures_exercise_required_regressions_on_production_types(self) -> None:
         for case in (
             "fun admittedReplyProjectsOnceAndSucceedsOnlyAtCompleted()",
+            "fun secondAdmissionForActiveOperationCannotReplaceOriginalProjection()",
             "fun failedAndInterruptedRepliesStayFailuresAndPreserveDraft()",
             "fun uncertainStopNeverSettlesOrClearsTheDraft()",
             "fun failedSendStopCannotFollowRetry()",
@@ -236,6 +237,7 @@ class NativeTurnProjectionSourceTests(unittest.TestCase):
             "NativeTurnRepository",
             "NativeTurnState(",
             "NativeTurnOwner(fence, send.operationToken, \"stream-owner\")",
+            "NativeTurnOwner(fence, send.operationToken, \"different-stream-owner\")",
             "queuedAfterClose()",
             "queuedAfterReplace()",
             'replaceSession("replacement")',
