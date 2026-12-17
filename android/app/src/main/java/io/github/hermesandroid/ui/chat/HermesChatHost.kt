@@ -1,8 +1,12 @@
 package io.github.hermesandroid.ui.chat
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import io.github.hermesandroid.ui.ApplyResult
 import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.HermesFeatureIntent
@@ -65,6 +69,12 @@ interface HermesChatStateHolder {
     val featurePort: HermesFeaturePort?
     val attachments: HermesChatAttachmentHost?
     val modelBinding: HermesModelControlPort? get() = null
+}
+
+/** Typed connection attachment seam reserved for future launcher wiring (#111); no runtime handles. */
+interface HermesChatConnectionHost {
+    val stateHolder: HermesChatStateHolder?
+    fun attach(observer: (HermesChatStateHolder?) -> Unit): AutoCloseable
 }
 
 /** Explicit host used until a reviewed live HermesFeaturePort adapter is available. */
@@ -223,4 +233,26 @@ fun HermesChatHost(
         attachmentHost = attachmentHost,
         sessionActions = sessionActions,
     )
+}
+
+/** Typed attach/detach wiring for a future launcher (#111). Unused by MainActivity today. */
+@Composable
+fun HermesConnectedChatHost(
+    connectionHost: HermesChatConnectionHost,
+    onOpenConsole: () -> Unit,
+    attachmentHost: HermesChatAttachmentHost? = null,
+) {
+    var holder by remember(connectionHost) { mutableStateOf(connectionHost.stateHolder) }
+    DisposableEffect(connectionHost) {
+        val attachment = connectionHost.attach { holder = it }
+        onDispose { attachment.close() }
+    }
+    val current = holder
+    if (current != null) {
+        HermesChatHost(
+            stateHolder = current,
+            onOpenConsole = onOpenConsole,
+            attachmentHost = attachmentHost ?: current.attachments,
+        )
+    }
 }
