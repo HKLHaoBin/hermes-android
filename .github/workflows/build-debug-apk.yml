@@ -1,0 +1,139 @@
+name: Build Debug APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact product commit to build (must be the reviewed target SHA)
+        required: true
+        default: 43cbae873ee907ddf6ea974a9d5070b88c95f940
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-debug-apk-${{ inputs.source_sha }}
+  cancel-in-progress: true
+
+env:
+  APP_VERSION_NAME: '0.1.2'
+  APP_VERSION_CODE: '1000'
+
+jobs:
+  debug-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 1
+
+      - name: Record exact product source identity
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ inputs.source_sha }}"
+          echo "product source: $(git rev-parse HEAD)"
+          git status --short
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Install payload staging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gpgv gnupg binutils dpkg patchelf >/dev/null
+
+      - name: Download the official Hermes Android runtime
+        run: |
+          . ./runtime.lock
+          scripts/ci_run.sh fetch python3 scripts/fetch_payload.py \
+            --channel "$HERMES_RUNTIME_CHANNEL" \
+            --version "$HERMES_RUNTIME_VERSION" \
+            --package-lock runtime-package.lock.json \
+            --out build/deb
+          cat build/deb/meta.json
+
+      - name: Check out pinned public Hermes WebUI
+        uses: actions/checkout@v5
+        with:
+          repository: nesquena/hermes-webui
+          ref: 21426ee7ffcd620f5e9d53401ee21c4c6dbb9c9d
+          path: webui-source
+          persist-credentials: false
+
+      - name: Stage WebUI source allowlist
+        run: |
+          mkdir -p build/webui
+          git -C webui-source archive HEAD LICENSE server.py api static mcp_server.py managed_agent_startup.py bootstrap.py scripts | tar -x -C build/webui
+          test -f build/webui/static/index.html
+          python3 scripts/stage_android_webui.py build/webui
+          python3 scripts/patch_android_webui_security.py build/webui
+          git -C webui-source rev-parse HEAD > build/webui/ANDROID_WEBUI_REVISION
+
+      - name: Relocate runtime for the app
+        run: |
+          scripts/ci_run.sh relocate python3 scripts/relocate_payload.py \
+            --deb-root build/deb/root \
+            --webui build/webui \
+            --meta build/deb/meta.json \
+            --runpath \
+            --out build/payload
+          mkdir -p android/app/src/main/assets/payload
+          cp build/payload/payload.zip build/payload/payload.json android/app/src/main/assets/payload/
+          python3 -c "import json;m=json.load(open('build/payload/payload.json'));print(json.dumps({k:m[k] for k in ('payload_id','launcher','file_count','total_bytes','zip_bytes','runpath')},indent=1,ensure_ascii=False))" > build/payload-summary.txt
+          cat build/payload-summary.txt
+
+      - name: Build Debug APK
+        working-directory: android
+        env:
+          HERMES_ANDROID_VERSION_CODE: ${{ env.APP_VERSION_CODE }}
+          HERMES_ANDROID_VERSION_NAME: ${{ env.APP_VERSION_NAME }}
+        run: |
+          ../scripts/ci_run.sh gradle gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify Debug APK identity
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK"
+          unzip -tqq "$APK"
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$AAPT" dump badging "$APK" | grep -E "^package: name='io.github.hkhaobin.hermeswebui.debug'|^package:.*versionCode='${{ env.APP_VERSION_CODE }}'|^package:.*versionName='${{ env.APP_VERSION_NAME }}-debug'|^native-code:.*arm64-v8a|^launchable-activity:" | tee build/apk-badging.txt
+          grep -q "^package: name='io.github.hkhaobin.hermeswebui.debug'" build/apk-badging.txt
+          grep -q "versionName='${{ env.APP_VERSION_NAME }}-debug'" build/apk-badging.txt
+          grep -q "native-code:.*arm64-v8a" build/apk-badging.txt
+          "$APKSIGNER" verify --verbose --print-certs --min-sdk-version 24 "$APK" > build/apksigner.txt 2>&1 || { cat build/apksigner.txt; exit 1; }
+          grep -qi "v1 scheme (JAR signing): true" build/apksigner.txt
+          grep -qi "v2 scheme (APK Signature Scheme v2): true" build/apksigner.txt
+          grep -qi "v3 scheme (APK Signature Scheme v3): true" build/apksigner.txt
+          grep -E "Signer #1 certificate DN:|Number of signers:" build/apksigner.txt
+          echo "debug APK verification OK"
+
+      - name: Collect Debug APK
+        id: apk
+        run: |
+          mkdir -p dist
+          NAME="hermes-android-debug-43cbae8-${{ github.run_number }}.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/$NAME"
+          cp build/deb/meta.json dist/runtime-meta.json
+          cp build/webui/ANDROID_WEBUI_REVISION dist/webui-revision.txt
+          cp build/payload/payload.json dist/payload.json
+          (cd dist && sha256sum "$NAME" > "$NAME.sha256")
+          ls -lh dist
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: debug-apk
+          path: dist/
+          compression-level: 0
+
+    outputs:
+      name: ${{ steps.apk.outputs.name }}
