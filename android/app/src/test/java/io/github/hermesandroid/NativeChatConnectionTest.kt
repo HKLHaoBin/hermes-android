@@ -1,0 +1,460 @@
+package io.github.hermesandroid
+
+import io.github.hermesandroid.ui.ConnectionState
+import io.github.hermesandroid.ui.ConnectionStatus
+import io.github.hermesandroid.ui.HermesFeatureIntent
+import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.InMemoryHermesUiRepository
+import io.github.hermesandroid.ui.MessageRole
+import io.github.hermesandroid.ui.MessageState
+import io.github.hermesandroid.ui.ModelInventoryRepository
+import io.github.hermesandroid.ui.ModelRef
+import io.github.hermesandroid.ui.ReadSessionIntent
+import io.github.hermesandroid.ui.SessionFence
+import io.github.hermesandroid.ui.SessionReadSnapshot
+import io.github.hermesandroid.ui.SessionReadSucceeded
+import io.github.hermesandroid.ui.SessionState
+import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.chat.HermesModelControlPort
+import io.github.hermesandroid.ui.chat.ModelControlStatus
+import java.util.concurrent.Executor
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private fun admittedSnapshot() = HermesRuntime.Snapshot(
+    phase = HermesRuntime.Phase.RUNNING,
+    port = 17444,
+    token = "fixture-session",
+    webCookie = "hermes_session=fixture-cookie; Path=/",
+    pid = 42,
+    startedAt = 7L,
+    runtimeJobId = "job",
+    payloadId = "bundle",
+)
+
+private fun readSuccess(intent: ReadSessionIntent) = SessionReadSucceeded(
+    fence = intent.fence,
+    operationToken = intent.operationToken,
+    snapshot = SessionReadSnapshot(
+        session = SessionState(
+            fence = intent.fence,
+            title = intent.sessionId,
+            profileId = "default",
+            status = SessionStatus.READY,
+            running = false,
+        ),
+        messages = listOf(MessageState("history-1", MessageRole.USER, "${intent.sessionId} history")),
+    ),
+)
+
+private class FakeConnectionModel(
+    override val repository: ModelInventoryRepository,
+    private val events: MutableList<String>,
+) : HermesModelControlPort {
+    override val status: ModelControlStatus = ModelControlStatus()
+    var closes = 0
+    override fun nextToken(): String = "model-token"
+    override fun submit(intent: HermesFeatureIntent, selected: ModelRef?) = Unit
+    override fun refresh(fence: SessionFence, selected: ModelRef?) = Unit
+    override fun synchronize() = Unit
+    override fun busy(): Boolean = false
+    fun close() {
+        closes++
+        events.add("model")
+    }
+}
+
+private class Harness(
+    initial: HermesRuntime.Snapshot,
+    val realSessions: Boolean = false,
+    private val deferredMain: Boolean = false,
+) {
+    var runtime: HermesRuntime.Snapshot = initial
+    private var mainAllowed = true
+    val events = mutableListOf<String>()
+    val mainTasks = ArrayDeque<Runnable>()
+    val workerTasks = ArrayDeque<Runnable>()
+    val reads = mutableListOf<String>()
+    val rows = listOf(NativeSessionRow("A", "Alpha", ""), NativeSessionRow("B", "Beta", ""))
+    val repositories = mutableListOf<InMemoryHermesUiRepository>()
+    val models = mutableListOf<FakeConnectionModel>()
+    val sessions = mutableListOf<TestSessions>()
+    val boundSnapshots = mutableListOf<HermesRuntime.Snapshot>()
+    var runtimeListener: ((HermesRuntime.Snapshot) -> Unit)? = null
+    var listenerRemovals = 0
+    var onCreateRepository: (() -> Unit)? = null
+
+    val connection = NativeChatConnection(
+        runtime = { runtime },
+        onMain = { mainAllowed },
+        postMain = { task ->
+            if (deferredMain) {
+                mainTasks.add(Runnable { task() })
+            } else {
+                task()
+            }
+        },
+        addRuntimeListener = { listener -> runtimeListener = listener },
+        removeRuntimeListener = { listenerRemovals++ },
+        createRepository = {
+            events.add("repo")
+            onCreateRepository?.invoke()
+            InMemoryHermesUiRepository(
+                HermesUiState(connection = ConnectionState(status = ConnectionStatus.CONNECTED)),
+            ).also { repositories.add(it) }
+        },
+        bindSessions = { admitted, repository ->
+            events.add("session-bind")
+            boundSnapshots.add(admitted)
+            TestSessions(this, repository as InMemoryHermesUiRepository).also { sessions.add(it) }
+        },
+        bindModel = { admitted, repository ->
+            events.add("model-bind")
+            boundSnapshots.add(admitted)
+            val model = FakeConnectionModel(repository, events)
+            models.add(model)
+            object : NativeChatModelControl {
+                override val port: HermesModelControlPort = model
+                override fun close() = model.close()
+            }
+        },
+    )
+
+    fun setMain(allowed: Boolean) {
+        mainAllowed = allowed
+    }
+
+    fun holder(): NativeChatStateHolder = connection.stateHolder as NativeChatStateHolder
+
+    fun runMain() {
+        while (mainTasks.isNotEmpty()) mainTasks.removeFirst().run()
+    }
+
+    fun runWorker() {
+        while (workerTasks.isNotEmpty()) workerTasks.removeFirst().run()
+    }
+
+    class TestSessions(
+        private val harness: Harness,
+        val repository: InMemoryHermesUiRepository,
+    ) : NativeChatSessions {
+        var observer: (() -> Unit)? = null
+        var closes = 0
+        var owner: NativeSessionOwner? = null
+
+        init {
+            if (harness.realSessions) {
+                val created = NativeSessionOwner(
+                    repository,
+                    Executor { task -> harness.workerTasks.add(task) },
+                    { true },
+                    { NativeSessionListResult.Loaded(harness.rows.toList()) },
+                    { intent ->
+                        harness.reads.add(intent.sessionId)
+                        readSuccess(intent)
+                    },
+                )
+                owner = created
+                created.refreshList()
+            }
+        }
+
+        override fun observe(listener: () -> Unit) {
+            observer = listener
+            val live = owner
+            if (live == null) listener() else live.observe { listener() }
+        }
+
+        override fun close() {
+            closes++
+            harness.events.add("session")
+            owner?.close()
+        }
+    }
+}
+
+class NativeChatConnectionTest {
+    @Test
+    fun admitsOnlyRunningGenerationsWithCompleteIdentity() {
+        val harness = Harness(admittedSnapshot().copy(phase = HermesRuntime.Phase.IDLE))
+        harness.connection.start()
+        assertNull(harness.connection.stateHolder)
+
+        val rejected = listOf(
+            admittedSnapshot().copy(phase = HermesRuntime.Phase.IDLE),
+            admittedSnapshot().copy(phase = HermesRuntime.Phase.INSTALLING),
+            admittedSnapshot().copy(phase = HermesRuntime.Phase.STARTING),
+            admittedSnapshot().copy(phase = HermesRuntime.Phase.STOPPING),
+            admittedSnapshot().copy(phase = HermesRuntime.Phase.STOPPED),
+            admittedSnapshot().copy(phase = HermesRuntime.Phase.ERROR),
+            admittedSnapshot().copy(port = 0),
+            admittedSnapshot().copy(port = 65536),
+            admittedSnapshot().copy(pid = 0),
+            admittedSnapshot().copy(startedAt = 0L),
+            admittedSnapshot().copy(token = " "),
+            admittedSnapshot().copy(webCookie = ""),
+            admittedSnapshot().copy(runtimeJobId = " "),
+            admittedSnapshot().copy(payloadId = ""),
+        )
+        for (snapshot in rejected) {
+            harness.runtime = snapshot
+            harness.connection.reconcile()
+            assertNull(harness.connection.stateHolder)
+            assertEquals(0, harness.repositories.size)
+            assertEquals(0, harness.models.size)
+            assertEquals(0, harness.sessions.size)
+        }
+
+        harness.runtime = admittedSnapshot()
+        harness.connection.reconcile()
+        assertNotNull(harness.connection.stateHolder)
+        assertEquals(1, harness.repositories.size)
+        assertEquals(1, harness.models.size)
+        assertEquals(1, harness.sessions.size)
+        assertEquals(ConnectionStatus.CONNECTED, harness.holder().state.connection.status)
+    }
+
+    @Test
+    fun sameIdentityDoesNotRebuildButEveryIdentityFieldRebuilds() {
+        val harness = Harness(admittedSnapshot())
+        harness.connection.start()
+        val first = harness.holder()
+
+        // Non-identity progress fields do not replace the generation.
+        harness.runtime = admittedSnapshot().copy(message = "warming", progress = 0.5f, agentJobs = 2)
+        harness.connection.reconcile()
+        assertSame(first, harness.connection.stateHolder)
+        assertEquals(1, harness.repositories.size)
+        assertEquals(1, harness.models.size)
+        assertEquals(1, harness.sessions.size)
+
+        val changed = listOf(
+            admittedSnapshot().copy(port = 17445),
+            admittedSnapshot().copy(token = "other-session"),
+            admittedSnapshot().copy(webCookie = "hermes_session=other; Path=/"),
+            admittedSnapshot().copy(pid = 43),
+            admittedSnapshot().copy(startedAt = 8L),
+            admittedSnapshot().copy(runtimeJobId = "job-2"),
+            admittedSnapshot().copy(payloadId = "bundle-2"),
+        )
+        var expected = 1
+        for (snapshot in changed) {
+            val old = harness.holder()
+            harness.runtime = snapshot
+            harness.connection.reconcile()
+            expected++
+            val now = harness.holder()
+            assertTrue(old !== now)
+            assertTrue(old.closed)
+            assertEquals(HermesUiState(), old.state)
+            assertNull(old.repository)
+            assertEquals(expected, harness.repositories.size)
+            assertEquals(expected, harness.models.size)
+            assertEquals(expected, harness.sessions.size)
+            assertEquals(ConnectionStatus.CONNECTED, now.state.connection.status)
+        }
+    }
+
+    @Test
+    fun replacementClosesModelThenSessionThenRetiresBeforeNewBind() {
+        val harness = Harness(admittedSnapshot())
+        harness.connection.start()
+        val first = harness.holder()
+        val firstSession = harness.sessions[0]
+        val firstModel = harness.models[0]
+
+        var retiredBeforeNewBind = false
+        harness.onCreateRepository = {
+            retiredBeforeNewBind = first.closed && first.repository == null && first.state == HermesUiState()
+            assertTrue(first.closed)
+            assertNull(first.repository)
+            assertEquals(HermesUiState(), first.state)
+        }
+        harness.events.clear()
+
+        harness.runtime = admittedSnapshot().copy(startedAt = 8L)
+        harness.connection.reconcile()
+
+        assertEquals(listOf("model", "session", "repo", "model-bind", "session-bind"), harness.events)
+        assertTrue(retiredBeforeNewBind)
+        assertEquals(1, firstModel.closes)
+        assertEquals(1, firstSession.closes)
+        assertEquals(2, harness.repositories.size)
+        assertSame(harness.repositories[1], harness.holder().repository)
+    }
+
+    @Test
+    fun closeIsIdempotentAndDetachesRuntimeListener() {
+        val harness = Harness(admittedSnapshot())
+        harness.connection.start()
+        val holder = harness.holder()
+        val observed = mutableListOf<HermesChatStateHolder?>()
+        harness.connection.attach { observed.add(it) }
+        assertEquals(listOf<HermesChatStateHolder?>(holder), observed)
+        harness.events.clear()
+
+        harness.connection.close()
+        assertEquals(listOf("model", "session"), harness.events)
+        assertTrue(holder.closed)
+        assertNull(holder.repository)
+        assertEquals(HermesUiState(), holder.state)
+        assertNull(harness.connection.stateHolder)
+        assertEquals(1, harness.listenerRemovals)
+        assertEquals(listOf<HermesChatStateHolder?>(holder, null), observed)
+
+        harness.connection.close()
+        assertEquals(listOf("model", "session"), harness.events)
+        assertEquals(1, harness.listenerRemovals)
+        harness.runtimeListener?.invoke(admittedSnapshot())
+        assertNull(harness.connection.stateHolder)
+        assertEquals(1, harness.repositories.size)
+    }
+
+    @Test
+    fun typedAttachAndDetachFollowGenerationReplacement() {
+        val harness = Harness(admittedSnapshot())
+        harness.connection.start()
+        val first = harness.holder()
+        val seen = mutableListOf<HermesChatStateHolder?>()
+        val attachment = harness.connection.attach { seen.add(it) }
+        assertEquals(listOf<HermesChatStateHolder?>(first), seen)
+
+        harness.runtime = admittedSnapshot().copy(pid = 43)
+        harness.connection.reconcile()
+        val second = harness.holder()
+        assertEquals(listOf<HermesChatStateHolder?>(first, null, second), seen)
+
+        attachment.close()
+        attachment.close()
+        harness.runtime = admittedSnapshot().copy(pid = 44)
+        harness.connection.reconcile()
+        assertEquals(3, seen.size)
+        assertTrue(second.closed)
+    }
+
+    @Test
+    fun staleCallbacksCannotPublishIntoSuccessorGeneration() {
+        val harness = Harness(admittedSnapshot())
+        harness.connection.start()
+        val oldHolder = harness.holder()
+        val staleObserver = harness.sessions[0].observer
+        assertNotNull(staleObserver)
+
+        harness.runtime = admittedSnapshot().copy(startedAt = 8L)
+        harness.connection.reconcile()
+        val newHolder = harness.holder()
+        val before = newHolder.state
+
+        oldHolder.refresh()
+        staleObserver?.invoke()
+        oldHolder.retire()
+
+        assertSame(before, newHolder.state)
+        assertFalse(newHolder.closed)
+        assertEquals(ConnectionStatus.CONNECTED, newHolder.state.connection.status)
+        assertEquals(2, harness.repositories.size)
+
+        harness.connection.close()
+        val listener = harness.runtimeListener
+        listener?.invoke(admittedSnapshot().copy(pid = 99))
+        assertEquals(2, harness.repositories.size)
+        assertNull(harness.connection.stateHolder)
+    }
+
+    @Test
+    fun coalescedRuntimeCallbacksReconcileTheLiveSnapshot() {
+        val harness = Harness(admittedSnapshot(), deferredMain = true)
+        harness.connection.start()
+        val first = harness.holder()
+        val listener = harness.runtimeListener
+        assertNotNull(listener)
+
+        harness.runtime = admittedSnapshot().copy(pid = 43)
+        listener?.invoke(admittedSnapshot().copy(pid = 43))
+        listener?.invoke(admittedSnapshot().copy(pid = 43))
+        assertEquals(1, harness.mainTasks.size)
+
+        // A queued stale wake-up must not rebuild to the superseded identity.
+        harness.runtime = admittedSnapshot().copy(pid = 44, startedAt = 8L)
+        harness.runMain()
+        assertEquals(2, harness.repositories.size)
+        val latest = harness.holder()
+        assertTrue(first.closed)
+        assertTrue(first !== latest)
+        assertEquals(2, harness.models.size)
+        assertEquals(2, harness.sessions.size)
+    }
+
+    @Test
+    fun oneSharedRepositoryReachesSessionsModelBindingAndStateHolder() {
+        val harness = Harness(admittedSnapshot())
+        harness.connection.start()
+        val holder = harness.holder()
+        val repository = harness.repositories.single()
+
+        assertSame(repository, holder.repository)
+        assertSame(repository, holder.modelBinding?.repository)
+        assertSame(repository, harness.models.single().repository)
+        assertSame(repository, harness.sessions.single().repository)
+        assertEquals(2, harness.boundSnapshots.size)
+        assertSame(harness.boundSnapshots[0], harness.boundSnapshots[1])
+        assertEquals(harness.runtime, harness.boundSnapshots[0])
+        assertEquals(1, harness.models.size)
+        assertEquals(1, harness.sessions.size)
+        assertNull(holder.featurePort)
+        assertNull(holder.modelBinding?.status?.fence)
+        assertNull(holder.state.session)
+    }
+
+    @Test
+    fun realSessionListSelectAndHistoryAdmissionTiming() {
+        val harness = Harness(admittedSnapshot(), realSessions = true)
+        harness.connection.start()
+        val holder = harness.holder()
+
+        // Runtime admission gives CONNECTED only; no session or READY state is fabricated.
+        assertEquals(ConnectionStatus.CONNECTED, holder.state.connection.status)
+        assertNull(holder.state.session)
+        assertEquals(1, harness.workerTasks.size) // real list request queued
+
+        harness.runWorker() // list settles, but a list alone never selects or admits a session
+        assertNull(holder.state.session)
+        assertTrue(harness.reads.isEmpty())
+        assertNull(holder.repository?.state?.session)
+
+        val owner = harness.sessions.single().owner
+        assertNotNull(owner)
+        owner!!.select("A")
+        assertEquals("A", holder.state.session?.sessionId)
+        assertEquals(SessionStatus.LOADING, holder.state.session?.status)
+        assertTrue(holder.state.messages.isEmpty())
+        assertEquals(1, harness.workerTasks.size) // history read queued for the real fence
+
+        harness.runWorker()
+        assertEquals("A", holder.state.session?.sessionId)
+        assertEquals(SessionStatus.READY, holder.state.session?.status)
+        assertEquals(listOf("A"), harness.reads)
+        assertEquals("A history", holder.state.messages.single().text)
+
+        owner.select("missing")
+        assertEquals("A", holder.state.session?.sessionId)
+        assertEquals(1, harness.reads.size)
+    }
+
+    @Test
+    fun bindRebindAndCloseRequireMainThread() {
+        val harness = Harness(admittedSnapshot())
+        harness.setMain(false)
+        assertThrows(IllegalStateException::class.java) { harness.connection.start() }
+        assertThrows(IllegalStateException::class.java) { harness.connection.reconcile() }
+        assertThrows(IllegalStateException::class.java) { harness.connection.close() }
+        assertNull(harness.connection.stateHolder)
+        assertEquals(0, harness.repositories.size)
+    }
+}
