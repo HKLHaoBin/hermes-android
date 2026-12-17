@@ -48,8 +48,7 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.UUID
-import io.github.hermesandroid.ui.chat.DeferredHermesChatHost
-import io.github.hermesandroid.ui.chat.HermesChatHost
+import io.github.hermesandroid.ui.chat.HermesConnectedChatHost
 import io.github.hermesandroid.ui.theme.HermesTheme
 
 class MainActivity : ComponentActivity() {
@@ -88,7 +87,7 @@ class MainActivity : ComponentActivity() {
     private var dashboardScriptHandler: ScriptHandler? = null
     private val nativeBridge = Bridge()
     private val nativeCapabilityBoundary = NativeCapabilityBoundary.shared
-    private val chatHost = DeferredHermesChatHost()
+    private var chatConnection: NativeChatConnection? = null
     private var consoleVisible = false
 
     // GONE keeps the chat composition alive. Keep its BackHandlers off the console's path.
@@ -109,12 +108,14 @@ class MainActivity : ComponentActivity() {
         AgentJobCoordinator.initialize(this)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
+        val connection = NativeChatConnection.bind().also { it.start() }
+        chatConnection = connection
         chatView = ComposeView(this).apply {
             setViewTreeOnBackPressedDispatcherOwner(chatBackOwner)
             setContent {
                 HermesTheme {
-                    HermesChatHost(
-                        stateHolder = chatHost,
+                    HermesConnectedChatHost(
+                        connectionHost = connection,
                         onOpenConsole = ::showConsoleRoute,
                     )
                 }
@@ -733,6 +734,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        chatConnection?.close()
+        chatConnection = null
         HermesRuntime.removeListener(runtimeListener)
         dashboardScriptHandler?.let { it.remove() }
         dashboardScriptHandler = null

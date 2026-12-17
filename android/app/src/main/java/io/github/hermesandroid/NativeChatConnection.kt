@@ -10,6 +10,7 @@ import io.github.hermesandroid.ui.InMemoryHermesUiRepository
 import io.github.hermesandroid.ui.chat.HermesChatConnectionHost
 import io.github.hermesandroid.ui.chat.HermesChatStateHolder
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
+import io.github.hermesandroid.ui.chat.HermesSessionActions
 
 /** Complete runtime identity tuple for one admitted RUNNING generation. Never exposed to UI. */
 internal data class NativeChatRuntimeIdentity(
@@ -44,6 +45,8 @@ internal data class NativeChatRuntimeIdentity(
 /** Injectable session-owner seam; production wraps the real NativeSessionActions. */
 internal interface NativeChatSessions : AutoCloseable {
     fun observe(listener: () -> Unit)
+    /** Typed selection snapshot for host presentation only; never a runtime or transport handle. */
+    val sessionActions: HermesSessionActions? get() = null
 }
 
 /** Injectable model-control seam; the port always carries the generation's shared repository. */
@@ -152,7 +155,10 @@ class NativeChatConnection internal constructor(
             val opened = bindSessions(snapshot, repository)
             sessions = opened
             val generation = Generation(identity, repository, holder, opened, model)
-            opened.observe { generation.holder.refresh() }
+            opened.observe {
+                generation.holder.refresh()
+                opened.sessionActions?.let(generation.holder::publishSessionActions)
+            }
             current = generation
             val live = NativeChatRuntimeIdentity.admit(runtime())
             if (live != identity) {
@@ -267,6 +273,7 @@ class NativeChatConnection internal constructor(
                     }
                     val actions = NativeSessionActions.bind(repository)
                     object : NativeChatSessions {
+                        override val sessionActions: HermesSessionActions get() = actions.state
                         override fun observe(listener: () -> Unit) = actions.observe { listener() }
                         override fun close() = actions.close()
                     }

@@ -51,7 +51,10 @@ def main():
         if forbidden in host:
             raise AssertionError(f"HermesChatHost must stay typed-only: {forbidden}")
 
-    require(activity, "DeferredHermesChatHost", "unchanged deferred production host")
+    require(activity, "NativeChatConnection.bind()", "production connection factory")
+    require(activity, "HermesConnectedChatHost(", "production typed connection host")
+    if "DeferredHermesChatHost" in activity:
+        raise AssertionError("production launcher must use the admitted connection, not the deferred host")
 
     require(connection_test, "admitsOnlyRunningGenerationsWithCompleteIdentity", "generation admission test")
     require(connection_test, "replacementClosesModelThenSessionThenRetiresBeforeNewBind", "close order test")

@@ -69,9 +69,11 @@ interface HermesChatStateHolder {
     val featurePort: HermesFeaturePort?
     val attachments: HermesChatAttachmentHost?
     val modelBinding: HermesModelControlPort? get() = null
+    /** Latest typed session-selection snapshot; null until a live session owner publishes one. */
+    val sessionActions: HermesSessionActions? get() = null
 }
 
-/** Typed connection attachment seam reserved for future launcher wiring (#111); no runtime handles. */
+/** Typed connection attach/detach seam wired by the production launcher (#111); no runtime handles. */
 interface HermesChatConnectionHost {
     val stateHolder: HermesChatStateHolder?
     fun attach(observer: (HermesChatStateHolder?) -> Unit): AutoCloseable
@@ -235,7 +237,7 @@ fun HermesChatHost(
     )
 }
 
-/** Typed attach/detach wiring for a future launcher (#111). Unused by MainActivity today. */
+/** Typed attach/detach wiring used by MainActivity for the admitted production connection (#111). */
 @Composable
 fun HermesConnectedChatHost(
     connectionHost: HermesChatConnectionHost,
@@ -253,6 +255,7 @@ fun HermesConnectedChatHost(
             stateHolder = current,
             onOpenConsole = onOpenConsole,
             attachmentHost = attachmentHost ?: current.attachments,
+            sessionActions = current.sessionActions,
         )
     }
 }

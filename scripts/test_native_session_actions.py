@@ -16,7 +16,7 @@ def source(name):
 class SessionActionsTests(unittest.TestCase):
     def test_header_input_reaches_the_product_controls_without_changing_default_callers(self):
         activity = source("MainActivity.kt")
-        self.assertIn("HermesChatHost( stateHolder = chatHost, onOpenConsole = ::showConsoleRoute, )", activity)
+        self.assertIn("HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, )", activity)
         host = source("ui/chat/HermesChatHost.kt").split("fun HermesChatHost(", 1)[1]
         shell = source("ui/chat/HermesChatShell.kt").split("fun HermesChatShell(", 1)[1]
         for caller, callee, preceding in (

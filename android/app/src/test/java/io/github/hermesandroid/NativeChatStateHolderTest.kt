@@ -10,6 +10,7 @@ import io.github.hermesandroid.ui.ModelInventoryRepository
 import io.github.hermesandroid.ui.ModelRef
 import io.github.hermesandroid.ui.SessionFence
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
+import io.github.hermesandroid.ui.chat.HermesSessionActions
 import io.github.hermesandroid.ui.chat.ModelControlStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,6 +30,18 @@ private class HolderFakeModel(
     override fun synchronize() = Unit
     override fun busy(): Boolean = false
 }
+
+private fun holderSessionSurface(fence: SessionFence? = null) = HermesSessionActions(
+    catalog = HermesSessionActions.Catalog(emptyList()),
+    selected = fence,
+    listing = HermesSessionActions.Phase.Ready,
+    history = HermesSessionActions.Phase.Idle,
+    creation = HermesSessionActions.Creation.Idle,
+    stopped = false,
+    busy = false,
+    canCreate = false,
+    dispatch = {},
+)
 
 class NativeChatStateHolderTest {
     private fun repository() = InMemoryHermesUiRepository(
@@ -132,6 +145,27 @@ class NativeChatStateHolderTest {
         assertThrows(IllegalStateException::class.java) { holder.refresh() }
         assertThrows(IllegalStateException::class.java) { holder.retire() }
         assertEquals(ConnectionStatus.CONNECTED, holder.state.connection.status)
+    }
+
+    @Test
+    fun sessionSurfaceIsObservableMainThreadOnlyAndClearedOnRetire() {
+        var main = true
+        val repository = repository()
+        val holder = NativeChatStateHolder(onMain = { main })
+        val surface = holderSessionSurface()
+        assertNull(holder.sessionActions)
+        holder.publishSessionActions(surface) // Unbound holder ignores a premature snapshot.
+        assertNull(holder.sessionActions)
+        holder.bind(repository, HolderFakeModel(repository))
+        main = false
+        assertThrows(IllegalStateException::class.java) { holder.publishSessionActions(surface) }
+        main = true
+        holder.publishSessionActions(surface)
+        assertSame(surface, holder.sessionActions)
+        holder.retire()
+        assertNull(holder.sessionActions)
+        holder.publishSessionActions(holderSessionSurface())
+        assertNull(holder.sessionActions)
     }
 
     @Test

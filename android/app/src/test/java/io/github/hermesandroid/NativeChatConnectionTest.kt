@@ -16,6 +16,7 @@ import io.github.hermesandroid.ui.SessionReadSucceeded
 import io.github.hermesandroid.ui.SessionState
 import io.github.hermesandroid.ui.SessionStatus
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
+import io.github.hermesandroid.ui.chat.HermesSessionActions
 import io.github.hermesandroid.ui.chat.ModelControlStatus
 import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
@@ -51,6 +52,18 @@ private fun readSuccess(intent: ReadSessionIntent) = SessionReadSucceeded(
         ),
         messages = listOf(MessageState("history-1", MessageRole.USER, "${intent.sessionId} history")),
     ),
+)
+
+private fun sessionSurface() = HermesSessionActions(
+    catalog = HermesSessionActions.Catalog(emptyList()),
+    selected = null,
+    listing = HermesSessionActions.Phase.Idle,
+    history = HermesSessionActions.Phase.Idle,
+    creation = HermesSessionActions.Creation.Idle,
+    stopped = false,
+    busy = false,
+    canCreate = false,
+    dispatch = {},
 )
 
 private class FakeConnectionModel(
@@ -147,6 +160,7 @@ private class Harness(
         var observer: (() -> Unit)? = null
         var closes = 0
         var owner: NativeSessionOwner? = null
+        override val sessionActions: HermesSessionActions = sessionSurface()
 
         init {
             if (harness.realSessions) {
@@ -303,6 +317,7 @@ class NativeChatConnectionTest {
         assertEquals(listOf("model", "session"), harness.events)
         assertTrue(holder.closed)
         assertNull(holder.repository)
+        assertNull(holder.sessionActions)
         assertEquals(HermesUiState(), holder.state)
         assertNull(harness.connection.stateHolder)
         assertEquals(1, harness.listenerRemovals)
@@ -356,6 +371,8 @@ class NativeChatConnectionTest {
         oldHolder.retire()
 
         assertSame(before, newHolder.state)
+        assertNull(oldHolder.sessionActions)
+        assertSame(harness.sessions[1].sessionActions, newHolder.sessionActions)
         assertFalse(newHolder.closed)
         assertEquals(ConnectionStatus.CONNECTED, newHolder.state.connection.status)
         assertEquals(2, harness.repositories.size)
@@ -410,6 +427,7 @@ class NativeChatConnectionTest {
         assertNull(holder.featurePort)
         assertNull(holder.modelBinding?.status?.fence)
         assertNull(holder.state.session)
+        assertSame(harness.sessions.single().sessionActions, holder.sessionActions)
     }
 
     @Test
