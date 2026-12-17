@@ -10,6 +10,7 @@ on:
         type: string
   push:
     branches: [build/debug-apk-43cbae8]
+  
 
 permissions:
   contents: read
@@ -29,12 +30,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.source_sha || '43cbae873ee907ddf6ea974a9d5070b88c95f940' }}
+          ref: ${{ inputs.source_sha || github.sha }}
           fetch-depth: 1
 
       - name: Record exact product source identity
         run: |
-          test "$(git rev-parse HEAD)" = "${{ inputs.source_sha || '43cbae873ee907ddf6ea974a9d5070b88c95f940' }}"
+          test "$(git rev-parse HEAD)" = "${{ inputs.source_sha || github.sha }}"
           echo "product source: $(git rev-parse HEAD)"
           git status --short
 
