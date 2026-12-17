@@ -68,7 +68,7 @@ def main() -> int:
         "ComposeView",
         "HermesTheme {"):
         require(activity, needle, "native primary surface")
-    require(activity, "HermesChatHost(", "native chat host wiring")
+    require(activity, "HermesConnectedChatHost(", "native chat host wiring")
     require(activity, "private var consoleVisible = false", "secondary console route")
     require(activity, "private fun showConsoleRoute()", "secondary console entry")
     require(activity, "private fun showChatRoute()", "native chat entry")
@@ -79,7 +79,9 @@ def main() -> int:
     require(activity, "event.source !== window.parent", "dashboard message source boundary")
     require(activity, "AssetServer.handle", "AssetServer boundary")
     require(activity, "web.canGoBack()", "dashboard back behavior")
-    require(activity, "DeferredHermesChatHost", "explicit deferred production host")
+    require(activity, "NativeChatConnection.bind()", "live production connection")
+    if "DeferredHermesChatHost" in activity:
+        raise AssertionError("production launcher must not use the deferred host")
 
     forbidden_chat_patterns = (
         r"HermesRuntime",
@@ -103,7 +105,7 @@ def main() -> int:
     if re.search(r"(model picker|attachment picker|attachment upload|upload transport)", chat_source, re.IGNORECASE):
         raise AssertionError("Issue #39/#41 features must remain outside the chat shell")
 
-    print("ISSUE38_STATIC_OK native_compose_chat_shell=deferred console_route=preserved")
+    print("ISSUE38_STATIC_OK native_compose_chat_shell=connected console_route=preserved")
     return 0
 
 

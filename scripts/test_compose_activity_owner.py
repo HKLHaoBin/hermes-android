@@ -59,9 +59,19 @@ class ComposeActivityOwnerTest(unittest.TestCase):
         self.assertEqual(ACTIVITY.count("moveTaskToBack("), 1)
         self.assertIn(
             "chatView = ComposeView(this).apply { setViewTreeOnBackPressedDispatcherOwner(chatBackOwner) "
-            "setContent { HermesTheme { HermesChatHost(",
+            "setContent { HermesTheme { HermesConnectedChatHost(",
             method("onCreate"),
         )
+
+    def test_issue_111_production_host_uses_live_connection_lifecycle(self):
+        self.assertIn("NativeChatConnection.bind().also { it.start() }", ACTIVITY)
+        self.assertIn("HermesConnectedChatHost(", ACTIVITY)
+        self.assertIn("connectionHost = connection", ACTIVITY)
+        self.assertNotIn("DeferredHermesChatHost", ACTIVITY)
+        self.assertNotIn("HermesChatHost(", ACTIVITY)
+        destroy = method("onDestroy")
+        self.assertIn("chatConnection?.close()", destroy)
+        self.assertLess(destroy.index("chatConnection?.close()"), destroy.index("super.onDestroy()"))
 
     def test_activity_routes_back_exclusively_to_the_visible_surface(self):
         self.assertNotRegex(ACTIVITY, r"override\s+fun\s+onBackPressed\s*\(")

@@ -10,6 +10,7 @@ import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.chat.HermesChatAttachmentHost
 import io.github.hermesandroid.ui.chat.HermesChatStateHolder
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
+import io.github.hermesandroid.ui.chat.HermesSessionActions
 
 /**
  * Observable immutable state for one admitted runtime generation.
@@ -34,6 +35,9 @@ class NativeChatStateHolder internal constructor(
     override var modelBinding: HermesModelControlPort? = null
         private set
 
+    override var sessionActions: HermesSessionActions? by mutableStateOf(null)
+        private set
+
     var closed: Boolean = false
         private set
 
@@ -54,12 +58,21 @@ class NativeChatStateHolder internal constructor(
         state = live.state
     }
 
+    /** Publishes only the typed session-selection snapshot; no session owner or runtime handle. */
+    internal fun publishSessionActions(actions: HermesSessionActions) {
+        if (closed) return
+        check(onMain()) { "NativeChatStateHolder.publishSessionActions must run on the main thread" }
+        if (repository == null) return
+        sessionActions = actions
+    }
+
     internal fun retire() {
         require(onMain()) { "NativeChatStateHolder.retire must run on the main thread" }
         if (closed) return
         closed = true
         repository = null
         modelBinding = null
+        sessionActions = null
         state = HermesUiState()
     }
 }
