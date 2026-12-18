@@ -49,11 +49,11 @@ class NativeInitialAdmissionSourceTests(unittest.TestCase):
             "consumed = true",
             "initialAdmission === this",
             "nextGeneration = intent.fence.generation",
-            "rotateSession(custody)",
+            "rotateSession(custody, clearDraft = false)",
             "currentState = ready",
         ):
             self.assertIn(marker, commit)
-        self.assertLess(commit.index("rotateSession(custody)"), commit.index("currentState = ready"))
+        self.assertLess(commit.index("rotateSession(custody, clearDraft = false)"), commit.index("currentState = ready"))
 
     def test_custody_revision_covers_edits_picks_settlement_removal_and_release(self):
         self.assertIn("private var custodyRevisionValue = 0L", ATTACH)
@@ -66,7 +66,7 @@ class NativeInitialAdmissionSourceTests(unittest.TestCase):
             "if (canRemove(item)) {\n            advanceCustodyRevision()",
             "// Fence the preparation window before any adapter/external work begins.\n        advanceCustodyRevision()",
             "advanceCustodyRevision()\n        val envelope = envelopeOf(attachment)",
-            "fun release() {\n        advanceCustodyRevision()",
+            "fun release(clearPersistedDraft: Boolean = false) {\n        advanceCustodyRevision()",
             "internal fun finish(result: SendResult, clearDraft: Boolean, admittedText: String?) {\n        advanceCustodyRevision()",
         ):
             self.assertIn(region, ATTACH)
@@ -77,7 +77,9 @@ class NativeInitialAdmissionSourceTests(unittest.TestCase):
         self.assertIn("override fun replaceSession(", PORT)
         self.assertIn("override fun begin(", PORT)
         self.assertIn("override fun apply(", PORT)
-        self.assertIn("private fun rotateSession(custody: ComposerAttachmentOwner)", PORT)
+        self.assertIn("private fun rotateSession(custody: ComposerAttachmentOwner, clearDraft: Boolean)", PORT)
+        self.assertIn("rotateSession(custody, clearDraft = false)", PORT)
+        self.assertIn("rotateSession(custody, clearDraft = true)", PORT)
         self.assertIn("currentState = ready", PORT)
 
 

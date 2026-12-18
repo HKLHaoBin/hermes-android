@@ -14,7 +14,7 @@ import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentPreparationResult
 import io.github.hermesandroid.AttachmentSendRequest
 import io.github.hermesandroid.ComposerDraftCustody
-import io.github.hermesandroid.ComposerDraftPersistence
+import io.github.hermesandroid.ComposerDraftSession
 import io.github.hermesandroid.PreparedAttachment
 import io.github.hermesandroid.ui.AttachmentOperationBinding
 import io.github.hermesandroid.ui.ComposerAttachmentState
@@ -37,7 +37,7 @@ typealias HermesChatAttachmentAdapter = AttachmentCapabilityAdapter
 
 /** One session's local bytes. Replacing the host adapter must not replace this state. */
 internal class HermesComposerAttachmentCoordinator(
-    drafts: ComposerDraftPersistence? = ComposerDraftCustody.current(),
+    drafts: ComposerDraftSession? = ComposerDraftCustody.current(),
 ) : ComposerAttachmentSelections<PreparedAttachment>({ it.envelope }, drafts) {
     fun select(adapter: HermesChatAttachmentAdapter, operation: AttachmentOperation, uri: String, composer: ComposerState) {
         val contentUri = Uri.parse(uri)
@@ -87,7 +87,7 @@ internal sealed interface Pick<out T> {
 /** Selection and retry rules use verified envelopes, not the provider's URI as byte identity. */
 internal open class ComposerAttachmentSelections<T : Any>(
     private val envelopeOf: (T) -> AttachmentEnvelope,
-    private val drafts: ComposerDraftPersistence? = null,
+    private val drafts: ComposerDraftSession? = null,
 ) {
     private data class Selection<T>(
         val operation: AttachmentOperation,
@@ -148,7 +148,11 @@ internal open class ComposerAttachmentSelections<T : Any>(
             restoredDraftLoaded = true
             persistedDraft = null
             localText = value
-            drafts?.write(value.orEmpty())
+            if (value == null || value.isEmpty()) {
+                drafts?.clear()
+            } else {
+                drafts?.acceptEdit(value)
+            }
         }
     fun acceptsText(text: String) = justCleared || editedText == null || editedText == text
 

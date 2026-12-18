@@ -11,7 +11,13 @@ sent automatically.
 - Accepted edits are written synchronously to an app-private, non-backed-up
   file (`noBackupFilesDir`) through a staged `fsync` and atomic rename. Only
   the draft text is stored; no URI, file bytes, cookie, token, or credential is
-  persisted.
+  persisted. The persistence seam returns STORED, REJECTED (oversized) or
+  FAILED instead of silently swallowing write failures.
+- A process-wide `ComposerDraftSession` is the authoritative handoff copy for all
+  composer owners. An accepted edit's newest value is retained in that session
+  even when the durable write failed, so a non-destructive owner release cannot
+  lose it or fall back to an older disk value. A failed durable write also erases
+  stale older bytes best-effort so a later process cannot restore them.
 - A non-empty draft is restored into the existing composer after recreation.
   Restoration only sets the composer value; it never calls Send, upload, or
   replay a message.
@@ -19,6 +25,12 @@ sent automatically.
   after relaunch.
 - A confirmed cleared send clears the stored draft; retained/uncertain sends
   keep it, unchanged from the attachment delivery contract.
+- A clear whose durable write fails is fail-closed: the process-level session
+  records a cleared tombstone and every successor still reads empty rather than
+  the stale persisted draft. The native store also verifies an atomic empty
+  publication and falls back to unlinking stale state, so a relaunch does not
+  restore sent text or a previous session's draft when the filesystem allows
+  cleanup.
 - Replacing the session or adopting a created session hands the composer owner to
   the successor owner without erasing the process-level draft. The successor
   adopts the persisted pre-session/first-admission draft, so it is never lost
@@ -26,8 +38,8 @@ sent automatically.
 - Switching from one known session to another, or explicitly replacing the
   session, clears the prior stored draft before the successor owner reads it. A
   draft is never carried into a different session.
-- Drafts larger than the 1 MiB UTF-8 custody bound are not retained; the
-  previously stored value is cleared atomically instead of restoring stale
+- Drafts larger than the 1 MiB UTF-8 custody bound are rejected and not retained;
+  the previously stored value is cleared atomically instead of restoring stale
   text. Persistence failures never block typing or send behavior.
 
 ## Verification boundary

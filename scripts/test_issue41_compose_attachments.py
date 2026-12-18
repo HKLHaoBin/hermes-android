@@ -80,7 +80,7 @@ for needle in ("delivery.operation != operation", "delivery.identities.toSet() !
     require(COORD, needle, "native result and retention")
 dispatch = HOST[HOST.index("internal fun sendDraft"):HOST.index("    fun stop(")]
 gate = "!coordinator.canDispatch(repository.state.composer, request?.draft, request?.prepared)"
-batch = COORD[COORD.index("fun canDispatch("):COORD.index("fun release()")]
+batch = COORD[COORD.index("fun canDispatch("):COORD.index("fun release(clearPersistedDraft")]
 for needle in ("!canSend(composer, draft?.operation)", "prepared.size != selections.size",
                "live[it] === prepared[it]", "draft.attachments == live.map(envelopeOf)"):
     require(batch, needle, "exact live prepared batch")
@@ -101,8 +101,14 @@ for needle in (
 ):
     require(PORT + STATE, needle, "typed send fencing")
 for needle in ("internal val coordinator = HermesComposerAttachmentCoordinator()", "override var attachmentOwner = ComposerAttachmentOwner()",
-               "attachmentOwner.coordinator.release()", "attachmentOwner = ComposerAttachmentOwner()"):
+               "attachmentOwner.coordinator.release(clearPersistedDraft = clearDraft)", "attachmentOwner = ComposerAttachmentOwner()"):
     require(PORT, needle, "repository-owned live custody")
+release = COORD[COORD.index("fun release(clearPersistedDraft: Boolean = false)"):COORD.index("fun finish(")]
+clear_release, keep_release = release.split("} else {", 1)
+require(clear_release, "if (clearPersistedDraft) {\n            editedText = null", "destructive release clears draft custody")
+if "drafts?." in keep_release or "editedText" in keep_release:
+    raise AssertionError("non-destructive release must not clear shared draft custody")
+require(keep_release, "localText = null", "non-destructive release detaches local owner only")
 require(HOST, "it.state.sessionFence == fence }?.attachmentOwner?.coordinator", "owner and generation")
 require(dispatch, "val coordinator = attachmentsFor(intent.fence)", "authoritative admission")
 require(COORD, "get() = selections.map { it.operation }.distinct().singleOrNull()", "operation follows prepared batch")

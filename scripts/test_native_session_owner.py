@@ -88,7 +88,7 @@ class NativeSessionOwnerSourceTests(unittest.TestCase):
                       "lastOperationSequence[OperationKind.SEND] == sendSequence", "OperationKind.SEND !in activeOperations",
                       "!isCurrent()", "result.operationToken != token", "result.snapshot.session.fence != target",
                       "messages = history.messages"):
-            self.assertLess(commit.index(guard), commit.index("rotateSession(custody)"))
+            self.assertLess(commit.index(guard), commit.index("rotateSession(custody, clearDraft = true)"))
         self.assertNotIn("replaceSession(", commit)
         self.assertIn("currentState = ready", commit)
 
