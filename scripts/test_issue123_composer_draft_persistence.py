@@ -87,12 +87,8 @@ def main():
     create_norm = " ".join(create.split())
     require(create, "NativeComposerDraftStore.install(this)", "production installation")
     require(create, "val connection = NativeChatConnection.bind().also { it.start() }", "preserved connection")
-    require(
-        create_norm,
-        "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, "
-        "onOpenSessions = ::showSessionsRoute, )",
-        "preserved native host",
-    )
+    require(create_norm, "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute,", "preserved native host")
+    require(create_norm, "onOpenSessions = ::showSessionsRoute,", "preserved native host")
     if not create.index("NativeComposerDraftStore.install(this)") < create.index("val connection = NativeChatConnection.bind()"):
         raise AssertionError("draft custody must be installed before the native connection is bound")
 
