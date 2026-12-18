@@ -131,6 +131,7 @@ internal fun projectSessionInfoSidebar(state: HermesUiState): SessionInfoSidebar
         SidebarValueState.ERROR -> "Unavailable"
         SidebarValueState.UNAVAILABLE -> "No active session"
         SidebarValueState.UNKNOWN -> "Unknown"
+        SidebarValueState.DEGRADED -> "Degraded"
         SidebarValueState.AVAILABLE -> session?.title?.takeIf { it.isNotBlank() } ?: "Untitled session"
     }
     val identity = session?.let { "${it.sessionId} · generation ${it.generation}" } ?: "No active session"
