@@ -27,7 +27,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -40,7 +41,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.awaitPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.positionChangedIgnoreConsumed
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -452,9 +456,17 @@ private fun Transcript(
             .background(surface)
             .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Panel))
             .pointerInput(focusManager, keyboardController) {
-                detectTapGestures {
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+                    var moved = false
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        moved = moved || event.changes.any { it.positionChangedIgnoreConsumed() }
+                    } while (event.changes.any { it.pressed })
+                    if (!moved) {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                    }
                 }
             }
             .semantics { contentDescription = "Hermes chat messages" }
