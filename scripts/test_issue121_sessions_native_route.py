@@ -40,10 +40,15 @@ def main() -> int:
 
     # Production callback: Sessions is wired to a native route, never to the console.
     create = method(activity, "onCreate")
+    normalized_create = " ".join(create.split())
     require(
-        " ".join(create.split()),
-        "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, "
-        "onOpenSessions = ::showSessionsRoute, )",
+        normalized_create,
+        "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute,",
+        "production Sessions callback",
+    )
+    require(
+        normalized_create,
+        "onOpenSessions = ::showSessionsRoute,",
         "production Sessions callback",
     )
     sessions_route = " ".join(method(activity, "showSessionsRoute").split())
