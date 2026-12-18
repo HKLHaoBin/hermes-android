@@ -22,12 +22,61 @@ class HermesChatShellLayoutContractTest {
 
     @Test
     fun transcriptSourceKeepsEmptyAndMessageRows() {
-        val source = Files.readString(
-            Path.of("src/main/java/io/github/hermesandroid/ui/chat/HermesChatShell.kt"),
-        )
+        val source = shellSource()
 
         assertTrue(source.contains("text = \"No messages yet.\""))
         assertTrue(source.contains("items = state.messages"))
         assertTrue(source.contains("MessageBubble(message = message)"))
     }
+
+    @Test
+    fun compactLandscapeComposerInputRowIsNotVerticallyWeighted() {
+        val source = shellSource()
+        val declarationStart = source.indexOf("private fun Composer(")
+        val declarationEnd = source.indexOf("\n) {", declarationStart)
+        val composerEnd = source.indexOf("@Composable\ninternal fun ActionButton(")
+        assertTrue(declarationStart >= 0)
+        assertTrue(declarationEnd > declarationStart)
+        assertTrue(composerEnd > declarationStart)
+
+        val declaration = source.substring(declarationStart, declarationEnd)
+        assertTrue(declaration.contains("compactLandscape: Boolean,"))
+
+        val composer = source.substring(declarationStart, composerEnd)
+        val modifierStart = composer.indexOf("val inputRowModifier = if (compactLandscape) {")
+        val compactBranchEnd = composer.indexOf("} else {", modifierStart)
+        assertTrue(modifierStart >= 0)
+        assertTrue(compactBranchEnd > modifierStart)
+        val compactBranch = composer.substring(modifierStart, compactBranchEnd)
+        assertTrue(compactBranch.contains("Modifier.fillMaxWidth()"))
+        assertFalse(compactBranch.contains("weight("))
+
+        val elseBranchEnd = composer.indexOf("\n        }", compactBranchEnd)
+        assertTrue(elseBranchEnd > compactBranchEnd)
+        val elseBranch = composer.substring(compactBranchEnd, elseBranchEnd)
+        assertTrue(elseBranch.contains("Modifier.weight(1f, fill = false).fillMaxWidth()"))
+
+        assertTrue(composer.contains("Row(\n            modifier = inputRowModifier\n"))
+        assertTrue(composer.contains("BasicTextField("))
+        assertTrue(composer.contains("tag = \"hermes-chat-attachment\""))
+        assertTrue(composer.contains("tag = \"hermes-chat-send\""))
+    }
+
+    @Test
+    fun compactLandscapeShellScrollsAndPassesLayoutToComposer() {
+        val source = shellSource()
+
+        assertTrue(source.contains("val layout = chatLayoutSpec(maxWidth, maxHeight)"))
+        assertTrue(
+            source.contains(
+                ".then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),",
+            ),
+        )
+        assertTrue(source.contains("content = { chatContent(layout) },"))
+        assertTrue(source.contains("compactLandscape = layout.compactLandscape,"))
+    }
+
+    private fun shellSource(): String = Files.readString(
+        Path.of("src/main/java/io/github/hermesandroid/ui/chat/HermesChatShell.kt"),
+    ).replace("\r\n", "\n")
 }

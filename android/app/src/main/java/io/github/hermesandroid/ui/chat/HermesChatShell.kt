@@ -171,6 +171,7 @@ fun HermesChatShell(
             canSend = canSend,
             canStop = canStop,
             surface = surface,
+            compactLandscape = layout.compactLandscape,
             onDraftChanged = {
                 attachmentCoordinator.editedText = it
                 actionError = null
@@ -519,6 +520,7 @@ private fun Composer(
     canSend: Boolean,
     canStop: Boolean,
     surface: Color,
+    compactLandscape: Boolean,
     onDraftChanged: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -559,10 +561,15 @@ private fun Composer(
                 }
             }
         }
+        val inputRowModifier = if (compactLandscape) {
+            // The scrolling shell measures children with unbounded height; a
+            // ColumnScope weight there collapses this row, hiding its controls.
+            Modifier.fillMaxWidth()
+        } else {
+            Modifier.weight(1f, fill = false).fillMaxWidth()
+        }
         Row(
-            modifier = Modifier
-                .weight(1f, fill = false)
-                .fillMaxWidth()
+            modifier = inputRowModifier
                 .clip(RoundedCornerShape(HermesRadii.Panel))
                 .background(surface)
                 .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Panel))
