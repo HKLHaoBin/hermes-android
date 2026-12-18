@@ -106,6 +106,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AgentJobCoordinator.initialize(this)
+        NativeComposerDraftStore.install(this)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
         val connection = NativeChatConnection.bind().also { it.start() }

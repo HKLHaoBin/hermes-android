@@ -13,6 +13,8 @@ import io.github.hermesandroid.AttachmentFailureCode
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentPreparationResult
 import io.github.hermesandroid.AttachmentSendRequest
+import io.github.hermesandroid.ComposerDraftCustody
+import io.github.hermesandroid.ComposerDraftPersistence
 import io.github.hermesandroid.PreparedAttachment
 import io.github.hermesandroid.ui.AttachmentOperationBinding
 import io.github.hermesandroid.ui.ComposerAttachmentState
@@ -34,7 +36,9 @@ import java.util.UUID
 typealias HermesChatAttachmentAdapter = AttachmentCapabilityAdapter
 
 /** One session's local bytes. Replacing the host adapter must not replace this state. */
-internal class HermesComposerAttachmentCoordinator : ComposerAttachmentSelections<PreparedAttachment>({ it.envelope }) {
+internal class HermesComposerAttachmentCoordinator(
+    drafts: ComposerDraftPersistence? = ComposerDraftCustody.current(),
+) : ComposerAttachmentSelections<PreparedAttachment>({ it.envelope }, drafts) {
     fun select(adapter: HermesChatAttachmentAdapter, operation: AttachmentOperation, uri: String, composer: ComposerState) {
         val contentUri = Uri.parse(uri)
         pick(operation, uri, contentUri.lastPathSegment, composer) {
@@ -81,7 +85,10 @@ internal sealed interface Pick<out T> {
 }
 
 /** Selection and retry rules use verified envelopes, not the provider's URI as byte identity. */
-internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf: (T) -> AttachmentEnvelope) {
+internal open class ComposerAttachmentSelections<T : Any>(
+    private val envelopeOf: (T) -> AttachmentEnvelope,
+    private val drafts: ComposerDraftPersistence? = null,
+) {
     private data class Selection<T>(
         val operation: AttachmentOperation,
         val item: ComposerAttachmentState,
@@ -105,6 +112,16 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     // An explicit empty edit changes this flag even when localText is already empty.
     private var justCleared by mutableStateOf(false)
     private var custodyRevisionValue = 0L
+    private var restoredDraftLoaded = false
+    private var persistedDraft: String? = null
+
+    private fun restoredDraftText(): String? {
+        if (!restoredDraftLoaded) {
+            restoredDraftLoaded = true
+            persistedDraft = drafts?.read()?.takeIf { it.isNotEmpty() }
+        }
+        return persistedDraft
+    }
 
     internal val custodyRevision: Long
         get() = synchronized(this) { custodyRevisionValue }
@@ -124,11 +141,14 @@ internal open class ComposerAttachmentSelections<T : Any>(private val envelopeOf
     }
 
     internal var editedText: String?
-        get() = localText
+        get() = localText ?: restoredDraftText()
         set(value) {
             advanceCustodyRevision()
             justCleared = false
+            restoredDraftLoaded = true
+            persistedDraft = null
             localText = value
+            drafts?.write(value.orEmpty())
         }
     fun acceptsText(text: String) = justCleared || editedText == null || editedText == text
 
