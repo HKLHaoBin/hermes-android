@@ -75,6 +75,9 @@ import io.github.hermesandroid.ui.theme.HermesSpacing
 import io.github.hermesandroid.ui.theme.LocalHermesReducedTransparency
 import io.github.hermesandroid.ui.theme.LocalHermesTokens
 import java.util.UUID
+import ui.feice.mochi.effect.glass.MochiGlassSurface
+import ui.feice.mochi.effect.glass.mochiBackdropSource
+import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 
 @Composable
 fun HermesChatShell(
@@ -308,8 +311,9 @@ fun HermesChatShell(
         )
     }
 
+    val backdrop = rememberMochiBackdrop(colors.canvas)
     BoxWithConstraints(
-        modifier = modifier.fillMaxSize().background(colors.canvas).alpha(shellAlpha),
+        modifier = modifier.fillMaxSize().background(colors.canvas).mochiBackdropSource(backdrop).alpha(shellAlpha),
     ) {
         val layout = chatLayoutSpec(maxWidth, maxHeight)
         // Only inset the chat: the host needs the full width to choose its own layout.
@@ -325,7 +329,19 @@ fun HermesChatShell(
                 .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium)
                 .then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),
             verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
-            content = { chatContent(layout) },
+            content = {
+                MochiGlassSurface(
+                    modifier = Modifier.fillMaxSize(),
+                    backdrop = backdrop,
+                    cornerRadius = HermesRadii.Panel,
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
+                        content = { chatContent(layout) },
+                    )
+                }
+            },
         )
         HermesSessionInfoSidebarHost(
             state = state,
