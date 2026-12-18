@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -39,6 +40,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -440,11 +444,19 @@ private fun Transcript(
     modifier: Modifier,
 ) {
     val tokens = LocalHermesTokens.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     LazyColumn(
         modifier = modifier
             .clip(RoundedCornerShape(HermesRadii.Panel))
             .background(surface)
             .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Panel))
+            .pointerInput(focusManager, keyboardController) {
+                detectTapGestures {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                }
+            }
             .semantics { contentDescription = "Hermes chat messages" }
             .testTag("hermes-chat-messages"),
         contentPadding = PaddingValues(HermesSpacing.Medium),
