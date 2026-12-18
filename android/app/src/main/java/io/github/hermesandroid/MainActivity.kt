@@ -583,7 +583,7 @@ class MainActivity : ComponentActivity() {
             val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
             val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             val mime = intent.type
-            if (text != null || uri != null) {
+            if (uri != null || (text != null && mime == "text/plain")) {
                 chatAttachmentHost.deliverIncomingShare(IncomingShare(text, uri?.toString(), mime))
             } else {
                 fileChooserError("收到的分享内容为空或不受支持")
