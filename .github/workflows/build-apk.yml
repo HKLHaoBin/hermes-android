@@ -175,6 +175,7 @@ jobs:
           mkdir -p build/webui
           git -C webui-source archive HEAD LICENSE server.py api static mcp_server.py managed_agent_startup.py bootstrap.py scripts | tar -x -C build/webui
           test -f build/webui/static/index.html
+          sed -i '/cdn.jsdelivr.net\/npm\//d' build/webui/static/index.html
           python3 scripts/stage_android_webui.py build/webui
           python3 scripts/patch_android_webui_security.py build/webui
           git -C webui-source rev-parse HEAD > build/webui/ANDROID_WEBUI_REVISION
