@@ -49,6 +49,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.UUID
 import io.github.hermesandroid.ui.chat.HermesConnectedChatHost
+import io.github.hermesandroid.ui.chat.IncomingShare
 import io.github.hermesandroid.ui.theme.HermesTheme
 
 class MainActivity : ComponentActivity() {
@@ -579,13 +580,13 @@ class MainActivity : ComponentActivity() {
             if (authenticatedPageReady) dispatchAgentJob(jobId)
         }
         if (intent?.action == Intent.ACTION_SEND) {
-            val text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-            if (text.isNotBlank()) {
-                synchronized(sharedTextLock) {
-                    sharedText = text
-                    sharedTextGeneration += 1
-                }
-                if (::web.isInitialized) web.evaluateJavascript("window.hermesShared && window.hermesShared()", null)
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+            val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            val mime = intent.type
+            if (text != null || uri != null) {
+                chatAttachmentHost.deliverIncomingShare(IncomingShare(text, uri?.toString(), mime))
+            } else {
+                fileChooserError("收到的分享内容为空或不受支持")
             }
         }
     }
