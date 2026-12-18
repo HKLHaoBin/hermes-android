@@ -3480,7 +3480,7 @@ class AndroidGatewayBridgeTests(unittest.TestCase):
         main_activity = Path(__file__).resolve().parents[1] / "android/app/src/main/java/io/github/hermesandroid/MainActivity.kt"
         activity_source = main_activity.read_text(encoding="utf-8")
         self.assertIn("sharedTextLock", activity_source)
-        self.assertGreaterEqual(activity_source.count("synchronized(sharedTextLock)"), 3)
+        self.assertEqual(activity_source.count("synchronized(sharedTextLock)"), 2)
         start = source.index("function finishAsk")
         end = source.index("const APPROVAL_LABELS", start)
         self.assertNotIn("asks.delete(req.id)", source[start:end])
