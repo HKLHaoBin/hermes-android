@@ -30,6 +30,26 @@ class HermesChatShellLayoutContractTest {
     }
 
     @Test
+    fun transcriptBlankAreaClearsFocusAndHidesKeyboardWithoutTouchingDraft() {
+        val source = shellSource()
+
+        val transcriptStart = source.indexOf("private fun Transcript(")
+        val transcriptEnd = source.indexOf("@Composable\nprivate fun MessageBubble", transcriptStart)
+        assertTrue(transcriptStart >= 0)
+        assertTrue(transcriptEnd > transcriptStart)
+
+        val transcript = source.substring(transcriptStart, transcriptEnd)
+        assertTrue(transcript.contains("awaitEachGesture"))
+        assertTrue(transcript.contains("awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)"))
+        assertTrue(transcript.contains("awaitPointerEvent(PointerEventPass.Final)"))
+        assertTrue(transcript.contains("positionChangedIgnoreConsumed"))
+        assertFalse(transcript.contains("consume()"))
+        assertTrue(transcript.contains("focusManager.clearFocus()"))
+        assertTrue(transcript.contains("keyboardController?.hide()"))
+        assertFalse(transcript.contains("draft"))
+    }
+
+    @Test
     fun compactLandscapeComposerInputRowIsNotVerticallyWeighted() {
         val source = shellSource()
         val declarationStart = source.indexOf("private fun Composer(")
