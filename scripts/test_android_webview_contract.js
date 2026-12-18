@@ -123,7 +123,7 @@ test('model setup actions use the authenticated console settings view', () => {
 });
 
 test('setup banner uses the authenticated console settings view', () => {
-  const setup = between(app, '  async function checkSetup() {', '\n  gw.stateListeners.add');
+  const setup = between(app, '  function showSetupBanner(heading, detail) {', '\n  async function checkSetup() {');
   assert.match(setup, /showView\('console', '\/\?panel=settings'\)/);
   assert.doesNotMatch(setup, /showView\('console', '\/(?:env|models)'\)/);
 });
