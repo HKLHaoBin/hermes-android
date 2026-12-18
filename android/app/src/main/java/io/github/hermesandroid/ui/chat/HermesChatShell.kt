@@ -14,11 +14,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.weight
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -112,7 +115,7 @@ fun HermesChatShell(
         attachmentCoordinator.canSend(composer, attachmentCoordinator.operation) &&
         (attachmentState.isEmpty() || attachmentHost?.adapter != null)
 
-    val chatContent: @Composable ColumnScope.() -> Unit = {
+    val chatContent: @Composable ColumnScope.(ChatLayoutSpec) -> Unit = { layout ->
         ChatHeader(
             title = session?.title?.takeIf { it.isNotBlank() } ?: "Hermes Chat",
             connectionLabel = connectionLabel(state),
@@ -136,9 +139,11 @@ fun HermesChatShell(
         Transcript(
             state = state,
             surface = surface,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
+            modifier = if (layout.compactLandscape) {
+                Modifier.height(layout.transcriptHeight).fillMaxWidth()
+            } else {
+                Modifier.weight(1f).fillMaxWidth()
+            },
         )
 
         if (!errorText.isNullOrBlank()) {
@@ -166,6 +171,7 @@ fun HermesChatShell(
             canSend = canSend,
             canStop = canStop,
             surface = surface,
+            compactLandscape = layout.compactLandscape,
             onDraftChanged = {
                 attachmentCoordinator.editedText = it
                 actionError = null
@@ -274,6 +280,7 @@ fun HermesChatShell(
     BoxWithConstraints(
         modifier = modifier.fillMaxSize().background(colors.canvas).alpha(shellAlpha),
     ) {
+        val layout = chatLayoutSpec(maxWidth, maxHeight)
         // Only inset the chat: the host needs the full width to choose its own layout.
         val sidebarSpace = if (sessionInfoOpen && maxWidth >= SessionInfoSidebarBreakpoint) {
             380.dp // WideSidebarSurface's maximum panel width.
@@ -284,9 +291,10 @@ fun HermesChatShell(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(end = sidebarSpace)
-                .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium),
+                .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium)
+                .then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),
             verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
-            content = chatContent,
+            content = { chatContent(layout) },
         )
         HermesSessionInfoSidebarHost(
             state = state,
@@ -317,6 +325,24 @@ internal fun composerActionNotice(actionError: String?, rows: List<ComposerAttac
     actionError ?: if (rows.any { it.status == ComposerAttachmentStatus.UNCERTAIN }) {
         "Attachment delivery is uncertain. Draft retained."
     } else null
+
+internal data class ChatLayoutSpec(
+    val compactLandscape: Boolean,
+    val transcriptHeight: androidx.compose.ui.unit.Dp,
+)
+
+internal fun chatLayoutSpec(
+    maxWidth: androidx.compose.ui.unit.Dp,
+    maxHeight: androidx.compose.ui.unit.Dp,
+): ChatLayoutSpec {
+    val compactLandscape = maxWidth > maxHeight && maxHeight < 600.dp
+    return ChatLayoutSpec(
+        compactLandscape = compactLandscape,
+        // Compact landscape scrolls the shell, so the transcript is outside the
+        // fixed controls' budget and cannot be clamped to zero.
+        transcriptHeight = if (compactLandscape) 120.dp else 0.dp,
+    )
+}
 
 @Composable
 private fun ChatHeader(
@@ -494,6 +520,7 @@ private fun Composer(
     canSend: Boolean,
     canStop: Boolean,
     surface: Color,
+    compactLandscape: Boolean,
     onDraftChanged: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -534,10 +561,15 @@ private fun Composer(
                 }
             }
         }
+        val inputRowModifier = if (compactLandscape) {
+            // The scrolling shell measures children with unbounded height; a
+            // ColumnScope weight there collapses this row, hiding its controls.
+            Modifier.fillMaxWidth()
+        } else {
+            Modifier.weight(1f, fill = false).fillMaxWidth()
+        }
         Row(
-            modifier = Modifier
-                .weight(1f, fill = false)
-                .fillMaxWidth()
+            modifier = inputRowModifier
                 .clip(RoundedCornerShape(HermesRadii.Panel))
                 .background(surface)
                 .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Panel))
