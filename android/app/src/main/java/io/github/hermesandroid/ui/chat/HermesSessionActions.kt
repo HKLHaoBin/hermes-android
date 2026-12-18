@@ -64,11 +64,14 @@ class HermesSessionActions internal constructor(
 }
 
 @Composable
-internal fun SessionEntry(input: HermesSessionActions, surface: Color) {
+internal fun SessionEntry(input: HermesSessionActions, surface: Color, onOpenSessions: () -> Unit) {
     var open by remember(input.stopped) { mutableStateOf(false) }
     ActionButton(
         label = "Sessions", description = "Open sessions and create a session", tag = "hermes-sessions",
-        enabled = !input.stopped, onClick = { open = true }, surface = surface,
+        enabled = !input.stopped, onClick = {
+            onOpenSessions()
+            open = true
+        }, surface = surface,
         modifier = Modifier.heightIn(min = 48.dp),
     )
     if (!open || input.stopped) return

@@ -16,19 +16,22 @@ def source(name):
 class SessionActionsTests(unittest.TestCase):
     def test_header_input_reaches_the_product_controls_without_changing_default_callers(self):
         activity = source("MainActivity.kt")
-        self.assertIn("HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, )", activity)
+        self.assertIn("HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, onOpenSessions = ::showSessionsRoute, )", activity)
         host = source("ui/chat/HermesChatHost.kt").split("fun HermesChatHost(", 1)[1]
         shell = source("ui/chat/HermesChatShell.kt").split("fun HermesChatShell(", 1)[1]
-        for caller, callee, preceding in (
-            (host, "HermesChatShell(", "attachmentHost = attachmentHost,"),
-            (shell, "ChatHeader(", "onOpenConsole = onOpenConsole,"),
+        for caller, callee, preceding, forwarded in (
+            (host, "HermesChatShell(", "attachmentHost = attachmentHost,", "sessionActions = sessionActions, onOpenSessions = onOpenSessions, )"),
+            (shell, "ChatHeader(", "onOpenConsole = onOpenConsole,", "sessionActions = sessionActions, onOpenSessions = onOpenSessions, )"),
         ):
             signature, call = caller.split(callee, 1)
             self.assertIn("sessionActions: HermesSessionActions? = null", signature)
+            self.assertIn("onOpenSessions: () -> Unit = {}", signature)
             # The host's model-controls lambda contains its own nested call.
-            self.assertIn(f"{preceding} sessionActions = sessionActions, )", call.split("modelControls?.invoke", 1)[0])
+            self.assertIn(f"{forwarded}", call.split("modelControls?.invoke", 1)[0])
+            self.assertIn(preceding, call.split("modelControls?.invoke", 1)[0])
+        self.assertIn("HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, onOpenSessions = ::showSessionsRoute, )", activity)
         header = shell.split("private fun ChatHeader(", 1)[1].split("private fun StatusBanner", 1)[0]
-        self.assertIn("if (sessionActions != null) SessionEntry(sessionActions, surface)", header)
+        self.assertIn("if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)", header)
         self.assertIn("internal fun ActionButton(", shell)
         entry = source("ui/chat/HermesSessionActions.kt")
         self.assertIn('ActionButton( label = "Sessions"', entry)
