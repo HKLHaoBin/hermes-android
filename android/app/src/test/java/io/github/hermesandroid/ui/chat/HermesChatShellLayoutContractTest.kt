@@ -119,6 +119,18 @@ class HermesChatShellLayoutContractTest {
     }
 
     @Test
+    fun chatShellConsumesProductMochiGlassBoundary() {
+        val source = shellSource()
+
+        assertTrue(source.contains("rememberMochiBackdrop(colors.canvas)"))
+        assertTrue(source.contains("mochiBackdropSource(backdrop)"))
+        assertTrue(source.contains("MochiGlassSurface("))
+        assertTrue(source.contains("backdrop = backdrop"))
+        assertTrue(source.contains("LocalHermesReducedTransparency.current"))
+        assertTrue(source.contains("surfaceFor(reducedTransparency)"))
+    }
+
+    @Test
     fun sharedActionButtonKeepsMinimumInteractiveBounds() {
         // Runtime Compose UI coverage is skipped in this checkout: the module has no
         // androidTest source set, Compose UI test dependency, instrumentation runner,
