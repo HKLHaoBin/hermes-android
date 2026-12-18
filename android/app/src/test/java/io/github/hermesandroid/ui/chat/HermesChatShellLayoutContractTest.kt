@@ -96,6 +96,17 @@ class HermesChatShellLayoutContractTest {
         assertTrue(source.contains("compactLandscape = layout.compactLandscape,"))
     }
 
+    @Test
+    fun sharedActionButtonKeepsMinimumInteractiveBounds() {
+        val source = shellSource()
+        val actionButtonStart = source.indexOf("internal fun ActionButton(")
+        assertTrue(actionButtonStart >= 0)
+
+        val actionButton = source.substring(actionButtonStart)
+        assertTrue(actionButton.contains(".widthIn(min = 48.dp)"))
+        assertTrue(actionButton.contains(".heightIn(min = 48.dp)"))
+    }
+
     private fun shellSource(): String = Files.readString(
         Path.of("src/main/java/io/github/hermesandroid/ui/chat/HermesChatShell.kt"),
     ).replace("\r\n", "\n")

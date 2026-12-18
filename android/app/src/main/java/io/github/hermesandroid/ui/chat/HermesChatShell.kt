@@ -665,6 +665,10 @@ internal fun ActionButton(
     val contentColor = if (enabled) tokens.colors.onAccent else tokens.colors.onSurfaceVariant
     Box(
         modifier = modifier
+            // Keep the full interactive surface at Material's minimum touch target,
+            // including compact labels such as the attachment icon.
+            .widthIn(min = 48.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(HermesRadii.Capsule))
             .background(buttonColor)
             .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Capsule))
