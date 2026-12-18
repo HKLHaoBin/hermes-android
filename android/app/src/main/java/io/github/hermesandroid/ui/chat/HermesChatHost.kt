@@ -30,7 +30,15 @@ interface HermesChatAttachmentHost {
     val adapter: HermesChatAttachmentAdapter?
 
     fun requestContentUri(onSelected: (String) -> Unit)
+
+    fun setIncomingShareListener(listener: ((IncomingShare) -> Unit)?) {}
 }
+
+data class IncomingShare(
+    val text: String? = null,
+    val uri: String? = null,
+    val mimeType: String? = null,
+)
 
 
 enum class ModelChange { IDLE, PENDING, REFUSED, ERROR, CONFIRMED, CLOSED }

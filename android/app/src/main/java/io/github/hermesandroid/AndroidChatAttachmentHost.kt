@@ -8,6 +8,7 @@ import android.net.Uri
 import android.widget.Toast
 import io.github.hermesandroid.ui.chat.HermesChatAttachmentAdapter
 import io.github.hermesandroid.ui.chat.HermesChatAttachmentHost
+import io.github.hermesandroid.ui.chat.IncomingShare
 
 /**
  * Picker-side adapter for the native Compose composer. Selection preparation
@@ -18,7 +19,12 @@ internal class AndroidChatAttachmentAdapter(resolver: ContentResolver) : HermesC
     private val source = ContentUriAttachmentSource(AndroidContentUriReader(resolver))
 
     override fun prepare(operation: AttachmentOperation, uri: Uri): AttachmentPreparationResult =
-        source.prepare(operation, uri)
+        when (val result = source.prepare(operation, uri)) {
+            is AttachmentPreparationResult.Ready -> if (result.attachment.envelope.mime.startsWith("text/") ||
+                result.attachment.envelope.mime.startsWith("image/")) result else
+                AttachmentPreparationResult.Unsupported(operation, AttachmentFailureCode.CAPABILITY_UNSUPPORTED)
+            else -> result
+        }
 
     override fun send(request: AttachmentSendRequest): AttachmentDeliveryResult =
         AttachmentDeliveryResult.Unsupported(
@@ -57,6 +63,21 @@ class AndroidChatAttachmentHost(
     override val adapter: HermesChatAttachmentAdapter = AndroidChatAttachmentAdapter(activity.contentResolver)
 
     private var pending: ((String) -> Unit)? = null
+    private var incomingShareListener: ((IncomingShare) -> Unit)? = null
+    private var pendingIncomingShare: IncomingShare? = null
+
+    override fun setIncomingShareListener(listener: ((IncomingShare) -> Unit)?) {
+        incomingShareListener = listener
+        if (listener != null) pendingIncomingShare?.also {
+            pendingIncomingShare = null
+            listener(it)
+        }
+    }
+
+    fun deliverIncomingShare(share: IncomingShare) {
+        val listener = incomingShareListener
+        if (listener != null) listener(share) else pendingIncomingShare = share
+    }
 
     override fun requestContentUri(onSelected: (String) -> Unit) {
         if (activity.isFinishing || activity.isDestroyed) return

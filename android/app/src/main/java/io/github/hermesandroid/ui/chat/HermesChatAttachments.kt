@@ -173,6 +173,10 @@ internal open class ComposerAttachmentSelections<T : Any>(
     var pickNotice by mutableStateOf<String?>(null)
         private set
 
+    fun rejectIncomingShare(message: String) {
+        pickNotice = message
+    }
+
     protected fun readyAttachments() = selections.map { requireNotNull(it.prepared) }
 
     // pick rejects mixed operations; derive the token from the same custody as the bytes.

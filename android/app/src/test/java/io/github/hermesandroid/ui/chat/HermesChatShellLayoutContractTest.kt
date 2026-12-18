@@ -100,6 +100,25 @@ class HermesChatShellLayoutContractTest {
     }
 
     @Test
+    fun incomingShareListenerReadsCurrentStateWithoutRebindingOnComposerChanges() {
+        val source = shellSource()
+        val listenerStart = source.indexOf("host.setIncomingShareListener {")
+        val listenerEnd = source.indexOf("onDispose { host.setIncomingShareListener(null) }", listenerStart)
+        assertTrue(listenerStart >= 0)
+        assertTrue(listenerEnd > listenerStart)
+
+        val listener = source.substring(listenerStart, listenerEnd)
+        assertTrue(listener.contains("val currentState = latestState"))
+        assertTrue(listener.contains("val currentActions = latestActions"))
+        assertTrue(listener.contains("val currentSession = currentState.session"))
+        assertTrue(listener.contains("currentActions.composerFor(currentState)"))
+        assertTrue(listener.contains("AttachmentOperation(currentSession.sessionId"))
+        assertFalse(listener.contains("actions.composerFor(state)"))
+        assertFalse(listener.contains("AttachmentOperation(session.sessionId"))
+        assertTrue(source.contains("DisposableEffect(attachmentHost, attachmentCoordinator, state.sessionFence)"))
+    }
+
+    @Test
     fun sharedActionButtonKeepsMinimumInteractiveBounds() {
         // Runtime Compose UI coverage is skipped in this checkout: the module has no
         // androidTest source set, Compose UI test dependency, instrumentation runner,

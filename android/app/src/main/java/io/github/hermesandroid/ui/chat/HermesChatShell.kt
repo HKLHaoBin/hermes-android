@@ -105,6 +105,29 @@ fun HermesChatShell(
     val latestState by rememberUpdatedState(state)
     val latestActions by rememberUpdatedState(actions)
     val latestHost by rememberUpdatedState(attachmentHost)
+    DisposableEffect(attachmentHost, attachmentCoordinator, state.sessionFence) {
+        val host = attachmentHost
+        if (host == null) return@DisposableEffect onDispose {}
+        host.setIncomingShareListener { share ->
+            val currentState = latestState
+            val currentActions = latestActions
+            val currentSession = currentState.session
+            val current = currentActions.composerFor(currentState)
+            if (!share.text.isNullOrBlank()) {
+                attachmentCoordinator.editedText = share.text
+                actionError = null
+            }
+            when {
+                share.uri != null && currentSession != null -> host.adapter?.let { adapter ->
+                    val operation = attachmentCoordinator.operation
+                        ?: AttachmentOperation(currentSession.sessionId, "compose-share-${UUID.randomUUID()}")
+                    attachmentCoordinator.select(adapter, operation, share.uri, current)
+                } ?: attachmentCoordinator.rejectIncomingShare("此分享附件暂不受支持")
+                share.text.isNullOrBlank() -> attachmentCoordinator.rejectIncomingShare("此分享内容为空或不受支持")
+            }
+        }
+        onDispose { host.setIncomingShareListener(null) }
+    }
     // Only the outstanding picker callback belongs to this composition, not completed picks.
     val pendingPick = remember(attachmentCoordinator) { PendingAttachmentPick() }
     DisposableEffect(attachmentCoordinator) { onDispose { pendingPick.cancel() } }
