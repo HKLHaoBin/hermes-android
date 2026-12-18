@@ -48,7 +48,7 @@ def main():
     require(
         create,
         "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, "
-        "onOpenSessions = ::showSessionsRoute, )",
+        "attachmentHost = chatAttachmentHost, onOpenSessions = ::showSessionsRoute, )",
         "typed attach/detach host",
     )
     if "HermesChatHost(" in activity:

@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
     private val nativeBridge = Bridge()
     private val nativeCapabilityBoundary = NativeCapabilityBoundary.shared
     private var chatConnection: NativeChatConnection? = null
+    private lateinit var chatAttachmentHost: AndroidChatAttachmentHost
     private var consoleVisible = false
 
     // GONE keeps the chat composition alive. Keep its BackHandlers off the console's path.
@@ -111,6 +112,7 @@ class MainActivity : ComponentActivity() {
 
         val connection = NativeChatConnection.bind().also { it.start() }
         chatConnection = connection
+        chatAttachmentHost = AndroidChatAttachmentHost(this)
         chatView = ComposeView(this).apply {
             setViewTreeOnBackPressedDispatcherOwner(chatBackOwner)
             setContent {
@@ -118,6 +120,7 @@ class MainActivity : ComponentActivity() {
                     HermesConnectedChatHost(
                         connectionHost = connection,
                         onOpenConsole = ::showConsoleRoute,
+                        attachmentHost = chatAttachmentHost,
                         onOpenSessions = ::showSessionsRoute,
                     )
                 }
@@ -647,6 +650,7 @@ class MainActivity : ComponentActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (::chatAttachmentHost.isInitialized && chatAttachmentHost.onActivityResult(requestCode, resultCode, data)) return
         if (requestCode != REQUEST_FILES) {
             @Suppress("DEPRECATION")
             super.onActivityResult(requestCode, resultCode, data)
@@ -743,6 +747,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         chatConnection?.close()
         chatConnection = null
+        if (::chatAttachmentHost.isInitialized) chatAttachmentHost.cancel()
         HermesRuntime.removeListener(runtimeListener)
         dashboardScriptHandler?.let { it.remove() }
         dashboardScriptHandler = null
