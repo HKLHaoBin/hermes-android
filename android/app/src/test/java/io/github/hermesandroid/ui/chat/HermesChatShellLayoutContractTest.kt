@@ -3,8 +3,11 @@ package io.github.hermesandroid.ui.chat
 import androidx.compose.ui.unit.dp
 import java.nio.file.Files
 import java.nio.file.Path
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -98,16 +101,216 @@ class HermesChatShellLayoutContractTest {
 
     @Test
     fun sharedActionButtonKeepsMinimumInteractiveBounds() {
-        val source = shellSource()
-        val actionButtonStart = source.indexOf("internal fun ActionButton(")
-        assertTrue(actionButtonStart >= 0)
+        // Runtime Compose UI coverage is skipped in this checkout: the module has no
+        // androidTest source set, Compose UI test dependency, instrumentation runner,
+        // emulator target, or Gradle wrapper. This production-connected static
+        // contract checks the actual Box modifier chain and every caller modifier;
+        // it does not claim measured semantics node bounds.
+        val shell = withoutComments(shellSource())
+        val actionButton = functionBody(shell, "internal fun ActionButton(")
+        val boxArguments = callArguments(actionButton, "Box(")
+        val modifier = namedArgument(boxArguments, "modifier")
+        assertNotNull("ActionButton Box must keep its modifier argument", modifier)
+        val chain = normalized(modifier!!)
 
-        val actionButton = source.substring(actionButtonStart)
-        assertTrue(actionButton.contains(".widthIn(min = 48.dp)"))
-        assertTrue(actionButton.contains(".heightIn(min = 48.dp)"))
+        assertTrue(
+            "Minimum width and height must be the first constraints on the clickable Box: $chain",
+            chain.startsWith("modifier.widthIn(min=48.dp).heightIn(min=48.dp).clip("),
+        )
+        val orderedAnchors = listOf(
+            ".background(buttonColor)",
+            ".border(",
+            ".semantics{",
+            "contentDescription=description",
+            "role=Role.Button}",
+            ".testTag(tag)",
+            ".clickable(enabled=enabled,role=Role.Button,onClick=onClick)",
+            ".padding(horizontal=HermesSpacing.Medium,vertical=HermesSpacing.Small)",
+        )
+        var previous = chain.indexOf(".clip(")
+        assertTrue(previous >= 0)
+        for (anchor in orderedAnchors) {
+            val position = chain.indexOf(anchor, previous + 1)
+            assertTrue("$anchor must follow the preceding modifier anchor: $chain", position > previous)
+            previous = position
+        }
+        val expectedPadding = ".padding(horizontal=HermesSpacing.Medium,vertical=HermesSpacing.Small)"
+        assertTrue(
+            "The clickable padding must remain inside the hit target: $chain",
+            chain.endsWith(expectedPadding),
+        )
+        for (needle in listOf(".widthIn(", ".heightIn(", ".clickable(", ".padding(")) {
+            assertEquals(
+                "Expected exactly one $needle modifier on the shared button: $chain",
+                1,
+                chain.windowed(needle.length).count { it == needle },
+            )
+        }
+        for (token in listOf(
+            ".width(", ".height(", ".size(", ".requiredWidth(", ".requiredHeight(",
+            ".requiredSize(", ".widthIn(max", ".heightIn(max", ".sizeIn(", ".defaultMinSize(",
+        )) {
+            assertFalse("ActionButton must not narrow its minimum hit target with $token", chain.contains(token))
+        }
+        assertEquals("Alignment.Center", namedArgument(boxArguments, "contentAlignment")?.trim())
+
+        val calls = actionButtonCalls(shell) + actionButtonCalls(withoutComments(sessionActionsSource()))
+        assertTrue("Expected the shared action-button variants, found ${calls.size}", calls.size >= 8)
+        val actualTags = calls.map { namedArgument(it, "tag")?.trim() }
+        for (tag in listOf(
+            "\"hermes-chat-session-info\"",
+            "\"hermes-chat-console\"",
+            "\"hermes-chat-remove-\${attachment.selectionId}\"",
+            "\"hermes-chat-attachment\"",
+            "\"hermes-chat-send\"",
+            "\"hermes-chat-stop\"",
+            "\"hermes-sessions\"",
+            "\"hermes-session-\$tag\"",
+        )) {
+            assertTrue("Missing shared ActionButton variant $tag", actualTags.contains(tag))
+        }
+        val safeCallerModifiers = setOf(
+            normalized("Modifier.align(Alignment.End)"),
+            normalized("Modifier.heightIn(min = 48.dp)"),
+            normalized("Modifier.fillMaxWidth().heightIn(min = 48.dp)"),
+        )
+        for (call in calls) {
+            for (required in listOf("label", "description", "tag", "enabled", "onClick", "surface")) {
+                assertTrue("ActionButton call is missing $required: $call", namedArgument(call, required) != null)
+            }
+            val callerModifier = namedArgument(call, "modifier")
+            if (callerModifier != null) {
+                assertTrue(
+                    "Caller modifier could shrink the shared button hit target: $callerModifier",
+                    safeCallerModifiers.contains(normalized(callerModifier)),
+                )
+            }
+        }
+
+        val attachment = calls.singleOrNull {
+            namedArgument(it, "tag")?.trim() == "\"hermes-chat-attachment\""
+        }
+        assertNotNull("Missing compact attachment ActionButton", attachment)
+        val attachmentCall = attachment!!
+        assertEquals("\"📎\"", namedArgument(attachmentCall, "label")?.trim())
+        assertEquals("\"Add attachment\"", namedArgument(attachmentCall, "description")?.trim())
+        assertEquals("canPick", namedArgument(attachmentCall, "enabled")?.trim())
+        assertEquals("onPickAttachment", namedArgument(attachmentCall, "onClick")?.trim())
+        assertNull(
+            "Compact attachment button must not add a shrinking caller modifier",
+            namedArgument(attachmentCall, "modifier"),
+        )
     }
 
     private fun shellSource(): String = Files.readString(
         Path.of("src/main/java/io/github/hermesandroid/ui/chat/HermesChatShell.kt"),
     ).replace("\r\n", "\n")
+
+    private fun sessionActionsSource(): String = Files.readString(
+        Path.of("src/main/java/io/github/hermesandroid/ui/chat/HermesSessionActions.kt"),
+    ).replace("\r\n", "\n")
+
+    private fun withoutComments(source: String): String = source
+        .replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), "")
+        .replace(Regex("//[^\\n]*"), "")
+
+    private fun normalized(source: String): String =
+        withoutComments(source).filterNot { it.isWhitespace() }
+
+    private fun functionBody(source: String, signature: String): String {
+        val signatureStart = source.indexOf(signature)
+        assertTrue("Missing function $signature", signatureStart >= 0)
+        val bodyStart = source.indexOf('{', signatureStart)
+        assertTrue("Missing body for $signature", bodyStart > signatureStart)
+        return balancedContent(source, bodyStart, '{', '}')
+    }
+
+    private fun callArguments(source: String, marker: String): String {
+        val markerStart = source.indexOf(marker)
+        assertTrue("Missing call $marker", markerStart >= 0)
+        val openParen = markerStart + marker.length - 1
+        assertEquals('(', source[openParen])
+        return balancedContent(source, openParen, '(', ')')
+    }
+
+    private fun actionButtonCalls(source: String): List<String> {
+        val calls = mutableListOf<String>()
+        var fromIndex = 0
+        while (true) {
+            val markerStart = source.indexOf("ActionButton(", fromIndex)
+            if (markerStart < 0) break
+            if (!source.substring(0, markerStart).trimEnd().endsWith("fun")) {
+                calls += balancedContent(source, markerStart + "ActionButton".length, '(', ')')
+            }
+            fromIndex = markerStart + "ActionButton(".length
+        }
+        return calls
+    }
+
+    private fun balancedContent(source: String, openIndex: Int, open: Char, close: Char): String {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (index in openIndex until source.length) {
+            val char = source[index]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == '"' -> inString = false
+                }
+                continue
+            }
+            when (char) {
+                '"' -> inString = true
+                open -> depth += 1
+                close -> {
+                    depth -= 1
+                    if (depth == 0) return source.substring(openIndex + 1, index)
+                }
+            }
+        }
+        error("Unclosed $open...$close block at index $openIndex")
+    }
+
+    private fun namedArgument(arguments: String, name: String): String? {
+        val pattern = Regex("^" + Regex.escape(name) + "\\s*=")
+        val argument = topLevelArguments(arguments).firstOrNull { pattern.containsMatchIn(it) } ?: return null
+        return argument.substringAfter("=", missingDelimiterValue = "").trim()
+    }
+
+    private fun topLevelArguments(arguments: String): List<String> {
+        val parts = mutableListOf<String>()
+        var start = 0
+        var parens = 0
+        var braces = 0
+        var brackets = 0
+        var inString = false
+        var escaped = false
+        for (index in arguments.indices) {
+            val char = arguments[index]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (char == '\\') escaped = true
+                else if (char == '"') inString = false
+                continue
+            }
+            when (char) {
+                '"' -> inString = true
+                '(' -> parens += 1
+                ')' -> parens -= 1
+                '{' -> braces += 1
+                '}' -> braces -= 1
+                '[' -> brackets += 1
+                ']' -> brackets -= 1
+                ',' -> if (parens == 0 && braces == 0 && brackets == 0) {
+                    parts += arguments.substring(start, index)
+                    start = index + 1
+                }
+            }
+        }
+        val tail = arguments.substring(start).trim()
+        if (tail.isNotEmpty()) parts += tail
+        return parts.map { it.trim() }
+    }
 }
