@@ -200,6 +200,7 @@ fun HermesChatHost(
     onOpenConsole: () -> Unit,
     attachmentHost: HermesChatAttachmentHost? = stateHolder.attachments,
     sessionActions: HermesSessionActions? = null,
+    onOpenSessions: () -> Unit = {},
 ) {
     val supplied = stateHolder.state
     val binding = stateHolder.modelBinding
@@ -234,6 +235,7 @@ fun HermesChatHost(
         },
         attachmentHost = attachmentHost,
         sessionActions = sessionActions,
+        onOpenSessions = onOpenSessions,
     )
 }
 
@@ -243,6 +245,7 @@ fun HermesConnectedChatHost(
     connectionHost: HermesChatConnectionHost,
     onOpenConsole: () -> Unit,
     attachmentHost: HermesChatAttachmentHost? = null,
+    onOpenSessions: () -> Unit = {},
 ) {
     var holder by remember(connectionHost) { mutableStateOf(connectionHost.stateHolder) }
     DisposableEffect(connectionHost) {
@@ -256,6 +259,7 @@ fun HermesConnectedChatHost(
             onOpenConsole = onOpenConsole,
             attachmentHost = attachmentHost ?: current.attachments,
             sessionActions = current.sessionActions,
+            onOpenSessions = onOpenSessions,
         )
     }
 }
