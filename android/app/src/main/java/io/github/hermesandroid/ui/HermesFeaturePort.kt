@@ -550,7 +550,7 @@ class InMemoryHermesUiRepository(
                 val custody = ComposerAttachmentOwner()
                 custody.coordinator.rememberDisposition(ready.composer)
                 nextGeneration = target.generation
-                rotateSession(custody)
+                rotateSession(custody, clearDraft = true)
                 currentState = ready
                 true
             }
@@ -617,7 +617,7 @@ class InMemoryHermesUiRepository(
                 consumed = true
                 if (initialAdmission === this) initialAdmission = null
                 nextGeneration = intent.fence.generation
-                rotateSession(custody)
+                rotateSession(custody, clearDraft = false)
                 currentState = ready
                 true
             }
@@ -628,13 +628,13 @@ class InMemoryHermesUiRepository(
         return handle.takeIf { it.isCurrent() }
     }
 
-    private fun rotateSession(custody: ComposerAttachmentOwner) {
+    private fun rotateSession(custody: ComposerAttachmentOwner, clearDraft: Boolean) {
         initialAdmission = null
         activeTurn = null
         refresh = null
         inventorySequence = null
         confirmedAt.clear()
-        attachmentOwner.coordinator.release()
+        attachmentOwner.coordinator.release(clearPersistedDraft = clearDraft)
         attachmentOwner = custody
         nextOperationSequence = 0L
         lastAttachmentDispositionSequence = 0L
@@ -649,7 +649,7 @@ class InMemoryHermesUiRepository(
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val fence = SessionFence(sessionId, ++nextGeneration)
         val models = if (inventorySequence == null) currentState.models else ModelInventoryState()
-        rotateSession(ComposerAttachmentOwner())
+        rotateSession(ComposerAttachmentOwner(), clearDraft = true)
         currentState = currentState.copy(
             models = models,
             session = SessionState(
