@@ -47,7 +47,8 @@ def main():
     require(create, "chatConnection = connection", "activity retains the connection")
     require(
         create,
-        "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, )",
+        "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, "
+        "attachmentHost = chatAttachmentHost, )",
         "typed attach/detach host",
     )
     if "HermesChatHost(" in activity:
