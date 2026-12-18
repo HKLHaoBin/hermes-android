@@ -27,7 +27,10 @@ def method_body(text, name):
 
 
 class DraftCustodyModel:
-    """Model only the production write/read/release contract; not Kotlin execution."""
+    """Small lifecycle model of the production store/coordinator/repository decisions.
+
+    It mirrors the source markers asserted above; it is not Kotlin execution.
+    """
 
     def __init__(self):
         self.stored = ""
@@ -45,12 +48,85 @@ class DraftCustodyModel:
     def confirmed_send_clear(self):
         self.stored = ""
 
-    def session_replaced(self):
-        # Old owner releases before the successor reads; successor sees no old text.
-        self.stored = ""
 
-    def send(self, text):
+class DraftStore:
+    def __init__(self, initial=""):
+        self.stored = initial
+
+    def read(self):
+        return self.stored
+
+    def write(self, text):
+        self.stored = text
+
+
+class Owner:
+    """Mirror ComposerAttachmentSelections text custody and release policy."""
+
+    def __init__(self, store):
+        self.store = store
+        self.local_text = None
+        self.restored_loaded = False
+        self.persisted = None
+
+    def _restored(self):
+        if not self.restored_loaded:
+            self.restored_loaded = True
+            value = self.store.read()
+            self.persisted = value if value else None
+        return self.persisted
+
+    @property
+    def edited_text(self):
+        return self.local_text if self.local_text is not None else self._restored()
+
+    @edited_text.setter
+    def edited_text(self, value):
+        self.restored_loaded = True
+        self.persisted = None
+        self.local_text = value
+        self.store.write(value or "")
+
+    def release(self, clear_persisted_draft=False):
+        if clear_persisted_draft:
+            self.edited_text = None
+        else:
+            self.local_text = None
+            self.restored_loaded = False
+            self.persisted = None
+
+    def draft_text(self, server_text=""):
+        return self.edited_text or server_text
+
+    def finish_confirmed_send(self):
+        # finish(clearDraft=true): release() then editedText = "".
+        self.release()
+        self.edited_text = ""
+
+
+class RepositoryModel:
+    """Mirror InMemoryHermesUiRepository.rotateSession ownership transitions."""
+
+    def __init__(self, store):
+        self.store = store
+        self.owner = Owner(store)
+        self.sent = []
+
+    def initial_admission(self):
+        successor = Owner(self.store)
+        self.owner.release(clear_persisted_draft=False)
+        self.owner = successor
+        return successor
+
+    def explicit_switch(self):
+        successor = Owner(self.store)
+        self.owner.release(clear_persisted_draft=True)
+        self.owner = successor
+        return successor
+
+    def confirmed_send(self, text):
         self.sent.append(text)
+        self.owner.finish_confirmed_send()
 
 
 def main():
@@ -101,11 +177,26 @@ def main():
         "drafts?.write(value.orEmpty())",
     ):
         require(coord, needle, "coordinator persistence and restore")
-    require(coord, "editedText = null", "session replacement releases persisted draft")
+    release_start = coord.index("fun release(clearPersistedDraft: Boolean = false)")
+    release_body = coord[release_start:coord.index("\n    fun finish(result", release_start)]
+    require(release_body, "if (clearPersistedDraft)", "explicit draft-clear branch")
+    clear_branch = release_body[release_body.index("if (clearPersistedDraft)"):release_body.index("} else {")]
+    require(clear_branch, "editedText = null", "destructive clear only when explicitly requested")
+    keep_branch = release_body[release_body.index("} else {"):]
+    if "editedText" in keep_branch or "drafts?.write" in keep_branch:
+        raise AssertionError("non-destructive release must not write or clear persisted draft custody")
     require(coord, "editedText = \"\"", "confirmed send clears persisted draft")
-    require(port, "attachmentOwner.coordinator.release()", "repository replacement releases the old owner")
-    if not port.index("attachmentOwner.coordinator.release()") < port.index("attachmentOwner = custody"):
-        raise AssertionError("old draft custody must be released before the successor owner is installed")
+    require(port, "attachmentOwner.coordinator.release(clearPersistedDraft = clearDraft)", "repository replacement release policy")
+    initial_start = port.index("override fun prepareInitialAdmission(")
+    initial_commit = port[initial_start:port.index("private fun rotateSession(", initial_start)]
+    require(initial_commit, "rotateSession(custody, clearDraft = false)", "cold/admission draft adoption")
+    if "rotateSession(custody, clearDraft = true)" in initial_commit:
+        raise AssertionError("initial admission must preserve persisted draft custody")
+    candidate_end = port.index("@Synchronized\n    override fun prepareInitialAdmission", port.index("override fun prepareCandidate("))
+    candidate_body = port[port.index("override fun prepareCandidate("):candidate_end]
+    require(candidate_body, "rotateSession(custody, clearDraft = true)", "known-session switch draft clear")
+    replace_body = port[port.index("override fun replaceSession("):port.index("override fun begin(")]
+    require(replace_body, "rotateSession(ComposerAttachmentOwner(), clearDraft = true)", "explicit session replacement draft clear")
 
     # Production shell stays a single composer bound to typed coordinator state; no auto-send/duplicate control.
     require(shell, "val draft = attachmentCoordinator.draftText(composer)", "restored draft renders into the existing composer")
@@ -115,8 +206,8 @@ def main():
     if ".send(" in store or "SendMessageIntent" in store or "/api/chat" in store:
         raise AssertionError("draft restoration must never send automatically")
 
-    # Focused lifecycle model: non-empty survives reopen, empty stays empty,
-    # confirmed send and session replacement do not restore old text or auto-send.
+    # Focused lifecycle regression: the process store survives owner replacement,
+    # while confirmed send and explicit known-session switch clear it.
     model = DraftCustodyModel()
     model.edit("hello")
     assert model.reopen() == "hello"
@@ -125,15 +216,50 @@ def main():
     model.edit("")
     model.reopen()
     assert model.display("Write a message…") == "Write a message…"
-    model.edit("draft123")
-    model.confirmed_send_clear()
-    model.reopen()
-    assert model.display() == ""
-    model.edit("old session draft")
-    model.session_replaced()
-    model.reopen()
-    assert model.display() == ""
-    assert model.sent == []
+
+    # Cold relaunch with a persisted draft: the visible fallback coordinator sees
+    # it before admission, and the freshly admitted session owner adopts it after
+    # the pre-admission repository owner is released without clearing custody.
+    cold_store = DraftStore("cold persisted draft")
+    repo = RepositoryModel(cold_store)
+    shell_fallback = Owner(cold_store)
+    assert shell_fallback.draft_text() == "cold persisted draft"
+    admitted = repo.initial_admission()
+    assert cold_store.read() == "cold persisted draft"
+    assert admitted.draft_text() == "cold persisted draft"
+    shell_fallback.release()
+    assert admitted.draft_text() == "cold persisted draft"
+    assert repo.sent == []
+
+    # Unbound/pre-session draft typed into the shell fallback, then first session
+    # admission: the successor owner displays the persisted text, never auto-sends.
+    pre_store = DraftStore()
+    unbound_repo = RepositoryModel(pre_store)
+    shell_fallback = Owner(pre_store)
+    shell_fallback.edited_text = "pre-session draft"
+    assert shell_fallback.draft_text() == "pre-session draft"
+    first_owner = unbound_repo.initial_admission()
+    assert first_owner.draft_text() == "pre-session draft"
+    assert pre_store.read() == "pre-session draft"
+    assert unbound_repo.sent == []
+
+    # Confirmed send still clears persisted custody and does not restore old text.
+    send_store = DraftStore()
+    sending_repo = RepositoryModel(send_store)
+    sending_repo.owner.edited_text = "send me"
+    sending_repo.confirmed_send("send me")
+    assert send_store.read() == ""
+    assert Owner(send_store).draft_text() == ""
+    assert sending_repo.sent == ["send me"]
+
+    # Explicit switch from one known session to a different session clears too.
+    switch_store = DraftStore()
+    switching_repo = RepositoryModel(switch_store)
+    switching_repo.owner.edited_text = "old session draft"
+    successor = switching_repo.explicit_switch()
+    assert switch_store.read() == ""
+    assert successor.draft_text() == ""
+    assert switching_repo.sent == []
 
     print("ISSUE123_STATIC_OK draft_persistence=app_private_atomic restore=single_composer clear=sent_and_session_switch no_auto_send")
     return 0

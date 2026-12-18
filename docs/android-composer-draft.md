@@ -19,9 +19,13 @@ sent automatically.
   after relaunch.
 - A confirmed cleared send clears the stored draft; retained/uncertain sends
   keep it, unchanged from the attachment delivery contract.
-- Replacing the session or adopting a newly created session releases the prior
-  composer owner and clears its stored local draft before the successor owner
-  reads it. A draft is never carried into a different session.
+- Replacing the session or adopting a created session hands the composer owner to
+  the successor owner without erasing the process-level draft. The successor
+  adopts the persisted pre-session/first-admission draft, so it is never lost
+  during owner replacement and is never carried into a different existing session.
+- Switching from one known session to another, or explicitly replacing the
+  session, clears the prior stored draft before the successor owner reads it. A
+  draft is never carried into a different session.
 - Drafts larger than the 1 MiB UTF-8 custody bound are not retained; the
   previously stored value is cleared atomically instead of restoring stale
   text. Persistence failures never block typing or send behavior.

@@ -394,10 +394,17 @@ internal open class ComposerAttachmentSelections<T : Any>(
         return live.indices.all { live[it] === prepared[it] } && draft.attachments == live.map(envelopeOf)
     }
 
-    fun release() {
+    /** Detach without erasing process-level draft custody during owner replacement. */
+    fun release(clearPersistedDraft: Boolean = false) {
         advanceCustodyRevision()
         retained = null
-        editedText = null
+        if (clearPersistedDraft) {
+            editedText = null
+        } else {
+            localText = null
+            restoredDraftLoaded = false
+            persistedDraft = null
+        }
         selections = emptyList()
         pickNotice = null
     }
