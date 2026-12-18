@@ -109,15 +109,18 @@ fun HermesChatShell(
         val host = attachmentHost
         if (host == null) return@DisposableEffect onDispose {}
         host.setIncomingShareListener { share ->
-            val current = actions.composerFor(state)
+            val currentState = latestState
+            val currentActions = latestActions
+            val currentSession = currentState.session
+            val current = currentActions.composerFor(currentState)
             if (!share.text.isNullOrBlank()) {
                 attachmentCoordinator.editedText = share.text
                 actionError = null
             }
             when {
-                share.uri != null && session != null -> host.adapter?.let { adapter ->
+                share.uri != null && currentSession != null -> host.adapter?.let { adapter ->
                     val operation = attachmentCoordinator.operation
-                        ?: AttachmentOperation(session.sessionId, "compose-share-${UUID.randomUUID()}")
+                        ?: AttachmentOperation(currentSession.sessionId, "compose-share-${UUID.randomUUID()}")
                     attachmentCoordinator.select(adapter, operation, share.uri, current)
                 } ?: attachmentCoordinator.rejectIncomingShare("此分享附件暂不受支持")
                 share.text.isNullOrBlank() -> attachmentCoordinator.rejectIncomingShare("此分享内容为空或不受支持")
