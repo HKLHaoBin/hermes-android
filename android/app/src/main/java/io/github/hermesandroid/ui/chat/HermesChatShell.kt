@@ -138,6 +138,9 @@ fun HermesChatShell(
             surface = surface,
             modifier = Modifier
                 .weight(1f)
+                // Keep a usable transcript surface when the compact landscape
+                // height is consumed by the header, controls, and composer.
+                .heightIn(min = 120.dp)
                 .fillMaxWidth(),
         )
 
@@ -317,6 +320,19 @@ internal fun composerActionNotice(actionError: String?, rows: List<ComposerAttac
     actionError ?: if (rows.any { it.status == ComposerAttachmentStatus.UNCERTAIN }) {
         "Attachment delivery is uncertain. Draft retained."
     } else null
+
+internal data class TranscriptLayoutContract(
+    val usesRemainingHeight: Boolean,
+    val minimumHeight: androidx.compose.ui.unit.Dp,
+    val emptyStateLabel: String,
+)
+
+internal fun transcriptLayoutContract(isLandscape: Boolean): TranscriptLayoutContract =
+    TranscriptLayoutContract(
+        usesRemainingHeight = true,
+        minimumHeight = 120.dp,
+        emptyStateLabel = "No messages yet.",
+    )
 
 @Composable
 private fun ChatHeader(
