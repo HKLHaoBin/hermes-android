@@ -48,7 +48,7 @@ def main():
     require(
         create,
         "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, "
-        "attachmentHost = chatAttachmentHost, )",
+        "attachmentHost = chatAttachmentHost, onOpenSessions = ::showSessionsRoute, )",
         "typed attach/detach host",
     )
     if "HermesChatHost(" in activity:
@@ -94,7 +94,8 @@ def main():
     require(
         connected,
         "HermesChatHost( stateHolder = current, onOpenConsole = onOpenConsole, "
-        "attachmentHost = attachmentHost ?: current.attachments, sessionActions = current.sessionActions, )",
+        "attachmentHost = attachmentHost ?: current.attachments, sessionActions = current.sessionActions, "
+        "onOpenSessions = onOpenSessions, )",
         "host seam forwards holder, attachment and typed session surface",
     )
     chat = " ".join(host[host.index("fun HermesChatHost("):host.index("fun HermesConnectedChatHost(")].split())

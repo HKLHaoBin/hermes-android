@@ -120,6 +120,7 @@ class MainActivity : ComponentActivity() {
                         connectionHost = connection,
                         onOpenConsole = ::showConsoleRoute,
                         attachmentHost = chatAttachmentHost,
+                        onOpenSessions = ::showSessionsRoute,
                     )
                 }
             }
@@ -496,6 +497,11 @@ class MainActivity : ComponentActivity() {
             web.visibility = View.INVISIBLE
             renderRuntime(snapshot)
         }
+    }
+
+    /** Sessions stay inside native Compose; never hand this control to the WebView console route. */
+    private fun showSessionsRoute() {
+        showChatRoute()
     }
 
     private fun openOfficialConsole() {

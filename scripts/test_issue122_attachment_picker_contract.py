@@ -62,7 +62,7 @@ def main():
     require(
         create,
         "HermesConnectedChatHost( connectionHost = connection, onOpenConsole = ::showConsoleRoute, "
-        "attachmentHost = chatAttachmentHost, )",
+        "attachmentHost = chatAttachmentHost, onOpenSessions = ::showSessionsRoute, )",
         "host reaches the connected Compose route",
     )
     if "DeferredHermesChatHost" in activity:

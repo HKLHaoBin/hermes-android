@@ -74,6 +74,7 @@ fun HermesChatShell(
     modifier: Modifier = Modifier,
     attachmentHost: HermesChatAttachmentHost? = null,
     sessionActions: HermesSessionActions? = null,
+    onOpenSessions: () -> Unit = {},
 ) {
     val tokens = LocalHermesTokens.current
     val reducedTransparency = LocalHermesReducedTransparency.current
@@ -119,6 +120,7 @@ fun HermesChatShell(
             onOpenSessionInfo = { sessionInfoOpen = true },
             onOpenConsole = onOpenConsole,
             sessionActions = sessionActions,
+            onOpenSessions = onOpenSessions,
         )
 
         modelControls?.invoke(surface) {
@@ -324,6 +326,7 @@ private fun ChatHeader(
     onOpenSessionInfo: () -> Unit,
     onOpenConsole: () -> Unit,
     sessionActions: HermesSessionActions?,
+    onOpenSessions: () -> Unit,
 ) {
     val tokens = LocalHermesTokens.current
     Row(
@@ -342,7 +345,7 @@ private fun ChatHeader(
                 text = connectionLabel,
                 style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 14.sp),
             )
-            if (sessionActions != null) SessionEntry(sessionActions, surface)
+            if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)
         }
         Column(
             horizontalAlignment = Alignment.End,
