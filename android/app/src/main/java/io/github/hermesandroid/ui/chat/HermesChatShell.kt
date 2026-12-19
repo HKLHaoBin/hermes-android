@@ -606,8 +606,11 @@ private fun Composer(
                     items(attachmentState) { attachment ->
                         val name = attachment.filename.take(96).dropLastWhile { it.isHighSurrogate() }
                         val reason = attachment.failureCode?.let { " (${it.take(64)})" }.orEmpty()
+                        val size = if (attachment.status == ComposerAttachmentStatus.READY) {
+                            attachment.sizeBytes?.let { " ($it B)" }.orEmpty()
+                        } else ""
                         BasicText(
-                            text = "${attachment.status.name.lowercase()}$reason: $name",
+                            text = "${attachment.status.name.lowercase()}$reason$size: $name",
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.testTag("hermes-chat-attachment-${attachment.selectionId}"),
