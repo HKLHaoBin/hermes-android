@@ -6,8 +6,12 @@ import io.github.hermesandroid.ui.HermesErrorCode
 import io.github.hermesandroid.ui.HermesFeatureError
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.InMemoryHermesUiRepository
+import io.github.hermesandroid.ui.MessageRole
+import io.github.hermesandroid.ui.MessageState
+import io.github.hermesandroid.ui.ReadSessionIntent
 import io.github.hermesandroid.ui.SendFailed
 import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.SessionFence
 import io.github.hermesandroid.ui.SessionReadFailed
 import io.github.hermesandroid.ui.SessionReadSnapshot
 import io.github.hermesandroid.ui.SessionReadSucceeded
@@ -17,6 +21,7 @@ import io.github.hermesandroid.ui.chat.HermesSessionActions
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Creation
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Intent
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Phase
+import io.github.hermesandroid.ui.chat.Pick
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import org.junit.Assert.assertEquals
@@ -31,7 +36,7 @@ class NativeSessionActionsTest {
     private val main = mutableListOf<Runnable>()
     private val rows = mutableListOf(NativeSessionRow("A", "First", ""), NativeSessionRow("B", "Second", ""))
     private val failure = HermesFeatureError(HermesErrorCode.FAILED, "Unavailable")
-    private val generation = NativeSessionCreator.Generation()
+    private var generation = NativeSessionCreator.Generation()
     private val runtimeWrites = NativeSessionActions.RuntimeWrites()
     private val writes = mutableListOf<Long>()
     private val reads = mutableListOf<String>()
@@ -40,10 +45,17 @@ class NativeSessionActionsTest {
     private var failHistory = false
     private var rejectRead = false
     private var duringRead: (String) -> Unit = {}
+    private var history: (ReadSessionIntent) -> SessionReadSucceeded = { success(it) }
     private var reject = false
     private var create: (Long) -> Result = { Result.Created(it, generation, "B") }
 
     private fun next() = tasks.removeAt(0).run()
+
+    private fun success(intent: ReadSessionIntent, messages: List<MessageState> = emptyList()) =
+        SessionReadSucceeded(
+            intent.fence, intent.operationToken,
+            SessionReadSnapshot(SessionState(intent.fence, status = SessionStatus.READY), messages),
+        )
 
     private fun bind(
         restored: String? = null,
@@ -56,10 +68,7 @@ class NativeSessionActionsTest {
                 reads.add(intent.sessionId)
                 duringRead(intent.sessionId)
                 if (failHistory) SessionReadFailed(intent.fence, intent.operationToken, failure)
-                else SessionReadSucceeded(
-                    intent.fence, intent.operationToken,
-                    SessionReadSnapshot(SessionState(intent.fence, status = SessionStatus.READY), emptyList()),
-                )
+                else history(intent)
             },
         )
         return NativeSessionActions(
@@ -404,27 +413,187 @@ class NativeSessionActionsTest {
         assertTrue(tasks.isEmpty())
     }
 
-    @Test
-    fun hiddenCreationPreservesPriorSelectionAndRefreshOnlyReads() {
-        val hidden = rows.removeAt(1)
+    private fun listedOrigin(): NativeSessionActions {
+        rows.removeAt(1) // Only A is known before New and on the post-create list.
         val actions = bind("A")
-        next()
-        next()
+        next(); next()
+        return actions
+    }
+
+    @Test
+    fun listedOriginOpensOnlyVerifiedEmptyCreationAndCanReturnToPriorTranscript() {
+        val transcript = listOf(MessageState("reply", MessageRole.ASSISTANT, "Only in A"))
+        history = { success(it, if (it.sessionId == "A") transcript else emptyList()) }
+        val actions = listedOrigin()
         val original = requireNotNull(actions.state.selected)
+        val custody = repository.attachmentOwner
+        custody.coordinator.editedText = "" // An explicitly cleared editor is clean.
+        val before = actions.state
+        before.dispatch(Intent.Select("B"))
+        assertTrue(tasks.isEmpty())
+        before.dispatch(Intent.New)
+        next(); next()
+        assertEquals(Phase.Loading, actions.state.history)
+        assertEquals(original, actions.state.selected)
+        assertSame(custody, repository.attachmentOwner)
+        assertEquals(transcript, repository.state.messages)
+        assertEquals(listOf("A"), reads)
+        assertTrue(!actions.state.canCreate)
         actions.dispatch(Intent.New)
         next()
-        next()
-        assertEquals(Creation.CreatedNotListed, actions.state.creation)
-        assertEquals(original, actions.state.selected)
-        assertEquals(original, repository.state.sessionFence)
-        assertEquals(listOf("A"), reads)
-        assertTrue(tasks.isEmpty())
-        rows.add(hidden)
+        val created = SessionFence("B", original.generation + 1)
+        assertEquals(created, actions.state.selected)
+        assertEquals(created, repository.state.sessionFence)
+        assertEquals(Phase.Empty, actions.state.history)
+        assertEquals(Creation.Idle, actions.state.creation)
+        assertTrue(repository.state.messages.isEmpty())
+        assertTrue(repository.attachmentOwner !== custody)
+        before.dispatch(Intent.New)
         actions.dispatch(Intent.RetryList)
         next()
+        assertEquals(created, actions.state.selected)
+        assertEquals(listOf("A"), actions.state.catalog.rows.map { it.id })
+        actions.state.dispatch(Intent.Select("A"))
+        next()
+        assertEquals("A", actions.state.selected?.sessionId)
+        assertEquals(transcript, repository.state.messages)
+        assertEquals(listOf("A", "B", "A"), reads)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun hiddenCreationCannotDiscardAnExistingDraftOrLocalAttachment() {
+        val actions = listedOrigin()
+        val original = actions.state.selected
+        val custody = repository.attachmentOwner
+        val editor = custody.coordinator
+        editor.editedText = "unsent draft"
+        actions.dispatch(Intent.New)
+        next(); next()
+        assertEquals(Creation.CreatedNotListed, actions.state.creation)
+        assertEquals("unsent draft", editor.draftText(repository.state.composer))
+        assertEquals(original, actions.state.selected)
+        assertTrue(tasks.isEmpty())
+
+        editor.editedText = ""
+        editor.pick(AttachmentOperation("A", "pick"), "content://local/file", "file", repository.state.composer) {
+            Pick.Failed("retained")
+        }
+        create = { Result.Created(it, generation, "C") }
+        actions.dispatch(Intent.New)
+        next(); next()
+        assertEquals(original, actions.state.selected)
+        assertSame(custody, repository.attachmentOwner)
+        assertEquals("file", editor.project(repository.state.composer).single().filename)
+        assertEquals(listOf("A"), reads)
+        assertEquals(listOf(1L, 2L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun hiddenReadCannotOutliveAnEditEvenIfTheEditorIsClearedAgain() {
+        val actions = listedOrigin()
+        val before = repository.state
+        val custody = repository.attachmentOwner
+        duringRead = {
+            custody.coordinator.editedText = "intervening edit"
+            custody.coordinator.editedText = ""
+        }
+        actions.dispatch(Intent.New)
+        next(); next(); next()
+        assertSame(before, repository.state)
+        assertSame(custody, repository.attachmentOwner)
+        assertEquals(before.sessionFence, actions.state.selected)
+        assertEquals(Creation.CreatedUnverified, actions.state.creation)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun hiddenReadRechecksCreatorGenerationBeforeCommit() {
+        val actions = listedOrigin()
+        val before = repository.state
+        duringRead = { generation = NativeSessionCreator.Generation() }
+        actions.dispatch(Intent.New)
+        next(); next(); next()
+        assertSame(before, repository.state)
+        assertEquals(before.sessionFence, actions.state.selected)
+        assertEquals(listOf("A", "B"), reads)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun failedHiddenReadIsNotReplayedByRefreshOrHistoryRetry() {
+        val actions = listedOrigin()
+        val before = repository.state
+        failHistory = true
+        actions.dispatch(Intent.New)
+        next(); next(); next()
+        assertEquals(Phase.Failed, actions.state.history)
+        failHistory = false
+        actions.dispatch(Intent.RetryHistory)
+        actions.dispatch(Intent.RetryList)
+        next()
+        assertSame(before, repository.state)
+        assertEquals(before.sessionFence, actions.state.selected)
+        assertEquals(listOf("A", "B"), reads)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun hiddenReadRejectsWrongTokenFenceAndUnexpectedTranscript() {
+        val actions = listedOrigin()
+        val before = repository.state
+        fun rejected(id: String, reply: (ReadSessionIntent) -> SessionReadSucceeded) {
+            history = reply
+            create = { Result.Created(it, generation, id) }
+            actions.dispatch(Intent.New)
+            next(); next(); next()
+            assertSame(before, repository.state)
+            assertEquals(before.sessionFence, actions.state.selected)
+            assertEquals(Creation.CreatedUnverified, actions.state.creation)
+            assertTrue(tasks.isEmpty())
+        }
+        rejected("B") { success(it.copy(operationToken = "stale")) }
+        rejected("C") { success(it.copy(fence = requireNotNull(before.sessionFence))) }
+        rejected("D") { success(it, listOf(MessageState("other", MessageRole.USER, "unexpected"))) }
+        assertEquals(listOf("A", "B", "C", "D"), reads)
+        assertEquals(listOf(1L, 2L, 3L), writes)
+    }
+
+    @Test
+    fun previouslyListedIdentityCannotBecomeANewHiddenChatByDisappearing() {
+        val actions = bind("A")
+        next(); next()
+        val before = repository.state
+        actions.dispatch(Intent.New)
+        next()
+        rows.removeAt(1)
+        next()
+        assertSame(before, repository.state)
+        assertEquals(listOf("A"), reads)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun listingPromotionRetiresTheInFlightHiddenReadWithoutAnotherWrite() {
+        val actions = listedOrigin()
+        val original = actions.state.selected
+        actions.dispatch(Intent.New)
+        next(); next()
+        rows.add(NativeSessionRow("B", "Second", ""))
+        actions.dispatch(Intent.RetryList)
+        next(); next() // Superseded history, then the list that explicitly includes B.
+        assertEquals(original, actions.state.selected)
+        assertEquals(listOf("A"), reads)
         next()
         assertEquals("B", actions.state.selected?.sessionId)
+        assertEquals(listOf("A", "B"), reads)
         assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
     }
 
     @Test

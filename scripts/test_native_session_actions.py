@@ -194,15 +194,16 @@ class SessionActionsTests(unittest.TestCase):
         fallback = fresh[initial_start:]
         self.assertIn("owner.invalidateInitialAdmission()", fallback)
         self.assertNotIn("admitCreated(pending, original)", fallback)
-        self.assertIn("pending.created && !listed -> creation = Creation.CreatedNotListed", fresh)
-        self.assertNotIn(
-            "pending.created && !listed && !pending.historyAttempted",
-            fresh,
-        )
+        hidden = fallback.index("pending.created && !listed && original != null && !pending.historyAttempted")
+        refused = fallback.index("pending.created && !listed ->")
+        self.assertIn("admitInitialCreated(pending, original)", fallback[hidden:refused])
+        self.assertIn("pending.unlistedOrigin === cleanListedOwner(original)", fallback[hidden:refused])
+        self.assertIn("candidate = null creation = Creation.CreatedNotListed", fallback[refused:])
         admission = actions.split("private fun admitCreated(", 1)[1].split(
             "fun dispatch(", 1
         )[0]
         self.assertIn("initialAdmission = false", admission)
+        self.assertIn("historyAttempted = true", admission)
 
     def test_null_origin_never_bypasses_safe_initial_admission(self):
         actions = source("NativeSessionActions.kt")

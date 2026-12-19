@@ -10,6 +10,7 @@ import io.github.hermesandroid.ui.SessionFence
 import io.github.hermesandroid.ui.SessionReadFailed
 import io.github.hermesandroid.ui.SessionReadResult
 import io.github.hermesandroid.ui.SessionReadSucceeded
+import io.github.hermesandroid.ui.SessionStatus
 import java.util.Collections
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executor
@@ -56,6 +57,8 @@ internal class NativeSessionOwner(
     private var candidateGeneration = 0L
     private var candidateNotification: (() -> Unit)? = null
     private var initialAdmissionHandle: ConditionalSessionRepository.InitialAdmission? = null
+    // Only a verified empty creation from a listed selection can survive a missing row on refresh.
+    private var awaitingListing: SessionFence? = null
     private var observer: ((State) -> Unit)? = null
     private var detach: (() -> Unit)? = null
 
@@ -97,9 +100,12 @@ internal class NativeSessionOwner(
                         listing = if (result.rows.isEmpty()) Phase.Empty else Phase.Ready,
                     )
                     val selected = snapshot.selected
-                    if (selected != null && (selected != repository.state.sessionFence ||
-                            snapshot.catalog.rows.none { it.sessionId == selected.sessionId })) {
-                        forgetSelection()
+                    if (selected != null) {
+                        val listed = snapshot.catalog.rows.any { it.sessionId == selected.sessionId }
+                        if (listed) awaitingListing = null
+                        if (selected != repository.state.sessionFence || (!listed && selected != awaitingListing)) {
+                            forgetSelection()
+                        }
                     }
                     if (restore != null && unchanged) selectAdmitted(restore)
                 }
@@ -126,6 +132,8 @@ internal class NativeSessionOwner(
         change {
             val port = repository as? ConditionalSessionRepository ?: return@change
             if (candidateId.length !in 1..1024) return@change
+            if (expectedSelection != null && (snapshot.catalog.rows.none { it.sessionId == expectedSelection.sessionId } ||
+                    snapshot.catalog.rows.any { it.sessionId == candidateId })) return@change
             val listing = listGeneration
             val selection = readGeneration
             fun eligible() = listing == listGeneration && selection == readGeneration &&
@@ -146,6 +154,12 @@ internal class NativeSessionOwner(
             fun admissionIsCurrent(): Boolean {
                 val current = ticket == candidateGeneration && exact() && admission.isCurrent()
                 if (!current) {
+                    // An editor mutation need not publish a repository event. Settle its loading
+                    // indicator, but never deliver a callback over a newer list or selection.
+                    if (expectedSelection != null && ticket == candidateGeneration && eligible() &&
+                        initialAdmissionHandle === admission) {
+                        candidateNotification = { completion(CandidateResult.Rejected) }
+                    }
                     admission.invalidate()
                     if (initialAdmissionHandle === admission) initialAdmissionHandle = null
                 }
@@ -162,8 +176,15 @@ internal class NativeSessionOwner(
                         admission.invalidate()
                         CandidateResult.ReadFailed(reply.error.code)
                     }
+                    reply is SessionReadSucceeded && expectedSelection != null &&
+                        (reply.snapshot.messages.isNotEmpty() || reply.snapshot.session.running ||
+                            reply.snapshot.session.status != SessionStatus.READY) -> {
+                        admission.invalidate()
+                        CandidateResult.Rejected
+                    }
                     reply is SessionReadSucceeded && admission.commit(reply) -> {
                         initialAdmissionHandle = null
+                        awaitingListing = intent.fence.takeIf { expectedSelection != null }
                         ++readGeneration
                         val phase = if (reply.snapshot.messages.isEmpty()) Phase.Empty else Phase.Ready
                         snapshot = snapshot.copy(selected = intent.fence, history = phase)
@@ -243,6 +264,7 @@ internal class NativeSessionOwner(
     private fun selectAdmitted(id: String) {
         if (id.length !in 1..1024) return
         val row = snapshot.catalog.rows.firstOrNull { it.sessionId == id } ?: return
+        awaitingListing = null
         val selected = snapshot.selected
         val fence = if (selected != null && selected.sessionId == id && selected == repository.state.sessionFence) {
             selected
@@ -253,6 +275,7 @@ internal class NativeSessionOwner(
     }
 
     private fun forgetSelection() {
+        awaitingListing = null
         ++readGeneration
         snapshot = snapshot.copy(selected = null, history = Phase.Idle)
     }
@@ -329,6 +352,7 @@ internal class NativeSessionOwner(
     private fun invalidate() {
         initialAdmissionHandle?.invalidate()
         initialAdmissionHandle = null
+        awaitingListing = null
         snapshot = State(stopped = true)
         detach?.invoke()
         detach = null

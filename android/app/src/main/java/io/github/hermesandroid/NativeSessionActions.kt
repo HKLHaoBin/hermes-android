@@ -5,6 +5,7 @@ import android.os.Looper
 import io.github.hermesandroid.NativeSessionCreator.Result
 import io.github.hermesandroid.NativeSessionOwner.CandidateResult
 import io.github.hermesandroid.NativeSessionOwner.Phase as ReadPhase
+import io.github.hermesandroid.ui.ComposerAttachmentOwner
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.SessionFence
 import io.github.hermesandroid.ui.SessionStatus
@@ -64,6 +65,7 @@ internal class NativeSessionActions(
         val createdResult: Result.Created? = null,
         val custodyRevision: Long? = null,
         val historyAttempted: Boolean = false,
+        val unlistedOrigin: ComposerAttachmentOwner? = null,
     )
 
     // Only the worker settles an admitted write. A newer choice can revoke selection independently.
@@ -138,6 +140,7 @@ internal class NativeSessionActions(
 
     private fun canCreate(read: NativeSessionOwner.State) =
         pendingCreate == null && seen.phase != Creation.Creating && read.listing != ReadPhase.Loading &&
+            candidate?.let { it.initialAdmission && it.original != null && it.history == Phase.Loading } != true &&
             (creation != Creation.Uncertain || reconciledOperation == operation)
 
     val state: HermesSessionActions get() = synchronized(repository) {
@@ -222,6 +225,32 @@ internal class NativeSessionActions(
         publish()
     }
 
+    private fun exactCreation(pending: Candidate): Boolean {
+        val result = pending.createdResult ?: return false
+        return pending.created && result.sessionId == pending.id && pending.creatorTicket == operation &&
+            result.operationToken == operation && isCurrent(result, operation)
+    }
+
+    // An unlisted destination cannot justify discarding even an unchanged draft or local pick.
+    // Capture the live owner at New and require it again before the read and at commit.
+    private fun cleanListedOwner(original: SessionFence?): ComposerAttachmentOwner? {
+        val read = owner.state
+        val current = repository.state
+        val session = current.session ?: return null
+        if (session.fence != original || read.selected != original || read.listing != ReadPhase.Ready ||
+            (read.history != ReadPhase.Ready && read.history != ReadPhase.Empty) ||
+            read.catalog.rows.none { it.sessionId == session.sessionId } ||
+            session.status != SessionStatus.READY || session.running) return null
+        val composer = current.composer
+        val custody = repository.attachmentOwner
+        val coordinator = custody.coordinator
+        return custody.takeIf {
+            composer.draftText.isEmpty() && coordinator.draftText(composer).isEmpty() &&
+                composer.attachments.isEmpty() && composer.attachmentOperation == null &&
+                composer.attachmentOperations.isEmpty() && coordinator.canDispatch(composer, null, null)
+        }
+    }
+
     // The owner publishes under the repository monitor. Only a successful list replaces its
     // Catalog instance; history notifications must never consume a pending choice.
     private fun onRead(read: NativeSessionOwner.State) {
@@ -242,8 +271,7 @@ internal class NativeSessionActions(
             writes.listeners.remove(invalidate)
             candidate = null
         } else if (pending != null) {
-            val exactCreated = pending.created && pending.createdResult?.sessionId == pending.id &&
-                pending.createdResult.operationToken == pending.creatorTicket &&
+            val exactCreated = exactCreation(pending) &&
                 pending.custodyRevision == repository.attachmentOwner.coordinator.custodyRevision
             when {
                 busy() || pending.original != repository.state.sessionFence ||
@@ -298,7 +326,14 @@ internal class NativeSessionActions(
                             candidate = pending.copy(history = null)
                             creation = Creation.CreatedUnverified
                         }
-                        pending.created && !listed -> creation = Creation.CreatedNotListed
+                        pending.created && !listed && original != null && !pending.historyAttempted &&
+                            pending.unlistedOrigin != null && pending.unlistedOrigin === cleanListedOwner(original) -> {
+                            admitInitialCreated(pending, original)
+                        }
+                        pending.created && !listed -> {
+                            candidate = null
+                            creation = Creation.CreatedNotListed
+                        }
                         else -> {
                             candidate = null
                             if (pending.created) creation = Creation.Idle
@@ -314,7 +349,7 @@ internal class NativeSessionActions(
     // Called under the repository monitor. Install the attempt before the owner can reject
     // the enqueue synchronously. Only the owner can commit the matching history and fence.
     private fun admitCreated(pending: Candidate, original: SessionFence) {
-        val attempt = pending.copy(history = Phase.Loading, initialAdmission = false)
+        val attempt = pending.copy(history = Phase.Loading, initialAdmission = false, historyAttempted = true)
         candidate = attempt
         creation = Creation.CheckingList
         fun currentChoice() = candidate === attempt && writes.status === seen && !stopped() && !busy()
@@ -397,8 +432,13 @@ internal class NativeSessionActions(
         candidate = attempt
         creation = Creation.CheckingList
         fun currentChoice() = pending.priorSelection == original && candidate === attempt &&
-            writes.status === seen && !stopped() && !busy()
-        val accepted = owner.admitInitialCandidate(attempt.id, original, ::currentChoice) { result ->
+            writes.status === seen && !stopped()
+        // The completion runs after adoption has rotated custody; check the old owner only before commit.
+        fun canRead() = currentChoice() && !busy() && (original == null ||
+            (exactCreation(attempt) && attempt.unlistedOrigin != null &&
+                attempt.unlistedOrigin === cleanListedOwner(original) &&
+                attempt.custodyRevision == attempt.unlistedOrigin.coordinator.custodyRevision))
+        val accepted = owner.admitInitialCandidate(attempt.id, original, ::canRead) { result ->
             if (!currentChoice()) return@admitInitialCandidate
             when (result) {
                 is CandidateResult.Adopted -> { candidate = null; creation = Creation.Idle }
@@ -429,6 +469,8 @@ internal class NativeSessionActions(
             priorSelection,
             repository.attachmentOwner.coordinator.custodyRevision,
         )
+        val previousCatalog = catalog
+        val unlistedOrigin = cleanListedOwner(original)
         pendingCreate = write
         creation = Creation.Creating
         try {
@@ -473,6 +515,9 @@ internal class NativeSessionActions(
                                     creatorTicket = ticket,
                                     createdResult = result,
                                     custodyRevision = write.custodyRevision,
+                                    unlistedOrigin = unlistedOrigin?.takeIf {
+                                        previousCatalog.rows.none { it.id == result.sessionId }
+                                    },
                                 )
                                 owner.refreshList()
                             }

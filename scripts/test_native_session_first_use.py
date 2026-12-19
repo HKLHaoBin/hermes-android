@@ -95,13 +95,34 @@ class NativeSessionFirstUseSourceTests(unittest.TestCase):
         self.assertIn("candidate = pending.copy(history = null)", fresh[null_failed:fallback])
         self.assertNotIn("owner.select(pending.id)", fresh[null_initial:fallback])
 
-    def test_existing_selection_keeps_hidden_creation_unlisted(self):
+    def test_unlisted_switch_requires_an_explicit_new_identity_and_clean_listed_owner(self):
         actions = read(MAIN / "NativeSessionActions.kt")
-        fresh = actions.split("val listed = catalog.rows.any", 1)[1].split(
-            "private fun admitCreated(", 1
-        )[0]
-        self.assertIn("pending.created && !listed -> creation = Creation.CreatedNotListed", fresh)
-        self.assertNotIn("pending.created && !listed && !pending.historyAttempted", fresh)
+        start = actions.split("private fun startCreate(", 1)[1].split("override fun close", 1)[0]
+        self.assertIn("val unlistedOrigin = cleanListedOwner(original)", start.split("worker.execute", 1)[0])
+        self.assertIn("previousCatalog.rows.none { it.id == result.sessionId }", start)
+        for marker in (
+            "read.selected != original", "read.listing != ReadPhase.Ready",
+            "read.catalog.rows.none { it.sessionId == session.sessionId }",
+            "composer.draftText.isEmpty()", "coordinator.draftText(composer).isEmpty()",
+            "coordinator.canDispatch(composer, null, null)", "result.sessionId == pending.id",
+            "pending.creatorTicket == operation", "isCurrent(result, operation)",
+        ):
+            self.assertIn(marker, actions)
+        initial = actions.split("private fun admitInitialCreated(", 1)[1].split("private fun owns(", 1)[0]
+        self.assertIn("exactCreation(attempt)", initial)
+        self.assertIn("attempt.unlistedOrigin === cleanListedOwner(original)", initial)
+        self.assertIn("owner.admitInitialCandidate(attempt.id, original, ::canRead)", initial)
+        self.assertNotIn("owner.select(", initial)
+
+    def test_unlisted_switch_checks_empty_history_before_atomic_adoption(self):
+        owner = read(MAIN / "NativeSessionOwner.kt")
+        initial = owner.split("fun admitInitialCandidate(", 1)[1].split("fun invalidateInitialAdmission", 1)[0]
+        commit = initial.index("admission.commit(reply)")
+        for marker in ("expectedSelection != null", "reply.snapshot.messages.isNotEmpty()",
+                       "reply.snapshot.session.running", "reply.snapshot.session.status != SessionStatus.READY"):
+            self.assertIn(marker, initial[:commit])
+        self.assertIn("awaitingListing = intent.fence.takeIf { expectedSelection != null }", initial[commit:])
+        self.assertIn("selected != awaitingListing", owner)
 
     def test_initial_admission_late_callbacks_are_invalidated_by_generation_or_retirement(self):
         owner = read(MAIN / "NativeSessionOwner.kt")
