@@ -493,6 +493,33 @@ class NativeTurnProjectionTest {
     }
 
     @Test
+    fun terminalClearanceRequiresTheOriginalEditEvenForEqualText() {
+        for (editAt in listOf("none", "starting", "streaming")) {
+            val repo = repository()
+            val coordinator = repo.attachmentOwner.coordinator
+            coordinator.editedText = send.text
+            assertTrue(repo.begin(send))
+            fun retype() {
+                coordinator.editedText = ""
+                coordinator.editedText = send.text
+            }
+            if (editAt == "starting") retype()
+            val owner = NativeTurnOwner(fence, send.operationToken, "stream-owner")
+            val handle = requireNotNull(repo.prepareTurn(send, owner.streamOwner))
+            fun state(turn: NativeTurn) = NativeTurnState(
+                fence = fence, operationToken = send.operationToken, streamOwner = owner.streamOwner,
+                assistant = turn.assistant, running = turn.running, sessionStatus = turn.sessionStatus,
+            )
+            val pending = NativeTurn.pending(owner, handle.assistantMessageId)
+            assertTrue(handle.project(state(pending)))
+            if (editAt == "streaming") retype()
+            val completed = pending.reduce(owner, NativeTurnEvent.Completed("final"))
+            assertEquals(ApplyResult.APPLIED, handle.settle(state(completed)))
+            assertEquals(if (editAt == "none") "" else send.text, coordinator.draftText(repo.state.composer))
+        }
+    }
+
+    @Test
     fun duplicateTerminalAndLateHandleCannotSettleRetry() {
         val repo = repository()
         assertTrue(repo.begin(send))

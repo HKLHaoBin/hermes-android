@@ -7,6 +7,8 @@ import androidx.compose.runtime.setValue
 import io.github.hermesandroid.ui.HermesFeaturePort
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.HermesUiState
+import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.StopIntent
 import io.github.hermesandroid.ui.chat.HermesChatAttachmentHost
 import io.github.hermesandroid.ui.chat.HermesChatStateHolder
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
@@ -29,6 +31,10 @@ class NativeChatStateHolder internal constructor(
         private set
 
     override val featurePort: HermesFeaturePort? = null
+
+    internal var textSender: NativeTextSender? = null
+    override val submitText: ((SendMessageIntent) -> Boolean)? get() = textSender?.let { it::submit }
+    override val stopText: ((StopIntent) -> Unit)? get() = textSender?.stopAction()
 
     override val attachments: HermesChatAttachmentHost? = null
 
@@ -55,6 +61,7 @@ class NativeChatStateHolder internal constructor(
         if (closed) return
         require(onMain()) { "NativeChatStateHolder.refresh must run on the main thread" }
         val live = repository ?: return
+        textSender?.synchronize()
         state = live.state
     }
 
@@ -70,6 +77,8 @@ class NativeChatStateHolder internal constructor(
         require(onMain()) { "NativeChatStateHolder.retire must run on the main thread" }
         if (closed) return
         closed = true
+        textSender?.close()
+        textSender = null
         repository = null
         modelBinding = null
         sessionActions = null

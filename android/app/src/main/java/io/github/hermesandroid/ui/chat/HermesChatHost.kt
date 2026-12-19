@@ -75,6 +75,8 @@ interface HermesChatStateHolder {
     val state: HermesUiState
     val repository: HermesUiRepository?
     val featurePort: HermesFeaturePort?
+    val submitText: ((SendMessageIntent) -> Boolean)? get() = null
+    val stopText: ((StopIntent) -> Unit)? get() = null
     val attachments: HermesChatAttachmentHost?
     val modelBinding: HermesModelControlPort? get() = null
     /** Latest typed session-selection snapshot; null until a live session owner publishes one. */
@@ -121,6 +123,7 @@ class HermesChatActionDispatcher(
     private val repository: HermesUiRepository?,
     private val featurePort: HermesFeaturePort?,
     internal val modelBinding: HermesModelControlPort? = null,
+    private val submitText: ((SendMessageIntent) -> Boolean)? = null,
 ) {
     internal val sameRepository get() = modelBinding == null || modelBinding.repository === repository
     internal fun isCurrent(fence: SessionFence): Boolean = repository?.state?.sessionFence == fence
@@ -132,6 +135,17 @@ class HermesChatActionDispatcher(
         repository?.takeIf { fence != null && it.state.sessionFence == fence }?.attachmentOwner?.coordinator
 
     fun send(intent: SendMessageIntent): HermesChatActionResult = sendDraft(intent, null).action
+
+    // A queued turn has no synchronous result. Only terminal projection may clear its draft.
+    internal fun dispatchDraft(intent: SendMessageIntent, adapter: HermesChatAttachmentAdapter?): ChatSendOutcome? {
+        if (submitText == null || intent.attachmentSendRequest != null) return sendDraft(intent, adapter)
+        val coordinator = attachmentsFor(intent.fence) ?: return ChatSendOutcome(HermesChatActionResult.STALE_SESSION)
+        if (intent.attachmentOperation != null || !coordinator.acceptsText(intent.text) ||
+            !coordinator.canDispatch(requireNotNull(repository).state.composer, null, null) ||
+            !sameRepository || modelBinding?.busy() == true || !submitText(intent)
+        ) return ChatSendOutcome(HermesChatActionResult.REJECTED)
+        return null
+    }
 
     internal fun sendDraft(
         intent: SendMessageIntent,
@@ -213,7 +227,7 @@ fun HermesChatHost(
     val supplied = stateHolder.state
     val binding = stateHolder.modelBinding
     val actions = remember(stateHolder.repository, stateHolder.repository?.attachmentOwner, stateHolder.featurePort, binding) {
-        HermesChatActionDispatcher(stateHolder.repository, stateHolder.featurePort, binding)
+        HermesChatActionDispatcher(stateHolder.repository, stateHolder.featurePort, binding, stateHolder.submitText)
     }
     val status = binding?.status
     // Observe delivery here, above both consumers. Never keep a second picker inventory.
@@ -232,6 +246,7 @@ fun HermesChatHost(
     HermesChatShell(
         state = state,
         actions = actions,
+        stopText = stateHolder.stopText,
         onOpenConsole = onOpenConsole,
         modelControls = { surface, nextOperationToken ->
             HermesModelControls(

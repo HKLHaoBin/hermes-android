@@ -283,7 +283,7 @@ class NativeTurnProjectionSourceTests(unittest.TestCase):
             for path in (SRC / "main").rglob("*.kt")
             if "NativeTurnProjection" in path.read_text(encoding="utf-8")
         )
-        self.assertEqual(["NativeTurnProjection.kt"], owners)
+        self.assertEqual(["NativeTextSender.kt", "NativeTurnProjection.kt"], owners)
 
 
 if __name__ == "__main__":

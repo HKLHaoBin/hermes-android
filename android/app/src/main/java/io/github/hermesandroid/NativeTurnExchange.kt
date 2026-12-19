@@ -17,6 +17,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -57,6 +58,7 @@ internal class NativeTurnExchange(
 
     private val started = AtomicBoolean()
     private val stopClaimed = AtomicBoolean()
+    private val declinedStops = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var issued: Admission? = null
 
     @WorkerThread
@@ -103,12 +105,17 @@ internal class NativeTurnExchange(
             token == owner.operationToken || intent.targetOperationToken != owner.operationToken
         ) return Receipt(intent.fence, token, NotDispatched)
 
-        val result = runOnce(stopClaimed, { current(handle) && ownsStop(intent) }) { call, cookie ->
+        val result = runOnce(stopClaimed, { current(handle) && ownsStop(intent) && token !in declinedStops }) { call, cookie ->
             val encoded = URLEncoder.encode(handle.streamId, "UTF-8")
             val reply = decode(call.cancel(cookie, encoded))
             require(reply["stream_id"] == handle.streamId && reply["ok"] == true)
             checkEchoes(reply, owner, handle.streamId, token)
             if (reply["cancelled"] as Boolean) StopAcknowledged else StopDeclined
+        }
+        // A verified refusal permits a fresh explicit stop, never replay of this request.
+        if (result === StopDeclined) {
+            declinedStops.add(token)
+            stopClaimed.set(false)
         }
         return Receipt(intent.fence, token, result)
     }

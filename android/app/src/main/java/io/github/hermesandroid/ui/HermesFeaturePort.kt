@@ -431,7 +431,7 @@ class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
 ) : ConditionalSessionRepository, ModelInventoryRepository, NativeTurnRepository {
     private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
-    private data class OperationOwner(val token: String, val sequence: Long)
+    private data class OperationOwner(val token: String, val sequence: Long, val draftRevision: Long? = null)
 
     private var nextGeneration = initialState.session?.generation ?: -1L
     private var currentState = initialState
@@ -693,14 +693,18 @@ class InMemoryHermesUiRepository(
             if (intent.targetOperationToken != null && intent.targetOperationToken != currentSend) return false
             stopTargetOperationToken = intent.targetOperationToken ?: currentSend
         }
-        val owner = OperationOwner(intent.operationToken, ++nextOperationSequence)
+        // Capture at begin, not stream attachment: edits can occur during the start request too.
+        val draftRevision = if (intent is SendMessageIntent) {
+            attachmentOwner.coordinator.markSendAdmission()
+            attachmentOwner.coordinator.custodyRevision
+        } else null
+        val owner = OperationOwner(intent.operationToken, ++nextOperationSequence, draftRevision)
         activeOperations += kind to owner
         lastOperationSequence += kind to owner.sequence
         if (conflictsWithInventory(kind)) refresh = null
         if (intent is SendMessageIntent) {
             initialAdmission = null
             activeTurn = null
-            attachmentOwner.coordinator.markSendAdmission()
             val replacesAttachmentState = intent.attachmentOperation != null ||
                 intent.attachmentSendRequest != null
             currentState = currentState.copy(
@@ -1084,9 +1088,14 @@ class InMemoryHermesUiRepository(
         }
         return when (snapshot.assistant.status) {
             MessageStatus.COMPLETE -> {
-                val result = apply(
-                    SendSucceeded(handle.intent.fence, handle.intent.operationToken, snapshot.assistant),
-                )
+                val success = SendSucceeded(handle.intent.fence, handle.intent.operationToken, snapshot.assistant)
+                val revision = activeOperations[OperationKind.SEND]?.draftRevision
+                val result = apply(success)
+                val coordinator = attachmentOwner.coordinator
+                if (result == ApplyResult.APPLIED && revision == coordinator.custodyRevision &&
+                    coordinator.editedText == handle.intent.text &&
+                    coordinator.operation == null
+                ) coordinator.finish(success, true)
                 if (result != ApplyResult.APPLIED) activeTurn = null
                 result
             }

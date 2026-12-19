@@ -100,7 +100,7 @@ def main():
     )
     chat = " ".join(host[host.index("fun HermesChatHost("):host.index("fun HermesConnectedChatHost(")].split())
     require(chat, "val binding = stateHolder.modelBinding", "holder model binding consumed")
-    require(chat, "HermesChatActionDispatcher(stateHolder.repository, stateHolder.featurePort, binding)", "live binding passed to dispatcher")
+    require(chat, "HermesChatActionDispatcher(stateHolder.repository, stateHolder.featurePort, binding, stateHolder.submitText)", "live binding passed to dispatcher")
     require(chat, "HermesModelControls( state = state, actions = actions, surface = surface,", "model controls receive dispatched state")
     require(chat, "else binding::nextToken", "live binding token source")
     require(host, "internal val modelBinding: HermesModelControlPort? = null,", "dispatcher model binding boundary")

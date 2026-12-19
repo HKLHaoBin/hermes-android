@@ -87,6 +87,7 @@ fun HermesChatShell(
     attachmentHost: HermesChatAttachmentHost? = null,
     sessionActions: HermesSessionActions? = null,
     onOpenSessions: () -> Unit = {},
+    stopText: ((StopIntent) -> Unit)? = null,
 ) {
     val tokens = LocalHermesTokens.current
     val reducedTransparency = LocalHermesReducedTransparency.current
@@ -224,7 +225,10 @@ fun HermesChatShell(
                     text = text,
                     attachmentSendRequest = request,
                 )
-                val outcome = latestActions.sendDraft(intent, latestHost?.adapter)
+                val outcome = latestActions.dispatchDraft(intent, latestHost?.adapter) ?: run {
+                    actionError = null
+                    return@send
+                }
                 when (outcome.action) {
                     HermesChatActionResult.APPLIED -> {
                         if (outcome.clearDraft) {
@@ -254,12 +258,16 @@ fun HermesChatShell(
             onStop = stop@{
                 val currentSession = session ?: return@stop
                 val target = state.composer.activeOperationToken ?: return@stop
-                operationSequence += 1
                 val intent = StopIntent(
                     fence = currentSession.fence,
-                    operationToken = nextOperationToken("stop", operationSequence),
+                    operationToken = "compose-stop-${UUID.randomUUID()}",
                     targetOperationToken = target,
                 )
+                if (stopText != null) {
+                    actionError = null
+                    stopText(intent)
+                    return@stop
+                }
                 when (actions.stop(intent)) {
                     HermesChatActionResult.APPLIED -> Unit
                     HermesChatActionResult.DEFERRED -> {
@@ -363,6 +371,7 @@ private fun nextOperationToken(prefix: String, sequence: Long): String = "compos
 // REJECTED also represents an applied SendFailed. Let the projected rows own uncertainty
 // only when the repository recorded it for the entire submitted operation.
 internal fun rejectedSendNotice(draft: AttachmentDraft?, composer: ComposerState): String? {
+    if (draft == null && !composer.error.isNullOrBlank()) return null
     if (draft != null) {
         val ids = draft.attachments.map { it.identity.attachmentId }.toSet()
         val bindings = composer.attachmentOperations

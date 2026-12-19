@@ -255,6 +255,24 @@ class NativeTurnExchangeTest {
         }
     }
 
+    @Test fun declinedStopAllowsOnlyFreshOwnedCancellationOnTheSameStream() {
+        val wire = exchange()
+        val handle = wire.start(send).outcome as Admission
+        response = framed(cancellation(accepted = "false"))
+        assertSame(StopDeclined, wire.stop(stop, handle).outcome)
+        assertSame(NotDispatched, wire.stop(stop, handle).outcome)
+        val retry = stop.copy(operationToken = "stop-3")
+        assertSame(NotDispatched, wire.stop(retry, handle).outcome)
+        assertEquals(1, cancels.get())
+        activeStop = retry.operationToken
+        response = framed(cancellation())
+        assertSame(StopAcknowledged, wire.stop(retry, handle).outcome)
+        activeStop = "stop-4"
+        assertSame(NotDispatched, wire.stop(stop.copy(operationToken = activeStop), handle).outcome)
+        assertEquals(2, cancels.get())
+        assertEquals(1, posts.get())
+    }
+
     @Test fun malformedOrNegativeCancellationIsNotAcknowledgement() {
         val negative = cancellation(accepted = "false")
         for (reply in listOf(negative, cancellation(id = "wrong"), cancellation(ok = "false"),

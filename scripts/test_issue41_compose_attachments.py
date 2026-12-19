@@ -120,7 +120,7 @@ for needle in ("attachmentCoordinator.project(composer)", "hermes-chat-attachmen
                "actions.composerFor(state)", "attachmentCoordinator.canSend(current, attachmentCoordinator.operation)",
                "attachmentCoordinator.retryOperation(current, currentSession.fence)", "attachmentCoordinator.canPick(",
                "attachmentCoordinator.remove(item, latestActions.composerFor(latestState))", "if (canRemove(attachment))", "onClick = { onRemove(attachment) }",
-               "attachmentSendRequest = request", "latestActions.sendDraft(", "if (outcome.clearDraft)"):
+               "attachmentSendRequest = request", "latestActions.dispatchDraft(", "if (outcome.clearDraft)"):
     require(SHELL, needle, "Compose attachment wiring")
 require(SHELL, "remember(attachmentCoordinator) { PendingAttachmentPick() }", "composition-owned picker")
 availability = SHELL[SHELL.index("canPick = "):SHELL.index("onPickAttachment = pick@")]

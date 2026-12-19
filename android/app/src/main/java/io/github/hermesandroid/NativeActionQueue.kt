@@ -67,10 +67,12 @@ internal class NativeActionQueue(
     // Queued runnables capture a slot, not its task, result or UI callback. Retirement detaches all three.
     private class Slot<R>(val ticket: Ticket, var task: (() -> Outcome<R>)?, var callback: ((Outcome<R>) -> Unit)?) {
         var result: Outcome<R>? = null
+        var postRejected: (() -> Unit)? = null
         fun detach() {
             task = null
             result = null
             callback = null
+            postRejected = null
         }
     }
 
@@ -250,13 +252,29 @@ internal class NativeActionQueue(
         retire(ticket, Status.INVALIDATED)
     }
 
-    private fun retire(ticket: Ticket, status: Status): Unit = synchronized(active) {
-        val slot = active[ticket.kind]
-        if (slot != null && slot.ticket === ticket) {
+    // May race with worker completion or follow a synchronous executor refusal.
+    // This signal can run on a worker: it must only schedule owner-lane recovery.
+    fun observePostRejection(ticket: Ticket, signal: () -> Unit) {
+        check(onOwner())
+        val rejected = synchronized(active) {
+            val slot = active[ticket.kind]
+            if (slot != null && slot.ticket === ticket) slot.postRejected = signal
+            ticket.status == Status.POST_REJECTED
+        }
+        if (rejected) signal()
+    }
+
+    private fun retire(ticket: Ticket, status: Status) {
+        val signal = synchronized(active) {
+            val slot = active[ticket.kind]
+            if (slot == null || slot.ticket !== ticket) return
+            val rejected = if (status == Status.POST_REJECTED) slot.postRejected else null
             active.remove(ticket.kind)
             slot.detach()
             ticket.status = status
+            rejected
         }
+        signal?.invoke()
     }
 
     override fun close() {

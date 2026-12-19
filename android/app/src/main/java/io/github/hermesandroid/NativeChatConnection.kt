@@ -79,6 +79,7 @@ class NativeChatConnection internal constructor(
     private val createRepository: () -> InMemoryHermesUiRepository,
     private val bindSessions: (HermesRuntime.Snapshot, HermesUiRepository) -> NativeChatSessions,
     private val bindModel: (HermesRuntime.Snapshot, InMemoryHermesUiRepository) -> NativeChatModelControl,
+    private val textQueue: (() -> NativeActionQueue)? = null,
 ) : AutoCloseable, HermesChatConnectionHost {
 
     private class Generation(
@@ -152,6 +153,9 @@ class NativeChatConnection internal constructor(
         var sessions: NativeChatSessions? = null
         try {
             holder.bind(repository, model.port)
+            holder.textSender = NativeTextSender(snapshot, runtime, repository, postMain, holder::refresh) {
+                textQueue?.invoke() ?: NativeActionQueue.bind { repository.state.sessionFence }
+            }
             val opened = bindSessions(snapshot, repository)
             sessions = opened
             val generation = Generation(identity, repository, holder, opened, model)
