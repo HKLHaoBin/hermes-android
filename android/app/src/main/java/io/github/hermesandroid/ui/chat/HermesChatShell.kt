@@ -97,7 +97,7 @@ fun HermesChatShell(
         label = "hermes-chat-shell-appearance",
     )
     val attachmentCoordinator = actions.attachmentsFor(state.sessionFence)
-        ?: remember(actions, state.sessionFence) { HermesComposerAttachmentCoordinator() }
+        ?: remember(actions, state.sessionFence) { HermesComposerAttachmentCoordinator(drafts = null) }
     val composer = actions.composerFor(state)
     val draft = attachmentCoordinator.draftText(composer)
     var actionError by remember(state.sessionFence, attachmentCoordinator) { mutableStateOf<String?>(null) }

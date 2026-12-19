@@ -38,6 +38,8 @@ internal class NativeSessionActions(
 ) : AutoCloseable {
     // Shared across repositories for one runtime. No session identity or selection crosses hosts.
     internal class RuntimeWrites {
+        // Opaque lifetime only. Never retain a host, credentials or a selection in this scope.
+        val draftScope = Any()
         class Status(val ticket: Long, val phase: Creation)
         @Volatile var status = Status(0L, Creation.Idle)
             private set
@@ -80,6 +82,7 @@ internal class NativeSessionActions(
 
     private var pendingCreate: PendingCreate? = null
     private var candidate: Candidate? = null
+    private var draftReturn = Phase.Idle
     private var seen = writes.status
     private var operation = seen.ticket
     private var creation = seen.phase
@@ -161,11 +164,13 @@ internal class NativeSessionActions(
             catalog = if (stopped) Catalog(emptyList()) else catalog,
             selected = read.selected?.takeIf { history == Phase.Ready || history == Phase.Empty },
             listing = if (stopped) Phase.Idle else read.listing.presentation(),
-            history = if (stopped) Phase.Idle else shownCandidate?.history ?: history,
+            history = if (stopped) Phase.Idle else if (draftReturn == Phase.Loading) Phase.Loading
+                else shownCandidate?.history ?: history,
             creation = if (stopped) Creation.Idle else creation,
             stopped = stopped,
             busy = busy(),
             canCreate = allowNew,
+            draftRecovery = !stopped && draftReturn == Phase.Failed,
             withAttachmentOwner = { fence, editor, change ->
                 // Reserve and settle against the same monitor as admission.commit. Acquire
                 // the repository before touching the coordinator's custody revision.
@@ -181,10 +186,22 @@ internal class NativeSessionActions(
                 // callback must not write to a detached editor or its shared persisted draft.
                 synchronized(repository) {
                     if (stopped() || repository.state.sessionFence != fence ||
-                        (fence != null && repository.attachmentOwner.coordinator !== editor)) {
+                        repository.attachmentOwner.coordinator !== editor) {
                         false
                     } else {
-                        editor.editedText = text
+                        val admitted = owner.state
+                        val profile = repository.state.session?.profileId
+                        if (fence != null && admitted.selected == fence && !profile.isNullOrBlank() &&
+                            (admitted.history == ReadPhase.Ready || admitted.history == ReadPhase.Empty)) {
+                            editor.editBoundText(text, ComposerDraftSession.Origin(writes.draftScope, fence.sessionId, profile))
+                        } else {
+                            editor.editedText = text
+                        }
+                        if (draftReturn != Phase.Idle) {
+                            retireDraftReturn()
+                            if (text.isNotEmpty()) draftReturn = Phase.Failed
+                            publish()
+                        }
                         true
                     }
                 }
@@ -360,7 +377,9 @@ internal class NativeSessionActions(
                         else -> {
                             candidate = null
                             if (pending.created) creation = Creation.Idle
-                            if (listed) owner.select(pending.id)
+                            // A saved selection is not permission to discard an unassigned edit.
+                            if (hasUnselectedDraft()) draftReturn = Phase.Failed
+                            else if (listed) owner.select(pending.id)
                         }
                     }
                 }
@@ -411,6 +430,7 @@ internal class NativeSessionActions(
         when (intent) {
             Intent.RetryList -> if (pendingCreate == null && seen.phase != Creation.Creating &&
                 read.listing != ReadPhase.Loading) {
+                retireDraftReturn()
                 reconciledOperation = null
                 reconciling = if (creation == Creation.Uncertain) operation else null
                 owner.refreshList()
@@ -432,10 +452,11 @@ internal class NativeSessionActions(
                 if (intent.id.length !in 1..1024 || read.listing != ReadPhase.Ready ||
                     catalog.rows.none { it.id == intent.id }) return@synchronized
                 retireChoice() // Even a same-fence re-selection wins over a delayed create.
-                owner.select(intent.id)
+                if (!recoverListedDraft(intent.id)) owner.select(intent.id)
             }
             Intent.New -> if (canCreate(read)) {
                 if (!advance(operation + 1, Creation.Creating)) return@synchronized
+                retireDraftReturn()
                 candidate = null
                 startCreate(++operation, repository.state.sessionFence, read.selected)
             }
@@ -443,7 +464,38 @@ internal class NativeSessionActions(
         Unit
     }
 
+    private fun hasUnselectedDraft(): Boolean = repository.state.sessionFence == null &&
+        repository.attachmentOwner.coordinator.draftText(repository.state.composer).isNotEmpty()
+
+    // A fresh host has no selection. Ordinary replaceSession would erase the process draft
+    // before the first history read. Use the existing atomic null-origin admission instead.
+    private fun recoverListedDraft(id: String): Boolean {
+        if (!hasUnselectedDraft()) return false
+        val editor = repository.attachmentOwner.coordinator
+        val origin = editor.restoredOrigin()
+        if (origin == null || origin.scope !== writes.draftScope || origin.sessionId != id) {
+            draftReturn = Phase.Failed
+        } else {
+            draftReturn = Phase.Loading
+            fun current() = draftReturn == Phase.Loading && !stopped() && !busy() &&
+                editor.restoredOrigin() === origin
+            val accepted = owner.admitInitialCandidate(id, null, ::current) { result ->
+                draftReturn = if (result is CandidateResult.Adopted) Phase.Idle else Phase.Failed
+                publish()
+            }
+            if (!accepted) draftReturn = Phase.Failed
+        }
+        publish()
+        return true
+    }
+
+    private fun retireDraftReturn() {
+        if (draftReturn == Phase.Loading) owner.invalidateInitialAdmission()
+        draftReturn = Phase.Idle
+    }
+
     private fun retireChoice() {
+        retireDraftReturn()
         if (candidate?.initialAdmission == true) owner.invalidateInitialAdmission()
         candidate = null
         pendingCreate?.maySelect = false

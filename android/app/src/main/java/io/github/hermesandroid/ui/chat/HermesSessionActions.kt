@@ -43,6 +43,7 @@ class HermesSessionActions internal constructor(
     val stopped: Boolean,
     val busy: Boolean,
     internal val canCreate: Boolean,
+    internal val draftRecovery: Boolean = false,
     internal val withAttachmentOwner: ((SessionFence, HermesComposerAttachmentCoordinator, AttachmentMutation) -> Unit)? = null,
     internal val editDraft: ((SessionFence?, HermesComposerAttachmentCoordinator, String) -> Boolean)? = null,
     val dispatch: (Intent) -> Unit,
@@ -133,6 +134,9 @@ private fun SessionButton(label: String, tag: String, enabled: Boolean, surface:
 
 private fun sessionNotice(input: HermesSessionActions): String = buildList {
     if (input.busy) add("Wait for the active message to finish.")
+    if (input.draftRecovery) {
+        add("Draft kept. Select its original session, or close Sessions, copy the text and clear the editor before switching.")
+    }
     when (input.creation) {
         Creation.Creating -> add("Creating session…")
         Creation.CheckingList -> add("Session created. Checking the list…")

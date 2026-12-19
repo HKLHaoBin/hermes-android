@@ -131,8 +131,12 @@ class HermesChatActionDispatcher(
     internal fun composerFor(state: HermesUiState) =
         repository?.state?.takeIf { it.sessionFence == state.sessionFence }?.composer ?: state.composer
 
-    internal fun attachmentsFor(fence: SessionFence?) =
-        repository?.takeIf { fence != null && it.state.sessionFence == fence }?.attachmentOwner?.coordinator
+    // Before a selection, the visible draft must advance the very revision admission checks.
+    internal fun attachmentsFor(fence: SessionFence?) = repository?.let { live ->
+        synchronized(live) {
+            live.takeIf { it.state.sessionFence == fence }?.attachmentOwner?.coordinator
+        }
+    }
 
     fun send(intent: SendMessageIntent): HermesChatActionResult = sendDraft(intent, null).action
 
