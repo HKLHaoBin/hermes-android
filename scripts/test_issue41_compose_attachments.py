@@ -43,7 +43,7 @@ for needle in ("val id = envelope.identity.attachmentId", "base.singleOrNull { i
                "composer.attachments.isNotEmpty() && snapshot == null", "it.operation == retry && it.retryOf == item",
                "it.failureCode != AttachmentFailureCode.DRAFT_SAVE_FAILED.value", "retryBatch(composer) != operation",
                "it.sessionId == fence.sessionId", "bindings.map { it.attachmentId }.toSet() != ids",
-               "it.item === item && it.prepared == null", "if (canRemove(item))"):
+               "it.item === item && it.prepared == null", "if (canRemove(item, composer))"):
     require(picker, needle, "content identity and local-only removal")
 admission = PORT[PORT.index("override fun begin("):PORT.index("override fun apply(")]
 require(admission, "withAttachmentDraft(intent.attachmentSendRequest?.draft)", "snapshot admitted batch")
@@ -119,7 +119,7 @@ for needle in ("attachmentCoordinator.project(composer)", "hermes-chat-attachmen
                "onDispose { pendingPick.cancel() }", "attachmentCoordinator.request(text)",
                "actions.composerFor(state)", "attachmentCoordinator.canSend(current, attachmentCoordinator.operation)",
                "attachmentCoordinator.retryOperation(current, currentSession.fence)", "attachmentCoordinator.canPick(",
-               "onRemove = attachmentCoordinator::remove", "if (canRemove(attachment))", "onClick = { onRemove(attachment) }",
+               "attachmentCoordinator.remove(item, latestActions.composerFor(latestState))", "if (canRemove(attachment))", "onClick = { onRemove(attachment) }",
                "attachmentSendRequest = request", "latestActions.sendDraft(", "if (outcome.clearDraft)"):
     require(SHELL, needle, "Compose attachment wiring")
 require(SHELL, "remember(attachmentCoordinator) { PendingAttachmentPick() }", "composition-owned picker")
@@ -407,7 +407,8 @@ for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "herm
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
 require(SHELL, "onDraftChanged = {\n                attachmentCoordinator.editedText = it", "user owns text edits")
-if SHELL.count("editedText") != 1 or "editedText" in send or "editedText" in HOST:
+require(SHELL, "attachmentCoordinator.editedText = share.text", "incoming share owns its text edit")
+if SHELL.count("editedText") != 2 or "editedText" in send or "editedText" in HOST:
     raise AssertionError("Send must not promote submitted text to an edit, even when deferred or rejected")
 if dispatch.count("coordinator.finish(") != 1 or dispatch.index("coordinator.finish(") < dispatch.index("repository.apply(result)"):
     raise AssertionError("only finalize admitted text after result application")

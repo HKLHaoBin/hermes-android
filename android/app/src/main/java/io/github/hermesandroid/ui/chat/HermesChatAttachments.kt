@@ -308,11 +308,21 @@ internal open class ComposerAttachmentSelections<T : Any>(
         return fresh(current) || (retryOperation(current, fence) != null && unresolved(current).isNotEmpty())
     }
 
-    fun canRemove(item: ComposerAttachmentState): Boolean = item.status == ComposerAttachmentStatus.FAILED &&
-        selections.any { (it.item === item && it.prepared == null) || (retained == null && it.conflict === item) }
+    fun canRemove(item: ComposerAttachmentState, composer: ComposerState? = null): Boolean {
+        if (composer != null && (composer.isSending || composer.activeOperationToken != null)) return false
+        return when (item.status) {
+            ComposerAttachmentStatus.FAILED -> selections.any {
+                (it.item === item && it.prepared == null) || (retained == null && it.conflict === item)
+            }
+            ComposerAttachmentStatus.READY -> composer != null && fresh(composer) &&
+                !blocksReplay(composer, operation) && selections.none { it.item.status == ComposerAttachmentStatus.PREPARING } &&
+                selections.any { it.item === item && it.prepared != null }
+            else -> false
+        }
+    }
 
-    fun remove(item: ComposerAttachmentState) {
-        if (canRemove(item)) {
+    fun remove(item: ComposerAttachmentState, composer: ComposerState? = null) {
+        if (canRemove(item, composer)) {
             advanceCustodyRevision()
             selections = selections.filterNot { it.item === item || it.conflict === item }
         }
