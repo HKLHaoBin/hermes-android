@@ -254,7 +254,11 @@ private class ReplyEvents(private val owner: NativeTurnOwner, private val stream
                 "success" in body && body["success"] != true || "ok" in body && body["ok"] != true)
         ) return NativeTurnEvent.Failed
         return when (name) {
-            "error", "apperror" -> NativeTurnEvent.Failed
+            // The pinned WebUI classifies provider failures on apperror, not the loopback HTTP status.
+            "apperror" -> if (body["type"] == "auth_mismatch") {
+                NativeTurnEvent.ProviderAuthenticationFailed
+            } else NativeTurnEvent.Failed
+            "error" -> NativeTurnEvent.Failed
             "cancel" -> NativeTurnEvent.Interrupted
             "token" -> {
                 require(!sawDone)

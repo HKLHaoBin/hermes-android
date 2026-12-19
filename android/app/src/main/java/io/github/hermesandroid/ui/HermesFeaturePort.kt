@@ -19,6 +19,7 @@ enum class HermesErrorCode {
     UNSUPPORTED,
     PROVIDER_UNAVAILABLE,
     FAILED,
+    PROVIDER_AUTHENTICATION,
 }
 
 data class HermesFeatureError(
@@ -311,6 +312,7 @@ data class NativeTurnState(
     val assistant: MessageState,
     val running: Boolean,
     val sessionStatus: SessionStatus,
+    val failureCode: HermesErrorCode? = null,
 ) {
     init {
         require(operationToken.isNotBlank()) { "turn operationToken must not be blank" }
@@ -1100,11 +1102,15 @@ class InMemoryHermesUiRepository(
                 result
             }
             MessageStatus.FAILED, MessageStatus.STOPPED -> {
-                val interrupted = snapshot.assistant.status == MessageStatus.STOPPED
-                val error = HermesFeatureError(
-                    HermesErrorCode.FAILED,
-                    if (interrupted) "Reply interrupted" else "Reply failed",
-                )
+                val error = when {
+                    snapshot.assistant.status == MessageStatus.STOPPED ->
+                        HermesFeatureError(HermesErrorCode.FAILED, "Reply interrupted")
+                    snapshot.failureCode == HermesErrorCode.PROVIDER_AUTHENTICATION -> HermesFeatureError(
+                        HermesErrorCode.PROVIDER_AUTHENTICATION,
+                        "Provider authentication failed. Check your provider settings and selected model.",
+                    )
+                    else -> HermesFeatureError(HermesErrorCode.FAILED, "Reply failed")
+                }
                 val result = apply(
                     SendFailed(handle.intent.fence, handle.intent.operationToken, error),
                 )

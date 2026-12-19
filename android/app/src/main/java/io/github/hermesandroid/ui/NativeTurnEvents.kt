@@ -26,6 +26,7 @@ internal sealed interface NativeTurnEvent {
     data object StopUncertain : NativeTurnEvent
     data class Completed(val fallbackText: String = "") : NativeTurnEvent
     data object Failed : NativeTurnEvent
+    data object ProviderAuthenticationFailed : NativeTurnEvent
     data object Interrupted : NativeTurnEvent
 }
 
@@ -33,6 +34,7 @@ internal sealed interface NativeTurnEvent {
 internal data class NativeTurn private constructor(
     val owner: NativeTurnOwner,
     val assistant: MessageState,
+    val failureCode: HermesErrorCode? = null,
     private val lastOrdinal: Long = -1L,
     private val stopUncertain: Boolean = false,
 ) {
@@ -74,6 +76,10 @@ internal data class NativeTurn private constructor(
             NativeTurnEvent.StopUncertain -> copy(stopUncertain = true)
             is NativeTurnEvent.Completed -> withSnapshot(MessageStatus.COMPLETE, event.fallbackText)
             NativeTurnEvent.Failed -> copy(assistant = assistant.copy(status = MessageStatus.FAILED))
+            NativeTurnEvent.ProviderAuthenticationFailed -> copy(
+                assistant = assistant.copy(status = MessageStatus.FAILED),
+                failureCode = HermesErrorCode.PROVIDER_AUTHENTICATION,
+            )
             NativeTurnEvent.Interrupted -> copy(assistant = assistant.copy(status = MessageStatus.STOPPED))
         }
     }

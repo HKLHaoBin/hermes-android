@@ -214,6 +214,7 @@ internal class NativeTurnProjection(
         assistant = turn.assistant,
         running = turn.running,
         sessionStatus = turn.sessionStatus,
+        failureCode = turn.failureCode,
     )
 
     companion object {
