@@ -376,8 +376,7 @@ fun HermesChatShell(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(end = sidebarSpace)
-                .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium)
-                .then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium),
             verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
             content = {
                 MochiGlassSurface(
@@ -385,9 +384,15 @@ fun HermesChatShell(
                     backdrop = backdrop,
                     cornerRadius = HermesRadii.Panel,
                 ) {
+                    // Mochi's matchParentSize layers cannot size the glass from its children.
+                    // Keep the panel bounded and scroll only the stack inside its viewport.
                     Column(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                        verticalArrangement = Arrangement.spacedBy(
+                            if (layout.compactLandscape) HermesSpacing.Small else HermesSpacing.Medium,
+                        ),
                         content = { chatContent(layout) },
                     )
                 }
@@ -436,8 +441,7 @@ internal fun chatLayoutSpec(
     val compactLandscape = maxWidth > maxHeight && maxHeight < 600.dp
     return ChatLayoutSpec(
         compactLandscape = compactLandscape,
-        // Compact landscape scrolls the shell, so the transcript is outside the
-        // fixed controls' budget and cannot be clamped to zero.
+        // The compact stack scrolls; its nested LazyColumn needs a finite viewport.
         transcriptHeight = if (compactLandscape) 120.dp else 0.dp,
     )
 }
@@ -698,7 +702,9 @@ private fun Composer(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 56.dp, max = 160.dp)
+                    // The field fills its cap even for one line. Keep 48dp plus padding
+                    // in compact mode so the transcript can share the view with the controls.
+                    .heightIn(min = 56.dp, max = if (compactLandscape) 72.dp else 160.dp)
                     .padding(horizontal = HermesSpacing.Small, vertical = HermesSpacing.Medium),
             ) {
                 if (draft.isEmpty()) {

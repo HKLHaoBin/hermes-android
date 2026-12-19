@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Focused source/static regression for Issue #124 compact-landscape composer controls.
+"""Focused source/static regression for Issue #124 compact-landscape chat layout.
 
 Static source inspection only. This does not claim Compose runtime, Kotlin/Gradle
 compilation, APK, ADB or device coverage.
 """
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,8 +16,47 @@ def require(text: str, needle: str, label: str) -> None:
         raise AssertionError(f"missing {label}: {needle!r}")
 
 
+def check_chat_viewport(source: str) -> None:
+    # The glass implementation measures its content with matchParentSize. A
+    # scroll above it loses the height even with a fixed-height transcript.
+    root = source[source.index("BoxWithConstraints("):source.index("HermesSessionInfoSidebarHost(")]
+    parent, panel = root.split("MochiGlassSurface(", 1)
+    glass, content = panel.split(") {", 1)
+    if ".verticalScroll(" in parent + glass:
+        raise AssertionError("scrolling outside the glass gives it unbounded height")
+    require(parent, "modifier = modifier.fillMaxSize()", "finite shell viewport")
+    require("".join(parent.split()), "Column(modifier=Modifier.fillMaxSize().padding(", "bounded panel parent")
+    require(glass, "modifier = Modifier.fillMaxSize(),", "glass fills the bounded parent")
+    require(
+        "".join(content.split()),
+        "Column(modifier=Modifier.fillMaxSize().then(if(layout.compactLandscape)"
+        "Modifier.verticalScroll(rememberScrollState())elseModifier),",
+        "compact scroll on the sized content column inside the glass",
+    )
+    require(content, "content = { chatContent(layout) },", "chat placed in the scrolling column")
+
+    stack = source[source.index("val chatContent:"):source.index("val backdrop =")]
+    for child in ("ChatHeader(", "modelControls?.invoke(", "StatusBanner(", "Transcript("):
+        require(stack, child, "ordered chat child")
+        stack = stack.split(child, 1)[1]
+    transcript, _ = stack.split("Composer(", 1)
+    require(
+        "".join(transcript.split()),
+        "modifier=if(layout.compactLandscape){Modifier.height(layout.transcriptHeight).fillMaxWidth()}"
+        "else{Modifier.weight(1f).fillMaxWidth()}",
+        "finite compact transcript and weighted portrait transcript",
+    )
+    rows = source.split("private fun Transcript(", 1)[1].split("private fun MessageBubble(", 1)[0]
+    require("".join(rows.split()), "LazyColumn(modifier=modifier.", "transcript consumes its constraints")
+    for marker in (
+        "state.messages.isEmpty()", 'text = "No messages yet."',
+        "items = state.messages", "MessageBubble(message = message)",
+    ):
+        require(rows, marker, "empty and populated transcript rows")
+
+
 def main() -> int:
-    source = SHELL.read_text(encoding="utf-8").replace("\r\n", "\n")
+    source = re.sub(r"//[^\n]*|/\*.*?\*/", "", SHELL.read_text(encoding="utf-8"), flags=re.S)
 
     spec = source[source.index("internal fun chatLayoutSpec("):source.index("@Composable\nprivate fun ChatHeader(")]
     require(spec, "val compactLandscape = maxWidth > maxHeight && maxHeight < 600.dp", "compact landscape predicate")
@@ -27,12 +67,7 @@ def main() -> int:
     )
 
     require(source, "val layout = chatLayoutSpec(maxWidth, maxHeight)", "resolved shell layout")
-    require(
-        source,
-        ".then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),",
-        "compact landscape outer scrolling",
-    )
-    require(source, "content = { chatContent(layout) },", "layout forwarded to chat content")
+    check_chat_viewport(source)
 
     call_start = source.index("        Composer(\n")
     call = source[call_start:source.index("\n        )", call_start)]
@@ -66,12 +101,18 @@ def main() -> int:
         "composer input Row consumes conditional modifier",
     )
     require(composer, "BasicTextField(", "composer text input retained")
+    require(
+        composer,
+        ".heightIn(min = 56.dp, max = if (compactLandscape) 72.dp else 160.dp)",
+        "compact editor cap, portrait unchanged",
+    )
     require(composer, 'tag = "hermes-chat-attachment"', "paperclip control retained")
     require(composer, 'tag = "hermes-chat-send"', "send control retained")
+    require(composer, 'tag = "hermes-chat-stop"', "stop control retained")
 
     print(
         "ISSUE124_STATIC_OK compact_landscape=unweighted_input_row portrait=weighted_input_row "
-        "transcript=120dp outer_scroll=true compose_runtime=not_run",
+        "glass=bounded scroll=inside_glass transcript=120dp_empty_and_populated compose_runtime=not_run",
     )
     return 0
 
