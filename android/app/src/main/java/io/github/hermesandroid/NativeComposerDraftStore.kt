@@ -23,8 +23,13 @@ interface ComposerDraftPersistence {
 class ComposerDraftSession(
     private val persistence: ComposerDraftPersistence?,
 ) {
+    // Process-only proof. A disk read (or an edit with no admitted session) has no origin.
+    // Replace the snapshot on every edit, even if the text went A -> B -> A.
+    internal class Origin(val scope: Any, val sessionId: String, val profileId: String)
+    internal class Snapshot(val text: String, val origin: Origin?)
+
     private var loaded = false
-    private var latestText = ""
+    private var latest = Snapshot("", null)
     // A clear whose durable write failed still refuses every older persisted value in this process.
     private var clearedTombstone = false
 
@@ -32,39 +37,47 @@ class ComposerDraftSession(
     fun read(): String {
         if (!loaded) {
             loaded = true
-            latestText = try {
+            val text = try {
                 persistence?.read().orEmpty()
             } catch (_: Exception) {
                 ""
             }
+            latest = Snapshot(text, null)
             clearedTombstone = false
         }
-        return if (clearedTombstone) "" else latestText
+        return if (clearedTombstone) "" else latest.text
     }
 
     @Synchronized
-    fun acceptEdit(value: String): ComposerDraftWriteResult {
+    internal fun snapshot(): Snapshot {
+        if (!loaded) read()
+        return latest
+    }
+
+    fun acceptEdit(value: String): ComposerDraftWriteResult = acceptEdit(value, null)
+
+    @Synchronized
+    internal fun acceptEdit(value: String, origin: Origin?): ComposerDraftWriteResult {
         loaded = true
         val result = try {
             persistence?.write(value) ?: ComposerDraftWriteResult.STORED
         } catch (_: Exception) {
             ComposerDraftWriteResult.FAILED
         }
-        if (result == ComposerDraftWriteResult.REJECTED) {
-            latestText = ""
-            clearedTombstone = false
+        latest = if (result == ComposerDraftWriteResult.REJECTED || value.isEmpty()) {
+            Snapshot("", null)
         } else {
             // Keep the newest accepted edit for owner handoff even when persistence failed.
-            latestText = value
-            clearedTombstone = false
+            Snapshot(value, origin)
         }
+        clearedTombstone = false
         return result
     }
 
     @Synchronized
     fun clear(): ComposerDraftWriteResult {
         loaded = true
-        latestText = ""
+        latest = Snapshot("", null)
         val result = try {
             persistence?.write("") ?: ComposerDraftWriteResult.STORED
         } catch (_: Exception) {

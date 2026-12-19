@@ -100,8 +100,8 @@ for needle in (
     "remoteReference",
 ):
     require(PORT + STATE, needle, "typed send fencing")
-for needle in ("internal val coordinator = HermesComposerAttachmentCoordinator()", "override var attachmentOwner = ComposerAttachmentOwner()",
-               "attachmentOwner.coordinator.release(clearPersistedDraft = clearDraft)", "attachmentOwner = ComposerAttachmentOwner()"):
+for needle in ("internal val coordinator = HermesComposerAttachmentCoordinator(drafts)", "override var attachmentOwner = ComposerAttachmentOwner(drafts)",
+               "attachmentOwner.coordinator.release(clearPersistedDraft = clearDraft)", "attachmentOwner = custody"):
     require(PORT, needle, "repository-owned live custody")
 release = COORD[COORD.index("fun release(clearPersistedDraft: Boolean = false)"):COORD.index("fun finish(")]
 clear_release, keep_release = release.split("} else {", 1)

@@ -227,9 +227,10 @@ def main():
     require(coord, "ComposerAttachmentSelections<PreparedAttachment>({ it.envelope }, drafts)", "coordinator inherits typed custody")
     for needle in (
         "get() = localText ?: restoredDraftText()",
-        "persistedDraft = drafts?.read()?.takeIf { it.isNotEmpty() }",
+        "if (!restoredDraftLoaded) restoreDraft(drafts?.snapshot())",
+        "return persistedDraft?.text?.takeIf { it.isNotEmpty() }",
         "drafts?.clear()",
-        "drafts?.acceptEdit(value)",
+        "drafts?.acceptEdit(value, origin)",
     ):
         require(coord, needle, "coordinator persistence and restore")
     release_start = coord.index("fun release(clearPersistedDraft: Boolean = false)")
@@ -252,7 +253,7 @@ def main():
     candidate_body = port[port.index("override fun prepareCandidate("):candidate_end]
     require(candidate_body, "rotateSession(custody, clearDraft = true)", "known-session switch draft clear")
     replace_body = port[port.index("override fun replaceSession("):port.index("override fun begin(")]
-    require(replace_body, "rotateSession(ComposerAttachmentOwner(), clearDraft = true)", "explicit session replacement draft clear")
+    require(replace_body, "rotateSession(ComposerAttachmentOwner(drafts), clearDraft = true)", "explicit session replacement draft clear")
 
     # Production shell stays a single composer bound to typed coordinator state; no auto-send/duplicate control.
     require(shell, "val draft = attachmentCoordinator.draftText(composer)", "restored draft renders into the existing composer")

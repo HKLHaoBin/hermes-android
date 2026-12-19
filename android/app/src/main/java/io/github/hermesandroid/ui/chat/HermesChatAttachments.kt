@@ -122,14 +122,22 @@ internal open class ComposerAttachmentSelections<T : Any>(
     private var justCleared by mutableStateOf(false)
     private var custodyRevisionValue = 0L
     private var restoredDraftLoaded = false
-    private var persistedDraft: String? = null
+    private var persistedDraft: ComposerDraftSession.Snapshot? = null
 
     private fun restoredDraftText(): String? {
-        if (!restoredDraftLoaded) {
-            restoredDraftLoaded = true
-            persistedDraft = drafts?.read()?.takeIf { it.isNotEmpty() }
-        }
-        return persistedDraft
+        if (!restoredDraftLoaded) restoreDraft(drafts?.snapshot())
+        return persistedDraft?.text?.takeIf { it.isNotEmpty() }
+    }
+
+    // Pin the exact edit at adoption; never lazily pull another session's subsequent write.
+    internal fun restoreDraft(snapshot: ComposerDraftSession.Snapshot?) {
+        restoredDraftLoaded = true
+        persistedDraft = snapshot
+    }
+
+    internal fun restoredOrigin(): ComposerDraftSession.Origin? {
+        val restored = persistedDraft ?: return null
+        return restored.origin?.takeIf { drafts?.snapshot() === restored }
     }
 
     internal val custodyRevision: Long
@@ -153,16 +161,21 @@ internal open class ComposerAttachmentSelections<T : Any>(
         get() = localText ?: restoredDraftText()
         set(value) {
             advanceCustodyRevision()
-            justCleared = false
-            restoredDraftLoaded = true
-            persistedDraft = null
-            localText = value
-            if (value == null || value.isEmpty()) {
-                drafts?.clear()
-            } else {
-                drafts?.acceptEdit(value)
-            }
+            updateText(value, null)
         }
+
+    internal fun editBoundText(value: String, origin: ComposerDraftSession.Origin) {
+        advanceCustodyRevision()
+        updateText(value, origin)
+    }
+
+    private fun updateText(value: String?, origin: ComposerDraftSession.Origin?) {
+        justCleared = false
+        restoreDraft(null)
+        localText = value
+        if (value.isNullOrEmpty()) drafts?.clear() else drafts?.acceptEdit(value, origin)
+    }
+
     fun acceptsText(text: String) = justCleared || editedText == null || editedText == text
 
     // Missing metadata falls back to the held batch. A different bound draft supplies its own text.

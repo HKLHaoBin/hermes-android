@@ -19,6 +19,7 @@ import io.github.hermesandroid.ui.SessionReadSucceeded
 import io.github.hermesandroid.ui.SessionState
 import io.github.hermesandroid.ui.SessionStatus
 import io.github.hermesandroid.ui.chat.AttachmentMutation
+import io.github.hermesandroid.ui.chat.HermesChatActionDispatcher
 import io.github.hermesandroid.ui.chat.HermesSessionActions
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Creation
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Intent
@@ -85,6 +86,102 @@ class NativeSessionActionsTest {
             { result, ticket -> result.generation === generation && result.operationToken == ticket }, restored,
             runtimeWrites,
         )
+    }
+
+    private fun listedDraft(text: String): ComposerDraftSession {
+        val drafts = ComposerDraftSession(null)
+        val first = InMemoryHermesUiRepository(drafts = drafts)
+        history = { intent ->
+            SessionReadSucceeded(intent.fence, intent.operationToken, SessionReadSnapshot(
+                SessionState(intent.fence, profileId = "default", status = SessionStatus.READY),
+                listOf(MessageState("history", MessageRole.USER, "history ${intent.sessionId}")),
+            ))
+        }
+        val actions = bind(repository = first)
+        next()
+        actions.state.dispatch(Intent.Select("A")); next()
+        val fence = requireNotNull(actions.state.selected)
+        assertTrue(requireNotNull(actions.state.editDraft)(fence, first.attachmentOwner.coordinator, text))
+        actions.close()
+        return drafts
+    }
+
+    @Test
+    fun recreatedListedDraftReturnsOnlyAfterMatchingHistory() {
+        val drafts = listedDraft("x")
+        // Two configuration changes, one process. Neither new repository has a selection.
+        val middle = InMemoryHermesUiRepository(drafts = drafts)
+        val interim = bind(repository = middle)
+        next()
+        assertEquals("x", middle.attachmentOwner.coordinator.draftText(middle.state.composer))
+        interim.close()
+        val fresh = InMemoryHermesUiRepository(drafts = drafts)
+        val actions = bind(repository = fresh)
+        val shell = HermesChatActionDispatcher(fresh, null)
+        next()
+        val editor = requireNotNull(shell.attachmentsFor(null))
+        assertEquals("x", editor.draftText(fresh.state.composer))
+        rows[0] = rows[0].copy(title = "renamed")
+        actions.state.dispatch(Intent.RetryList); next()
+        actions.state.dispatch(Intent.Select("A"))
+        assertNull(fresh.state.sessionFence)
+        assertSame(editor, fresh.attachmentOwner.coordinator)
+        next()
+        val fence = requireNotNull(actions.state.selected)
+        assertEquals("A", fence.sessionId)
+        assertEquals("history A", fresh.state.messages.single().text)
+        val adopted = requireNotNull(shell.attachmentsFor(fence))
+        assertEquals("x", adopted.draftText(fresh.state.composer))
+        assertFalse(requireNotNull(actions.state.editDraft)(null, editor, "late"))
+        assertEquals("x", drafts.read())
+        assertFalse(fresh.state.composer.isSending)
+        assertTrue(writes.isEmpty() && tasks.isEmpty())
+    }
+
+    @Test
+    fun sameTitleDifferentRowAndWrongProfileKeepTheDraftUnassigned() {
+        val drafts = listedDraft(" first\nsecond ")
+        val fresh = InMemoryHermesUiRepository(drafts = drafts)
+        rows[1] = rows[1].copy(title = rows[0].title)
+        val actions = bind(repository = fresh)
+        next()
+        val editor = fresh.attachmentOwner.coordinator
+        actions.state.dispatch(Intent.Select("B"))
+        assertNull(fresh.state.sessionFence)
+        assertTrue(actions.state.draftRecovery)
+        assertTrue(tasks.isEmpty())
+        history = { intent -> SessionReadSucceeded(intent.fence, intent.operationToken,
+            SessionReadSnapshot(SessionState(intent.fence, profileId = "different", status = SessionStatus.READY))) }
+        actions.state.dispatch(Intent.Select("A")); next()
+        assertNull(fresh.state.sessionFence)
+        assertTrue(actions.state.draftRecovery)
+        assertSame(editor, fresh.attachmentOwner.coordinator)
+        assertEquals(" first\nsecond ", editor.draftText(fresh.state.composer))
+        assertTrue(requireNotNull(actions.state.editDraft)(null, editor, ""))
+        actions.state.dispatch(Intent.Select("B")); next()
+        assertEquals("B", actions.state.selected?.sessionId)
+        assertEquals("", fresh.attachmentOwner.coordinator.draftText(fresh.state.composer))
+    }
+
+    @Test
+    fun unboundEditDuringReturnWinsEvenWhenItRestoresTheSameText() {
+        val drafts = listedDraft("x")
+        val fresh = InMemoryHermesUiRepository(drafts = drafts)
+        val actions = bind(repository = fresh)
+        next()
+        val editor = fresh.attachmentOwner.coordinator
+        val edit = requireNotNull(actions.state.editDraft)
+        duringRead = {
+            assertTrue(edit(null, editor, "newer"))
+            assertTrue(edit(null, editor, "x"))
+        }
+        actions.state.dispatch(Intent.Select("A")); next()
+        assertNull(fresh.state.sessionFence)
+        assertSame(editor, fresh.attachmentOwner.coordinator)
+        actions.state.dispatch(Intent.Select("A"))
+        assertTrue(actions.state.draftRecovery)
+        assertTrue(tasks.isEmpty())
+        assertEquals("x", editor.draftText(fresh.state.composer))
     }
 
     @Test

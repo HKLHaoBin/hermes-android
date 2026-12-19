@@ -156,7 +156,7 @@ internal class NativeSessionOwner(
                 if (!current) {
                     // An editor mutation need not publish a repository event. Settle its loading
                     // indicator, but never deliver a callback over a newer list or selection.
-                    if (expectedSelection != null && ticket == candidateGeneration && eligible() &&
+                    if (ticket == candidateGeneration && eligible() &&
                         initialAdmissionHandle === admission) {
                         candidateNotification = { completion(CandidateResult.Rejected) }
                     }

@@ -6,6 +6,8 @@ import io.github.hermesandroid.AttachmentDraftRetention
 import io.github.hermesandroid.AttachmentIdentityKey
 import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.AttachmentSendRequest
+import io.github.hermesandroid.ComposerDraftCustody
+import io.github.hermesandroid.ComposerDraftSession
 import io.github.hermesandroid.NativeReasoningOptions
 import io.github.hermesandroid.ui.chat.HermesComposerAttachmentCoordinator
 import java.util.Collections
@@ -335,8 +337,8 @@ data class NativeTurnState(
 }
 
 /** Opaque, live-session custody. Never copied into a UI snapshot. */
-class ComposerAttachmentOwner {
-    internal val coordinator = HermesComposerAttachmentCoordinator()
+class ComposerAttachmentOwner(drafts: ComposerDraftSession? = ComposerDraftCustody.current()) {
+    internal val coordinator = HermesComposerAttachmentCoordinator(drafts)
 }
 
 /** State holder boundary for a ViewModel or another presentation owner. */
@@ -431,6 +433,7 @@ interface NativeTurnRepository : HermesUiRepository {
 /** In-memory repository for contract tests and for adapters during integration. */
 class InMemoryHermesUiRepository(
     initialState: HermesUiState = HermesUiState(),
+    private val drafts: ComposerDraftSession? = ComposerDraftCustody.current(),
 ) : ConditionalSessionRepository, ModelInventoryRepository, NativeTurnRepository {
     private enum class OperationKind { READ, MODEL, DEFAULT, THINKING, SEND, STOP }
     private data class OperationOwner(val token: String, val sequence: Long, val draftRevision: Long? = null)
@@ -456,7 +459,7 @@ class InMemoryHermesUiRepository(
         get() = currentState
 
     @get:Synchronized
-    override var attachmentOwner = ComposerAttachmentOwner()
+    override var attachmentOwner = ComposerAttachmentOwner(drafts)
         private set
 
     init {
@@ -549,7 +552,7 @@ class InMemoryHermesUiRepository(
                     terminal = history.terminal,
                     composer = history.composer,
                 )
-                val custody = ComposerAttachmentOwner()
+                val custody = ComposerAttachmentOwner(drafts)
                 custody.coordinator.rememberDisposition(ready.composer)
                 nextGeneration = target.generation
                 rotateSession(custody, clearDraft = true)
@@ -576,6 +579,7 @@ class InMemoryHermesUiRepository(
         val sendSequence = lastOperationSequence[OperationKind.SEND]
         val owner = attachmentOwner
         val custodyRevision = owner.coordinator.custodyRevision
+        val pendingDraft = if (original == null) drafts?.snapshot() else null
         val target = SessionFence(candidateId, originalGeneration + 1L)
         val handle = object : ConditionalSessionRepository.InitialAdmission {
             private var consumed = false
@@ -614,7 +618,15 @@ class InMemoryHermesUiRepository(
                     terminal = history.terminal,
                     composer = history.composer,
                 )
-                val custody = ComposerAttachmentOwner()
+                val custody = ComposerAttachmentOwner(drafts)
+                // The list has no profile. Validate it against the exact history before
+                // rotating either owner. New may inherit unbound text, not another chat's.
+                if (pendingDraft != null && drafts?.snapshot() !== pendingDraft) return@synchronized false
+                val origin = pendingDraft?.origin
+                if (origin != null && origin.sessionId == candidateId &&
+                    (origin.profileId != history.session.profileId || history.composer != ComposerState())
+                ) return@synchronized false
+                custody.coordinator.restoreDraft(pendingDraft?.takeIf { origin == null || origin.sessionId == candidateId })
                 custody.coordinator.rememberDisposition(ready.composer)
                 consumed = true
                 if (initialAdmission === this) initialAdmission = null
@@ -637,6 +649,7 @@ class InMemoryHermesUiRepository(
         inventorySequence = null
         confirmedAt.clear()
         attachmentOwner.coordinator.release(clearPersistedDraft = clearDraft)
+        if (clearDraft) custody.coordinator.restoreDraft(null)
         attachmentOwner = custody
         nextOperationSequence = 0L
         lastAttachmentDispositionSequence = 0L
@@ -651,7 +664,7 @@ class InMemoryHermesUiRepository(
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val fence = SessionFence(sessionId, ++nextGeneration)
         val models = if (inventorySequence == null) currentState.models else ModelInventoryState()
-        rotateSession(ComposerAttachmentOwner(), clearDraft = true)
+        rotateSession(ComposerAttachmentOwner(drafts), clearDraft = true)
         currentState = currentState.copy(
             models = models,
             session = SessionState(
