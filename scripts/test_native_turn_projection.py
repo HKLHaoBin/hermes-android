@@ -160,7 +160,11 @@ class NativeTurnProjectionSourceTests(unittest.TestCase):
             "MessageStatus.COMPLETE ->",
             "SendSucceeded(handle.intent.fence, handle.intent.operationToken, snapshot.assistant)",
             "MessageStatus.FAILED, MessageStatus.STOPPED ->",
-            'if (interrupted) "Reply interrupted" else "Reply failed"',
+            'snapshot.assistant.status == MessageStatus.STOPPED ->',
+            'HermesFeatureError(HermesErrorCode.FAILED, "Reply interrupted")',
+            'snapshot.failureCode == HermesErrorCode.PROVIDER_AUTHENTICATION ->',
+            'HermesFeatureError( HermesErrorCode.PROVIDER_AUTHENTICATION,',
+            'else -> HermesFeatureError(HermesErrorCode.FAILED, "Reply failed")',
             "SendFailed(handle.intent.fence, handle.intent.operationToken, error)",
             "messages = if (stillProjected) updated.messages.map { if (it.id == handle.assistantMessageId) snapshot.assistant else it } else updated.messages",
         )
@@ -179,6 +183,25 @@ class NativeTurnProjectionSourceTests(unittest.TestCase):
             "attachmentOwner.coordinator.markSendAdmission()",
         ):
             self.assertIn(marker, self.port)
+
+    def test_only_owned_typed_apperror_projects_provider_authentication(self) -> None:
+        stream = kotlin("main", "NativeTurnStream.kt")
+        events = kotlin("main", "ui/NativeTurnEvents.kt")
+        self.ordered(
+            stream, "checkIdentity(body)", "checkIdentity(session)", '"recovery_control" in body',
+            '"apperror" -> if (body["type"] == "auth_mismatch")',
+            "NativeTurnEvent.ProviderAuthenticationFailed", "else NativeTurnEvent.Failed",
+            '"error" -> NativeTurnEvent.Failed', '"cancel" -> NativeTurnEvent.Interrupted',
+        )
+        self.assertEqual(1, stream.count("NativeTurnEvent.ProviderAuthenticationFailed"))
+        self.assertNotRegex(stream, r'body\["(?:message|hint|details)"\]|AuthenticationError|\b401\b')
+        self.ordered(
+            events, "NativeTurnEvent.ProviderAuthenticationFailed -> copy(",
+            "assistant = assistant.copy(status = MessageStatus.FAILED)",
+            "failureCode = HermesErrorCode.PROVIDER_AUTHENTICATION",
+        )
+        self.assertIn("failureCode = turn.failureCode", self.code)
+        self.assertIn("fun onlyTypedProviderAuthSettlesWithSafeGuidance()", self.fixtures)
 
     def test_stale_and_failed_stop_fences_are_separated(self) -> None:
         rotate = self.port.split("private fun rotateSession(", 1)[1].split("override fun replaceSession(", 1)[0]

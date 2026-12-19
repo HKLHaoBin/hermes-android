@@ -23,7 +23,6 @@ import io.github.hermesandroid.ui.StopIntent
 import io.github.hermesandroid.ui.StopSucceeded
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
@@ -134,7 +133,7 @@ class NativeTurnProjectionTest {
                 "/api/chat/start" ->
                     """{"session_id":"${fence.sessionId}","stream_id":"$streamId"}""".byteInputStream()
                 "/api/chat/stream" -> {
-                    check(address.host == "127.0.0.1" && address.port == admitted.port)
+                    check(url.host == "127.0.0.1" && url.port == admitted.port)
                     streamRequests.incrementAndGet()
                     streamThread.set(Thread.currentThread())
                     ByteArrayInputStream(streamBody)
@@ -303,7 +302,7 @@ class NativeTurnProjectionTest {
             assertFalse(state.composer.isSending)
             assertNull(state.composer.activeOperationToken)
             assertEquals("prompt", state.composer.draftText)
-            assertNotNull(state.composer.error)
+            assertEquals(if (terminal == "cancel") "Reply interrupted" else "Reply failed", state.composer.error)
             assertEquals(
                 if (expected == MessageStatus.FAILED) SessionStatus.ERROR else SessionStatus.READY,
                 state.session?.status,
@@ -311,6 +310,45 @@ class NativeTurnProjectionTest {
             assertFalse(state.session?.running ?: true)
             assertNull(state.composer.attachmentOperation)
             assertTrue(state.composer.attachmentOperations.isEmpty())
+            h.binding.close()
+        }
+    }
+
+    @Test
+    fun onlyTypedProviderAuthSettlesWithSafeGuidance() {
+        val auth = "\"type\":\"auth_mismatch\""
+        val details = "\"message\":\"synthetic message\",\"hint\":\"synthetic hint\",\"details\":\"synthetic details\""
+        val session = """"session":{"session_id":"session","messages":[{"role":"assistant","content":"synthetic error"}]}"""
+        val classified = HermesFeatureError(
+            HermesErrorCode.PROVIDER_AUTHENTICATION,
+            "Provider authentication failed. Check your provider settings and selected model.",
+        )
+        val generic = HermesFeatureError(HermesErrorCode.FAILED, "Reply failed")
+        for ((terminal, expected) in listOf(
+            event("apperror", "$auth,$details,$session,\"session_id\":\"session\"") to classified,
+            event("apperror", "\"type\":\"unknown\",\"message\":\"AuthenticationError HTTP 401 auth_mismatch\"") to generic,
+            event("apperror", "\"http_status\":401,\"error\":{\"type\":\"auth_mismatch\"}") to generic,
+            event("apperror", "$auth,\"recovery_control\":true") to generic,
+            event("apperror", "$auth,\"stream_id\":\"other\"") to generic,
+            event("error", auth) to generic,
+        )) {
+            val h = Harness(terminal + end, repository())
+            assertTrue(h.binding.attach(send, h.admit()))
+            h.lane.runNext()
+            val state = h.repo.state
+            assertEquals(expected, state.lastError)
+            assertEquals(expected.message, state.composer.error)
+            assertEquals("", state.messages.last().text)
+            assertEquals(MessageStatus.FAILED, state.messages.last().status)
+            assertEquals(SessionStatus.ERROR, state.session?.status)
+            assertFalse(state.session?.running ?: true)
+            assertFalse(state.composer.isSending)
+            assertNull(state.composer.activeOperationToken)
+            assertEquals("prompt", state.composer.draftText)
+            assertTrue(h.disconnected.await(3, TimeUnit.SECONDS))
+            assertEquals(1, h.lane.accepted.get())
+            assertEquals(1, h.streamRequests.get())
+            assertEquals(0, h.cancelCalls.get())
             h.binding.close()
         }
     }
