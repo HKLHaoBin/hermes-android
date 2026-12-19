@@ -91,6 +91,7 @@ private class Harness(
     val realSessions: Boolean = false,
     private val deferredMain: Boolean = false,
     private val rejectTurn: Boolean = false,
+    private val rejectPost: Boolean = false,
 ) {
     var runtime: HermesRuntime.Snapshot = initial
     private var mainAllowed = true
@@ -144,7 +145,10 @@ private class Harness(
         textQueue = if (!rejectTurn) null else ({
             NativeActionQueue(
                 Executor { throw java.util.concurrent.RejectedExecutionException() },
-                Executor { mainTasks.add(it) }, { mainAllowed }, { repositories.last().state.sessionFence },
+                Executor {
+                    if (rejectPost) throw java.util.concurrent.RejectedExecutionException()
+                    mainTasks.add(it)
+                }, { mainAllowed }, { repositories.last().state.sessionFence },
             )
         }),
     )
@@ -204,6 +208,36 @@ private class Harness(
 }
 
 class NativeChatConnectionTest {
+    @Test
+    fun rejectedCompletionPostRecoversOnlyOnMainWithoutReplay() {
+        val harness = Harness(admittedSnapshot(), realSessions = true, deferredMain = true, rejectTurn = true, rejectPost = true)
+        harness.connection.start()
+        harness.runWorker()
+        harness.runMain()
+        harness.sessions.single().owner!!.select("A")
+        harness.runWorker()
+        harness.runMain()
+        val holder = harness.holder()
+        val submit = requireNotNull(holder.submitText)
+        val intent = SendMessageIntent(requireNotNull(holder.state.sessionFence), "send-1", "hello")
+        val coordinator = requireNotNull(holder.repository).attachmentOwner.coordinator
+        coordinator.editedText = intent.text
+        assertTrue(submit(intent))
+        assertTrue(holder.state.composer.isSending)
+        assertFalse(submit(intent))
+        assertEquals(1, harness.mainTasks.size)
+        harness.runMain()
+        assertFalse(holder.state.composer.isSending)
+        assertNull(holder.state.composer.activeOperationToken)
+        assertEquals("Message not dispatched. Draft retained.", holder.state.composer.error)
+        assertEquals(intent.text, coordinator.editedText)
+        assertTrue(harness.workerTasks.isEmpty())
+        assertTrue(submit(intent.copy(operationToken = "send-2")))
+        harness.connection.close()
+        harness.runMain()
+        assertNull(holder.repository)
+    }
+
     @Test
     fun connectedTextSendBeginsAndWorkerRefusalRetainsDraft() {
         val harness = Harness(admittedSnapshot(), realSessions = true, rejectTurn = true)

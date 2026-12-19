@@ -159,12 +159,17 @@ class NativeActionQueueTest {
     @Test fun postRefusalIsObservableWithoutWorkerFallback() {
         owner.reject = true
         val started = submit() as Ticket
+        val signals = mutableListOf<Boolean>()
+        queue.observePostRejection(started) { signals.add(onOwner) }
         runWorker()
+        assertEquals(listOf(false), signals)
         assertEquals(Status.POST_REJECTED, started.status)
         assertTrue(started.started)
         worker.reject = true
         val refused = submit() as Ticket
         assertEquals(Status.POST_REJECTED, refused.status)
+        queue.observePostRejection(refused) { signals.add(onOwner) }
+        assertEquals(listOf(false, true), signals)
         assertTrue(refused.workerRejected)
         assertFalse(refused.started)
         assertTrue(outcomes.isEmpty())

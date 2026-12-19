@@ -60,16 +60,27 @@ internal class NativeTextSender(
                     return@submitTurn
                 }
             }
-            val message = if (outcome === NativeTurnExchange.NotDispatched || result === NativeActionQueue.Outcome.WorkerRejected) {
-                "Message not dispatched. Draft retained."
-            } else {
-                "Delivery unconfirmed. Check session history before retrying. Draft retained."
+            fail(intent, outcome === NativeTurnExchange.NotDispatched || result === NativeActionQueue.Outcome.WorkerRejected)
+        }
+        if (ticket !is NativeActionQueue.Ticket || ticket.status == NativeActionQueue.Status.BEGIN_FAILED) return false
+        queue.value.observePostRejection(ticket) {
+            // Bypass the saturated queue post permits, never replay a possibly dispatched turn.
+            postMain {
+                if (owns(intent)) fail(intent, ticket.workerRejected && !ticket.started)
             }
-            repository.apply(SendFailed(intent.fence, intent.operationToken, HermesFeatureError(HermesErrorCode.FAILED, message)))
-            refresh()
         }
         refresh()
-        return ticket is NativeActionQueue.Ticket && ticket.status != NativeActionQueue.Status.BEGIN_FAILED
+        return true
+    }
+
+    private fun fail(intent: SendMessageIntent, notDispatched: Boolean) {
+        val message = if (notDispatched) {
+            "Message not dispatched. Draft retained."
+        } else {
+            "Delivery unconfirmed. Check session history before retrying. Draft retained."
+        }
+        repository.apply(SendFailed(intent.fence, intent.operationToken, HermesFeatureError(HermesErrorCode.FAILED, message)))
+        refresh()
     }
 
     fun synchronize() {
