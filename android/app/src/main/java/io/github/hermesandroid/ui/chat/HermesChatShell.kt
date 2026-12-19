@@ -224,7 +224,10 @@ fun HermesChatShell(
                     text = text,
                     attachmentSendRequest = request,
                 )
-                val outcome = latestActions.sendDraft(intent, latestHost?.adapter)
+                val outcome = latestActions.dispatchDraft(intent, latestHost?.adapter) ?: run {
+                    actionError = null
+                    return@send
+                }
                 when (outcome.action) {
                     HermesChatActionResult.APPLIED -> {
                         if (outcome.clearDraft) {

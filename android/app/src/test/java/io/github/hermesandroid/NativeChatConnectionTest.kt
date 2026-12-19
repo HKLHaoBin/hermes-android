@@ -10,11 +10,14 @@ import io.github.hermesandroid.ui.MessageState
 import io.github.hermesandroid.ui.ModelInventoryRepository
 import io.github.hermesandroid.ui.ModelRef
 import io.github.hermesandroid.ui.ReadSessionIntent
+import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SessionFence
 import io.github.hermesandroid.ui.SessionReadSnapshot
 import io.github.hermesandroid.ui.SessionReadSucceeded
 import io.github.hermesandroid.ui.SessionState
 import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.chat.HermesChatActionDispatcher
+import io.github.hermesandroid.ui.chat.HermesChatActionResult
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
 import io.github.hermesandroid.ui.chat.HermesSessionActions
 import io.github.hermesandroid.ui.chat.ModelControlStatus
@@ -87,6 +90,7 @@ private class Harness(
     initial: HermesRuntime.Snapshot,
     val realSessions: Boolean = false,
     private val deferredMain: Boolean = false,
+    private val rejectTurn: Boolean = false,
 ) {
     var runtime: HermesRuntime.Snapshot = initial
     private var mainAllowed = true
@@ -137,6 +141,12 @@ private class Harness(
                 override fun close() = model.close()
             }
         },
+        textQueue = if (!rejectTurn) null else ({
+            NativeActionQueue(
+                Executor { throw java.util.concurrent.RejectedExecutionException() },
+                Executor { mainTasks.add(it) }, { mainAllowed }, { repositories.last().state.sessionFence },
+            )
+        }),
     )
 
     fun setMain(allowed: Boolean) {
@@ -194,6 +204,34 @@ private class Harness(
 }
 
 class NativeChatConnectionTest {
+    @Test
+    fun connectedTextSendBeginsAndWorkerRefusalRetainsDraft() {
+        val harness = Harness(admittedSnapshot(), realSessions = true, rejectTurn = true)
+        harness.connection.start()
+        harness.runWorker()
+        harness.sessions.single().owner!!.select("A")
+        harness.runWorker()
+        val holder = harness.holder()
+        val actions = HermesChatActionDispatcher(holder.repository, holder.featurePort, holder.modelBinding, holder.submitText)
+        val intent = SendMessageIntent(requireNotNull(holder.state.sessionFence), "compose-send-1", "hello")
+        val coordinator = requireNotNull(actions.attachmentsFor(intent.fence))
+        coordinator.editedText = intent.text
+        val history = holder.state.messages
+        assertNull(holder.featurePort)
+        assertNull(actions.dispatchDraft(intent, null))
+        assertTrue(holder.state.composer.isSending)
+        assertEquals(intent.operationToken, holder.state.composer.activeOperationToken)
+        assertEquals(HermesChatActionResult.REJECTED, actions.dispatchDraft(intent, null)?.action)
+        harness.runMain()
+        assertFalse(holder.state.composer.isSending)
+        assertEquals("Message not dispatched. Draft retained.", holder.state.composer.error)
+        assertEquals(intent.text, coordinator.draftText(holder.state.composer))
+        assertEquals(history, holder.state.messages)
+        harness.connection.close()
+        assertNull(holder.submitText)
+        assertEquals(HermesChatActionResult.REJECTED, actions.dispatchDraft(intent, null)?.action)
+    }
+
     @Test
     fun admitsOnlyRunningGenerationsWithCompleteIdentity() {
         val harness = Harness(admittedSnapshot().copy(phase = HermesRuntime.Phase.IDLE))

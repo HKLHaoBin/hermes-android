@@ -1084,9 +1084,12 @@ class InMemoryHermesUiRepository(
         }
         return when (snapshot.assistant.status) {
             MessageStatus.COMPLETE -> {
-                val result = apply(
-                    SendSucceeded(handle.intent.fence, handle.intent.operationToken, snapshot.assistant),
-                )
+                val success = SendSucceeded(handle.intent.fence, handle.intent.operationToken, snapshot.assistant)
+                val result = apply(success)
+                val coordinator = attachmentOwner.coordinator
+                if (result == ApplyResult.APPLIED && coordinator.editedText == handle.intent.text &&
+                    coordinator.operation == null
+                ) coordinator.finish(success, true)
                 if (result != ApplyResult.APPLIED) activeTurn = null
                 result
             }
