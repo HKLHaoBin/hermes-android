@@ -43,6 +43,8 @@ class HermesSessionActions internal constructor(
     val stopped: Boolean,
     val busy: Boolean,
     internal val canCreate: Boolean,
+    internal val withAttachmentOwner: ((SessionFence, HermesComposerAttachmentCoordinator, AttachmentMutation) -> Unit)? = null,
+    internal val editDraft: ((SessionFence?, HermesComposerAttachmentCoordinator, String) -> Boolean)? = null,
     val dispatch: (Intent) -> Unit,
 ) {
     internal val canSelect: Boolean get() = !stopped && !busy && listing == Phase.Ready

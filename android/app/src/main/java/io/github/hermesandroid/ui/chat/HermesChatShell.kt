@@ -106,29 +106,61 @@ fun HermesChatShell(
     val session = state.session
     val latestState by rememberUpdatedState(state)
     val latestActions by rememberUpdatedState(actions)
+    val latestSessions by rememberUpdatedState(sessionActions)
     val latestHost by rememberUpdatedState(attachmentHost)
-    DisposableEffect(attachmentHost, attachmentCoordinator, state.sessionFence) {
+    // A retained callback belongs to its original editor, never to the latest selection.
+    // Only hosts without session actions edit locally; a rejected native write is final.
+    fun editDraft(text: String, localEdit: (String) -> Unit): Boolean {
+        if (latestActions !== actions || latestState.sessionFence != state.sessionFence) return false
+        val write = (latestSessions ?: sessionActions)?.editDraft
+        if (write == null) localEdit(text)
+        else if (!write(state.sessionFence, attachmentCoordinator, text)) return false
+        actionError = null
+        return true
+    }
+
+    fun withAttachmentOwner(operation: AttachmentOperation, change: AttachmentMutation) {
+        val fence = state.sessionFence ?: return
+        if (latestActions !== actions || latestState.sessionFence != fence || operation.sessionId != fence.sessionId) return
+        val guard = latestSessions?.withAttachmentOwner ?: sessionActions?.withAttachmentOwner
+        if (guard != null) {
+            guard(fence, attachmentCoordinator, change)
+        } else if (actions.attachmentsFor(fence) === attachmentCoordinator) {
+            change(actions.composerFor(latestState))
+        }
+    }
+
+    DisposableEffect(attachmentHost, actions, attachmentCoordinator, state.sessionFence) {
         val host = attachmentHost
         if (host == null) return@DisposableEffect onDispose {}
+        var active = true
         host.setIncomingShareListener { share ->
+            if (!active || latestHost !== host || latestActions !== actions ||
+                latestState.sessionFence != state.sessionFence) return@setIncomingShareListener
             val currentState = latestState
             val currentActions = latestActions
             val currentSession = currentState.session
             val current = currentActions.composerFor(currentState)
             if (!share.text.isNullOrBlank()) {
-                attachmentCoordinator.editedText = share.text
-                actionError = null
+                if (!editDraft(share.text) { attachmentCoordinator.editedText = share.text }) {
+                    return@setIncomingShareListener
+                }
             }
             when {
                 share.uri != null && currentSession != null -> host.adapter?.let { adapter ->
                     val operation = attachmentCoordinator.operation
                         ?: AttachmentOperation(currentSession.sessionId, "compose-share-${UUID.randomUUID()}")
-                    attachmentCoordinator.select(adapter, operation, share.uri, current)
+                    attachmentCoordinator.select(adapter, operation, share.uri, current) {
+                        withAttachmentOwner(operation, it)
+                    }
                 } ?: attachmentCoordinator.rejectIncomingShare("此分享附件暂不受支持")
                 share.text.isNullOrBlank() -> attachmentCoordinator.rejectIncomingShare("此分享内容为空或不受支持")
             }
         }
-        onDispose { host.setIncomingShareListener(null) }
+        onDispose {
+            active = false
+            host.setIncomingShareListener(null)
+        }
     }
     // Only the outstanding picker callback belongs to this composition, not completed picks.
     val pendingPick = remember(attachmentCoordinator) { PendingAttachmentPick() }
@@ -205,9 +237,9 @@ fun HermesChatShell(
             canStop = canStop,
             surface = surface,
             compactLandscape = layout.compactLandscape,
+            editDraft = ::editDraft,
             onDraftChanged = {
                 attachmentCoordinator.editedText = it
-                actionError = null
             },
             onSend = send@{
                 val currentSession = session ?: return@send
@@ -313,12 +345,15 @@ fun HermesChatShell(
                     ?: AttachmentOperation(currentSession.sessionId, "compose-attachment-${UUID.randomUUID()}")
                 val request = pendingPick.begin(operation)
                 host.requestContentUri selected@{ uri ->
-                    if (latestState.sessionFence != currentSession.fence || !latestActions.isCurrent(currentSession.fence) ||
+                    if (latestHost !== host || latestActions !== actions ||
+                        latestState.sessionFence != currentSession.fence || !latestActions.isCurrent(currentSession.fence) ||
                         latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator ||
                         latestActions.composerFor(latestState) != current || !pendingPick.consume(request)
                     ) return@selected
-                    val adapter = latestHost?.adapter ?: return@selected
-                    attachmentCoordinator.select(adapter, request.operation, uri, current)
+                    val adapter = host.adapter ?: return@selected
+                    attachmentCoordinator.select(adapter, request.operation, uri, current) {
+                        withAttachmentOwner(request.operation, it)
+                    }
                 }
             },
         )
@@ -600,6 +635,7 @@ private fun Composer(
     canStop: Boolean,
     surface: Color,
     compactLandscape: Boolean,
+    editDraft: (String, (String) -> Unit) -> Boolean,
     onDraftChanged: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -673,7 +709,7 @@ private fun Composer(
                 }
                 BasicTextField(
                     value = draft,
-                    onValueChange = onDraftChanged,
+                    onValueChange = { text -> editDraft(text, onDraftChanged) },
                     modifier = Modifier.fillMaxSize(),
                     textStyle = TextStyle(color = tokens.colors.onSurface, fontSize = 16.sp),
                     maxLines = 8,

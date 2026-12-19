@@ -95,13 +95,108 @@ class NativeSessionFirstUseSourceTests(unittest.TestCase):
         self.assertIn("candidate = pending.copy(history = null)", fresh[null_failed:fallback])
         self.assertNotIn("owner.select(pending.id)", fresh[null_initial:fallback])
 
-    def test_existing_selection_keeps_hidden_creation_unlisted(self):
+    def test_unlisted_switch_requires_an_explicit_new_identity_and_clean_listed_owner(self):
         actions = read(MAIN / "NativeSessionActions.kt")
-        fresh = actions.split("val listed = catalog.rows.any", 1)[1].split(
-            "private fun admitCreated(", 1
-        )[0]
-        self.assertIn("pending.created && !listed -> creation = Creation.CreatedNotListed", fresh)
-        self.assertNotIn("pending.created && !listed && !pending.historyAttempted", fresh)
+        start = actions.split("private fun startCreate(", 1)[1].split("override fun close", 1)[0]
+        self.assertIn("val unlistedOrigin = cleanListedOwner(original)", start.split("worker.execute", 1)[0])
+        self.assertIn("previousCatalog.rows.none { it.id == result.sessionId }", start)
+        for marker in (
+            "read.selected != original", "read.listing != ReadPhase.Ready",
+            "read.catalog.rows.none { it.sessionId == session.sessionId }",
+            "composer.draftText.isEmpty()", "coordinator.draftText(composer).isEmpty()",
+            "coordinator.canDispatch(composer, null, null)", "result.sessionId == pending.id",
+            "pending.creatorTicket == operation", "isCurrent(result, operation)",
+        ):
+            self.assertIn(marker, actions)
+        initial = actions.split("private fun admitInitialCreated(", 1)[1].split("private fun owns(", 1)[0]
+        self.assertIn("exactCreation(attempt)", initial)
+        self.assertIn("attempt.unlistedOrigin === cleanListedOwner(original)", initial)
+        self.assertIn("owner.admitInitialCandidate(attempt.id, original, ::canRead)", initial)
+        self.assertNotIn("owner.select(", initial)
+
+    def test_unlisted_switch_checks_empty_history_before_atomic_adoption(self):
+        owner = read(MAIN / "NativeSessionOwner.kt")
+        initial = owner.split("fun admitInitialCandidate(", 1)[1].split("fun invalidateInitialAdmission", 1)[0]
+        commit = initial.index("admission.commit(reply)")
+        for marker in ("expectedSelection != null", "reply.snapshot.messages.isNotEmpty()",
+                       "reply.snapshot.session.running", "reply.snapshot.session.status != SessionStatus.READY"):
+            self.assertIn(marker, initial[:commit])
+        self.assertIn("awaitingListing = intent.fence.takeIf { expectedSelection != null }", initial[commit:])
+        self.assertIn("selected != awaitingListing", owner)
+
+    def test_editor_and_incoming_share_serialize_with_adoption_not_a_detached_owner(self):
+        shell = read(MAIN / "ui/chat/HermesChatShell.kt")
+        self.assertIn("onValueChange = { text -> editDraft(text, onDraftChanged) }", shell)
+        self.assertIn("editDraft = ::editDraft", shell)
+        self.assertIn("if (!editDraft(share.text)", shell)
+        edit = shell.split("fun editDraft(", 1)[1].split("DisposableEffect(", 1)[0]
+        self.assertIn("latestState.sessionFence != state.sessionFence", edit)
+        self.assertIn("if (write == null) localEdit(text)", edit)
+        self.assertIn("else if (!write(state.sessionFence, attachmentCoordinator, text)) return false", edit)
+        actions = read(MAIN / "NativeSessionActions.kt")
+        writer = actions.split("editDraft = { fence, editor, text ->", 1)[1].split("dispatch = { intent", 1)[0]
+        self.assertEqual(writer.count("synchronized("), 1)
+        locked = writer.split("synchronized(repository) {", 1)[1].split("\n                }", 1)[0]
+        for guard in ("stopped()", "repository.state.sessionFence != fence",
+                      "repository.attachmentOwner.coordinator !== editor"):
+            self.assertLess(locked.index(guard), locked.index("editor.editedText = text"))
+        port = read(MAIN / "ui/HermesFeaturePort.kt")
+        initial = port.split("override fun prepareInitialAdmission(", 1)[1].split("private fun rotateSession(", 1)[0]
+        commit = initial.split("override fun commit(", 1)[1]
+        self.assertLess(commit.index("synchronized(this@InMemoryHermesUiRepository)"), commit.index("!proofIsCurrent()"))
+        self.assertLess(commit.index("!proofIsCurrent()"), commit.index("rotateSession(custody, clearDraft = false)"))
+
+    def test_picker_and_uri_only_share_use_the_same_live_attachment_owner(self):
+        shell = read(MAIN / "ui/chat/HermesChatShell.kt")
+        share = shell.split("host.setIncomingShareListener { share ->", 1)[1].split("onDispose", 1)[0]
+        picker = shell.split("host.requestContentUri selected@{ uri ->", 1)[1].split("val backdrop", 1)[0]
+        self.assertIn("latestHost !== host", share)
+        self.assertIn("latestHost !== host", picker)
+        self.assertEqual(picker.count("pendingPick.consume(request)"), 1)
+        stream = share.split("share.uri != null && currentSession != null ->", 1)[1].split("} ?:", 1)[0]
+        self.assertNotIn("share.text", stream)
+        self.assertEqual(shell.count("attachmentCoordinator.select("), 2)
+        for handler, operation, uri in ((stream, "operation", "share.uri"), (picker, "request.operation", "uri")):
+            self.assertIn(f"attachmentCoordinator.select(adapter, {operation}, {uri}, current) "
+                          f"{{ withAttachmentOwner({operation}, it) }}", " ".join(handler.split()))
+        gate = shell.split("fun withAttachmentOwner(", 1)[1].split("DisposableEffect(", 1)[0]
+        for check in ("latestActions !== actions", "latestState.sessionFence != fence",
+                      "operation.sessionId != fence.sessionId", "guard(fence, attachmentCoordinator, change)"):
+            self.assertIn(check, gate)
+        actions = read(MAIN / "NativeSessionActions.kt")
+        binding = actions.split("withAttachmentOwner = { fence, editor, change ->", 1)[1].split("editDraft =", 1)[0]
+        self.assertEqual(binding.count("synchronized("), 1)
+        locked = binding.split("synchronized(repository) {", 1)[1].split("\n                }", 1)[0]
+        for check in ("!stopped()", "current.sessionFence == fence", "repository.attachmentOwner.coordinator === editor"):
+            self.assertLess(locked.index(check), locked.index("change(current.composer)"))
+
+    def test_attachment_reservation_and_settlement_exclude_adapter_io(self):
+        source = read(MAIN / "ui/chat/HermesChatAttachments.kt")
+        select = source.split("fun select(", 1)[1].split("fun request(", 1)[0]
+        self.assertIn("pick(operation, uri, contentUri.lastPathSegment, composer, withOwner)", select)
+        self.assertEqual(select.count("adapter.prepare("), 1)
+        pick = source.split("fun pick(", 1)[1].split("private fun reservePick(", 1)[0]
+        self.assertEqual(pick.count("prepare()"), 1)
+        self.assertIn("withOwner { current -> if (current == read) reserved = reservePick(operation, uri, filename, current) } "
+                      "val pending = reserved ?: return val result = prepare() "
+                      "withOwner { current -> finishPick(pending, current, result) }", " ".join(pick.split()))
+        reserve, finish = source.split("private fun reservePick(", 1)[1].split("private fun finishPick(", 1)
+        self.assertLess(reserve.index("advanceCustodyRevision()"), reserve.index("ComposerAttachmentStatus.PREPARING"))
+        self.assertIn("+ reserved", reserve)
+        self.assertLess(finish.index("selections.none { it === reserved }"), finish.index("selections ="))
+        self.assertIn("selections.filterNot { it === reserved }", finish)
+
+    def test_hidden_failure_reports_refresh_without_enabling_a_spent_retry(self):
+        actions = read(MAIN / "NativeSessionActions.kt")
+        initial = actions.split("private fun admitInitialCreated(", 1)[1].split("private fun owns(", 1)[0]
+        failure = initial.split("is CandidateResult.ReadFailed ->", 1)[1].split("CandidateResult.Rejected ->", 1)[0]
+        self.assertIn("history = if (original == null) Phase.Failed else null", failure)
+        self.assertIn("creation = Creation.CreatedUnverified", failure)
+        self.assertIn("shownCandidate?.history ?: history", actions)
+        self.assertIn("!pending.initialAdmission && read.listing == ReadPhase.Ready", actions)
+        panel = read(MAIN / "ui/chat/HermesSessionActions.kt")
+        self.assertIn('SessionButton("Retry history"', panel.split("if (input.history == Phase.Failed)", 1)[1].split("\n            }", 1)[0])
+        self.assertIn("Refresh the list.", panel.split("Creation.CreatedUnverified ->", 1)[1].splitlines()[0])
 
     def test_initial_admission_late_callbacks_are_invalidated_by_generation_or_retirement(self):
         owner = read(MAIN / "NativeSessionOwner.kt")
