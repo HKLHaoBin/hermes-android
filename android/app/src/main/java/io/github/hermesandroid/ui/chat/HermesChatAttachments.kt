@@ -35,13 +35,22 @@ import java.util.UUID
 
 typealias HermesChatAttachmentAdapter = AttachmentCapabilityAdapter
 
+/** A synchronous custody change, never a provider read. */
+internal typealias AttachmentMutation = (ComposerState) -> Unit
+
 /** One session's local bytes. Replacing the host adapter must not replace this state. */
 internal class HermesComposerAttachmentCoordinator(
     drafts: ComposerDraftSession? = ComposerDraftCustody.current(),
 ) : ComposerAttachmentSelections<PreparedAttachment>({ it.envelope }, drafts) {
-    fun select(adapter: HermesChatAttachmentAdapter, operation: AttachmentOperation, uri: String, composer: ComposerState) {
+    fun select(
+        adapter: HermesChatAttachmentAdapter,
+        operation: AttachmentOperation,
+        uri: String,
+        composer: ComposerState,
+        withOwner: (AttachmentMutation) -> Unit = { it(composer) },
+    ) {
         val contentUri = Uri.parse(uri)
-        pick(operation, uri, contentUri.lastPathSegment, composer) {
+        pick(operation, uri, contentUri.lastPathSegment, composer, withOwner) {
             val prepared = try {
                 adapter.prepare(operation, contentUri)
             } catch (_: Exception) {
@@ -333,27 +342,57 @@ internal open class ComposerAttachmentSelections<T : Any>(
         uri: String,
         filename: String?,
         read: ComposerState,
+        withOwner: (AttachmentMutation) -> Unit = { it(read) },
         prepare: () -> Pick<T>,
     ) {
+        // Reserve the visible slot while the owner is pinned. Provider I/O runs between
+        // the two short mutations, never inside the repository's admission monitor.
+        var reserved: Selection<T>? = null
+        withOwner { current ->
+            if (current == read) reserved = reservePick(operation, uri, filename, current)
+        }
+        val pending = reserved ?: return
+        val result = prepare()
+        withOwner { current -> finishPick(pending, current, result) }
+    }
+
+    private fun reservePick(
+        operation: AttachmentOperation,
+        uri: String,
+        filename: String?,
+        read: ComposerState,
+    ): Selection<T>? {
         val composer = effective(read)
         if (uri.isBlank() || composer.isSending || operation in clearedOperations || operation in nonReplayable ||
             selections.any { it.operation != operation } ||
             (!fresh(composer) && retryBatch(composer) != operation)
-        ) return
-        val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
-        if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return
+        ) return null
+        if (selections.any { it.source == uri && it.item.status != ComposerAttachmentStatus.FAILED }) return null
         // Fence the preparation window before any adapter/external work begins.
         advanceCustodyRevision()
         pickNotice = null
         val pending = ComposerAttachmentState(
             UUID.randomUUID().toString(), filename?.ifBlank { null } ?: "Attachment", ComposerAttachmentStatus.PREPARING,
         )
-        val base = selections.filterNot { it.source == uri && it.prepared == null }
+        val reserved = Selection<T>(operation, pending, uri)
+        selections = selections.filterNot { it.source == uri && it.prepared == null } + reserved
+        return reserved
+    }
+
+    private fun finishPick(reserved: Selection<T>, read: ComposerState, pick: Pick<T>) {
+        // A release or replacement retires this exact slot. Don't restore the pre-I/O list
+        // over any other selections that were added or removed during preparation.
+        if (selections.none { it === reserved }) return
+        val operation = reserved.operation
+        val pending = reserved.item
+        val uri = reserved.source
+        val composer = effective(read)
+        val bindings = composer.attachmentOperations.ifEmpty { listOfNotNull(composer.attachmentOperation) }
+        val base = selections.filterNot { it === reserved }
         fun fail(code: String) {
             selections = base + Selection<T>(operation, pending.copy(status = ComposerAttachmentStatus.FAILED, failureCode = code), uri)
         }
-        selections = base + Selection<T>(operation, pending, uri)
-        val attachment = when (val pick = prepare()) {
+        val attachment = when (pick) {
             is Pick.Failed -> return fail(pick.code)
             is Pick.Ready -> pick.attachment
         }

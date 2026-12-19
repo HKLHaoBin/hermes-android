@@ -166,6 +166,16 @@ internal class NativeSessionActions(
             stopped = stopped,
             busy = busy(),
             canCreate = allowNew,
+            withAttachmentOwner = { fence, editor, change ->
+                // Reserve and settle against the same monitor as admission.commit. Acquire
+                // the repository before touching the coordinator's custody revision.
+                synchronized(repository) {
+                    val current = repository.state
+                    if (!stopped() && current.sessionFence == fence && repository.attachmentOwner.coordinator === editor) {
+                        change(current.composer)
+                    }
+                }
+            },
             editDraft = { fence, editor, text ->
                 // Serialize the entire edit with admission.commit, repository first. An old
                 // callback must not write to a detached editor or its shared persisted draft.

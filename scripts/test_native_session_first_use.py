@@ -146,6 +146,46 @@ class NativeSessionFirstUseSourceTests(unittest.TestCase):
         self.assertLess(commit.index("synchronized(this@InMemoryHermesUiRepository)"), commit.index("!proofIsCurrent()"))
         self.assertLess(commit.index("!proofIsCurrent()"), commit.index("rotateSession(custody, clearDraft = false)"))
 
+    def test_picker_and_uri_only_share_use_the_same_live_attachment_owner(self):
+        shell = read(MAIN / "ui/chat/HermesChatShell.kt")
+        share = shell.split("host.setIncomingShareListener { share ->", 1)[1].split("onDispose", 1)[0]
+        picker = shell.split("host.requestContentUri selected@{ uri ->", 1)[1].split("val backdrop", 1)[0]
+        self.assertIn("latestHost !== host", share)
+        self.assertIn("latestHost !== host", picker)
+        self.assertEqual(picker.count("pendingPick.consume(request)"), 1)
+        stream = share.split("share.uri != null && currentSession != null ->", 1)[1].split("} ?:", 1)[0]
+        self.assertNotIn("share.text", stream)
+        self.assertEqual(shell.count("attachmentCoordinator.select("), 2)
+        for handler, operation, uri in ((stream, "operation", "share.uri"), (picker, "request.operation", "uri")):
+            self.assertIn(f"attachmentCoordinator.select(adapter, {operation}, {uri}, current) "
+                          f"{{ withAttachmentOwner({operation}, it) }}", " ".join(handler.split()))
+        gate = shell.split("fun withAttachmentOwner(", 1)[1].split("DisposableEffect(", 1)[0]
+        for check in ("latestActions !== actions", "latestState.sessionFence != fence",
+                      "operation.sessionId != fence.sessionId", "guard(fence, attachmentCoordinator, change)"):
+            self.assertIn(check, gate)
+        actions = read(MAIN / "NativeSessionActions.kt")
+        binding = actions.split("withAttachmentOwner = { fence, editor, change ->", 1)[1].split("editDraft =", 1)[0]
+        self.assertEqual(binding.count("synchronized("), 1)
+        locked = binding.split("synchronized(repository) {", 1)[1].split("\n                }", 1)[0]
+        for check in ("!stopped()", "current.sessionFence == fence", "repository.attachmentOwner.coordinator === editor"):
+            self.assertLess(locked.index(check), locked.index("change(current.composer)"))
+
+    def test_attachment_reservation_and_settlement_exclude_adapter_io(self):
+        source = read(MAIN / "ui/chat/HermesChatAttachments.kt")
+        select = source.split("fun select(", 1)[1].split("fun request(", 1)[0]
+        self.assertIn("pick(operation, uri, contentUri.lastPathSegment, composer, withOwner)", select)
+        self.assertEqual(select.count("adapter.prepare("), 1)
+        pick = source.split("fun pick(", 1)[1].split("private fun reservePick(", 1)[0]
+        self.assertEqual(pick.count("prepare()"), 1)
+        self.assertIn("withOwner { current -> if (current == read) reserved = reservePick(operation, uri, filename, current) } "
+                      "val pending = reserved ?: return val result = prepare() "
+                      "withOwner { current -> finishPick(pending, current, result) }", " ".join(pick.split()))
+        reserve, finish = source.split("private fun reservePick(", 1)[1].split("private fun finishPick(", 1)
+        self.assertLess(reserve.index("advanceCustodyRevision()"), reserve.index("ComposerAttachmentStatus.PREPARING"))
+        self.assertIn("+ reserved", reserve)
+        self.assertLess(finish.index("selections.none { it === reserved }"), finish.index("selections ="))
+        self.assertIn("selections.filterNot { it === reserved }", finish)
+
     def test_hidden_failure_reports_refresh_without_enabling_a_spent_retry(self):
         actions = read(MAIN / "NativeSessionActions.kt")
         initial = actions.split("private fun admitInitialCreated(", 1)[1].split("private fun owns(", 1)[0]

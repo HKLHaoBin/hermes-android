@@ -2,6 +2,7 @@ package io.github.hermesandroid
 
 import io.github.hermesandroid.NativeSessionCreator.Result
 import io.github.hermesandroid.ui.ApplyResult
+import io.github.hermesandroid.ui.ComposerAttachmentStatus
 import io.github.hermesandroid.ui.HermesErrorCode
 import io.github.hermesandroid.ui.HermesFeatureError
 import io.github.hermesandroid.ui.HermesUiRepository
@@ -17,10 +18,13 @@ import io.github.hermesandroid.ui.SessionReadSnapshot
 import io.github.hermesandroid.ui.SessionReadSucceeded
 import io.github.hermesandroid.ui.SessionState
 import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.chat.AttachmentMutation
 import io.github.hermesandroid.ui.chat.HermesSessionActions
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Creation
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Intent
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Phase
+import io.github.hermesandroid.ui.chat.IncomingShare
+import io.github.hermesandroid.ui.chat.PendingAttachmentPick
 import io.github.hermesandroid.ui.chat.Pick
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -577,6 +581,118 @@ class NativeSessionActionsTest {
         assertEquals("only B", current.draftText(repository.state.composer))
         assertEquals(listOf(1L), writes)
         assertTrue(tasks.isEmpty())
+    }
+
+    @Test(timeout = 10_000L)
+    fun pickerReservesAWhileHiddenHistoryFinishesOutsidePreparation() {
+        val pending = PendingAttachmentPick()
+        val request = pending.begin(AttachmentOperation("A", "picker"))
+        assertTrue(pending.consume(request))
+        assertAttachmentWins(request.operation, "content://picker/one")
+        assertFalse(pending.consume(request))
+    }
+
+    @Test(timeout = 10_000L)
+    fun uriOnlyShareReservesAWithoutDependingOnAnEditorMutation() {
+        val share = IncomingShare(uri = "content://share/one")
+        assertNull(share.text)
+        assertAttachmentWins(AttachmentOperation("A", "share"), requireNotNull(share.uri))
+    }
+
+    private fun assertAttachmentWins(operation: AttachmentOperation, uri: String) {
+        val actions = listedOrigin()
+        val original = requireNotNull(actions.state.selected)
+        val editor = repository.attachmentOwner.coordinator
+        val composer = repository.state.composer
+        val guard = requireNotNull(actions.state.withAttachmentOwner)
+        val withOwner: (AttachmentMutation) -> Unit = { change ->
+            guard(original, editor) { current ->
+                assertTrue(Thread.holdsLock(repository))
+                change(current)
+            }
+        }
+        val reading = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        duringRead = { reading.countDown(); assertTrue(resume.await(5, TimeUnit.SECONDS)) }
+        actions.dispatch(Intent.New)
+        next(); next()
+        val historyTask = FutureTask(tasks.removeAt(0), Unit)
+        Thread(historyTask).apply { isDaemon = true; start() }
+        try {
+            assertTrue(reading.await(5, TimeUnit.SECONDS))
+            editor.pick(operation, uri, "one", composer, withOwner) {
+                assertFalse(Thread.holdsLock(repository))
+                assertFalse(Thread.holdsLock(editor))
+                assertEquals(ComposerAttachmentStatus.PREPARING, editor.project(composer).single().status)
+                editor.pick(operation, uri, "one", composer, withOwner) { error("duplicate preparation") }
+                resume.countDown()
+                historyTask.get(5, TimeUnit.SECONDS)
+                assertEquals(original, actions.state.selected)
+                assertEquals(Creation.CreatedUnverified, actions.state.creation)
+                // The reservation alone won. A later edit must also survive settlement.
+                assertTrue(requireNotNull(actions.state.editDraft)(original, editor, "still A"))
+                Pick.Failed("read")
+            }
+        } finally {
+            resume.countDown()
+        }
+        assertSame(editor, repository.attachmentOwner.coordinator)
+        assertEquals("still A", editor.draftText(repository.state.composer))
+        assertEquals("read", editor.project(composer).single().failureCode)
+        assertEquals(listOf("A", "B"), reads)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test(timeout = 10_000L)
+    fun callbacksQueuedBehindHiddenCommitNeverPrepareOnEitherOwner() {
+        val actions = listedOrigin()
+        val original = requireNotNull(actions.state.selected)
+        val editor = repository.attachmentOwner.coordinator
+        val composer = repository.state.composer
+        val guard = requireNotNull(actions.state.withAttachmentOwner)
+        actions.dispatch(Intent.New)
+        next(); next()
+        val started = CountDownLatch(1)
+        val callback = FutureTask<Unit> {
+            editor.pick(AttachmentOperation("A", "picker"), "content://picker/one", "one", composer, {
+                started.countDown()
+                guard(original, editor, it)
+            }) { error("stale picker") }
+        }
+        synchronized(repository) {
+            Thread(callback).apply { isDaemon = true; start() }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            next()
+        }
+        callback.get(5, TimeUnit.SECONDS)
+        val created = requireNotNull(actions.state.selected)
+        assertEquals("B", created.sessionId)
+        val current = repository.attachmentOwner.coordinator
+        editor.pick(AttachmentOperation("A", "share"), "content://share/one", "one", composer,
+            { guard(original, editor, it) }) { error("stale share") }
+        guard(original, current) { error("stale fence") }
+        guard(created, editor) { error("detached owner") }
+        assertTrue(editor.project(composer).isEmpty())
+        assertTrue(current.project(repository.state.composer).isEmpty())
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun latePreparationCannotRestoreAReleasedReservation() {
+        val actions = listedOrigin()
+        val original = requireNotNull(actions.state.selected)
+        val editor = repository.attachmentOwner.coordinator
+        val composer = repository.state.composer
+        val guard = requireNotNull(actions.state.withAttachmentOwner)
+        val operation = AttachmentOperation("A", "share")
+        editor.pick(operation, "content://share/one", "one", composer, { guard(original, editor, it) }) {
+            repository.replaceSession("A") // Same ID, new generation and coordinator.
+            Pick.Failed("late")
+        }
+        assertTrue(editor.project(composer).isEmpty())
+        assertTrue(repository.attachmentOwner.coordinator.project(repository.state.composer).isEmpty())
     }
 
     @Test
