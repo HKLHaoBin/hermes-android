@@ -22,9 +22,13 @@ import io.github.hermesandroid.ui.chat.HermesSessionActions.Creation
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Intent
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Phase
 import io.github.hermesandroid.ui.chat.Pick
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -510,6 +514,71 @@ class NativeSessionActionsTest {
         assertTrue(tasks.isEmpty())
     }
 
+    @Test(timeout = 10_000L)
+    fun acceptedEditorCallbackDuringHiddenHistoryKeepsTheDraftAndOriginalOwner() {
+        val actions = listedOrigin()
+        val original = requireNotNull(actions.state.selected)
+        val editor = repository.attachmentOwner.coordinator
+        val edit = requireNotNull(actions.state.editDraft)
+        val reading = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        duringRead = {
+            reading.countDown()
+            assertTrue(resume.await(5, TimeUnit.SECONDS))
+        }
+        actions.dispatch(Intent.New)
+        next(); next()
+        val historyTask = FutureTask(tasks.removeAt(0), Unit)
+        Thread(historyTask).apply { isDaemon = true; start() }
+        try {
+            assertTrue(reading.await(5, TimeUnit.SECONDS))
+            assertTrue(edit(original, editor, "typed during history"))
+        } finally {
+            resume.countDown()
+        }
+        historyTask.get(5, TimeUnit.SECONDS)
+        assertEquals(original, actions.state.selected)
+        assertSame(editor, repository.attachmentOwner.coordinator)
+        assertEquals("typed during history", editor.draftText(repository.state.composer))
+        assertEquals(Creation.CreatedUnverified, actions.state.creation)
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test(timeout = 10_000L)
+    fun editorCallbackQueuedBehindHiddenCommitCannotWriteThroughDetachedCustody() {
+        val actions = listedOrigin()
+        val original = requireNotNull(actions.state.selected)
+        val editor = repository.attachmentOwner.coordinator
+        val edit = requireNotNull(actions.state.editDraft)
+        actions.dispatch(Intent.New)
+        next(); next()
+        val started = CountDownLatch(1)
+        val queued = FutureTask<Boolean> {
+            started.countDown()
+            edit(original, editor, "late A")
+        }
+        // Hold the admission monitor until the real history task has rotated custody.
+        synchronized(repository) {
+            Thread(queued).apply { isDaemon = true; start() }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            next()
+        }
+        assertFalse(queued.get(5, TimeUnit.SECONDS))
+        val created = requireNotNull(actions.state.selected)
+        assertEquals("B", created.sessionId)
+        val current = repository.attachmentOwner.coordinator
+        val detachedRevision = editor.custodyRevision
+        assertTrue(requireNotNull(actions.state.editDraft)(created, current, "only B"))
+        assertFalse(edit(original, editor, ""))
+        assertFalse(edit(created, editor, "stale owner"))
+        assertFalse(edit(original, current, "stale fence"))
+        assertEquals(detachedRevision, editor.custodyRevision)
+        assertEquals("only B", current.draftText(repository.state.composer))
+        assertEquals(listOf(1L), writes)
+        assertTrue(tasks.isEmpty())
+    }
+
     @Test
     fun hiddenReadRechecksCreatorGenerationBeforeCommit() {
         val actions = listedOrigin()
@@ -525,17 +594,21 @@ class NativeSessionActionsTest {
     }
 
     @Test
-    fun failedHiddenReadIsNotReplayedByRefreshOrHistoryRetry() {
+    fun failedHiddenReadShowsPriorHistoryAndRefreshNoticeWithoutOfferingRetry() {
+        history = { success(it, listOf(MessageState("reply", MessageRole.ASSISTANT, "A reply"))) }
         val actions = listedOrigin()
         val before = repository.state
         failHistory = true
         actions.dispatch(Intent.New)
         next(); next(); next()
-        assertEquals(Phase.Failed, actions.state.history)
+        val failed = actions.state
+        assertEquals(Creation.CreatedUnverified, failed.creation)
+        assertEquals(Phase.Ready, failed.history)
+        assertEquals(before.sessionFence, failed.selected)
         failHistory = false
-        actions.dispatch(Intent.RetryHistory)
-        actions.dispatch(Intent.RetryList)
+        failed.dispatch(Intent.RetryList)
         next()
+        assertEquals(Phase.Ready, actions.state.history)
         assertSame(before, repository.state)
         assertEquals(before.sessionFence, actions.state.selected)
         assertEquals(listOf("A", "B"), reads)

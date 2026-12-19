@@ -124,6 +124,40 @@ class NativeSessionFirstUseSourceTests(unittest.TestCase):
         self.assertIn("awaitingListing = intent.fence.takeIf { expectedSelection != null }", initial[commit:])
         self.assertIn("selected != awaitingListing", owner)
 
+    def test_editor_and_incoming_share_serialize_with_adoption_not_a_detached_owner(self):
+        shell = read(MAIN / "ui/chat/HermesChatShell.kt")
+        self.assertIn("onValueChange = { text -> editDraft(text, onDraftChanged) }", shell)
+        self.assertIn("editDraft = ::editDraft", shell)
+        self.assertIn("if (!editDraft(share.text)", shell)
+        edit = shell.split("fun editDraft(", 1)[1].split("DisposableEffect(", 1)[0]
+        self.assertIn("latestState.sessionFence != state.sessionFence", edit)
+        self.assertIn("if (write == null) localEdit(text)", edit)
+        self.assertIn("else if (!write(state.sessionFence, attachmentCoordinator, text)) return false", edit)
+        actions = read(MAIN / "NativeSessionActions.kt")
+        writer = actions.split("editDraft = { fence, editor, text ->", 1)[1].split("dispatch = { intent", 1)[0]
+        self.assertEqual(writer.count("synchronized("), 1)
+        locked = writer.split("synchronized(repository) {", 1)[1].split("\n                }", 1)[0]
+        for guard in ("stopped()", "repository.state.sessionFence != fence",
+                      "repository.attachmentOwner.coordinator !== editor"):
+            self.assertLess(locked.index(guard), locked.index("editor.editedText = text"))
+        port = read(MAIN / "ui/HermesFeaturePort.kt")
+        initial = port.split("override fun prepareInitialAdmission(", 1)[1].split("private fun rotateSession(", 1)[0]
+        commit = initial.split("override fun commit(", 1)[1]
+        self.assertLess(commit.index("synchronized(this@InMemoryHermesUiRepository)"), commit.index("!proofIsCurrent()"))
+        self.assertLess(commit.index("!proofIsCurrent()"), commit.index("rotateSession(custody, clearDraft = false)"))
+
+    def test_hidden_failure_reports_refresh_without_enabling_a_spent_retry(self):
+        actions = read(MAIN / "NativeSessionActions.kt")
+        initial = actions.split("private fun admitInitialCreated(", 1)[1].split("private fun owns(", 1)[0]
+        failure = initial.split("is CandidateResult.ReadFailed ->", 1)[1].split("CandidateResult.Rejected ->", 1)[0]
+        self.assertIn("history = if (original == null) Phase.Failed else null", failure)
+        self.assertIn("creation = Creation.CreatedUnverified", failure)
+        self.assertIn("shownCandidate?.history ?: history", actions)
+        self.assertIn("!pending.initialAdmission && read.listing == ReadPhase.Ready", actions)
+        panel = read(MAIN / "ui/chat/HermesSessionActions.kt")
+        self.assertIn('SessionButton("Retry history"', panel.split("if (input.history == Phase.Failed)", 1)[1].split("\n            }", 1)[0])
+        self.assertIn("Refresh the list.", panel.split("Creation.CreatedUnverified ->", 1)[1].splitlines()[0])
+
     def test_initial_admission_late_callbacks_are_invalidated_by_generation_or_retirement(self):
         owner = read(MAIN / "NativeSessionOwner.kt")
         self.assertIn("ticket == candidateGeneration && exact() && admission.isCurrent()", owner)

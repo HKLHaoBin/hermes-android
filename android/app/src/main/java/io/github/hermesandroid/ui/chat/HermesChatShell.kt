@@ -106,8 +106,20 @@ fun HermesChatShell(
     val session = state.session
     val latestState by rememberUpdatedState(state)
     val latestActions by rememberUpdatedState(actions)
+    val latestSessions by rememberUpdatedState(sessionActions)
     val latestHost by rememberUpdatedState(attachmentHost)
-    DisposableEffect(attachmentHost, attachmentCoordinator, state.sessionFence) {
+    // A retained callback belongs to its original editor, never to the latest selection.
+    // Only hosts without session actions edit locally; a rejected native write is final.
+    fun editDraft(text: String, localEdit: (String) -> Unit): Boolean {
+        if (latestActions !== actions || latestState.sessionFence != state.sessionFence) return false
+        val write = (latestSessions ?: sessionActions)?.editDraft
+        if (write == null) localEdit(text)
+        else if (!write(state.sessionFence, attachmentCoordinator, text)) return false
+        actionError = null
+        return true
+    }
+
+    DisposableEffect(attachmentHost, actions, attachmentCoordinator, state.sessionFence) {
         val host = attachmentHost
         if (host == null) return@DisposableEffect onDispose {}
         host.setIncomingShareListener { share ->
@@ -116,8 +128,9 @@ fun HermesChatShell(
             val currentSession = currentState.session
             val current = currentActions.composerFor(currentState)
             if (!share.text.isNullOrBlank()) {
-                attachmentCoordinator.editedText = share.text
-                actionError = null
+                if (!editDraft(share.text) { attachmentCoordinator.editedText = share.text }) {
+                    return@setIncomingShareListener
+                }
             }
             when {
                 share.uri != null && currentSession != null -> host.adapter?.let { adapter ->
@@ -205,9 +218,9 @@ fun HermesChatShell(
             canStop = canStop,
             surface = surface,
             compactLandscape = layout.compactLandscape,
+            editDraft = ::editDraft,
             onDraftChanged = {
                 attachmentCoordinator.editedText = it
-                actionError = null
             },
             onSend = send@{
                 val currentSession = session ?: return@send
@@ -600,6 +613,7 @@ private fun Composer(
     canStop: Boolean,
     surface: Color,
     compactLandscape: Boolean,
+    editDraft: (String, (String) -> Unit) -> Boolean,
     onDraftChanged: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -673,7 +687,7 @@ private fun Composer(
                 }
                 BasicTextField(
                     value = draft,
-                    onValueChange = onDraftChanged,
+                    onValueChange = { text -> editDraft(text, onDraftChanged) },
                     modifier = Modifier.fillMaxSize(),
                     textStyle = TextStyle(color = tokens.colors.onSurface, fontSize = 16.sp),
                     maxLines = 8,

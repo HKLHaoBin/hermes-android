@@ -166,6 +166,19 @@ internal class NativeSessionActions(
             stopped = stopped,
             busy = busy(),
             canCreate = allowNew,
+            editDraft = { fence, editor, text ->
+                // Serialize the entire edit with admission.commit, repository first. An old
+                // callback must not write to a detached editor or its shared persisted draft.
+                synchronized(repository) {
+                    if (stopped() || repository.state.sessionFence != fence ||
+                        (fence != null && repository.attachmentOwner.coordinator !== editor)) {
+                        false
+                    } else {
+                        editor.editedText = text
+                        true
+                    }
+                }
+            },
             dispatch = { intent ->
                 synchronized(repository) {
                     // A retained callback must not turn into a fresh action after reconciliation.
@@ -443,7 +456,9 @@ internal class NativeSessionActions(
             when (result) {
                 is CandidateResult.Adopted -> { candidate = null; creation = Creation.Idle }
                 is CandidateResult.ReadFailed -> {
-                    candidate = attempt.copy(history = Phase.Failed)
+                    // The hidden read is spent. Show A's admitted history and the list-refresh
+                    // notice, not a Retry history action that cannot be dispatched for B.
+                    candidate = attempt.copy(history = if (original == null) Phase.Failed else null)
                     creation = Creation.CreatedUnverified
                 }
                 CandidateResult.Rejected -> {
