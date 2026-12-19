@@ -364,7 +364,10 @@ internal open class ComposerAttachmentSelections<T : Any>(
             selections = base
             return
         }
-        val ready = ComposerAttachmentState(id, envelope.filename, ComposerAttachmentStatus.READY, attachmentId = id)
+        val ready = ComposerAttachmentState(
+            id, envelope.filename, ComposerAttachmentStatus.READY, attachmentId = id,
+            sizeBytes = envelope.identity.size,
+        )
         // Only the first verified re-pick acquires custody. The picker never edits text.
         if (retained == null && snapshot != null) {
             retained = composer.copy(attachments = composer.attachments.toList(), attachmentOperations = composer.attachmentOperations.toList())

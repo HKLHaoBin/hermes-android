@@ -98,6 +98,7 @@ data class ComposerAttachmentState(
     val attachmentId: String? = null,
     val remoteReference: String? = null,
     val failureCode: String? = null,
+    val sizeBytes: Long? = null,
 ) {
     init {
         require(selectionId.isNotBlank()) { "attachment selectionId must not be blank" }
