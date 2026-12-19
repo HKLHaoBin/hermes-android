@@ -87,6 +87,7 @@ fun HermesChatShell(
     attachmentHost: HermesChatAttachmentHost? = null,
     sessionActions: HermesSessionActions? = null,
     onOpenSessions: () -> Unit = {},
+    stopText: ((StopIntent) -> Unit)? = null,
 ) {
     val tokens = LocalHermesTokens.current
     val reducedTransparency = LocalHermesReducedTransparency.current
@@ -263,6 +264,11 @@ fun HermesChatShell(
                     operationToken = nextOperationToken("stop", operationSequence),
                     targetOperationToken = target,
                 )
+                if (stopText != null) {
+                    actionError = null
+                    stopText(intent)
+                    return@stop
+                }
                 when (actions.stop(intent)) {
                     HermesChatActionResult.APPLIED -> Unit
                     HermesChatActionResult.DEFERRED -> {

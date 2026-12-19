@@ -76,6 +76,7 @@ interface HermesChatStateHolder {
     val repository: HermesUiRepository?
     val featurePort: HermesFeaturePort?
     val submitText: ((SendMessageIntent) -> Boolean)? get() = null
+    val stopText: ((StopIntent) -> Unit)? get() = null
     val attachments: HermesChatAttachmentHost?
     val modelBinding: HermesModelControlPort? get() = null
     /** Latest typed session-selection snapshot; null until a live session owner publishes one. */
@@ -245,6 +246,7 @@ fun HermesChatHost(
     HermesChatShell(
         state = state,
         actions = actions,
+        stopText = stateHolder.stopText,
         onOpenConsole = onOpenConsole,
         modelControls = { surface, nextOperationToken ->
             HermesModelControls(

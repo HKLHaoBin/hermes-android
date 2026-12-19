@@ -8,6 +8,7 @@ import io.github.hermesandroid.ui.HermesFeaturePort
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.SendMessageIntent
+import io.github.hermesandroid.ui.StopIntent
 import io.github.hermesandroid.ui.chat.HermesChatAttachmentHost
 import io.github.hermesandroid.ui.chat.HermesChatStateHolder
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
@@ -33,6 +34,7 @@ class NativeChatStateHolder internal constructor(
 
     internal var textSender: NativeTextSender? = null
     override val submitText: ((SendMessageIntent) -> Boolean)? get() = textSender?.let { it::submit }
+    override val stopText: ((StopIntent) -> Unit)? get() = textSender?.stopAction()
 
     override val attachments: HermesChatAttachmentHost? = null
 
