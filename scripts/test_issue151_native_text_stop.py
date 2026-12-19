@@ -11,6 +11,27 @@ def source(name):
 
 
 class NativeTextStop(unittest.TestCase):
+    def test_only_owned_settled_reply_failure_extends_manual_send_readiness(self):
+        sender = source("NativeTextSender")
+        gate = sender.split("private fun readyForText", 1)[1].split("fun submit(", 1)[0]
+        for guard in ("session.fence != intent.fence", "session === failedReply", "session.status == SessionStatus.ERROR",
+                      "!session.running", "state.connection.status == ConnectionStatus.CONNECTED",
+                      "!state.composer.isSending", "state.composer.activeOperationToken == null"):
+            self.assertIn(guard, gate)
+        self.assertIn("!readyForText(intent) || NativeChatRuntimeIdentity.admit(runtime()) != identity", sender)
+        self.assertIn("if (owns(intent)) { deliver() val settled = repository.state failedReply = settled.session?.takeIf", sender)
+        self.assertEqual(1, sender.count("failedReply ="))
+        self.assertEqual(1, sender.count("exchange::start"))
+        self.assertIn("if (draft == null && !composer.error.isNullOrBlank()) return null", source("ui/chat/HermesChatShell"))
+
+    def test_decline_releases_both_claims_without_replaying_the_declined_token(self):
+        sender = source("NativeTextSender")
+        self.assertIn("if (outcome === NativeTurnExchange.NotDispatched || outcome === NativeTurnExchange.StopDeclined) { stop = null }", sender)
+        exchange = source("NativeTurnExchange")
+        self.assertIn("current(handle) && ownsStop(intent) && token !in declinedStops", exchange)
+        self.assertIn("if (result === StopDeclined) { declinedStops.add(token) stopClaimed.set(false) }", exchange)
+        self.assertEqual(1, exchange.count("stopClaimed.set(false)"))
+
     def test_native_stop_bypasses_synchronous_deferred_notice(self):
         self.assertIn("stopText = stateHolder.stopText", source("ui/chat/HermesChatHost"))
         self.assertIn("get() = textSender?.stopAction()", source("NativeChatStateHolder"))

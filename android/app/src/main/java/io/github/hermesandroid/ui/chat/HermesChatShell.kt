@@ -372,6 +372,7 @@ private fun nextOperationToken(prefix: String, sequence: Long): String = "compos
 // REJECTED also represents an applied SendFailed. Let the projected rows own uncertainty
 // only when the repository recorded it for the entire submitted operation.
 internal fun rejectedSendNotice(draft: AttachmentDraft?, composer: ComposerState): String? {
+    if (draft == null && !composer.error.isNullOrBlank()) return null
     if (draft != null) {
         val ids = draft.attachments.map { it.identity.attachmentId }.toSet()
         val bindings = composer.attachmentOperations
