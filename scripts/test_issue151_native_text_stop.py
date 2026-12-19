@@ -32,6 +32,14 @@ class NativeTextStop(unittest.TestCase):
         self.assertIn("if (result === StopDeclined) { declinedStops.add(token) stopClaimed.set(false) }", exchange)
         self.assertEqual(1, exchange.count("stopClaimed.set(false)"))
 
+    def test_each_stop_tap_uses_identity_independent_of_shell_recreation(self):
+        shell = source("ui/chat/HermesChatShell")
+        tap = shell.split("onStop = stop@", 1)[1].split("if (stopText != null)", 1)[0]
+        self.assertNotIn("operationSequence", tap)
+        self.assertIn('val intent = StopIntent( fence = currentSession.fence, '
+                      'operationToken = "compose-stop-${UUID.randomUUID()}", targetOperationToken = target, )', tap)
+        self.assertIn("token !in declinedStops", source("NativeTurnExchange"))
+
     def test_native_stop_bypasses_synchronous_deferred_notice(self):
         self.assertIn("stopText = stateHolder.stopText", source("ui/chat/HermesChatHost"))
         self.assertIn("get() = textSender?.stopAction()", source("NativeChatStateHolder"))
