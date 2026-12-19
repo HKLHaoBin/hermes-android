@@ -1002,6 +1002,31 @@ class HermesUiContractTest {
     }
 
     @Test
+    fun readyRemovalRequiresLiveLocalIdentityAndPreservesSiblingAndDraft() {
+        val composer = ComposerState()
+        val sibling = file("two")
+        val picks = Picks().apply { editedText = "keep"; add(file("one")); add(sibling) }
+        val rows = picks.project(composer)
+        val first = rows.first()
+        val revision = picks.custodyRevision
+        picks.remove(first.copy(), composer)
+        picks.remove(first, composer.copy(isSending = true))
+        picks.remove(first, composer.copy(activeOperationToken = batch.operationToken))
+        picks.remove(first, composer.copy(attachments = rows))
+        assertEquals(revision, picks.custodyRevision)
+        assertEquals(rows, picks.project(composer))
+        assertTrue(picks.canRemove(first, composer))
+        picks.remove(first, composer)
+        assertTrue(picks.custodyRevision > revision)
+        assertEquals(listOf(sibling), picks.files())
+        assertTrue(picks.canSend(composer, batch))
+        picks.remove(rows.last(), composer)
+        assertNull(picks.operation)
+        assertTrue(picks.project(composer).isEmpty())
+        assertEquals("keep", picks.draftText(composer))
+    }
+
+    @Test
     fun invalidPickCanBeRemovedWithoutLosingReplacementOrText() {
         val composer = ComposerState(draftText = "keep")
         val picks = Picks()

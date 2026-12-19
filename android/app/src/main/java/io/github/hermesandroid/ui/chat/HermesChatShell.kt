@@ -280,8 +280,15 @@ fun HermesChatShell(
                 }
             },
             attachmentState = attachmentState,
-            canRemove = attachmentCoordinator::canRemove,
-            onRemove = attachmentCoordinator::remove,
+            canRemove = { item ->
+                session != null && actions.attachmentsFor(session.fence) === attachmentCoordinator &&
+                    attachmentCoordinator.canRemove(item, composer)
+            },
+            onRemove = remove@{ item ->
+                val fence = session?.fence ?: return@remove
+                if (latestState.sessionFence != fence || latestActions.attachmentsFor(fence) !== attachmentCoordinator) return@remove
+                attachmentCoordinator.remove(item, latestActions.composerFor(latestState))
+            },
             canPick = session != null && attachmentHost?.adapter != null &&
                 actions.attachmentsFor(session.fence) === attachmentCoordinator &&
                 attachmentCoordinator.canPick(composer, session.fence),
@@ -618,7 +625,7 @@ private fun Composer(
                         )
                         if (canRemove(attachment)) {
                             ActionButton(
-                                label = "Remove", description = "Remove failed pick $name",
+                                label = "Remove", description = "Remove attachment $name",
                                 tag = "hermes-chat-remove-${attachment.selectionId}", enabled = true,
                                 onClick = { onRemove(attachment) }, surface = surface,
                             )

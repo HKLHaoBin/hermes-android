@@ -63,7 +63,7 @@ class NativeInitialAdmissionSourceTests(unittest.TestCase):
             "if (delivery.draftRetention == AttachmentDraftRetention.CLEARED) {\n            advanceCustodyRevision()",
             "if (releasedBatch(composer) == null)",
             "nonReplayable.add(batch)",
-            "if (canRemove(item)) {\n            advanceCustodyRevision()",
+            "if (canRemove(item, composer)) {\n            advanceCustodyRevision()",
             "// Fence the preparation window before any adapter/external work begins.\n        advanceCustodyRevision()",
             "advanceCustodyRevision()\n        val envelope = envelopeOf(attachment)",
             "fun release(clearPersistedDraft: Boolean = false) {\n        advanceCustodyRevision()",
