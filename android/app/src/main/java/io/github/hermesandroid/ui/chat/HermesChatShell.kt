@@ -311,8 +311,10 @@ fun HermesChatShell(
 
     val backdrop = rememberMochiBackdrop(colors.canvas)
     BoxWithConstraints(
-        modifier = modifier.fillMaxSize().background(colors.canvas).mochiBackdropSource(backdrop).alpha(shellAlpha),
+        modifier = modifier.fillMaxSize().background(colors.canvas).alpha(shellAlpha),
     ) {
+        // Recording the shell would include the glass surface that samples this layer.
+        Spacer(Modifier.matchParentSize().mochiBackdropSource(backdrop).background(colors.canvas))
         val layout = chatLayoutSpec(maxWidth, maxHeight)
         // Only inset the chat: the host needs the full width to choose its own layout.
         val sidebarSpace = if (sessionInfoOpen && maxWidth >= SessionInfoSidebarBreakpoint) {
