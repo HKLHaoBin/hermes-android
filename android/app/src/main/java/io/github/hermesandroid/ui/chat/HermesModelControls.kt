@@ -7,9 +7,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +27,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.ModelInventoryState
@@ -94,9 +98,12 @@ fun HermesModelControls(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    // Bound the viewport even inside the scrolling compact landscape shell.
+                    .heightIn(max = 120.dp)
                     .background(surface, RoundedCornerShape(HermesRadii.Medium))
                     .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Medium))
-                    .padding(HermesSpacing.Small),
+                    .padding(HermesSpacing.Small)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall),
             ) {
                 state.models.availableModels.forEach { option ->

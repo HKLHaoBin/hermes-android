@@ -289,8 +289,15 @@ fun HermesChatShell(
                 }
             },
             attachmentState = attachmentState,
-            canRemove = attachmentCoordinator::canRemove,
-            onRemove = attachmentCoordinator::remove,
+            canRemove = { item ->
+                session != null && actions.attachmentsFor(session.fence) === attachmentCoordinator &&
+                    attachmentCoordinator.canRemove(item, composer)
+            },
+            onRemove = remove@{ item ->
+                val fence = session?.fence ?: return@remove
+                if (latestState.sessionFence != fence || latestActions.attachmentsFor(fence) !== attachmentCoordinator) return@remove
+                attachmentCoordinator.remove(item, latestActions.composerFor(latestState))
+            },
             canPick = session != null && attachmentHost?.adapter != null &&
                 actions.attachmentsFor(session.fence) === attachmentCoordinator &&
                 attachmentCoordinator.canPick(composer, session.fence),
@@ -615,8 +622,11 @@ private fun Composer(
                     items(attachmentState) { attachment ->
                         val name = attachment.filename.take(96).dropLastWhile { it.isHighSurrogate() }
                         val reason = attachment.failureCode?.let { " (${it.take(64)})" }.orEmpty()
+                        val size = if (attachment.status == ComposerAttachmentStatus.READY) {
+                            attachment.sizeBytes?.let { " ($it B)" }.orEmpty()
+                        } else ""
                         BasicText(
-                            text = "${attachment.status.name.lowercase()}$reason: $name",
+                            text = "${attachment.status.name.lowercase()}$reason$size: $name",
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.testTag("hermes-chat-attachment-${attachment.selectionId}"),
@@ -624,7 +634,7 @@ private fun Composer(
                         )
                         if (canRemove(attachment)) {
                             ActionButton(
-                                label = "Remove", description = "Remove failed pick $name",
+                                label = "Remove", description = "Remove attachment $name",
                                 tag = "hermes-chat-remove-${attachment.selectionId}", enabled = true,
                                 onClick = { onRemove(attachment) }, surface = surface,
                             )
