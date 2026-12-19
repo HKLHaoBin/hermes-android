@@ -123,7 +123,10 @@ class HermesChatShellLayoutContractTest {
         val source = shellSource()
 
         assertTrue(source.contains("rememberMochiBackdrop(colors.canvas)"))
-        assertTrue(source.contains("mochiBackdropSource(backdrop)"))
+        val canvas = "Spacer(Modifier.matchParentSize().mochiBackdropSource(backdrop).background(colors.canvas))"
+        assertTrue(source.contains(canvas))
+        assertFalse(source.replace(canvas, "").contains(".mochiBackdropSource("))
+        assertTrue(source.indexOf(canvas) < source.indexOf("MochiGlassSurface("))
         assertTrue(source.contains("MochiGlassSurface("))
         assertTrue(source.contains("backdrop = backdrop"))
         assertTrue(source.contains("LocalHermesReducedTransparency.current"))
