@@ -258,10 +258,9 @@ fun HermesChatShell(
             onStop = stop@{
                 val currentSession = session ?: return@stop
                 val target = state.composer.activeOperationToken ?: return@stop
-                operationSequence += 1
                 val intent = StopIntent(
                     fence = currentSession.fence,
-                    operationToken = nextOperationToken("stop", operationSequence),
+                    operationToken = "compose-stop-${UUID.randomUUID()}",
                     targetOperationToken = target,
                 )
                 if (stopText != null) {
