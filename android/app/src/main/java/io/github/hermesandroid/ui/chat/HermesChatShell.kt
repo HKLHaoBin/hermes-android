@@ -622,7 +622,7 @@ private fun Composer(
                         )
                         if (canRemove(attachment)) {
                             ActionButton(
-                                label = "Remove", description = "Remove failed pick $name",
+                                label = "Remove", description = "Remove attachment $name",
                                 tag = "hermes-chat-remove-${attachment.selectionId}", enabled = true,
                                 onClick = { onRemove(attachment) }, surface = surface,
                             )

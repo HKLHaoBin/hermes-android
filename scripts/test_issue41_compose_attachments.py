@@ -403,6 +403,8 @@ for needle in ("minOf(120.dp, maxHeight / 4)", "LazyColumn(", ".heightIn(max = l
                "hermes-chat-attachment-${attachment.selectionId}", "hermes-chat-remove-${attachment.selectionId}",
                "onClick = { onRemove(attachment) }"):
     require(region, needle, "bounded scrolling attachment rows with removal")
+require(region.split("if (canRemove(attachment))", 1)[1], 'description = "Remove attachment $name"',
+        "READY and failed picks share a status-neutral removal description")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
