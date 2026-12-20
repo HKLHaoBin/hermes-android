@@ -131,10 +131,12 @@ class MainActivity : ComponentActivity() {
         web.setBackgroundColor(Color.parseColor("#F5F4EF"))
         statusLabel = android.widget.TextView(this).apply {
             gravity = android.view.Gravity.CENTER
-            textSize = 16f
+            textSize = STATUS_TEXT_SIZE_SP
             setPadding(24, 24, 24, 24)
             visibility = View.GONE
         }
+        // Compose rescales in place with the live chat connection. Re-resolve the platform label's sp too.
+        addOnConfigurationChangedListener { statusLabel.textSize = STATUS_TEXT_SIZE_SP }
         setContentView(FrameLayout(this).apply {
             addView(chatView, -1, -1)
             addView(web, -1, -1)
@@ -947,6 +949,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val STATUS_TEXT_SIZE_SP = 16f
         private const val REQUEST_FILES = 7001
         private const val REQUEST_NOTIFICATIONS = 7002
         const val EXTRA_JOB_ID = "hermes_agent_job_id"

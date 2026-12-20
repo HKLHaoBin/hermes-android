@@ -18,6 +18,7 @@ import io.github.hermesandroid.ui.SessionState
 import io.github.hermesandroid.ui.SessionStatus
 import io.github.hermesandroid.ui.chat.HermesChatActionDispatcher
 import io.github.hermesandroid.ui.chat.HermesChatActionResult
+import io.github.hermesandroid.ui.chat.HermesChatStateHolder
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
 import io.github.hermesandroid.ui.chat.HermesSessionActions
 import io.github.hermesandroid.ui.chat.ModelControlStatus
@@ -535,6 +536,48 @@ class NativeChatConnectionTest {
         owner.select("missing")
         assertEquals("A", holder.state.session?.sessionId)
         assertEquals(1, harness.reads.size)
+    }
+
+    @Test
+    fun settingsRoundTripsKeepListedHistoryAndUnsentEditorOnTheSameFence() {
+        val harness = Harness(admittedSnapshot().copy(appVisible = true), realSessions = true)
+        harness.connection.start()
+        harness.runWorker()
+        val owner = requireNotNull(harness.sessions.single().owner)
+        owner.select("B")
+        harness.runWorker()
+        val holder: HermesChatStateHolder = harness.holder()
+        val fence = requireNotNull(owner.state.selected)
+        val editor = requireNotNull(holder.repository).attachmentOwner.coordinator
+        assertEquals("B", fence.sessionId)
+        assertEquals(SessionStatus.READY, holder.state.session?.status)
+
+        for (draft in listOf("", "  unsent\nsecond line ")) {
+            if (draft.isNotEmpty()) editor.editedText = draft
+            val revision = editor.custodyRevision
+            // MainActivity handles fontScale in place (manifest contract). Only the Settings
+            // visibility changes reach the connection, once for 1.0 -> 1.5 and once for 1.5 -> 1.0.
+            repeat(2) {
+                for (visible in listOf(false, true)) {
+                    harness.runtime = harness.runtime.copy(appVisible = visible)
+                    requireNotNull(harness.runtimeListener)(harness.runtime)
+                }
+                val current = requireNotNull(harness.connection.stateHolder)
+                assertSame(holder, current)
+                assertEquals(fence, owner.state.selected)
+                assertEquals(fence, current.state.sessionFence)
+                assertEquals("B history", current.state.messages.single().text)
+                val actions = HermesChatActionDispatcher(current.repository, current.featurePort)
+                assertSame(editor, actions.attachmentsFor(fence))
+                assertEquals(revision, editor.custodyRevision)
+                assertEquals(draft, editor.draftText(actions.composerFor(current.state)))
+                assertFalse(current.state.composer.isSending)
+                assertNull(current.state.composer.activeOperationToken)
+                assertTrue(harness.workerTasks.isEmpty())
+            }
+        }
+        assertEquals(listOf("B"), harness.reads)
+        harness.connection.close()
     }
 
     @Test
