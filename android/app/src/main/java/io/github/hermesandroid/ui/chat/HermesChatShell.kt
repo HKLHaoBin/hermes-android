@@ -744,14 +744,6 @@ private fun Composer(
                     maxLines = 8,
                 )
             }
-            ActionButton(
-                label = "Send",
-                description = "Send message",
-                tag = "hermes-chat-send",
-                enabled = canSend,
-                onClick = onSend,
-                surface = surface,
-            )
             if (canStop) {
                 ActionButton(
                     label = "Stop",
@@ -760,7 +752,15 @@ private fun Composer(
                     enabled = canStop,
                     onClick = onStop,
                     surface = surface,
-                    modifier = Modifier.align(Alignment.End),
+                )
+            } else {
+                ActionButton(
+                    label = "Send",
+                    description = "Send message",
+                    tag = "hermes-chat-send",
+                    enabled = canSend,
+                    onClick = onSend,
+                    surface = surface,
                 )
             }
         }

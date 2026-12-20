@@ -153,7 +153,7 @@ require(" ".join(send_gate.split()),
         "attachmentCoordinator.canSend(composer, attachmentCoordinator.operation) && "
         "(attachmentState.isEmpty() || attachmentHost?.adapter != null)", "fallback coordinator cannot enable Send")
 require(SHELL, "canSend = canSend,", "pass Send availability to composer")
-require(SHELL, 'tag = "hermes-chat-send",\n                enabled = canSend,', "gate the Send control")
+require(" ".join(SHELL.split()), 'tag = "hermes-chat-send", enabled = canSend,', "gate the Send control")
 require(send[:send.index("attachmentCoordinator.request(text)")],
         "latestActions.attachmentsFor(currentSession.fence) !== attachmentCoordinator", "reject stale owner before Send")
 require(COORD, "private var justCleared by mutableStateOf(false)", "observe explicit empty edits after clearance")

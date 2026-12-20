@@ -66,10 +66,6 @@ fun HermesModelControls(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
         ) {
-            BasicText(
-                text = "Model",
-                style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
-            )
             ModelControlButton(
                 label = currentOption?.displayName ?: current?.modelId ?: "Unavailable",
                 description = "Select the current session model",
@@ -79,18 +75,6 @@ fun HermesModelControls(
                 onClick = { expanded = !expanded },
                 surface = surface,
                 modifier = Modifier.weight(1f),
-            )
-            ModelControlButton(
-                label = if (state.models.defaultModel == current) "Default" else "Use as default",
-                description = "Persist this model as the default model",
-                tag = "hermes-model-default",
-                enabled = controlsAvailable && currentOption != null && state.models.defaultModel != current,
-                onClick = {
-                    val intent = SetDefaultModelIntent(session.fence, nextOperationToken(), current!!)
-                    if (binding != null) binding.submit(intent, current)
-                    else error = actionError(actions.setDefaultModel(intent), "Default model was not saved.")
-                },
-                surface = surface,
             )
         }
 
@@ -127,33 +111,46 @@ fun HermesModelControls(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-            }
-        }
-
-        if (controlsAvailable && currentOption?.supportedThinkingLengths?.isNotEmpty() == true) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall),
-            ) {
-                BasicText(
-                    text = "Thinking",
-                    style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
+                ModelControlButton(
+                    label = if (state.models.defaultModel == current) "Default" else "Use as default",
+                    description = "Persist this model as the default model",
+                    tag = "hermes-model-default",
+                    enabled = controlsAvailable && currentOption != null && state.models.defaultModel != current,
+                    onClick = {
+                        val intent = SetDefaultModelIntent(session.fence, nextOperationToken(), current!!)
+                        if (binding != null) binding.submit(intent, current)
+                        else error = actionError(actions.setDefaultModel(intent), "Default model was not saved.")
+                    },
+                    surface = surface,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                currentOption.supportedThinkingLengths.sortedBy { it.ordinal }.forEach { length ->
-                    ModelControlButton(
-                        label = length.label(),
-                        description = "Set thinking length to ${length.name.lowercase()}",
-                        tag = "hermes-thinking-${length.name.lowercase()}",
-                        enabled = status?.effortKnown == false || length != state.models.thinkingLength,
-                        onClick = {
-                            val intent = SetThinkingLengthIntent(session.fence, nextOperationToken(), length)
-                            if (binding != null) binding.submit(intent, current)
-                            else error = actionError(actions.setThinkingLength(intent), "Thinking length was rejected.")
-                        },
-                        surface = surface,
-                        modifier = Modifier.weight(1f),
+            }
+
+            if (currentOption?.supportedThinkingLengths?.isNotEmpty() == true) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall),
+                ) {
+                    BasicText(
+                        text = "Thinking",
+                        style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
                     )
+                    currentOption.supportedThinkingLengths.sortedBy { it.ordinal }.forEach { length ->
+                        ModelControlButton(
+                            label = length.label(),
+                            description = "Set thinking length to ${length.name.lowercase()}",
+                            tag = "hermes-thinking-${length.name.lowercase()}",
+                            enabled = status?.effortKnown == false || length != state.models.thinkingLength,
+                            onClick = {
+                                val intent = SetThinkingLengthIntent(session.fence, nextOperationToken(), length)
+                                if (binding != null) binding.submit(intent, current)
+                                else error = actionError(actions.setThinkingLength(intent), "Thinking length was rejected.")
+                            },
+                            surface = surface,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
         }

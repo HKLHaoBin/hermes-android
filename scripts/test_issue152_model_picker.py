@@ -12,6 +12,9 @@ class ModelPickerLayout(unittest.TestCase):
         header, expanded = controls.split('if (expanded && controlsAvailable) {')
         viewport, options = expanded.split('state.models.availableModels.forEach { option ->')
         self.assertNotIn('.verticalScroll(', header)
+        self.assertIn('tag = "hermes-model-default"', expanded)
+        self.assertIn('hermes-thinking-', expanded)
+        self.assertNotIn('tag = "hermes-model-default"', header)
         self.assertRegex(viewport, r'^\s*Column\(\s*modifier = Modifier')
         cap = re.search(r'\.heightIn\(max = (\d+)\.dp\)', viewport)
         if cap is None:
