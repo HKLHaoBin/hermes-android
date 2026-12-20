@@ -210,6 +210,53 @@ private class Harness(
 
 class NativeChatConnectionTest {
     @Test
+    fun startupFeedbackTracksTheLiveSnapshotUntilAdmissionAndAfterFailure() {
+        val harness = Harness(HermesRuntime.Snapshot(), deferredMain = true)
+        val connection = harness.connection
+        connection.start()
+        val listener = requireNotNull(harness.runtimeListener)
+        fun publish(snapshot: HermesRuntime.Snapshot) {
+            harness.runtime = snapshot
+            listener(snapshot)
+            harness.runMain()
+        }
+
+        assertNull(connection.stateHolder)
+        assertTrue(connection.startupStatus.message.isNotBlank())
+        val installing = admittedSnapshot().copy(phase = HermesRuntime.Phase.INSTALLING, progress = 0.25f)
+        publish(installing)
+        assertEquals(25, connection.startupStatus.installPercent)
+        publish(installing.copy(progress = 0.75f))
+        assertEquals(75, connection.startupStatus.installPercent)
+        publish(installing.copy(progress = 1f))
+        assertNull(connection.stateHolder)
+        assertFalse(connection.startupStatus.message.contains("Ready", ignoreCase = true))
+        publish(installing.copy(phase = HermesRuntime.Phase.STARTING))
+        assertNull(connection.startupStatus.installPercent)
+        assertTrue(connection.startupStatus.message.contains("Starting"))
+        publish(admittedSnapshot().copy(pid = 0))
+        assertNull(connection.stateHolder)
+        assertTrue(connection.startupStatus.message.contains("unavailable"))
+        assertTrue(harness.repositories.isEmpty())
+
+        publish(admittedSnapshot())
+        assertNotNull(connection.stateHolder)
+        assertNull(harness.holder().state.session)
+        val failed = installing.copy(phase = HermesRuntime.Phase.ERROR, message = "ENOSPC: /private/fixture-session")
+        listener(installing) // Stale queued progress must not replace the live error.
+        publish(failed)
+        assertNull(connection.stateHolder)
+        assertNull(connection.startupStatus.installPercent)
+        assertTrue(connection.startupStatus.message.contains("storage"))
+        assertFalse(connection.startupStatus.message.contains("fixture-"))
+        publish(failed.copy(message = ""))
+        assertTrue(connection.startupStatus.message.contains("failed"))
+        publish(failed.copy(phase = HermesRuntime.Phase.STOPPED))
+        assertTrue(connection.startupStatus.message.contains("not running"))
+        connection.close()
+    }
+
+    @Test
     fun rejectedCompletionPostRecoversOnlyOnMainWithoutReplay() {
         val harness = Harness(admittedSnapshot(), realSessions = true, deferredMain = true, rejectTurn = true, rejectPost = true)
         harness.connection.start()

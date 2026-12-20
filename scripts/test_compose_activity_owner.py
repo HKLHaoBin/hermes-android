@@ -26,12 +26,17 @@ class ComposeActivityOwnerTest(unittest.TestCase):
         self.assertIn("class MainActivity : ComponentActivity()", ACTIVITY)
         create = method("onCreate")
         self.assertLess(create.index("super.onCreate(savedInstanceState)"), create.index("chatView = ComposeView(this)"))
-        self.assertIn("setContentView(FrameLayout(this).apply { addView(chatView, -1, -1) addView(web, -1, -1)", create)
+        self.assertIn("root = FrameLayout(this).apply { addView(chatView, -1, -1) addView(statusLabel, -1, -1) }", create)
+        self.assertLess(create.index("setContentView(root)"), create.index("HermesService.recoverPersistedRuntimeJobs(this)"))
+        self.assertLess(create.index("setContentView(root)"), create.index("HermesService.ACTION_START"))
+        self.assertNotIn("WebView", create)
 
     def test_primary_launcher_owns_compose_and_console_route_owns_webview(self):
         create = method("onCreate")
         self.assertIn("onOpenConsole = ::showConsoleRoute", create)
-        self.assertLess(create.index("addView(chatView, -1, -1)"), create.index("addView(web, -1, -1)"))
+        console_view = method("createConsoleWebView")
+        self.assertIn("web = WebView(this)", console_view)
+        self.assertIn("root.addView(web, root.indexOfChild(statusLabel), FrameLayout.LayoutParams(-1, -1))", console_view)
         self.assertIn("showChatRoute()", create)
         self.assertIn("window.hermesOpenConsole", ACTIVITY)
         self.assertIn("private fun showConsoleRoute()", ACTIVITY)
@@ -45,6 +50,18 @@ class ComposeActivityOwnerTest(unittest.TestCase):
         self.assertIn("consoleVisible = true", console)
         self.assertIn("chatView.visibility = View.GONE", console)
         self.assertIn("web.visibility = View.VISIBLE", console)
+
+    def test_cold_start_defers_console_until_runtime_and_guards_early_lifecycle(self):
+        render = method("renderRuntime")
+        init = render.index("createConsoleWebView()")
+        self.assertIn("if (!::web.isInitialized)", render[:init])
+        self.assertIn("HermesRuntime.Phase.RUNNING", render[:init])
+        self.assertIn("webCookie.isEmpty()", render[:init])
+        # Never authenticate with the snapshot from before provider initialization.
+        self.assertLess(init, render.index("val s = HermesRuntime.snapshot", init))
+        self.assertLess(render.index("val s = HermesRuntime.snapshot", init), render.index("installNativeBridge("))
+        for name in ("showChatRoute", "onResume", "onPause", "onDestroy", "handleConsoleBack"):
+            self.assertIn("::web.isInitialized", method(name), name)
 
     def test_issue_111_model_binding_remains_outside_this_launcher_wiring(self):
         self.assertNotIn("NativeModelControlBinding", ACTIVITY)

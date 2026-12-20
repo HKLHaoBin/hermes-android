@@ -1,5 +1,13 @@
 package io.github.hermesandroid.ui.chat
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -7,6 +15,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.sp
 import io.github.hermesandroid.ui.ApplyResult
 import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.HermesFeatureIntent
@@ -23,6 +39,8 @@ import io.github.hermesandroid.ui.SetDefaultModelIntent
 import io.github.hermesandroid.ui.SelectModelIntent
 import io.github.hermesandroid.ui.SetThinkingLengthIntent
 import io.github.hermesandroid.ui.StopIntent
+import io.github.hermesandroid.ui.theme.HermesSpacing
+import io.github.hermesandroid.ui.theme.LocalHermesTokens
 import kotlinx.coroutines.delay
 
 /** Typed host seam for the platform content picker and attachment preparation. */
@@ -83,9 +101,16 @@ interface HermesChatStateHolder {
     val sessionActions: HermesSessionActions? get() = null
 }
 
+/** Display-only feedback. Installation progress is not chat or session readiness. */
+data class ChatStartupStatus(
+    val message: String = "Checking the local Hermes runtime…",
+    val installPercent: Int? = null,
+)
+
 /** Typed connection attach/detach seam wired by the production launcher (#111); no runtime handles. */
 interface HermesChatConnectionHost {
     val stateHolder: HermesChatStateHolder?
+    val startupStatus: ChatStartupStatus
     fun attach(observer: (HermesChatStateHolder?) -> Unit): AutoCloseable
 }
 
@@ -288,5 +313,32 @@ fun HermesConnectedChatHost(
             sessionActions = current.sessionActions,
             onOpenSessions = onOpenSessions,
         )
+    } else {
+        ChatStartupNotice(connectionHost.startupStatus)
+    }
+}
+
+@Composable
+private fun ChatStartupNotice(status: ChatStartupStatus) {
+    val colors = LocalHermesTokens.current.colors
+    Column(
+        modifier = Modifier.fillMaxSize().background(colors.canvas)
+            .verticalScroll(rememberScrollState()).padding(HermesSpacing.ExtraLarge),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        BasicText(
+            text = status.message,
+            style = TextStyle(color = colors.onCanvas, fontSize = 16.sp),
+            modifier = Modifier.testTag("hermes-chat-startup").semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        // Keep frequent percentage changes readable without announcing every update.
+        status.installPercent?.let { percent ->
+            BasicText(
+                text = "$percent%",
+                style = TextStyle(color = colors.onCanvas, fontSize = 16.sp),
+                modifier = Modifier.padding(top = HermesSpacing.Small),
+            )
+        }
     }
 }

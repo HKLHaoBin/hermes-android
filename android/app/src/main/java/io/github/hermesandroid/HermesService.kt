@@ -161,9 +161,10 @@ class HermesService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        AgentJobCoordinator.initialize(this)
         lifecycleCommands.execute {
             if (destroyed) return@execute
+            // Initialization shares a lock with persisted job recovery. Never wait for it on the UI thread.
+            AgentJobCoordinator.initialize(this)
             // Ownership extends through asynchronous destruction. Drain a predecessor
             // even when its onDestroy callback has not been delivered yet.
             activeService?.takeIf { it !== this }?.let { previous ->
@@ -257,7 +258,7 @@ class HermesService : Service() {
                     return
                 }
                 if (!isWorkerActive()) return
-                HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.INSTALLING, progress = 0f, message = "首次运行，正在解压运行环境…") }
+                HermesRuntime.update { it.copy(phase = HermesRuntime.Phase.INSTALLING, progress = 0f, message = "正在准备 Hermes 运行环境…") }
                 installer.install(
                     manifest = manifest,
                     progress = { p, label ->
