@@ -106,7 +106,7 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
             "hermes-session-info-sidebar-compact",
             "hermes-session-info-sidebar-wide",
             "Session information",
-            "Close session information",
+            "R.string.sidebar_close_description",
             "semanticsLabel",
             "heading()",
             "contentDescription",

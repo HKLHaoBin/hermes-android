@@ -1351,18 +1351,19 @@ class HermesUiContractTest {
         assertEquals(original, local.project(ComposerState()))
         assertEquals(original, local.project(released))
 
-        val actionError = rejectedSendNotice(draft, before.composer)
+        val actionError = rejectedSendNotice(draft, before.composer, rejection)
         assertNull(actionError)
         val rejection = "Send rejected by the current session state."
-        assertEquals(rejection, rejectedSendNotice(null, before.composer))
-        assertEquals(rejection, rejectedSendNotice(draft, released))
-        assertEquals(rejection, rejectedSendNotice(draft, before.composer.copy(attachments = original.take(1))))
+        val uncertainNotice = "Attachment delivery is uncertain. Draft retained."
+        assertEquals(rejection, rejectedSendNotice(null, before.composer, rejection))
+        assertEquals(rejection, rejectedSendNotice(draft, released, rejection))
+        assertEquals(rejection, rejectedSendNotice(draft, before.composer.copy(attachments = original.take(1)), rejection))
         assertEquals(rejection, rejectedSendNotice(draft, before.composer.copy(
-            attachmentOperations = before.composer.attachmentOperations.map { it.copy(operationToken = "other") })))
-        val notice = composerActionNotice(actionError, local.project(before.composer))
+            attachmentOperations = before.composer.attachmentOperations.map { it.copy(operationToken = "other") }), rejection))
+        val notice = composerActionNotice(actionError, local.project(before.composer), uncertainNotice)
         assertTrue(notice?.contains("uncertain") == true)
         for (error in listOf(rejection, "Stop rejected", "Send deferred", "provider unavailable")) {
-            assertEquals(error, composerActionNotice(error, original))
+            assertEquals(error, composerActionNotice(error, original, uncertainNotice))
         }
 
         fun read(token: String, snapshot: ComposerState): ComposerState {
@@ -1376,7 +1377,7 @@ class HermesUiContractTest {
         }
         assertEquals(original, local.project(read("omitted", ComposerState())))
         assertEquals(original, local.project(read("stale", released)))
-        assertEquals(notice, composerActionNotice(actionError, local.project(repo.state.composer)))
+        assertEquals(notice, composerActionNotice(actionError, local.project(repo.state.composer), uncertainNotice))
         for (version in listOf("initial", "updated")) {
             val receipts = ids.map { AttachmentUploadReceipt(batch, it, "$version-${it.attachmentId}", it.size, it.sha256) }
             val confirmation = draft.sendResult(pickFence, AttachmentDeliveryResult.Confirmed(batch, ids, receipts,
@@ -1394,8 +1395,8 @@ class HermesUiContractTest {
             assertEquals(ids.reversed().map { it.attachmentId }, rows.map { it.attachmentId })
             assertEquals(receipts.reversed().map { it.remoteReference }, rows.map { it.remoteReference })
             assertTrue(rows.all { it.status == ComposerAttachmentStatus.CONFIRMED && it.failureCode == null })
-            assertNull(composerActionNotice(actionError, rows))
-            assertEquals(rejection, composerActionNotice(rejection, rows))
+            assertNull(composerActionNotice(actionError, rows, uncertainNotice))
+            assertEquals(rejection, composerActionNotice(rejection, rows, uncertainNotice))
             assertEquals(draft.text, local.draftText(current))
             assertEquals(files, local.files())
             assertNull(local.retryOperation(current, pickFence))
@@ -2286,9 +2287,11 @@ class HermesUiContractTest {
             assertFalse(outcome.clearDraft)
             assertEquals(ComposerAttachmentStatus.UNCERTAIN, repo.state.composer.attachments.single().status)
             assertEquals(HermesChatActionResult.REJECTED, outcome.action)
-            val error = rejectedSendNotice(send.attachmentSendRequest?.draft, actions.composerFor(initial))
+            val error = rejectedSendNotice(send.attachmentSendRequest?.draft, actions.composerFor(initial),
+                "Send rejected by the current session state.")
             assertNull(error)
-            assertTrue(composerActionNotice(error, owner.project(repo.state.composer))?.contains("uncertain") == true)
+            assertTrue(composerActionNotice(error, owner.project(repo.state.composer),
+                "Attachment delivery is uncertain. Draft retained.")?.contains("uncertain") == true)
             assertEquals(prior, owner.editedText)
             fun read(token: String, state: ComposerState) {
                 assertTrue(repo.begin(ReadSessionIntent(pickFence, token)))

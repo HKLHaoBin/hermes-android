@@ -17,31 +17,37 @@ def require(text: str, needle: str, label: str) -> None:
 
 
 def check_chat_viewport(source: str) -> None:
-    # The glass implementation measures its content with matchParentSize. A
-    # scroll above it loses the height even with a fixed-height transcript.
+    # Issue #165: the transcript lives directly on the canvas content layer. Glass
+    # surfaces wrap only the header bar and the composer bar; the transcript must
+    # not sit inside a glass container, and scrolling stays on the content column.
     root = source[source.index("BoxWithConstraints("):source.index("HermesSessionInfoSidebarHost(")]
-    parent, panel = root.split("MochiGlassSurface(", 1)
-    glass, content = panel.split(") {", 1)
-    if ".verticalScroll(" in parent + glass:
-        raise AssertionError("scrolling outside the glass gives it unbounded height")
-    require(parent, "modifier = modifier.fillMaxSize()", "finite shell viewport")
-    require("".join(parent.split()), "Column(modifier=Modifier.fillMaxSize().padding(", "bounded panel parent")
-    require(glass, "modifier = Modifier.fillMaxSize(),", "glass fills the bounded parent")
-    require(
-        "".join(content.split()),
-        "Column(modifier=Modifier.fillMaxSize().then(if(layout.compactLandscape)"
-        "Modifier.verticalScroll(rememberScrollState())elseModifier),",
-        "compact scroll on the sized content column inside the glass",
-    )
-    require(content, "content = { chatContent(layout) },", "chat placed in the scrolling column")
+    region = source[source.index("val chatContent:"):source.index("BoxWithConstraints(")]
+    backdrop = "Spacer(Modifier.matchParentSize().mochiBackdropSource(backdrop).background(colors.canvas))"
+    require(root, backdrop, "unique backdrop source before glass consumers")
+    if "mochiBackdropSource" in region:
+        raise AssertionError("glass region must not declare its own backdrop source")
 
-    stack = source[source.index("val chatContent:"):source.index("val backdrop =")]
+    glass_count = region.count("MochiGlassSurface(")
+    if glass_count != 2:
+        raise AssertionError(f"expected exactly header + composer glass surfaces, found {glass_count}")
+    if region.count("backdrop = backdrop") != 2:
+        raise AssertionError("both glass bars must reuse the shared backdrop")
+
+    transcript = region[region.index("Transcript("):region.index("MochiGlassSurface(", region.index("Transcript("))]
+    if "MochiGlassSurface(" in transcript:
+        raise AssertionError("transcript must not be wrapped in a glass surface")
+
+    require(root, "content = { chatContent(layout) },", "chat placed in the scrolling content column")
+    if ".verticalScroll(" not in root:
+        raise AssertionError("compact landscape scroll retained on the content column")
+
+    stack = region
     for child in ("ChatHeader(", "modelControls?.invoke(", "StatusBanner(", "Transcript("):
         require(stack, child, "ordered chat child")
         stack = stack.split(child, 1)[1]
-    transcript, _ = stack.split("Composer(", 1)
+    transcript_body, _ = stack.split("Composer(", 1)
     require(
-        "".join(transcript.split()),
+        "".join(transcript_body.split()),
         "modifier=if(layout.compactLandscape){Modifier.height(layout.transcriptHeight).fillMaxWidth()}"
         "else{Modifier.weight(1f).fillMaxWidth()}",
         "finite compact transcript and weighted portrait transcript",
@@ -49,7 +55,7 @@ def check_chat_viewport(source: str) -> None:
     rows = source.split("private fun Transcript(", 1)[1].split("private fun MessageBubble(", 1)[0]
     require("".join(rows.split()), "LazyColumn(modifier=modifier.", "transcript consumes its constraints")
     for marker in (
-        "state.messages.isEmpty()", 'text = "No messages yet."',
+        "state.messages.isEmpty()", "text = stringResource(R.string.transcript_empty)",
         "items = state.messages", "MessageBubble(message = message)",
     ):
         require(rows, marker, "empty and populated transcript rows")

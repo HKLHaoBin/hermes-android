@@ -18,11 +18,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.sp
+import io.github.hermesandroid.R
 import io.github.hermesandroid.ui.ApplyResult
 import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.HermesFeatureIntent
@@ -114,16 +116,16 @@ interface HermesChatConnectionHost {
     fun attach(observer: (HermesChatStateHolder?) -> Unit): AutoCloseable
 }
 
-/** Explicit host used until a reviewed live HermesFeaturePort adapter is available. */
+/** Explicit host used until a reviewed live feature adapter is available. */
 class DeferredHermesChatHost : HermesChatStateHolder {
     override val state: HermesUiState = HermesUiState(
         connection = io.github.hermesandroid.ui.ConnectionState(
             status = io.github.hermesandroid.ui.ConnectionStatus.DISCONNECTED,
-            error = "Native chat is deferred until a live HermesFeaturePort is wired.",
+            error = "The local chat service is not available yet.",
         ),
         lastError = io.github.hermesandroid.ui.HermesFeatureError(
             code = io.github.hermesandroid.ui.HermesErrorCode.UNSUPPORTED,
-            message = "Native chat is deferred until a live HermesFeaturePort is wired.",
+            message = "The local chat service is not available yet.",
         ),
     )
 
@@ -328,7 +330,7 @@ private fun ChatStartupNotice(status: ChatStartupStatus) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         BasicText(
-            text = status.message,
+            text = status.message.ifBlank { stringResource(R.string.startup_checking_runtime) },
             style = TextStyle(color = colors.onCanvas, fontSize = 16.sp),
             modifier = Modifier.testTag("hermes-chat-startup").semantics { liveRegion = LiveRegionMode.Polite },
         )

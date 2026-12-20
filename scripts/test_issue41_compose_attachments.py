@@ -63,7 +63,7 @@ for kind, status in (("Unsupported", "UNSUPPORTED"), ("Uncertain", "UNCERTAIN"))
     require(snapshot, f"is AttachmentDeliveryResult.{kind} -> copy(status = ComposerAttachmentStatus.{status}, failureCode = delivery.code.value)",
             "typed retained delivery outcome")
 require(picker, "is AttachmentPreparationResult.Unsupported -> Pick.Failed(prepared.code.value)", "recoverable local preparation")
-require(SHELL, "attachment.status.name.lowercase()", "visible delivery status")
+require(SHELL, "attachment.status.attachmentStatusLabel()", "visible delivery status")
 require(SHELL, "attachment.failureCode?.let", "visible delivery reason")
 if any(value in snapshot for value in ("sourceUri", "PreparedAttachment", "ByteArray")):
     raise AssertionError("do not capture URI or bytes in the repository snapshot")
@@ -352,19 +352,22 @@ for step in ('owner.finish(cleared', 'composer = restored', 'listOf(null, "edite
     require(busy, step, "availability refresh preserves bound text without changing admission")
     busy = busy.split(step, 1)[1]
 for needle in ('var actionError by remember(state.sessionFence, attachmentCoordinator)',
-               'attachmentCoordinator.pickNotice ?: composerActionNotice(actionError, attachmentState)',
+               'attachmentCoordinator.pickNoticeRes?.let { stringResource(it) }',
+               'composerActionNotice(', 'attachmentState,', 'uncertainNotice',
                'val attachmentState = attachmentCoordinator.project(composer)', 'when (actions.stop(intent))',
-               'actionError = "Stop rejected by the current session state."', 'actionError = "Send deferred:',
-               'actionError = "Send rejected: provider unavailable."'):
+               'actionError = stopRejected', 'actionError = sendDeferred',
+               'actionError = sendProviderUnavailable'):
     require(SHELL, needle, "session-scoped action notices and current attachment projection")
 rejection = send.split('HermesChatActionResult.REJECTED ->', 1)[1]
-require(rejection, 'actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState))',
+require(rejection, 'actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState), rejectionNotice)',
         "use post-dispatch state rather than the pre-send composition")
 if rejection.count('actionError =') != 1 or 'Send rejected by' in rejection:
     raise AssertionError("do not persist generic rejection for uncertain delivery")
-for needle in ('val actionError = rejectedSendNotice(draft, before.composer)', 'assertNull(actionError)',
-               'assertEquals(rejection, rejectedSendNotice(draft, released))', 'composerActionNotice(actionError, local.project(',
-               'assertNull(composerActionNotice(actionError, rows))', 'assertEquals(rejection, composerActionNotice(rejection, rows))',
+for needle in ('val actionError = rejectedSendNotice(draft, before.composer, rejection)', 'assertNull(actionError)',
+               'assertEquals(rejection, rejectedSendNotice(draft, released, rejection))',
+               'composerActionNotice(actionError, local.project(before.composer), uncertainNotice)',
+               'assertNull(composerActionNotice(actionError, rows, uncertainNotice))',
+               'assertEquals(rejection, composerActionNotice(rejection, rows, uncertainNotice))',
                'assertEquals(HermesChatActionResult.REJECTED, outcome.action)', 'rejectedSendNotice(send.attachmentSendRequest?.draft,'):
     require(UI_TEST, needle, "applied uncertainty is not a sticky rejection after reconciliation")
 require(applied, 'draftText = if (result.message.attachmentBindings.isEmpty()) "" else delivered.draftText',
@@ -399,16 +402,16 @@ composer = SHELL[composer_start:composer_end.start()]
 region, controls = composer.split("\n        Row(", 1)
 for needle in ("minOf(120.dp, maxHeight / 4)", "LazyColumn(", ".heightIn(max = listLimit)",
                "items(attachmentState) { attachment ->", "attachment.filename.take(96)", "maxLines = 2",
-               "TextOverflow.Ellipsis", "attachment.status.name.lowercase()", "if (canRemove(attachment))",
+               "TextOverflow.Ellipsis", "attachment.status.attachmentStatusLabel()", "if (canRemove(attachment))",
                "hermes-chat-attachment-${attachment.selectionId}", "hermes-chat-remove-${attachment.selectionId}",
                "onClick = { onRemove(attachment) }"):
     require(region, needle, "bounded scrolling attachment rows with removal")
-require(region.split("if (canRemove(attachment))", 1)[1], 'description = "Remove attachment $name"',
+require(region.split("if (canRemove(attachment))", 1)[1], 'R.string.composer_attachment_remove_description',
         "READY and failed picks share a status-neutral removal description")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
-require(SHELL, "onDraftChanged = {\n                attachmentCoordinator.editedText = it", "user owns text edits")
+require(SHELL, "onDraftChanged = {\n                    attachmentCoordinator.editedText = it", "user owns text edits")
 require(SHELL, "attachmentCoordinator.editedText = share.text", "incoming share owns its text edit")
 if SHELL.count("editedText") != 2 or "editedText" in send or "editedText" in HOST:
     raise AssertionError("Send must not promote submitted text to an edit, even when deferred or rejected")

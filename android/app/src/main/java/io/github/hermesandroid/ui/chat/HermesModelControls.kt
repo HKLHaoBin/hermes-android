@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -29,6 +30,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.hermesandroid.R
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.ModelInventoryState
 import io.github.hermesandroid.ui.ModelOption
@@ -60,6 +62,10 @@ fun HermesModelControls(
     var error by remember(binding, session.fence) { mutableStateOf<String?>(null) }
     val tokens = LocalHermesTokens.current
 
+    val modelSelectionRejected = stringResource(R.string.model_selection_rejected)
+    val modelDefaultNotSaved = stringResource(R.string.model_default_not_saved)
+    val thinkingRejected = stringResource(R.string.model_thinking_rejected)
+
     Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -67,8 +73,8 @@ fun HermesModelControls(
             horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
         ) {
             ModelControlButton(
-                label = currentOption?.displayName ?: current?.modelId ?: "Unavailable",
-                description = "Select the current session model",
+                label = currentOption?.displayName ?: current?.modelId ?: stringResource(R.string.model_unavailable),
+                description = stringResource(R.string.model_picker_description),
                 tag = "hermes-model-picker",
                 // Keep the picker available with usable inventory even when current is absent; choosing another model is recovery. The default control also requires current membership because it submits current itself.
                 enabled = controlsAvailable && state.models.availableModels.isNotEmpty(),
@@ -93,7 +99,7 @@ fun HermesModelControls(
                 state.models.availableModels.forEach { option ->
                     ModelControlButton(
                         label = option.displayName,
-                        description = "Select ${option.displayName}",
+                        description = stringResource(R.string.model_select_description, option.displayName),
                         tag = modelControlTag(option.ref),
                         enabled = controlsAvailable && option.ref != current,
                         onClick = {
@@ -103,7 +109,7 @@ fun HermesModelControls(
                                 expanded = false
                             } else {
                                 val result = actions.selectModel(intent)
-                                error = actionError(result, "Model selection was rejected.")
+                                error = modelActionError(result, modelSelectionRejected)
                                 if (result == HermesChatActionResult.APPLIED) expanded = false
                             }
                         },
@@ -112,14 +118,18 @@ fun HermesModelControls(
                     )
                 }
                 ModelControlButton(
-                    label = if (state.models.defaultModel == current) "Default" else "Use as default",
-                    description = "Persist this model as the default model",
+                    label = if (state.models.defaultModel == current) {
+                        stringResource(R.string.model_default)
+                    } else {
+                        stringResource(R.string.model_use_as_default)
+                    },
+                    description = stringResource(R.string.model_default_description),
                     tag = "hermes-model-default",
                     enabled = controlsAvailable && currentOption != null && state.models.defaultModel != current,
                     onClick = {
                         val intent = SetDefaultModelIntent(session.fence, nextOperationToken(), current!!)
                         if (binding != null) binding.submit(intent, current)
-                        else error = actionError(actions.setDefaultModel(intent), "Default model was not saved.")
+                        else error = modelActionError(actions.setDefaultModel(intent), modelDefaultNotSaved)
                     },
                     surface = surface,
                     modifier = Modifier.fillMaxWidth(),
@@ -133,19 +143,19 @@ fun HermesModelControls(
                     horizontalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall),
                 ) {
                     BasicText(
-                        text = "Thinking",
+                        text = stringResource(R.string.model_thinking),
                         style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
                     )
                     currentOption.supportedThinkingLengths.sortedBy { it.ordinal }.forEach { length ->
                         ModelControlButton(
-                            label = length.label(),
-                            description = "Set thinking length to ${length.name.lowercase()}",
+                            label = length.thinkingLengthLabel(),
+                            description = stringResource(R.string.model_thinking_description, length.thinkingLengthLabel()),
                             tag = "hermes-thinking-${length.name.lowercase()}",
                             enabled = status?.effortKnown == false || length != state.models.thinkingLength,
                             onClick = {
                                 val intent = SetThinkingLengthIntent(session.fence, nextOperationToken(), length)
                                 if (binding != null) binding.submit(intent, current)
-                                else error = actionError(actions.setThinkingLength(intent), "Thinking length was rejected.")
+                                else error = modelActionError(actions.setThinkingLength(intent), thinkingRejected)
                             },
                             surface = surface,
                             modifier = Modifier.weight(1f),
@@ -157,18 +167,22 @@ fun HermesModelControls(
 
         if (binding != null) {
             val note = when {
-                !actions.sameRepository -> "Model controls unavailable: repository changed."
-                status?.change == ModelChange.PENDING -> "Waiting for model confirmation…"
-                status?.refreshing == true -> "Refreshing models…"
-                status?.change == ModelChange.CONFIRMED -> "Model change confirmed."
+                !actions.sameRepository -> stringResource(R.string.model_repository_changed)
+                status?.change == ModelChange.PENDING -> stringResource(R.string.model_waiting_confirmation)
+                status?.refreshing == true -> stringResource(R.string.model_refreshing)
+                status?.change == ModelChange.CONFIRMED -> stringResource(R.string.model_change_confirmed)
                 else -> null
             }
             if (note != null) BasicText(note, Modifier.testTag("hermes-model-status"),
                 style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp))
             if (ready && (status?.refreshError != null || status?.message != null ||
                     state.models.availableModels.isEmpty() || !modelControlsAvailable(state.models))) {
-                ModelControlButton("Refresh models", "Reload available models", "hermes-model-refresh", true,
-                    { binding.refresh(session.fence, current) }, surface)
+                ModelControlButton(
+                    stringResource(R.string.model_refresh),
+                    stringResource(R.string.model_refresh_description),
+                    "hermes-model-refresh", true,
+                    { binding.refresh(session.fence, current) }, surface,
+                )
             }
         }
         val visibleError = if (binding == null) error ?: state.models.error else
@@ -177,13 +191,19 @@ fun HermesModelControls(
             BasicText(
                 text = visibleError,
                 modifier = Modifier.testTag("hermes-model-error"),
-                style = TextStyle(color = tokens.colors.onAccentContainer, fontSize = 12.sp),
+                style = TextStyle(color = tokens.colors.onError, fontSize = 12.sp),
             )
         }
     }
 }
 
-private fun ThinkingLength.label(): String = name.lowercase().replaceFirstChar { it.uppercase() }
+@Composable
+private fun ThinkingLength.thinkingLengthLabel(): String = when (this) {
+    ThinkingLength.AUTO -> stringResource(R.string.thinking_length_auto)
+    ThinkingLength.SHORT -> stringResource(R.string.thinking_length_short)
+    ThinkingLength.MEDIUM -> stringResource(R.string.thinking_length_medium)
+    ThinkingLength.LONG -> stringResource(R.string.thinking_length_long)
+}
 
 internal fun modelControlsAvailable(models: ModelInventoryState): Boolean =
     !models.isLoading && models.error.isNullOrBlank()
@@ -199,12 +219,13 @@ internal fun modelControlTag(model: io.github.hermesandroid.ui.ModelRef): String
     append(model.modelId)
 }
 
-private fun actionError(result: HermesChatActionResult, rejected: String): String? = when (result) {
+@Composable
+private fun modelActionError(result: HermesChatActionResult, rejected: String): String? = when (result) {
     HermesChatActionResult.APPLIED -> null
-    HermesChatActionResult.DEFERRED -> "Provider unavailable: model controls are deferred."
-    HermesChatActionResult.PROVIDER_UNAVAILABLE -> "Provider unavailable: model control was rejected."
-    HermesChatActionResult.UNSUPPORTED -> "Unsupported model control: the provider rejected this value."
-    HermesChatActionResult.STALE_SESSION -> "Session changed: model control was not applied."
+    HermesChatActionResult.DEFERRED -> stringResource(R.string.model_error_deferred)
+    HermesChatActionResult.PROVIDER_UNAVAILABLE -> stringResource(R.string.model_error_provider_unavailable)
+    HermesChatActionResult.UNSUPPORTED -> stringResource(R.string.model_error_unsupported)
+    HermesChatActionResult.STALE_SESSION -> stringResource(R.string.model_error_stale_session)
     HermesChatActionResult.REJECTED -> rejected
 }
 

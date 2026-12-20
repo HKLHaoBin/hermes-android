@@ -17,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -24,6 +25,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import io.github.hermesandroid.R
 import io.github.hermesandroid.ui.SessionFence
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Creation
 import io.github.hermesandroid.ui.chat.HermesSessionActions.Intent
@@ -70,7 +72,9 @@ class HermesSessionActions internal constructor(
 internal fun SessionEntry(input: HermesSessionActions, surface: Color, onOpenSessions: () -> Unit) {
     var open by remember(input.stopped) { mutableStateOf(false) }
     ActionButton(
-        label = "Sessions", description = "Open sessions and create a session", tag = "hermes-sessions",
+        label = stringResource(R.string.sessions_button),
+        description = stringResource(R.string.sessions_button_description),
+        tag = "hermes-sessions",
         enabled = !input.stopped, onClick = {
             onOpenSessions()
             open = true
@@ -90,7 +94,7 @@ internal fun SessionEntry(input: HermesSessionActions, surface: Color, onOpenSes
             verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
         ) {
             item {
-                SessionButton("Close sessions", "close", true, surface) { open = false }
+                SessionButton(stringResource(R.string.sessions_close), "close", true, surface) { open = false }
             }
             item {
                 BasicText(
@@ -99,24 +103,30 @@ internal fun SessionEntry(input: HermesSessionActions, surface: Color, onOpenSes
                 )
             }
             item {
-                SessionButton("Refresh sessions", "refresh", enabled && !reading && !creating, surface) {
+                SessionButton(stringResource(R.string.sessions_refresh), "refresh", enabled && !reading && !creating, surface) {
                     input.dispatch(Intent.RetryList)
                 }
             }
             if (input.history == Phase.Failed) {
                 item {
-                    SessionButton("Retry history", "history", enabled, surface) { input.dispatch(Intent.RetryHistory) }
+                    SessionButton(stringResource(R.string.sessions_retry_history), "history", enabled, surface) {
+                        input.dispatch(Intent.RetryHistory)
+                    }
                 }
             }
             item {
-                SessionButton("New session", "new", input.canCreate, surface) {
+                SessionButton(stringResource(R.string.sessions_new), "new", input.canCreate, surface) {
                     input.dispatch(Intent.New)
                 }
             }
             itemsIndexed(input.catalog.rows, key = { _, row -> row.id }) { index, row ->
-                val prefix = if (input.selected?.sessionId == row.id) "Current: " else ""
-                val title = row.title.ifBlank { "Untitled" }
-                SessionButton("$prefix${index + 1}. $title", "row-$index", input.canSelect, surface) {
+                val title = row.title.ifBlank { stringResource(R.string.session_untitled) }
+                val label = if (input.selected?.sessionId == row.id) {
+                    stringResource(R.string.session_current_prefix, "${index + 1}. $title")
+                } else {
+                    "${index + 1}. $title"
+                }
+                SessionButton(label, "row-$index", input.canSelect, surface) {
                     input.dispatch(Intent.Select(row.id))
                 }
             }
@@ -132,30 +142,31 @@ private fun SessionButton(label: String, tag: String, enabled: Boolean, surface:
     )
 }
 
+@Composable
 private fun sessionNotice(input: HermesSessionActions): String = buildList {
-    if (input.busy) add("Wait for the active message to finish.")
+    if (input.busy) add(stringResource(R.string.session_notice_busy))
     if (input.draftRecovery) {
-        add("Draft kept. Select its original session, or close Sessions, copy the text and clear the editor before switching.")
+        add(stringResource(R.string.session_notice_draft_recovery))
     }
     when (input.creation) {
-        Creation.Creating -> add("Creating session…")
-        Creation.CheckingList -> add("Session created. Checking the list…")
-        Creation.CreatedNotListed -> add("Session created but not listed. No switch made. Refresh to check again.")
-        Creation.CreatedUnverified -> add("Session created. Could not verify selection. Refresh the list.")
-        Creation.NotDispatched -> add("Creation request was not sent.")
-        Creation.Uncertain -> add("Creation could not be confirmed. Check the list before creating another session.")
+        Creation.Creating -> add(stringResource(R.string.session_notice_creating))
+        Creation.CheckingList -> add(stringResource(R.string.session_notice_created_checking))
+        Creation.CreatedNotListed -> add(stringResource(R.string.session_notice_created_not_listed))
+        Creation.CreatedUnverified -> add(stringResource(R.string.session_notice_created_unverified))
+        Creation.NotDispatched -> add(stringResource(R.string.session_notice_not_dispatched))
+        Creation.Uncertain -> add(stringResource(R.string.session_notice_uncertain))
         Creation.Idle -> Unit
     }
     when (input.listing) {
-        Phase.Loading -> add("Loading sessions…")
-        Phase.Empty -> add("No sessions listed.")
-        Phase.Failed -> add("Could not load sessions.")
-        else -> add("Sessions")
+        Phase.Loading -> add(stringResource(R.string.session_notice_loading_list))
+        Phase.Empty -> add(stringResource(R.string.session_notice_empty))
+        Phase.Failed -> add(stringResource(R.string.session_notice_load_failed))
+        Phase.Idle, Phase.Ready -> Unit
     }
     when (input.history) {
-        Phase.Loading -> add("Loading history…")
-        Phase.Failed -> add("Could not load history.")
-        Phase.Empty -> add("No messages in the selected session.")
-        else -> Unit
+        Phase.Loading -> add(stringResource(R.string.session_notice_loading_history))
+        Phase.Failed -> add(stringResource(R.string.session_notice_history_failed))
+        Phase.Empty -> add(stringResource(R.string.session_notice_history_empty))
+        Phase.Idle, Phase.Ready -> Unit
     }
 }.joinToString("\n")

@@ -54,7 +54,7 @@ def main() -> int:
         'testTag("hermes-chat-messages")',
         'testTag("hermes-chat-error")',
         "contentDescription = description",
-        "contentDescription = \"Hermes chat messages\"",
+        "contentDescription = stringResource(R.string.transcript_description)",
         "LocalHermesTokens.current",
         "LocalHermesReducedTransparency.current",
         "tokens.motion.fadeIn",

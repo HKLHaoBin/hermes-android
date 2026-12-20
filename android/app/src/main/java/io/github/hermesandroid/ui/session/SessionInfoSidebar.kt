@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -35,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import io.github.hermesandroid.R
 import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.ContextUsageState
 import io.github.hermesandroid.ui.HermesUiState
@@ -349,8 +351,8 @@ private fun SidebarPanel(
                 style = androidx.compose.ui.text.TextStyle(color = tokens.colors.onSurface, fontSize = 22.sp),
             )
             SidebarActionButton(
-                label = "Close",
-                description = "Close session information",
+                label = stringResource(R.string.sidebar_close),
+                description = stringResource(R.string.sidebar_close_description),
                 tag = "hermes-session-info-sidebar-close",
                 onClick = onDismissRequest,
             )

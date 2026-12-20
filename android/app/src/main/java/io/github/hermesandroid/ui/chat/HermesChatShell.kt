@@ -43,9 +43,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.positionChangedIgnoreConsumed
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -55,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import io.github.hermesandroid.R
 import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.ComposerAttachmentState
 import io.github.hermesandroid.ui.ComposerAttachmentStatus
@@ -64,6 +67,7 @@ import io.github.hermesandroid.AttachmentOperation
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.MessageRole
 import io.github.hermesandroid.ui.MessageState
+import io.github.hermesandroid.ui.MessageStatus
 import io.github.hermesandroid.ui.SendMessageIntent
 import io.github.hermesandroid.ui.SessionStatus
 import io.github.hermesandroid.ui.StopIntent
@@ -92,6 +96,7 @@ fun HermesChatShell(
 ) {
     val tokens = LocalHermesTokens.current
     val reducedTransparency = LocalHermesReducedTransparency.current
+    val context = LocalContext.current
     val shellAlpha by animateFloatAsState(
         targetValue = 1f,
         animationSpec = tokens.motion.fadeIn,
@@ -131,6 +136,8 @@ fun HermesChatShell(
         }
     }
 
+    val shareAttachmentUnsupported = stringResource(R.string.share_attachment_unsupported)
+    val shareContentEmpty = stringResource(R.string.share_content_empty)
     DisposableEffect(attachmentHost, actions, attachmentCoordinator, state.sessionFence) {
         val host = attachmentHost
         if (host == null) return@DisposableEffect onDispose {}
@@ -154,8 +161,8 @@ fun HermesChatShell(
                     attachmentCoordinator.select(adapter, operation, share.uri, current) {
                         withAttachmentOwner(operation, it)
                     }
-                } ?: attachmentCoordinator.rejectIncomingShare("此分享附件暂不受支持")
-                share.text.isNullOrBlank() -> attachmentCoordinator.rejectIncomingShare("此分享内容为空或不受支持")
+                } ?: attachmentCoordinator.rejectIncomingShare(shareAttachmentUnsupported)
+                share.text.isNullOrBlank() -> attachmentCoordinator.rejectIncomingShare(shareContentEmpty)
             }
         }
         onDispose {
@@ -170,8 +177,15 @@ fun HermesChatShell(
 
     val colors = tokens.colors
     val surface = tokens.surfaces.surfaceFor(reducedTransparency)
-    val errorText = attachmentCoordinator.pickNotice ?: composerActionNotice(actionError, attachmentState)
-        ?: composer.error
+    val uncertainNotice = stringResource(R.string.attachment_uncertain)
+    val rejectionNotice = stringResource(R.string.error_rejected_session_state)
+    val errorText = attachmentCoordinator.pickNotice
+        ?: attachmentCoordinator.pickNoticeRes?.let { stringResource(it) }
+        ?: composerActionNotice(
+            actionError,
+            attachmentState,
+            uncertainNotice,
+        ) ?: composer.error
         ?: state.lastError?.message
         ?: state.connection.error
     val canStop = session != null && state.composer.activeOperationToken != null &&
@@ -181,17 +195,35 @@ fun HermesChatShell(
         attachmentCoordinator.canSend(composer, attachmentCoordinator.operation) &&
         (attachmentState.isEmpty() || attachmentHost?.adapter != null)
 
+    val sendDeferred = stringResource(R.string.error_send_deferred)
+    val sendProviderUnavailable = stringResource(R.string.error_send_provider_unavailable)
+    val sendUnsupported = stringResource(R.string.error_send_unsupported)
+    val sendStaleSession = stringResource(R.string.error_send_stale_session)
+    val stopDeferred = stringResource(R.string.error_stop_deferred)
+    val stopProviderUnavailable = stringResource(R.string.error_stop_provider_unavailable)
+    val stopUnsupported = stringResource(R.string.error_stop_unsupported)
+    val stopStaleSession = stringResource(R.string.error_stop_stale_session)
+    val stopRejected = stringResource(R.string.error_stop_rejected)
+    val draftRetained = stringResource(R.string.error_draft_retained)
+
+    val backdrop = rememberMochiBackdrop(colors.canvas)
+    val solidBarBackground = if (reducedTransparency) surface else Color.Transparent
     val chatContent: @Composable ColumnScope.(ChatLayoutSpec) -> Unit = { layout ->
-        ChatHeader(
-            title = session?.title?.takeIf { it.isNotBlank() } ?: "Hermes Chat",
-            connectionLabel = connectionLabel(state),
-            connectionStatus = state.connection.status,
-            surface = surface,
-            onOpenSessionInfo = { sessionInfoOpen = true },
-            onOpenConsole = onOpenConsole,
-            sessionActions = sessionActions,
-            onOpenSessions = onOpenSessions,
-        )
+        MochiGlassSurface(
+            modifier = Modifier.fillMaxWidth().background(solidBarBackground),
+            backdrop = backdrop,
+            cornerRadius = HermesRadii.Panel,
+        ) {
+            ChatHeader(
+                title = session?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_title_default),
+                connectionStatus = state.connection.status,
+                surface = surface,
+                onOpenSessionInfo = { sessionInfoOpen = true },
+                onOpenConsole = onOpenConsole,
+                sessionActions = sessionActions,
+                onOpenSessions = onOpenSessions,
+            )
+        }
 
         modelControls?.invoke(surface) {
             operationSequence += 1
@@ -218,32 +250,37 @@ fun HermesChatShell(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(HermesRadii.Medium))
-                    .background(colors.accentContainer)
-                    .border(HermesSpacing.Hairline, colors.accent, RoundedCornerShape(HermesRadii.Medium))
+                    .background(colors.errorContainer)
+                    .border(HermesSpacing.Hairline, colors.error, RoundedCornerShape(HermesRadii.Medium))
                     .semantics {
-                        contentDescription = "Chat error: $errorText"
+                        contentDescription = context.getString(R.string.error_box_description, errorText)
                     }
                     .testTag("hermes-chat-error")
                     .padding(HermesSpacing.Medium),
             ) {
                 BasicText(
                     text = errorText,
-                    style = TextStyle(color = colors.onAccentContainer, fontSize = 14.sp),
+                    style = TextStyle(color = colors.onErrorContainer, fontSize = 14.sp),
                 )
             }
         }
 
-        Composer(
-            draft = draft,
-            canSend = canSend,
-            canStop = canStop,
-            surface = surface,
-            compactLandscape = layout.compactLandscape,
-            editDraft = ::editDraft,
-            onDraftChanged = {
-                attachmentCoordinator.editedText = it
-            },
-            onSend = send@{
+        MochiGlassSurface(
+            modifier = Modifier.fillMaxWidth().background(solidBarBackground),
+            backdrop = backdrop,
+            cornerRadius = HermesRadii.Panel,
+        ) {
+            Composer(
+                draft = draft,
+                canSend = canSend,
+                canStop = canStop,
+                surface = surface,
+                compactLandscape = layout.compactLandscape,
+                editDraft = ::editDraft,
+                onDraftChanged = {
+                    attachmentCoordinator.editedText = it
+                },
+                onSend = send@{
                 val currentSession = session ?: return@send
                 val current = latestActions.composerFor(latestState)
                 val text = attachmentCoordinator.draftText(current)
@@ -269,23 +306,23 @@ fun HermesChatShell(
                             pendingPick.cancel()
                             actionError = null
                         } else {
-                            actionError = "Draft retained: delivery or draft clearance could not be verified."
+                            actionError = draftRetained
                         }
                     }
                     HermesChatActionResult.DEFERRED -> {
-                        actionError = "Send deferred: no live HermesFeaturePort is connected."
+                        actionError = sendDeferred
                     }
                     HermesChatActionResult.PROVIDER_UNAVAILABLE -> {
-                        actionError = "Send rejected: provider unavailable."
+                        actionError = sendProviderUnavailable
                     }
                     HermesChatActionResult.UNSUPPORTED -> {
-                        actionError = "Send rejected: unsupported request."
+                        actionError = sendUnsupported
                     }
                     HermesChatActionResult.STALE_SESSION -> {
-                        actionError = "Send rejected because the session changed."
+                        actionError = sendStaleSession
                     }
                     HermesChatActionResult.REJECTED -> {
-                        actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState))
+                        actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState), rejectionNotice)
                     }
                 }
             },
@@ -305,19 +342,19 @@ fun HermesChatShell(
                 when (actions.stop(intent)) {
                     HermesChatActionResult.APPLIED -> Unit
                     HermesChatActionResult.DEFERRED -> {
-                        actionError = "Stop deferred: no live HermesFeaturePort is connected."
+                        actionError = stopDeferred
                     }
                     HermesChatActionResult.PROVIDER_UNAVAILABLE -> {
-                        actionError = "Stop rejected: provider unavailable."
+                        actionError = stopProviderUnavailable
                     }
                     HermesChatActionResult.UNSUPPORTED -> {
-                        actionError = "Stop rejected: unsupported request."
+                        actionError = stopUnsupported
                     }
                     HermesChatActionResult.STALE_SESSION -> {
-                        actionError = "Stop rejected because the session changed."
+                        actionError = stopStaleSession
                     }
                     HermesChatActionResult.REJECTED -> {
-                        actionError = "Stop rejected by the current session state."
+                        actionError = stopRejected
                     }
                 }
             },
@@ -358,10 +395,10 @@ fun HermesChatShell(
                     }
                 }
             },
-        )
+            )
+        }
     }
 
-    val backdrop = rememberMochiBackdrop(colors.canvas)
     BoxWithConstraints(
         modifier = modifier.fillMaxSize().background(colors.canvas).alpha(shellAlpha),
     ) {
@@ -378,27 +415,12 @@ fun HermesChatShell(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(end = sidebarSpace)
-                .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium),
-            verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
-            content = {
-                MochiGlassSurface(
-                    modifier = Modifier.fillMaxSize(),
-                    backdrop = backdrop,
-                    cornerRadius = HermesRadii.Panel,
-                ) {
-                    // Mochi's matchParentSize layers cannot size the glass from its children.
-                    // Keep the panel bounded and scroll only the stack inside its viewport.
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),
-                        verticalArrangement = Arrangement.spacedBy(
-                            if (layout.compactLandscape) HermesSpacing.Small else HermesSpacing.Medium,
-                        ),
-                        content = { chatContent(layout) },
-                    )
-                }
-            },
+                .padding(horizontal = HermesSpacing.Large, vertical = HermesSpacing.Medium)
+                .then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+            verticalArrangement = Arrangement.spacedBy(
+                if (layout.compactLandscape) HermesSpacing.Small else HermesSpacing.Medium,
+            ),
+            content = { chatContent(layout) },
         )
         HermesSessionInfoSidebarHost(
             state = state,
@@ -412,7 +434,11 @@ private fun nextOperationToken(prefix: String, sequence: Long): String = "compos
 
 // REJECTED also represents an applied SendFailed. Let the projected rows own uncertainty
 // only when the repository recorded it for the entire submitted operation.
-internal fun rejectedSendNotice(draft: AttachmentDraft?, composer: ComposerState): String? {
+internal fun rejectedSendNotice(
+    draft: AttachmentDraft?,
+    composer: ComposerState,
+    rejection: String,
+): String? {
     if (draft == null && !composer.error.isNullOrBlank()) return null
     if (draft != null) {
         val ids = draft.attachments.map { it.identity.attachmentId }.toSet()
@@ -423,12 +449,16 @@ internal fun rejectedSendNotice(draft: AttachmentDraft?, composer: ComposerState
             composer.attachments.all { it.status == ComposerAttachmentStatus.UNCERTAIN }
         ) return null
     }
-    return "Send rejected by the current session state."
+    return rejection
 }
 
-internal fun composerActionNotice(actionError: String?, rows: List<ComposerAttachmentState>): String? =
+internal fun composerActionNotice(
+    actionError: String?,
+    rows: List<ComposerAttachmentState>,
+    uncertainNotice: String,
+): String? =
     actionError ?: if (rows.any { it.status == ComposerAttachmentStatus.UNCERTAIN }) {
-        "Attachment delivery is uncertain. Draft retained."
+        uncertainNotice
     } else null
 
 internal data class ChatLayoutSpec(
@@ -451,7 +481,6 @@ internal fun chatLayoutSpec(
 @Composable
 private fun ChatHeader(
     title: String,
-    connectionLabel: String,
     connectionStatus: ConnectionStatus,
     surface: Color,
     onOpenSessionInfo: () -> Unit,
@@ -478,16 +507,16 @@ private fun ChatHeader(
             )
             if (connectionStatus != ConnectionStatus.CONNECTED) {
                 BasicText(
-                    text = connectionLabel,
-                    modifier = Modifier.semantics { contentDescription = connectionLabel },
+                    text = connectionStatus.connectionLabel(),
+                    modifier = Modifier.semantics { contentDescription = connectionStatus.connectionLabel() },
                     style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 14.sp),
                 )
             }
             if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)
         }
         ActionButton(
-            label = "More",
-            description = "More chat options",
+            label = stringResource(R.string.action_more),
+            description = stringResource(R.string.action_more_description),
             tag = "hermes-chat-more",
             enabled = true,
             onClick = { menuOpen = true },
@@ -498,8 +527,8 @@ private fun ChatHeader(
         Dialog(onDismissRequest = { menuOpen = false }) {
             Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
                 ActionButton(
-                    label = "Info",
-                    description = "Open session information",
+                    label = stringResource(R.string.action_info),
+                    description = stringResource(R.string.action_info_description),
                     tag = "hermes-chat-session-info",
                     enabled = true,
                     onClick = {
@@ -509,8 +538,8 @@ private fun ChatHeader(
                     surface = surface,
                 )
                 ActionButton(
-                    label = "Console",
-                    description = "Open Hermes console",
+                    label = stringResource(R.string.action_console),
+                    description = stringResource(R.string.action_console_description),
                     tag = "hermes-chat-console",
                     enabled = true,
                     onClick = {
@@ -530,36 +559,37 @@ private fun StatusBanner(
     surface: Color,
 ) {
     val tokens = LocalHermesTokens.current
+    val context = LocalContext.current
     val session = state.session
     val ready = state.connection.status == ConnectionStatus.CONNECTED &&
         session?.status != SessionStatus.LOADING && session?.status != SessionStatus.ERROR
     if (ready) return
     val text = when {
-        session?.status == SessionStatus.LOADING -> "Loading session…"
-        state.connection.status == ConnectionStatus.CONNECTING -> "Connecting…"
-        state.connection.status == ConnectionStatus.ERROR -> "Connection error"
-        state.connection.status == ConnectionStatus.DEGRADED -> "Connection degraded"
-        state.connection.status == ConnectionStatus.DISCONNECTED -> "Disconnected"
-        session?.status == SessionStatus.ERROR -> "Session error"
-        else -> "Ready"
+        session?.status == SessionStatus.LOADING -> stringResource(R.string.status_loading_session)
+        state.connection.status == ConnectionStatus.CONNECTING -> stringResource(R.string.status_connecting)
+        state.connection.status == ConnectionStatus.ERROR -> stringResource(R.string.status_connection_error)
+        state.connection.status == ConnectionStatus.DEGRADED -> stringResource(R.string.status_connection_degraded)
+        state.connection.status == ConnectionStatus.DISCONNECTED -> stringResource(R.string.status_disconnected)
+        session?.status == SessionStatus.ERROR -> stringResource(R.string.status_session_error)
+        else -> return
     }
-    val statusColor = if (
-        state.connection.status == ConnectionStatus.ERROR ||
+    val isError = state.connection.status == ConnectionStatus.ERROR ||
         state.session?.status == SessionStatus.ERROR
-    ) tokens.colors.accentContainer else surface
+    val bannerBackground = if (isError) tokens.colors.errorContainer else surface
+    val bannerContent = if (isError) tokens.colors.onErrorContainer else tokens.colors.onSurface
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(HermesRadii.Medium))
-            .background(statusColor)
+            .background(bannerBackground)
             .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Medium))
-            .semantics { contentDescription = "Connection status: $text" }
+            .semantics { contentDescription = context.getString(R.string.banner_description, text) }
             .testTag("hermes-chat-connection-status")
             .padding(horizontal = HermesSpacing.Medium, vertical = HermesSpacing.Small),
     ) {
         BasicText(
             text = text,
-            style = TextStyle(color = tokens.colors.onSurface, fontSize = 14.sp),
+            style = TextStyle(color = bannerContent, fontSize = 14.sp),
         )
     }
 }
@@ -571,6 +601,7 @@ private fun Transcript(
     modifier: Modifier,
 ) {
     val tokens = LocalHermesTokens.current
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     LazyColumn(
@@ -589,7 +620,7 @@ private fun Transcript(
                     }
                 }
             }
-            .semantics { contentDescription = "Hermes chat messages" }
+            .semantics { contentDescription = stringResource(R.string.transcript_description) }
             .testTag("hermes-chat-messages"),
         contentPadding = PaddingValues(HermesSpacing.Medium),
         verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
@@ -597,11 +628,11 @@ private fun Transcript(
         if (state.messages.isEmpty()) {
             item(key = "empty-transcript") {
                 BasicText(
-                    text = "No messages yet.",
+                    text = stringResource(R.string.transcript_empty),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = HermesSpacing.ExtraLarge)
-                        .semantics { contentDescription = "No chat messages" },
+                        .semantics { contentDescription = stringResource(R.string.transcript_empty_description) },
                     style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 15.sp),
                 )
             }
@@ -618,6 +649,7 @@ private fun Transcript(
 @Composable
 private fun MessageBubble(message: MessageState) {
     val tokens = LocalHermesTokens.current
+    val context = LocalContext.current
     val isUser = message.role == MessageRole.USER
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -627,23 +659,26 @@ private fun MessageBubble(message: MessageState) {
             modifier = Modifier
                 .widthIn(max = 560.dp)
                 .semantics {
-                    contentDescription = "${roleLabel(message.role)} message"
+                    contentDescription = context.getString(
+                        R.string.message_role_description,
+                        message.role.roleLabel(),
+                    )
                 }
                 .testTag("hermes-chat-message-${message.id}")
                 .padding(HermesSpacing.Medium),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall)) {
                 BasicText(
-                    text = roleLabel(message.role),
+                    text = message.role.roleLabel(),
                     style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp),
                 )
                 BasicText(
                     text = message.text,
                     style = TextStyle(color = tokens.colors.onSurface, fontSize = 16.sp),
                 )
-                if (message.status.name != "COMPLETE") {
+                if (message.status != MessageStatus.COMPLETE) {
                     BasicText(
-                        text = message.status.name.lowercase(),
+                        text = message.status.statusLabel(),
                         style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp),
                     )
                 }
@@ -670,6 +705,7 @@ private fun Composer(
     onPickAttachment: () -> Unit,
 ) {
     val tokens = LocalHermesTokens.current
+    val context = LocalContext.current
     Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
         if (attachmentState.isNotEmpty()) {
             BoxWithConstraints {
@@ -681,12 +717,22 @@ private fun Composer(
                 ) {
                     items(attachmentState) { attachment ->
                         val name = attachment.filename.take(96).dropLastWhile { it.isHighSurrogate() }
-                        val reason = attachment.failureCode?.let { " (${it.take(64)})" }.orEmpty()
+                        val reason = attachment.failureCode?.let {
+                            context.getString(R.string.attachment_failure_format, it.take(64))
+                        }.orEmpty()
                         val size = if (attachment.status == ComposerAttachmentStatus.READY) {
-                            attachment.sizeBytes?.let { " ($it B)" }.orEmpty()
+                            attachment.sizeBytes?.let {
+                                context.getString(R.string.attachment_size_format, it)
+                            }.orEmpty()
                         } else ""
                         BasicText(
-                            text = "${attachment.status.name.lowercase()}$reason$size: $name",
+                            text = context.getString(
+                                R.string.attachment_row_format,
+                                attachment.status.attachmentStatusLabel(),
+                                reason,
+                                size,
+                                name,
+                            ),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.testTag("hermes-chat-attachment-${attachment.selectionId}"),
@@ -694,9 +740,15 @@ private fun Composer(
                         )
                         if (canRemove(attachment)) {
                             ActionButton(
-                                label = "Remove", description = "Remove attachment $name",
-                                tag = "hermes-chat-remove-${attachment.selectionId}", enabled = true,
-                                onClick = { onRemove(attachment) }, surface = surface,
+                                label = stringResource(R.string.composer_attachment_remove),
+                                description = context.getString(
+                                    R.string.composer_attachment_remove_description,
+                                    name,
+                                ),
+                                tag = "hermes-chat-remove-${attachment.selectionId}",
+                                enabled = true,
+                                onClick = { onRemove(attachment) },
+                                surface = surface,
                             )
                         }
                     }
@@ -721,7 +773,7 @@ private fun Composer(
         ) {
             ActionButton(
                 label = "📎",
-                description = "Add attachment",
+                description = stringResource(R.string.composer_attachment_description),
                 tag = "hermes-chat-attachment",
                 enabled = canPick,
                 onClick = onPickAttachment,
@@ -737,7 +789,7 @@ private fun Composer(
             ) {
                 if (draft.isEmpty()) {
                     BasicText(
-                        text = "Write a message…",
+                        text = stringResource(R.string.composer_hint),
                         style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 16.sp),
                     )
                 }
@@ -751,8 +803,8 @@ private fun Composer(
             }
             if (canStop) {
                 ActionButton(
-                    label = "Stop",
-                    description = "Stop response",
+                    label = stringResource(R.string.action_stop),
+                    description = stringResource(R.string.action_stop_description),
                     tag = "hermes-chat-stop",
                     enabled = canStop,
                     onClick = onStop,
@@ -760,8 +812,8 @@ private fun Composer(
                 )
             } else {
                 ActionButton(
-                    label = "Send",
-                    description = "Send message",
+                    label = stringResource(R.string.action_send),
+                    description = stringResource(R.string.action_send_description),
                     tag = "hermes-chat-send",
                     enabled = canSend,
                     onClick = onSend,
@@ -810,17 +862,39 @@ internal fun ActionButton(
     }
 }
 
-private fun connectionLabel(state: HermesUiState): String = when (state.connection.status) {
-    ConnectionStatus.CONNECTING -> "Connecting"
-    ConnectionStatus.CONNECTED -> "Connected"
-    ConnectionStatus.DEGRADED -> "Degraded"
-    ConnectionStatus.ERROR -> "Connection error"
-    ConnectionStatus.DISCONNECTED -> "Disconnected"
+@Composable
+private fun ConnectionStatus.connectionLabel(): String = when (this) {
+    ConnectionStatus.CONNECTING -> stringResource(R.string.status_label_connecting)
+    ConnectionStatus.CONNECTED -> stringResource(R.string.status_label_connected)
+    ConnectionStatus.DEGRADED -> stringResource(R.string.status_label_degraded)
+    ConnectionStatus.ERROR -> stringResource(R.string.status_label_error)
+    ConnectionStatus.DISCONNECTED -> stringResource(R.string.status_label_disconnected)
 }
 
-private fun roleLabel(role: MessageRole): String = when (role) {
-    MessageRole.USER -> "You"
-    MessageRole.ASSISTANT -> "Hermes"
-    MessageRole.SYSTEM -> "System"
-    MessageRole.TOOL -> "Tool"
+@Composable
+private fun MessageRole.roleLabel(): String = when (this) {
+    MessageRole.USER -> stringResource(R.string.role_user)
+    MessageRole.ASSISTANT -> stringResource(R.string.role_assistant)
+    MessageRole.SYSTEM -> stringResource(R.string.role_system)
+    MessageRole.TOOL -> stringResource(R.string.role_tool)
+}
+
+@Composable
+private fun MessageStatus.statusLabel(): String = when (this) {
+    MessageStatus.PENDING -> stringResource(R.string.message_status_pending)
+    MessageStatus.STREAMING -> stringResource(R.string.message_status_streaming)
+    MessageStatus.COMPLETE -> ""
+    MessageStatus.FAILED -> stringResource(R.string.message_status_failed)
+    MessageStatus.STOPPED -> stringResource(R.string.message_status_stopped)
+}
+
+@Composable
+private fun ComposerAttachmentStatus.attachmentStatusLabel(): String = when (this) {
+    ComposerAttachmentStatus.PREPARING -> stringResource(R.string.attachment_status_preparing)
+    ComposerAttachmentStatus.READY -> stringResource(R.string.attachment_status_ready)
+    ComposerAttachmentStatus.UPLOADING -> stringResource(R.string.attachment_status_uploading)
+    ComposerAttachmentStatus.CONFIRMED -> stringResource(R.string.attachment_status_confirmed)
+    ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed)
+    ComposerAttachmentStatus.UNCERTAIN -> stringResource(R.string.attachment_status_uncertain)
+    ComposerAttachmentStatus.UNSUPPORTED -> stringResource(R.string.attachment_status_unsupported)
 }

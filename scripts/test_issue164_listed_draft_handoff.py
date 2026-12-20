@@ -36,7 +36,7 @@ class ListedDraftHandoffTests(unittest.TestCase):
             self.assertNotIn(forbidden, recover)
         panel = source('ui/chat/HermesSessionActions.kt')
         self.assertIn('if (input.draftRecovery)', panel)
-        self.assertIn('copy', panel.split('if (input.draftRecovery)', 1)[1].split('when (', 1)[0])
+        self.assertIn('R.string.session_notice_draft_recovery', panel.split('if (input.draftRecovery)', 1)[1].split('when (', 1)[0])
 
     def test_production_connected_regressions(self):
         tests = (SRC / 'test' / PACKAGE / 'NativeSessionActionsTest.kt').read_text(encoding='utf-8')

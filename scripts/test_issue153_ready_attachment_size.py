@@ -16,8 +16,8 @@ ready = COORD.split("val ready = ComposerAttachmentState(", 1)[1].split(")", 1)[
 require(ready, "sizeBytes = envelope.identity.size", "prepared byte count")
 row = SHELL.split("items(attachmentState) { attachment ->", 1)[1].split("if (canRemove", 1)[0]
 for needle in ('val size = if (attachment.status == ComposerAttachmentStatus.READY)',
-               'attachment.sizeBytes?.let { " ($it B)" }.orEmpty()',
-               'text = "${attachment.status.name.lowercase()}$reason$size: $name",',
+               'R.string.attachment_size_format',
+               'R.string.attachment_row_format', 'attachment.status.attachmentStatusLabel()',
                'maxLines = 2', 'overflow = TextOverflow.Ellipsis'):
     require(row, needle, "ready attachment size and bounded filename")
 print("ISSUE153_STATIC_OK")

@@ -56,10 +56,10 @@ def main() -> int:
         raise AssertionError("Compose action boundary must not classify every UNSUPPORTED error as unsupported")
     for needle in (
         "HermesModelControls", "hermes-model-picker", "hermes-model-default", "hermes-thinking-",
-        "Provider unavailable: model controls are deferred.",
-        "Provider unavailable: model control was rejected.",
-        "Unsupported model control: the provider rejected this value.",
-        "Session changed: model control was not applied.", "supportedThinkingLengths",
+        "stringResource(R.string.model_error_deferred)",
+        "stringResource(R.string.model_error_provider_unavailable)",
+        "stringResource(R.string.model_error_unsupported)",
+        "stringResource(R.string.model_error_stale_session)", "supportedThinkingLengths",
         "tag = modelControlTag(option.ref)",
         "provider-length=",
     ):

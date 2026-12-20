@@ -27,7 +27,7 @@ class HermesChatShellLayoutContractTest {
     fun transcriptSourceKeepsEmptyAndMessageRows() {
         val source = shellSource()
 
-        assertTrue(source.contains("text = \"No messages yet.\""))
+        assertTrue(source.contains("text = stringResource(R.string.transcript_empty)"))
         assertTrue(source.contains("items = state.messages"))
         assertTrue(source.contains("MessageBubble(message = message)"))
     }
@@ -126,11 +126,58 @@ class HermesChatShellLayoutContractTest {
         val canvas = "Spacer(Modifier.matchParentSize().mochiBackdropSource(backdrop).background(colors.canvas))"
         assertTrue(source.contains(canvas))
         assertFalse(source.replace(canvas, "").contains(".mochiBackdropSource("))
-        assertTrue(source.indexOf(canvas) < source.indexOf("MochiGlassSurface("))
-        assertTrue(source.contains("MochiGlassSurface("))
-        assertTrue(source.contains("backdrop = backdrop"))
-        assertTrue(source.contains("LocalHermesReducedTransparency.current"))
-        assertTrue(source.contains("surfaceFor(reducedTransparency)"))
+        assertEquals("Exactly two glass bars (top header, bottom composer)", 2, source.windowed("MochiGlassSurface(").count { it == "MochiGlassSurface(" })
+        assertEquals(2, source.windowed("backdrop = backdrop").count { it == "backdrop = backdrop" })
+        assertTrue(source.contains("val solidBarBackground = if (reducedTransparency) surface else Color.Transparent"))
+        assertEquals(2, source.windowed(".background(solidBarBackground)").count { it == ".background(solidBarBackground)" })
+
+        val transcript = functionBody(source, "private fun Transcript(")
+        assertFalse("Transcript content layer must not be wrapped in a glass surface", transcript.contains("MochiGlassSurface"))
+    }
+
+    @Test
+    fun connectedReadyBannerReturnsBeforeRenderingStatusRow() {
+        val source = shellSource()
+        val banner = functionBody(source, "private fun StatusBanner(")
+
+        assertTrue(banner.contains("val ready = state.connection.status == ConnectionStatus.CONNECTED &&"))
+        assertTrue(banner.contains("if (ready) return"))
+        assertFalse("Connected-ready state must not keep a resident Ready banner literal", banner.contains("Ready"))
+    }
+
+    @Test
+    fun errorStatesUseSemanticErrorTokensNotAccent() {
+        val source = shellSource()
+        val banner = functionBody(source, "private fun StatusBanner(")
+
+        assertTrue(banner.contains("tokens.colors.errorContainer"))
+        assertTrue(banner.contains("tokens.colors.onErrorContainer"))
+        assertFalse(banner.contains("accentContainer"))
+        assertFalse(banner.contains("accent"))
+
+        val errorBoxStart = source.indexOf(".testTag(\"hermes-chat-error\")")
+        assertTrue(errorBoxStart >= 0)
+        val errorBox = source.substring(source.lastIndexOf("Box(", errorBoxStart), errorBoxStart + 200)
+        assertTrue(errorBox.contains("colors.errorContainer"))
+        assertTrue(errorBox.contains("colors.onErrorContainer"))
+        assertTrue(errorBox.contains("colors.error"))
+    }
+
+    @Test
+    fun enumLabelsResolveThroughResourcesInsteadOfNames() {
+        val source = shellSource()
+        for (signature in listOf(
+            "private fun ConnectionStatus.connectionLabel(): String",
+            "private fun MessageRole.roleLabel(): String",
+            "private fun MessageStatus.statusLabel(): String",
+            "private fun ComposerAttachmentStatus.attachmentStatusLabel(): String",
+        )) {
+            val body = functionBody(source, signature)
+            assertTrue("$signature must map every branch to a string resource", body.contains("R.string."))
+            assertFalse("$signature must not expose enum names to the UI", body.contains(".name"))
+        }
+        assertTrue(source.contains("message.status != MessageStatus.COMPLETE"))
+        assertFalse(source.contains("message.status.name"))
     }
 
     @Test
@@ -227,7 +274,7 @@ class HermesChatShellLayoutContractTest {
         assertNotNull("Missing compact attachment ActionButton", attachment)
         val attachmentCall = attachment!!
         assertEquals("\"📎\"", namedArgument(attachmentCall, "label")?.trim())
-        assertEquals("\"Add attachment\"", namedArgument(attachmentCall, "description")?.trim())
+        assertEquals("stringResource(R.string.composer_attachment_description)", namedArgument(attachmentCall, "description")?.trim())
         assertEquals("canPick", namedArgument(attachmentCall, "enabled")?.trim())
         assertEquals("onPickAttachment", namedArgument(attachmentCall, "onClick")?.trim())
         assertNull(
