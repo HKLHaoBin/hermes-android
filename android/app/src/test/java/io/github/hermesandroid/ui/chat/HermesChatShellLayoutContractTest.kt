@@ -264,15 +264,24 @@ class HermesChatShellLayoutContractTest {
         val clickableAnchor = header.indexOf(".clickable(onClick = onOpenSessionInfo)")
         assertTrue(titleStart >= 0)
         assertTrue(clickableAnchor > titleStart)
-        val titleModifierBlock = header.substring(titleStart, clickableAnchor)
-        assertTrue("title must reserve remaining width without forcing fill", titleModifierBlock.contains("Modifier.weight(1f, fill = false)"))
+        val titleStyleStart = header.indexOf("style =", titleStart)
+        assertTrue(titleStyleStart > clickableAnchor)
+        val titleBlock = header.substring(titleStart, titleStyleStart)
+        val titleModifierBlock = normalized(header.substring(titleStart, clickableAnchor))
+        assertTrue("title must reserve remaining width without forcing fill", titleModifierBlock.contains("Modifier.weight(1f,fill=false)"))
+        assertTrue("long title must truncate with an ellipsis instead of widening the row", titleBlock.contains("overflow = TextOverflow.Ellipsis"))
         assertTrue("readiness marker keeps a fixed 8.dp slot", header.contains("Box(modifier = Modifier.size(8.dp))"))
+        val markerLine = header.lines().firstOrNull { it.contains("Box(modifier = Modifier.size(8.dp))") }
+        assertNotNull("fixed 8.dp marker placeholder must exist", markerLine)
+        assertFalse("fixed marker must not carry a weight that lets it shrink", markerLine!!.contains("weight("))
 
         // Abnormal states still mount no connected description on the placeholder.
         val connectedBranchStart = header.indexOf("if (connected) {")
         assertTrue(connectedBranchStart >= 0)
         val connectedBranchEnd = header.indexOf("\n                }", connectedBranchStart)
         assertTrue(connectedBranchEnd > connectedBranchStart)
+        val connectedBranch = header.substring(connectedBranchStart, connectedBranchEnd)
+        assertTrue("connected accent circle must remain mounted inside the branch", connectedBranch.contains(".background(tokens.colors.accent, CircleShape)"))
         val headerOutsideBranch = header.substring(0, connectedBranchStart) + header.substring(connectedBranchEnd)
         assertFalse("placeholder must not carry the connected description", headerOutsideBranch.contains("contentDescription = connectedDescription"))
     }
