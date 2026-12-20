@@ -108,22 +108,22 @@ internal enum class SidebarValueState {
  * for the test tag; [labelRes] resolves the localized fixed label in the
  * composable layer. [value] keeps dynamic data verbatim (model ids, paths,
  * filenames, raw provider errors); only the fixed label and status wording are
- * localized.
+ * localized. [label] is the already-localized label attached by the composable
+ * host; it defaults to an empty string in the pure projection so the generated
+ * [copy] can replace it with the resolved display text.
  */
 internal data class SessionInfoSidebarRow(
     val rowKey: String,
     val labelRes: Int,
     val value: String,
     val state: SidebarValueState,
+    val label: String = "",
 ) {
     /**
      * Localized accessibility label for the row. The label itself is resolved by
      * the composable host; this plain holder stores the stable key and the
      * already-localized label so semantics lambda bodies never call resource APIs.
      */
-    var label: String = ""
-        internal set
-
     val semanticsLabel: String get() = "$label: $value"
 
     val testTag: String get() = "hermes-session-info-row-$rowKey"

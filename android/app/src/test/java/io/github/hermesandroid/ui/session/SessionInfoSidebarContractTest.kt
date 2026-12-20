@@ -58,6 +58,37 @@ class SessionInfoSidebarContractTest {
     }
 
     @Test
+    fun copiedLocalizedRowCarriesLabelValueSemanticsLabelAndStableTestTag() {
+        val projection = projectSessionInfoSidebar(
+            HermesUiState(
+                session = SessionState(SessionFence("copy", 1), title = "Work", status = SessionStatus.READY),
+                models = ModelInventoryState(
+                    currentModel = ModelRef("alpha", "provider-a"),
+                ),
+            ),
+        )
+        val source = row(projection, "current-model")
+
+        val localized = source.copy(label = "Current model", value = "provider-a/alpha")
+
+        // The pure projection row keeps its empty label; copy does not mutate the source.
+        assertTrue(source.label.isEmpty())
+        assertEquals("provider-a/alpha", source.value)
+
+        // Copy preserves the stable key, resource id, state, and derived test tag.
+        assertEquals(source.rowKey, localized.rowKey)
+        assertEquals(source.labelRes, localized.labelRes)
+        assertEquals(source.state, localized.state)
+        assertEquals(source.testTag, localized.testTag)
+        assertEquals("hermes-session-info-row-current-model", localized.testTag)
+
+        // Non-empty localized label and value combine into the semantics description.
+        assertEquals("Current model", localized.label)
+        assertEquals("provider-a/alpha", localized.value)
+        assertEquals("Current model: provider-a/alpha", localized.semanticsLabel)
+    }
+
+    @Test
     fun degradedConnectionRemainsDistinctFromError() {
         val projection = projectSessionInfoSidebar(
             HermesUiState(
