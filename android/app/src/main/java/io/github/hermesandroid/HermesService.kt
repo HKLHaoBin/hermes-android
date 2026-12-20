@@ -231,6 +231,9 @@ class HermesService : Service() {
         val installer = PayloadInstaller(this)
         var readyFile: File? = null
         try {
+            // A real retry can spend time opening the ledger before it ever touches the payload.
+            HermesRuntime.update { if (isWorkerActive()) it.forRuntimeLaunch() else it }
+            if (!isWorkerActive()) return
             val createdRuntimeJob = runtimeJobs.begin()
             if (!isWorkerActive()) {
                 runCatching { runtimeJobs.cancel() }
@@ -645,20 +648,17 @@ class HermesService : Service() {
         private var PROCESS_LIFECYCLE_COUNTER = 0L
         @Volatile private var ACTIVE_PROCESS_LIFECYCLE = 0L
 
-        fun recoverPersistedRuntimeJobs(context: Context) {
+        fun recoverPersistedRuntimeJobs(context: Context, autoStart: Boolean) {
             val app = context.applicationContext
             lifecycleCommands.execute {
                 if (activeService != null) return@execute
                 ProcUtil.sweep(PayloadInstaller(app).root.absolutePath)
-                runCatching {
+                val record = runCatching {
                     val jobs = RuntimeJobLedger(app)
                     jobs.recover()
-                    val record = jobs.latest()
-                    HermesRuntime.update {
-                        it.copy(phase = HermesRuntime.Phase.STOPPED, message = "运行时未运行", pid = 0,
-                            runtimeJobId = record?.jobId ?: "", runtimeJobState = record?.state?.value ?: "")
-                    }
-                }
+                    jobs.latest()
+                }.getOrNull()
+                HermesRuntime.update { it.afterRuntimeRecovery(autoStart, record) }
                 runCatching { AgentJobCoordinator.restoreAfterProcessStart(app) }
             }
         }
@@ -668,6 +668,23 @@ class HermesService : Service() {
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
         }
     }
+}
+
+/** A historical job cannot stop a pending cold launch or replace a later service decision. */
+internal fun HermesRuntime.Snapshot.afterRuntimeRecovery(autoStart: Boolean, record: JobRecord?): HermesRuntime.Snapshot {
+    if (phase != HermesRuntime.Phase.IDLE) return this
+    val recovered = copy(runtimeJobId = record?.jobId ?: "", runtimeJobState = record?.state?.value ?: "")
+    // Keep the initial checking state through service recovery, manifest inspection and cleanup.
+    return if (autoStart) recovered else recovered.copy(phase = HermesRuntime.Phase.STOPPED, message = "运行时未运行")
+}
+
+/** Only the active worker can supersede a prior terminal state. Preserve automatic restart diagnostics. */
+internal fun HermesRuntime.Snapshot.forRuntimeLaunch(): HermesRuntime.Snapshot {
+    if (phase != HermesRuntime.Phase.STOPPED && phase != HermesRuntime.Phase.ERROR) return this
+    return copy(
+        phase = HermesRuntime.Phase.STARTING, message = "正在检查 Hermes 运行环境…", progress = -1f, exitCode = null,
+        port = 0, token = "", webCookie = "", pid = 0, startedAt = 0L,
+    )
 }
 
 private fun java.lang.Process.isAliveCompat(): Boolean = try {

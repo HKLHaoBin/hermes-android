@@ -27,7 +27,7 @@ class ComposeActivityOwnerTest(unittest.TestCase):
         create = method("onCreate")
         self.assertLess(create.index("super.onCreate(savedInstanceState)"), create.index("chatView = ComposeView(this)"))
         self.assertIn("root = FrameLayout(this).apply { addView(chatView, -1, -1) addView(statusLabel, -1, -1) }", create)
-        self.assertLess(create.index("setContentView(root)"), create.index("HermesService.recoverPersistedRuntimeJobs(this)"))
+        self.assertLess(create.index("setContentView(root)"), create.index("HermesService.recoverPersistedRuntimeJobs(this, autoStart)"))
         self.assertLess(create.index("setContentView(root)"), create.index("HermesService.ACTION_START"))
         self.assertNotIn("WebView", create)
 

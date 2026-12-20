@@ -11,6 +11,37 @@ def source(name):
 
 
 class StartupFeedbackTest(unittest.TestCase):
+    def test_auto_start_and_recovery_use_one_decision_without_a_transient_stop(self):
+        activity = source("MainActivity.kt").split("override fun onCreate(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("val autoStart = Prefs.autoStart(this) HermesService.recoverPersistedRuntimeJobs(this, autoStart) "
+                      "if (autoStart) { HermesService.send(this, HermesService.ACTION_START)", " ".join(activity.split()))
+        service = source("HermesService.kt")
+        recovery = service.split("fun recoverPersistedRuntimeJobs(", 1)[1].split("fun send(", 1)[0]
+        self.assertLess(recovery.index("if (activeService != null) return@execute"), recovery.index("jobs.recover()"))
+        self.assertIn("HermesRuntime.update { it.afterRuntimeRecovery(autoStart, record) }", recovery)
+        self.assertNotIn("Phase.STOPPED", recovery)
+        projection = service.split("fun HermesRuntime.Snapshot.afterRuntimeRecovery(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("if (phase != HermesRuntime.Phase.IDLE) return this", projection)
+        self.assertIn("if (autoStart) recovered else recovered.copy(", projection)
+        self.assertIn("phase = HermesRuntime.Phase.STOPPED", projection)
+        self.assertNotIn("Phase.RUNNING", projection)
+
+    def test_only_a_live_worker_can_leave_a_previous_stop_or_failure_for_preparation(self):
+        run = source("HermesService.kt").split("private fun runRuntime()", 1)[1].split("runtimeJobs.begin()", 1)[0]
+        self.assertIn("HermesRuntime.update { if (isWorkerActive()) it.forRuntimeLaunch() else it }", run)
+        launch = source("HermesService.kt").split("fun HermesRuntime.Snapshot.forRuntimeLaunch()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("if (phase != HermesRuntime.Phase.STOPPED && phase != HermesRuntime.Phase.ERROR) return this", launch)
+        self.assertIn("phase = HermesRuntime.Phase.STARTING", launch)
+        self.assertIn("exitCode = null", launch)
+
+    def test_generic_failure_guidance_needs_no_notification_or_raw_diagnostics(self):
+        status = source("NativeChatConnection.kt").split("HermesRuntime.Phase.ERROR -> ChatStartupStatus(", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("notification", status.lower())
+        self.assertIn("Android Settings", status)
+        self.assertIn("reopen", status)
+        self.assertIn("Do not clear app data", status)
+        self.assertNotRegex(status, r"\$\{?message|->\s*message\b|\b(?:token|webCookie|payloadId|runtimeJobId)\b")
+
     def test_unadmitted_chat_has_an_accessible_fallback_not_an_editor(self):
         host = source("ui/chat/HermesChatHost.kt")
         connected = host.split("fun HermesConnectedChatHost(", 1)[1]

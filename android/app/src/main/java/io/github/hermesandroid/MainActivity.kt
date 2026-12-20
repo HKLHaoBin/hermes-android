@@ -151,8 +151,9 @@ class MainActivity : ComponentActivity() {
         requestNotificationPermission()
 
         HermesRuntime.addListener(runtimeListener)
-        HermesService.recoverPersistedRuntimeJobs(this)
-        if (Prefs.autoStart(this)) {
+        val autoStart = Prefs.autoStart(this)
+        HermesService.recoverPersistedRuntimeJobs(this, autoStart)
+        if (autoStart) {
             HermesService.send(this, HermesService.ACTION_START)
         }
         handleIntent(intent)

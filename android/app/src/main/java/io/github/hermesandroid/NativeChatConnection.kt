@@ -71,7 +71,8 @@ private fun HermesRuntime.Snapshot.chatStartupStatus(): ChatStartupStatus = when
                 "Hermes startup failed: not enough storage. Free up space and try again."
             message.startsWith("这个安装包没有内置") -> "Hermes startup failed: this app is missing its runtime."
             message == "runtime ledger admission failed" -> "Hermes startup failed: could not confirm the runtime job."
-            else -> "Hermes startup failed. Check the runtime notification for details."
+            else -> "Hermes startup failed. Check free storage in Android Settings, then close Hermes in Recents " +
+                "and reopen it to retry. Do not clear app data."
         },
     )
 }

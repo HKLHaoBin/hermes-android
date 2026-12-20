@@ -210,6 +210,67 @@ private class Harness(
 
 class NativeChatConnectionTest {
     @Test
+    fun coldRecoveryKeepsCheckingUntilInstallationButDisabledAutoStartStops() {
+        val initial = HermesRuntime.Snapshot(appVisible = true)
+        val harness = Harness(initial)
+        val connection = harness.connection
+        connection.start()
+        val checking = connection.startupStatus
+        val recovered = initial.afterRuntimeRecovery(autoStart = true, record = null)
+        assertEquals(HermesRuntime.Phase.IDLE, recovered.phase)
+        for (step in listOf(recovered, recovered.forRuntimeLaunch(), recovered.copy(runtimeJobId = "job", payloadId = "bundle"))) {
+            harness.runtime = step
+            connection.reconcile()
+            assertEquals(checking, connection.startupStatus)
+            assertNull(connection.stateHolder)
+        }
+        harness.runtime = initial.afterRuntimeRecovery(autoStart = false, record = null)
+        connection.reconcile()
+        assertTrue(connection.startupStatus.message.contains("not running"))
+        assertNull(connection.stateHolder)
+        assertTrue(harness.repositories.isEmpty())
+        connection.close()
+    }
+
+    @Test
+    fun recoveryCannotRewriteLaterPhasesAndOnlyFreshLaunchClearsPreviousExit() {
+        for (phase in HermesRuntime.Phase.values()) {
+            if (phase == HermesRuntime.Phase.IDLE) continue
+            val snapshot = admittedSnapshot().copy(phase = phase, exitCode = 9)
+            assertSame(snapshot, snapshot.afterRuntimeRecovery(autoStart = true, record = null))
+            assertSame(snapshot, snapshot.afterRuntimeRecovery(autoStart = false, record = null))
+            val launch = snapshot.forRuntimeLaunch()
+            if (phase == HermesRuntime.Phase.STOPPED || phase == HermesRuntime.Phase.ERROR) {
+                assertEquals(HermesRuntime.Phase.STARTING, launch.phase)
+                assertNull(launch.exitCode)
+                assertNull(NativeChatRuntimeIdentity.admit(launch))
+            } else {
+                assertSame(snapshot, launch)
+            }
+        }
+    }
+
+    @Test
+    fun genericStartupFailureOffersSafeGuidanceWithoutNotificationAccess() {
+        val failure = admittedSnapshot().copy(phase = HermesRuntime.Phase.ERROR)
+        val harness = Harness(failure)
+        harness.connection.start()
+        for (detail in listOf("", "无法启用新的运行环境", "failure /private/fixture-session ${failure.webCookie}")) {
+            harness.runtime = failure.copy(message = detail)
+            harness.connection.reconcile()
+            val text = harness.connection.startupStatus.message
+            assertTrue(text.contains("failed"))
+            assertTrue(text.contains("reopen"))
+            assertTrue(text.contains("Do not clear app data"))
+            assertFalse(text.contains("notification", ignoreCase = true))
+            assertFalse(text.contains("fixture-"))
+            assertFalse(text.contains("/private"))
+            assertNull(harness.connection.stateHolder)
+        }
+        harness.connection.close()
+    }
+
+    @Test
     fun startupFeedbackTracksTheLiveSnapshotUntilAdmissionAndAfterFailure() {
         val harness = Harness(HermesRuntime.Snapshot(), deferredMain = true)
         val connection = harness.connection
