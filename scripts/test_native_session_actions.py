@@ -39,6 +39,14 @@ class SessionActionsTests(unittest.TestCase):
         header = shell.split("private fun ChatHeader(", 1)[1].split("private fun StatusBanner", 1)[0]
         self.assertIn("if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)", header)
         self.assertIn("internal fun ActionButton(", shell)
+
+    def test_connection_label_hidden_for_idle_connected_session(self):
+        shell = source("ui/chat/HermesChatShell.kt")
+        header = shell.split("private fun ChatHeader(", 1)[1].split("private fun StatusBanner", 1)[0]
+        self.assertIn("connectionStatus: ConnectionStatus", header)
+        self.assertIn("if (connectionStatus != ConnectionStatus.CONNECTED)", header)
+        self.assertIn("contentDescription = connectionLabel", header)
+        self.assertIn("connectionStatus = state.connection.status", shell)
         entry = source("ui/chat/HermesSessionActions.kt")
         self.assertIn('ActionButton( label = "Sessions"', entry)
         self.assertIn("itemsIndexed(input.catalog.rows", entry)

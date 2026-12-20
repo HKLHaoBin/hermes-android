@@ -185,6 +185,7 @@ fun HermesChatShell(
         ChatHeader(
             title = session?.title?.takeIf { it.isNotBlank() } ?: "Hermes Chat",
             connectionLabel = connectionLabel(state),
+            connectionStatus = state.connection.status,
             surface = surface,
             onOpenSessionInfo = { sessionInfoOpen = true },
             onOpenConsole = onOpenConsole,
@@ -451,6 +452,7 @@ internal fun chatLayoutSpec(
 private fun ChatHeader(
     title: String,
     connectionLabel: String,
+    connectionStatus: ConnectionStatus,
     surface: Color,
     onOpenSessionInfo: () -> Unit,
     onOpenConsole: () -> Unit,
@@ -474,10 +476,13 @@ private fun ChatHeader(
                     .semantics { role = Role.Button },
                 style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
             )
-            BasicText(
-                text = connectionLabel,
-                style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 14.sp),
-            )
+            if (connectionStatus != ConnectionStatus.CONNECTED) {
+                BasicText(
+                    text = connectionLabel,
+                    modifier = Modifier.semantics { contentDescription = connectionLabel },
+                    style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 14.sp),
+                )
+            }
             if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)
         }
         ActionButton(
