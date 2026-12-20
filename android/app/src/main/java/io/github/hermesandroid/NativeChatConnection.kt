@@ -2,11 +2,15 @@ package io.github.hermesandroid
 
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import io.github.hermesandroid.ui.ConnectionState
 import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.HermesUiRepository
 import io.github.hermesandroid.ui.HermesUiState
 import io.github.hermesandroid.ui.InMemoryHermesUiRepository
+import io.github.hermesandroid.ui.chat.ChatStartupStatus
 import io.github.hermesandroid.ui.chat.HermesChatConnectionHost
 import io.github.hermesandroid.ui.chat.HermesChatStateHolder
 import io.github.hermesandroid.ui.chat.HermesModelControlPort
@@ -40,6 +44,38 @@ internal data class NativeChatRuntimeIdentity(
             )
         }
     }
+}
+
+/** Only for an unadmitted generation. Never forward arbitrary exception text or private paths. */
+private fun HermesRuntime.Snapshot.chatStartupStatus(): ChatStartupStatus = when (phase) {
+    HermesRuntime.Phase.IDLE -> ChatStartupStatus()
+    HermesRuntime.Phase.INSTALLING -> ChatStartupStatus(
+        message = when {
+            progress == 1f -> "Runtime installed. Preparing to start Hermes…"
+            message == "配置运行环境" -> "Configuring the local Hermes runtime…"
+            message == "切换运行环境" -> "Activating the local Hermes runtime…"
+            else -> "Installing the local Hermes runtime…"
+        },
+        installPercent = if (progress in 0f..1f) (progress * 100).toInt() else null,
+    )
+    HermesRuntime.Phase.STARTING -> ChatStartupStatus(
+        if (exitCode == null) "Starting Hermes…" else "Hermes exited (code $exitCode). Restarting…",
+    )
+    HermesRuntime.Phase.RUNNING -> ChatStartupStatus("Chat unavailable: the local runtime identity is incomplete.")
+    HermesRuntime.Phase.STOPPING -> ChatStartupStatus("Stopping Hermes…")
+    HermesRuntime.Phase.STOPPED -> ChatStartupStatus("Hermes is not running.")
+    HermesRuntime.Phase.ERROR -> ChatStartupStatus(
+        when {
+            exitCode != null -> "Hermes exited unexpectedly (code $exitCode)."
+            message.startsWith("存储空间不足") || "ENOSPC" in message ->
+                "Hermes startup failed: not enough storage. Use Android Settings to free up space outside Hermes. " +
+                    "Do not clear app data."
+            message.startsWith("这个安装包没有内置") -> "Hermes startup failed: this app is missing its runtime."
+            message == "runtime ledger admission failed" -> "Hermes startup failed: could not confirm the runtime job."
+            else -> "Hermes startup failed. Check free space in Android Settings. Do not clear app data. " +
+                "If you report this issue, include your Hermes and Android versions."
+        },
+    )
 }
 
 /** Injectable session-owner seam; production wraps the real NativeSessionActions. */
@@ -122,6 +158,9 @@ class NativeChatConnection internal constructor(
     override val stateHolder: HermesChatStateHolder?
         get() = if (closed) null else current?.holder
 
+    override var startupStatus by mutableStateOf(ChatStartupStatus())
+        private set
+
     /** Starts observing runtime changes. Coalesced callbacks always reconcile the live snapshot. */
     fun start() {
         requireMain()
@@ -139,6 +178,8 @@ class NativeChatConnection internal constructor(
         if (closed) return
         val snapshot = runtime()
         val identity = NativeChatRuntimeIdentity.admit(snapshot)
+        // Progress and failures change while there is still no holder to publish.
+        if (identity == null) startupStatus = snapshot.chatStartupStatus()
         val active = current
         if (active != null && identity != null && active.identity == identity) return
         if (active == null && identity == null) return

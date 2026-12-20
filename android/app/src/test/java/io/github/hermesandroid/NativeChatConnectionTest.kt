@@ -210,6 +210,190 @@ private class Harness(
 
 class NativeChatConnectionTest {
     @Test
+    fun notificationOnlyServiceReportsStoppedWithoutAutoStartOrWorker() {
+        val idle = HermesRuntime.Snapshot(appVisible = true, runtimeJobId = "previous", agentJobs = 1)
+        val harness = Harness(idle)
+        val connection = harness.connection
+        connection.start()
+        val checking = connection.startupStatus
+        for (control in listOf(HermesService.ACTION_CANCEL_JOB, HermesService.ACTION_PAUSE_JOB)) {
+            val owner = InitialRuntimeLaunch()
+            owner.record(control, "queued-not-due")
+            harness.runtime = owner.resolve(idle, autoStart = false, workerAlive = false)
+            connection.reconcile()
+            assertEquals(HermesRuntime.Phase.STOPPED, harness.runtime.phase)
+            assertEquals("previous", harness.runtime.runtimeJobId)
+            assertEquals(1, harness.runtime.agentJobs)
+            assertTrue(connection.startupStatus.message.contains("not running"))
+            assertNull(connection.stateHolder)
+            for (pending in listOf(
+                owner.resolve(idle, autoStart = true, workerAlive = false),
+                owner.resolve(idle, autoStart = false, workerAlive = true),
+            )) {
+                harness.runtime = pending
+                connection.reconcile()
+                assertSame(idle, pending)
+                assertEquals(checking, connection.startupStatus)
+                assertNull(connection.stateHolder)
+            }
+        }
+        assertTrue(harness.repositories.isEmpty())
+        connection.close()
+    }
+
+    @Test
+    fun queuedLaunchSurvivesLocalControlsButDoesNotLeakIntoTheNextService() {
+        val idle = HermesRuntime.Snapshot()
+        for (action in listOf(HermesService.ACTION_START, HermesService.ACTION_RESTART,
+            HermesService.ACTION_RUN_JOBS, HermesService.ACTION_RESUME_JOB)) {
+            val owner = InitialRuntimeLaunch()
+            owner.record(action, "job")
+            owner.record(HermesService.ACTION_CANCEL_JOB, "another-job")
+            assertSame(idle, owner.resolve(idle, autoStart = false, workerAlive = false))
+        }
+        val next = InitialRuntimeLaunch()
+        next.record(HermesService.ACTION_RESUME_JOB, null)
+        assertEquals(HermesRuntime.Phase.STOPPED, next.resolve(idle, autoStart = false, workerAlive = false).phase)
+        for (phase in HermesRuntime.Phase.values()) {
+            if (phase == HermesRuntime.Phase.IDLE) continue
+            val newer = admittedSnapshot().copy(phase = phase, message = "diagnostic", exitCode = 9)
+            assertSame(newer, next.resolve(newer, autoStart = false, workerAlive = false))
+        }
+    }
+
+    @Test
+    fun coldRecoveryKeepsCheckingUntilInstallationButDisabledAutoStartStops() {
+        val initial = HermesRuntime.Snapshot(appVisible = true)
+        val harness = Harness(initial)
+        val connection = harness.connection
+        connection.start()
+        val checking = connection.startupStatus
+        val recovered = initial.afterRuntimeRecovery(autoStart = true, record = null)
+        assertEquals(HermesRuntime.Phase.IDLE, recovered.phase)
+        for (step in listOf(recovered, recovered.forRuntimeLaunch(), recovered.copy(runtimeJobId = "job", payloadId = "bundle"))) {
+            harness.runtime = step
+            connection.reconcile()
+            assertEquals(checking, connection.startupStatus)
+            assertNull(connection.stateHolder)
+        }
+        harness.runtime = initial.afterRuntimeRecovery(autoStart = false, record = null)
+        connection.reconcile()
+        assertTrue(connection.startupStatus.message.contains("not running"))
+        assertNull(connection.stateHolder)
+        assertTrue(harness.repositories.isEmpty())
+        connection.close()
+    }
+
+    @Test
+    fun recoveryCannotRewriteLaterPhasesAndOnlyFreshLaunchClearsPreviousExit() {
+        for (phase in HermesRuntime.Phase.values()) {
+            if (phase == HermesRuntime.Phase.IDLE) continue
+            val snapshot = admittedSnapshot().copy(phase = phase, exitCode = 9)
+            assertSame(snapshot, snapshot.afterRuntimeRecovery(autoStart = true, record = null))
+            assertSame(snapshot, snapshot.afterRuntimeRecovery(autoStart = false, record = null))
+            val launch = snapshot.forRuntimeLaunch()
+            if (phase == HermesRuntime.Phase.STOPPED || phase == HermesRuntime.Phase.ERROR) {
+                assertEquals(HermesRuntime.Phase.STARTING, launch.phase)
+                assertNull(launch.exitCode)
+                assertNull(NativeChatRuntimeIdentity.admit(launch))
+            } else {
+                assertSame(snapshot, launch)
+            }
+        }
+    }
+
+    @Test
+    fun genericStartupFailureOffersSafeGuidanceWithoutNotificationAccess() {
+        val failure = admittedSnapshot().copy(phase = HermesRuntime.Phase.ERROR)
+        val harness = Harness(failure)
+        harness.connection.start()
+        for (detail in listOf("", "无法启用新的运行环境", "failure /private/fixture-session ${failure.webCookie}")) {
+            harness.runtime = failure.copy(message = detail)
+            harness.connection.reconcile()
+            val text = harness.connection.startupStatus.message
+            assertTrue(text.contains("failed"))
+            assertTrue(text.contains("Android Settings"))
+            assertTrue(text.contains("Hermes and Android versions"))
+            assertTrue(text.contains("Do not clear app data"))
+            assertFalse(text.contains("notification", ignoreCase = true))
+            assertFalse(text.contains("fixture-"))
+            assertFalse(text.contains("/private"))
+            assertNull(harness.connection.stateHolder)
+        }
+        harness.connection.close()
+    }
+
+    @Test
+    fun failedNotificationResumeDoesNotPromiseRetryWhenOpeningTheApp() {
+        val owner = InitialRuntimeLaunch()
+        owner.record(HermesService.ACTION_RESUME_JOB, "paused-job")
+        val harness = Harness(HermesRuntime.Snapshot())
+        harness.connection.start()
+        for (detail in listOf("无法启用新的运行环境", "ENOSPC", "存储空间不足")) {
+            val failure = HermesRuntime.Snapshot(phase = HermesRuntime.Phase.ERROR, message = detail)
+            for (autoStart in listOf(false, true)) {
+                harness.runtime = owner.resolve(failure, autoStart, workerAlive = false)
+                assertSame(failure, harness.runtime)
+                harness.connection.reconcile()
+                val text = harness.connection.startupStatus.message
+                assertTrue(text.contains("Android Settings"))
+                assertTrue(text.contains("Do not clear app data"))
+                assertFalse(Regex("reopen|retry|try again|notification", RegexOption.IGNORE_CASE).containsMatchIn(text))
+                assertNull(harness.connection.stateHolder)
+            }
+        }
+        assertTrue(harness.repositories.isEmpty())
+        harness.connection.close()
+    }
+
+    @Test
+    fun startupFeedbackTracksTheLiveSnapshotUntilAdmissionAndAfterFailure() {
+        val harness = Harness(HermesRuntime.Snapshot(), deferredMain = true)
+        val connection = harness.connection
+        connection.start()
+        val listener = requireNotNull(harness.runtimeListener)
+        fun publish(snapshot: HermesRuntime.Snapshot) {
+            harness.runtime = snapshot
+            listener(snapshot)
+            harness.runMain()
+        }
+
+        assertNull(connection.stateHolder)
+        assertTrue(connection.startupStatus.message.isNotBlank())
+        val installing = admittedSnapshot().copy(phase = HermesRuntime.Phase.INSTALLING, progress = 0.25f)
+        publish(installing)
+        assertEquals(25, connection.startupStatus.installPercent)
+        publish(installing.copy(progress = 0.75f))
+        assertEquals(75, connection.startupStatus.installPercent)
+        publish(installing.copy(progress = 1f))
+        assertNull(connection.stateHolder)
+        assertFalse(connection.startupStatus.message.contains("Ready", ignoreCase = true))
+        publish(installing.copy(phase = HermesRuntime.Phase.STARTING))
+        assertNull(connection.startupStatus.installPercent)
+        assertTrue(connection.startupStatus.message.contains("Starting"))
+        publish(admittedSnapshot().copy(pid = 0))
+        assertNull(connection.stateHolder)
+        assertTrue(connection.startupStatus.message.contains("unavailable"))
+        assertTrue(harness.repositories.isEmpty())
+
+        publish(admittedSnapshot())
+        assertNotNull(connection.stateHolder)
+        assertNull(harness.holder().state.session)
+        val failed = installing.copy(phase = HermesRuntime.Phase.ERROR, message = "ENOSPC: /private/fixture-session")
+        listener(installing) // Stale queued progress must not replace the live error.
+        publish(failed)
+        assertNull(connection.stateHolder)
+        assertNull(connection.startupStatus.installPercent)
+        assertTrue(connection.startupStatus.message.contains("storage"))
+        assertFalse(connection.startupStatus.message.contains("fixture-"))
+        publish(failed.copy(message = ""))
+        assertTrue(connection.startupStatus.message.contains("failed"))
+        publish(failed.copy(phase = HermesRuntime.Phase.STOPPED))
+        assertTrue(connection.startupStatus.message.contains("not running"))
+        connection.close()
+    }
+
+    @Test
     fun rejectedCompletionPostRecoversOnlyOnMainWithoutReplay() {
         val harness = Harness(admittedSnapshot(), realSessions = true, deferredMain = true, rejectTurn = true, rejectPost = true)
         harness.connection.start()

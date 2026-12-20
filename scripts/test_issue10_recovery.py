@@ -769,11 +769,15 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn("runCatching { runtimeJobs.cancelOutstanding()", stop)
 
     def test_activity_recovery_entry_point_exists_and_skips_live_service_ownership(self):
-        self.assertIn("HermesService.recoverPersistedRuntimeJobs(this)", ACTIVITY)
-        self.assertIn("fun recoverPersistedRuntimeJobs(context: Context)", SERVICE)
-        recovery = SERVICE[SERVICE.index("fun recoverPersistedRuntimeJobs(context: Context)"):]
+        self.assertIn("HermesService.recoverPersistedRuntimeJobs(this, autoStart)", ACTIVITY)
+        signature = "fun recoverPersistedRuntimeJobs(context: Context, autoStart: Boolean)"
+        self.assertIn(signature, SERVICE)
+        recovery = SERVICE[SERVICE.index(signature):]
         self.assertIn("lifecycleCommands.execute", recovery)
-        self.assertIn("if (activeService != null) return@execute", recovery)
+        owner = recovery[:recovery.index("ProcUtil.sweep")]
+        self.assertIn("val owner = activeService", owner)
+        self.assertLess(owner.index("if (owner != null)"), owner.index("return@execute"))
+        self.assertNotRegex(owner, r"RuntimeJobLedger|jobs\.recover\(|restoreAfterProcessStart")
         self.assertLess(recovery.index("ProcUtil.sweep"), recovery.index("jobs.recover()"))
         self.assertIn("jobs.latest()", recovery)
         self.assertIn("runtimeJobState = record?.state?.value", recovery)

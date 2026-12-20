@@ -54,8 +54,10 @@ import io.github.hermesandroid.ui.theme.HermesTheme
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var root: FrameLayout
     private lateinit var chatView: ComposeView
     private lateinit var web: WebView
+    private var activityResumed = false
     @Volatile private var loadedPort = 0
     @Volatile private var loadedShellPort = 0
     private var loadedStart = 0L
@@ -98,18 +100,15 @@ class MainActivity : ComponentActivity() {
         override val onBackPressedDispatcher = OnBackPressedDispatcher { moveTaskToBack(true) }
     }
 
-    private val runtimeListener: (HermesRuntime.Snapshot) -> Unit = { s ->
+    private val runtimeListener: (HermesRuntime.Snapshot) -> Unit = {
         runOnUiThread {
-            if (!isFinishing && !isDestroyed) renderRuntime(HermesRuntime.snapshot)
+            if (!isFinishing && !isDestroyed) renderRuntime()
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AgentJobCoordinator.initialize(this)
         NativeComposerDraftStore.install(this)
-        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
         val connection = NativeChatConnection.bind().also { it.start() }
         chatConnection = connection
@@ -127,21 +126,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        web = WebView(this)
-        web.setBackgroundColor(Color.parseColor("#F5F4EF"))
         statusLabel = android.widget.TextView(this).apply {
             gravity = android.view.Gravity.CENTER
             textSize = STATUS_TEXT_SIZE_SP
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setPadding(24, 24, 24, 24)
             visibility = View.GONE
         }
         // Compose rescales in place with the live chat connection. Re-resolve the platform label's sp too.
         addOnConfigurationChangedListener { statusLabel.textSize = STATUS_TEXT_SIZE_SP }
-        setContentView(FrameLayout(this).apply {
+        root = FrameLayout(this).apply {
             addView(chatView, -1, -1)
-            addView(web, -1, -1)
             addView(statusLabel, -1, -1)
-        })
+        }
+        setContentView(root)
         showChatRoute()
         onBackPressedDispatcher.addCallback(this) {
             if (consoleVisible) {
@@ -152,6 +150,21 @@ class MainActivity : ComponentActivity() {
         }
         requestNotificationPermission()
 
+        HermesRuntime.addListener(runtimeListener)
+        val autoStart = Prefs.autoStart(this)
+        HermesService.recoverPersistedRuntimeJobs(this, autoStart)
+        if (autoStart) {
+            HermesService.send(this, HermesService.ACTION_START)
+        }
+        handleIntent(intent)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConsoleWebView() {
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+        web = WebView(this)
+        web.setBackgroundColor(Color.parseColor("#F5F4EF"))
+        web.visibility = View.GONE
         with(web.settings) {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -286,15 +299,7 @@ class MainActivity : ComponentActivity() {
         }
 
         web.setDownloadListener { url, _, _, _, _ -> openExternal(Uri.parse(url)) }
-
-
-        HermesRuntime.addListener(runtimeListener)
-        HermesService.recoverPersistedRuntimeJobs(this)
-        if (Prefs.autoStart(this)) {
-            HermesService.send(this, HermesService.ACTION_START)
-        }
-        handleIntent(intent)
-        renderRuntime(HermesRuntime.snapshot)
+        root.addView(web, root.indexOfChild(statusLabel), FrameLayout.LayoutParams(-1, -1))
     }
 
     private val nativeMessageListener = object : WebViewCompat.WebMessageListener {
@@ -482,7 +487,7 @@ class MainActivity : ComponentActivity() {
     private fun showChatRoute() {
         consoleVisible = false
         chatView.visibility = View.VISIBLE
-        web.visibility = View.GONE
+        if (::web.isInitialized) web.visibility = View.GONE
         statusLabel.visibility = View.GONE
     }
 
@@ -490,7 +495,7 @@ class MainActivity : ComponentActivity() {
         consoleVisible = true
         chatView.visibility = View.GONE
         val snapshot = HermesRuntime.snapshot
-        if (snapshot.phase == HermesRuntime.Phase.RUNNING &&
+        if (::web.isInitialized && snapshot.phase == HermesRuntime.Phase.RUNNING &&
             cookieInstalled && loadedStart == snapshot.startedAt && loadedPort == snapshot.port
         ) {
             statusLabel.visibility = View.GONE
@@ -498,8 +503,8 @@ class MainActivity : ComponentActivity() {
             openOfficialConsole()
         } else {
             statusLabel.visibility = View.VISIBLE
-            web.visibility = View.INVISIBLE
-            renderRuntime(snapshot)
+            if (::web.isInitialized) web.visibility = View.INVISIBLE
+            renderRuntime()
         }
     }
 
@@ -514,7 +519,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun renderRuntime(s: HermesRuntime.Snapshot) {
+    private fun renderRuntime() {
+        // The native host handles preparation. The console cannot authenticate before this gate.
+        if (!::web.isInitialized) {
+            if (!activityResumed) return
+            val initial = HermesRuntime.snapshot
+            if (initial.phase != HermesRuntime.Phase.RUNNING || initial.webCookie.isEmpty()) {
+                if (consoleVisible) statusLabel.text = initial.message.ifBlank { "正在准备手机端 Hermes…" }
+                return
+            }
+            createConsoleWebView()
+        }
+        // Provider startup can be slow; authenticate only against the current generation.
+        val s = HermesRuntime.snapshot
         if (s.port != loadedPort || s.startedAt != loadedStart ||
             s.phase != HermesRuntime.Phase.RUNNING || s.webCookie.isEmpty()) cookieInstalled = false
         if (s.phase != HermesRuntime.Phase.RUNNING || s.webCookie.isEmpty()) {
@@ -532,6 +549,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (loadedPort == s.port && loadedStart == s.startedAt) return
+        statusLabel.text = "正在连接 Hermes 控制台…"
         authenticatedPageReady = false
         shellPageReady = false
         finishFileChooser(null)
@@ -618,6 +636,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleConsoleBack() {
+        if (!::web.isInitialized) {
+            showChatRoute()
+            return
+        }
         web.evaluateJavascript("(window.hermesBack && window.hermesBack()) ? 'handled' : ''") { result ->
             if (!consoleVisible || isFinishing || isDestroyed) return@evaluateJavascript
             if (result?.contains("handled") == true) return@evaluateJavascript
@@ -738,12 +760,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        if (!::web.isInitialized) {
+            renderRuntime()
+            return
+        }
         web.onResume()
         web.evaluateJavascript("window.hermesResume && window.hermesResume()", null)
     }
 
     override fun onPause() {
-        web.onPause()
+        activityResumed = false
+        if (::web.isInitialized) web.onPause()
         super.onPause()
     }
 
@@ -758,7 +786,7 @@ class MainActivity : ComponentActivity() {
         finishFileChooser(null)
         mainHandler.removeCallbacksAndMessages(null)
         fileReader.shutdownNow()
-        web.destroy()
+        if (::web.isInitialized) web.destroy()
         super.onDestroy()
     }
 
