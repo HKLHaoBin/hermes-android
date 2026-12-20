@@ -6,12 +6,42 @@ import unittest
 CHAT = Path(__file__).resolve().parents[1] / 'android/app/src/main/java/io/github/hermesandroid/ui/chat'
 
 
+def expanded_block(controls: str):
+    guard = 'if (expanded && controlsAvailable) {'
+    open_index = controls.index(guard) + len(guard)
+    depth = 1
+    i = open_index
+    in_string = False
+    escaped = False
+    while depth > 0:
+        char = controls[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+        else:
+            if char == '"':
+                in_string = True
+            elif char == '{':
+                depth += 1
+            elif char == '}':
+                depth -= 1
+        i += 1
+    return controls[:open_index - len(guard)], controls[open_index:i]
+
+
 class ModelPickerLayout(unittest.TestCase):
     def test_only_expanded_inventory_scrolls_with_a_finite_outer_cap(self):
         controls = (CHAT / 'HermesModelControls.kt').read_text(encoding='utf-8')
-        header, expanded = controls.split('if (expanded && controlsAvailable) {')
+        header, expanded = expanded_block(controls)
         viewport, options = expanded.split('state.models.availableModels.forEach { option ->')
         self.assertNotIn('.verticalScroll(', header)
+        self.assertIn('tag = "hermes-model-default"', expanded)
+        self.assertIn('hermes-thinking-', expanded)
+        self.assertNotIn('tag = "hermes-model-default"', header)
         self.assertRegex(viewport, r'^\s*Column\(\s*modifier = Modifier')
         cap = re.search(r'\.heightIn\(max = (\d+)\.dp\)', viewport)
         if cap is None:

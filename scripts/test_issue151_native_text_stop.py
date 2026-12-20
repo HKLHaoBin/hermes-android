@@ -69,5 +69,17 @@ class NativeTextStop(unittest.TestCase):
         self.assertIn("active = null stop = null cancel = null stopTicket?.let { queue.value.invalidate(it) }", sender)
 
 
+    def test_send_and_stop_share_one_mutually_exclusive_primary_slot(self):
+        shell = source("ui/chat/HermesChatShell")
+        composer = shell.split("private fun Composer(", 1)[1]
+        branch = composer[composer.index("if (canStop) {"):]
+        self.assertIn("} else {", branch)
+        stop_tag = branch.index('tag = "hermes-chat-stop"')
+        else_idx = branch.index("} else {")
+        send_tag = branch.index('tag = "hermes-chat-send"')
+        self.assertLess(stop_tag, else_idx)
+        self.assertLess(else_idx, send_tag)
+
+
 if __name__ == "__main__":
     unittest.main()

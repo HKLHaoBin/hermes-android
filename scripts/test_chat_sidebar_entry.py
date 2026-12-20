@@ -37,7 +37,10 @@ class ChatSidebarEntryTests(unittest.TestCase):
                 self.assertEqual(len(buttons), 1)
                 self.assertIn(f'description = "{description}"', buttons[0])
                 self.assertIn("enabled = true", buttons[0])
-                self.assertIn(f"onClick = {callback},", buttons[0])
+                self.assertIn(
+                    f"onClick = {{ menuOpen = false {callback}() }},",
+                    buttons[0],
+                )
 
     def test_same_snapshot_and_session_scoped_close(self) -> None:
         self.assertIn("var sessionInfoOpen by remember(state.sessionFence) { mutableStateOf(false) }", self.root)
