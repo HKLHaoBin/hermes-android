@@ -101,6 +101,8 @@ internal enum class SidebarValueState {
     UNAVAILABLE,
     DEGRADED,
     ERROR,
+    CONNECTING,
+    DISCONNECTED,
 }
 
 /**
@@ -154,6 +156,7 @@ internal fun projectSessionInfoSidebar(state: HermesUiState): SessionInfoSidebar
         SidebarValueState.UNAVAILABLE -> SidebarRowValue.NoSession
         SidebarValueState.UNKNOWN -> SidebarRowValue.StateOnly
         SidebarValueState.DEGRADED -> SidebarRowValue.StateOnly
+        SidebarValueState.CONNECTING, SidebarValueState.DISCONNECTED -> SidebarRowValue.StateOnly
         SidebarValueState.AVAILABLE -> SidebarRowValue.SessionTitle(session?.title?.takeIf { it.isNotBlank() })
     }
     val connectionRow = connectionRow(state.connection.status, state.connection.error)
@@ -200,11 +203,11 @@ private sealed class SidebarRowValue {
 
 private fun connectionRow(status: ConnectionStatus, error: String?): SessionInfoSidebarRow {
     val state = when (status) {
-        ConnectionStatus.CONNECTING -> SidebarValueState.LOADING
+        ConnectionStatus.CONNECTING -> SidebarValueState.CONNECTING
         ConnectionStatus.CONNECTED -> SidebarValueState.AVAILABLE
         ConnectionStatus.DEGRADED -> SidebarValueState.DEGRADED
         ConnectionStatus.ERROR -> SidebarValueState.ERROR
-        ConnectionStatus.DISCONNECTED -> SidebarValueState.UNAVAILABLE
+        ConnectionStatus.DISCONNECTED -> SidebarValueState.DISCONNECTED
     }
     val errorRaw = error?.takeIf { it.isNotBlank() }
     return SessionInfoSidebarRow(
@@ -473,6 +476,8 @@ private fun localizedRowValue(row: SessionInfoSidebarRow, rawValue: String): Str
     SidebarValueState.UNAVAILABLE -> stringResource(R.string.sidebar_state_unavailable)
     SidebarValueState.ERROR -> rawValue.ifBlank { stringResource(R.string.sidebar_state_error) }
     SidebarValueState.DEGRADED -> stringResource(R.string.sidebar_state_degraded)
+    SidebarValueState.CONNECTING -> stringResource(R.string.status_label_connecting)
+    SidebarValueState.DISCONNECTED -> stringResource(R.string.status_label_disconnected)
     SidebarValueState.AVAILABLE -> when (row.rowKey) {
         "session" -> rawValue.ifBlank { stringResource(R.string.sidebar_session_untitled) }
         "connection" -> localizedConnectionValue(rawValue)

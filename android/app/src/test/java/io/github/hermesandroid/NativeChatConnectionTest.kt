@@ -16,6 +16,7 @@ import io.github.hermesandroid.ui.SessionReadSnapshot
 import io.github.hermesandroid.ui.SessionReadSucceeded
 import io.github.hermesandroid.ui.SessionState
 import io.github.hermesandroid.ui.SessionStatus
+import io.github.hermesandroid.ui.chat.ChatStartupStatus
 import io.github.hermesandroid.ui.chat.HermesChatActionDispatcher
 import io.github.hermesandroid.ui.chat.HermesChatActionResult
 import io.github.hermesandroid.ui.chat.HermesChatStateHolder
@@ -359,7 +360,8 @@ class NativeChatConnectionTest {
         }
 
         assertNull(connection.stateHolder)
-        assertTrue(connection.startupStatus.message.isNotBlank())
+        val startupMessage = connection.startupStatus.message
+        assertTrue(startupMessage == null || startupMessage.isNotBlank())
         val installing = admittedSnapshot().copy(phase = HermesRuntime.Phase.INSTALLING, progress = 0.25f)
         publish(installing)
         assertEquals(25, connection.startupStatus.installPercent)
@@ -391,6 +393,15 @@ class NativeChatConnectionTest {
         publish(failed.copy(phase = HermesRuntime.Phase.STOPPED))
         assertTrue(connection.startupStatus.message.contains("not running"))
         connection.close()
+    }
+
+    @Test
+    fun defaultStartupPromptIsUnsetAndResolvesToLocalizedResourceWhileCustomMessageIsKept() {
+        // Null means the composable resolves the default localized prompt; a non-blank
+        // caller-supplied dynamic message is preserved verbatim and never translated.
+        assertNull(ChatStartupStatus().message)
+        assertEquals("Custom installer notice", ChatStartupStatus(message = "Custom installer notice").message)
+        assertEquals(25, ChatStartupStatus(message = "Installing…", installPercent = 25).installPercent)
     }
 
     @Test

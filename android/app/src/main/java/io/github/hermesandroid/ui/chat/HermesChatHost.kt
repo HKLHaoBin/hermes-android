@@ -103,9 +103,11 @@ interface HermesChatStateHolder {
     val sessionActions: HermesSessionActions? get() = null
 }
 
-/** Display-only feedback. Installation progress is not chat or session readiness. */
+/** Display-only feedback. Installation progress is not chat or session readiness.
+ *  A null [message] means "resolve the default localized prompt"; a non-blank
+ *  caller-supplied message is preserved verbatim as dynamic business text. */
 data class ChatStartupStatus(
-    val message: String = "Checking the local Hermes runtime…",
+    val message: String? = null,
     val installPercent: Int? = null,
 )
 
@@ -330,7 +332,7 @@ private fun ChatStartupNotice(status: ChatStartupStatus) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         BasicText(
-            text = status.message.ifBlank { stringResource(R.string.startup_checking_runtime) },
+            text = status.message?.takeIf { it.isNotBlank() } ?: stringResource(R.string.startup_checking_runtime),
             style = TextStyle(color = colors.onCanvas, fontSize = 16.sp),
             modifier = Modifier.testTag("hermes-chat-startup").semantics { liveRegion = LiveRegionMode.Polite },
         )

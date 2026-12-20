@@ -79,6 +79,19 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
             connection,
             r"ConnectionStatus\.DEGRADED\s*->\s*SidebarValueState\.DEGRADED",
         )
+        # Connecting and disconnected keep their own connection states instead of
+        # collapsing into generic loading/unavailable wording.
+        self.assertRegex(
+            connection,
+            r"ConnectionStatus\.CONNECTING\s*->\s*SidebarValueState\.CONNECTING",
+        )
+        self.assertRegex(
+            connection,
+            r"ConnectionStatus\.DISCONNECTED\s*->\s*SidebarValueState\.DISCONNECTED",
+        )
+        localized = self.sidebar[self.sidebar.index("private fun localizedRowValue"):]
+        self.assertIn("SidebarValueState.CONNECTING -> stringResource(R.string.status_label_connecting)", localized)
+        self.assertIn("SidebarValueState.DISCONNECTED -> stringResource(R.string.status_label_disconnected)", localized)
         # Abnormal wording resolves through string resources in the composable layer;
         # the projection keeps the state enum and the raw provider error verbatim.
         self.assertIn("R.string.sidebar_row_connection", connection)

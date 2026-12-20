@@ -28,7 +28,7 @@ class SessionInfoSidebarContractTest {
         // wording is attached by the composable host. Assertions target the row
         // key, state, and dynamic payload rather than the English display label.
         assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "session").state)
-        assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "connection").state)
+        assertEquals(SidebarValueState.DISCONNECTED, row(projection, "connection").state)
         assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "context-usage").state)
         assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "workspace").state)
         assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "terminal").state)
@@ -98,6 +98,35 @@ class SessionInfoSidebarContractTest {
         )
 
         assertEquals(SidebarValueState.DEGRADED, row(projection, "connection").state)
+    }
+
+    @Test
+    fun connectingAndDisconnectedKeepDistinctConnectionStates() {
+        val connecting = projectSessionInfoSidebar(
+            HermesUiState(
+                connection = ConnectionState(ConnectionStatus.CONNECTING),
+                session = SessionState(SessionFence("connecting", 0), status = SessionStatus.READY),
+            ),
+        )
+        assertEquals(SidebarValueState.CONNECTING, row(connecting, "connection").state)
+
+        val disconnected = projectSessionInfoSidebar(
+            HermesUiState(
+                connection = ConnectionState(ConnectionStatus.DISCONNECTED),
+                session = SessionState(SessionFence("disconnected", 0), status = SessionStatus.READY),
+            ),
+        )
+        assertEquals(SidebarValueState.DISCONNECTED, row(disconnected, "connection").state)
+
+        // The error row keeps the provider error verbatim instead of a generic state label.
+        val errored = projectSessionInfoSidebar(
+            HermesUiState(
+                connection = ConnectionState(ConnectionStatus.ERROR, error = "connection refused detail"),
+                session = SessionState(SessionFence("errored", 0), status = SessionStatus.READY),
+            ),
+        )
+        assertEquals(SidebarValueState.ERROR, row(errored, "connection").state)
+        assertEquals("connection refused detail", row(errored, "connection").value)
     }
 
     @Test

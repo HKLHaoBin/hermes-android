@@ -127,17 +127,56 @@ def transcript_has_no_glass(source: str) -> bool:
     return "MochiGlassSurface(" not in body
 
 
+def glass_surface_spans(source: str) -> list[tuple[int, int]]:
+    """Matched (call_start, block_end) spans for each MochiGlassSurface call and its
+    trailing lambda body. Parentheses and braces are paired for real: substring
+    order alone cannot tell whether a sibling call sits inside an ancestor glass
+    block that closes after it."""
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    while True:
+        match = re.search(r"MochiGlassSurface\s*\(", source[cursor:])
+        if not match:
+            break
+        call_start = cursor + match.start()
+        paren_open = cursor + match.end() - 1
+        paren_body = balanced_block(source, paren_open, "(", ")")
+        paren_close = paren_open + len(paren_body) + 1
+        after_paren = source[paren_close + 1:]
+        lambda_match = re.match(r"\s*\{", after_paren)
+        if lambda_match:
+            brace_open = paren_close + 1 + lambda_match.end() - 1
+            brace_body = balanced_block(source, brace_open, "{", "}")
+            block_end = brace_open + len(brace_body) + 1
+        else:
+            block_end = paren_close
+        spans.append((call_start, block_end))
+        cursor = block_end
+    return spans
+
+
+def transcript_outside_glass(source: str) -> bool:
+    region_start = source.index("val chatContent:") if "val chatContent:" in source else 0
+    region_end = (source.index("HermesSessionInfoSidebarHost(")
+                  if "HermesSessionInfoSidebarHost(" in source else len(source))
+    region = source[region_start:region_end]
+    spans = glass_surface_spans(region)
+    if len(spans) != 2:
+        return False
+    transcript_call = region.index("Transcript(")
+    # The transcript must not fall inside either matched glass wrapper, including
+    # an ancestor glass block whose closing brace sits after the transcript call.
+    if any(start <= transcript_call <= end for start, end in spans):
+        return False
+    composer_call = region.index("Composer(", spans[1][0])
+    return spans[0][0] < transcript_call < spans[1][0] < composer_call
+
+
 def check_transcript_not_glass_wrapped() -> None:
     if not transcript_has_no_glass(SHELL):
         fail("transcript glass hierarchy", "Transcript body contains a MochiGlassSurface")
-    # Glass consumers must appear around header and composer, never around transcript.
-    region = SHELL[SHELL.index("val chatContent:"):SHELL.index("HermesSessionInfoSidebarHost(")]
-    header_glass = region.index("MochiGlassSurface(")
-    transcript_call = region.index("Transcript(")
-    composer_glass = region.index("MochiGlassSurface(", header_glass + 1)
-    composer_call = region.index("Composer(", composer_glass)
-    if not (header_glass < transcript_call < composer_glass < composer_call):
-        fail("glass order", "glass surfaces must bracket header and composer, not transcript")
+    if not transcript_outside_glass(SHELL):
+        fail("glass hierarchy", "Transcript call must render outside both glass surface blocks")
     if SHELL.count("MochiGlassSurface(") != 2:
         fail("glass count", "expected exactly header + composer glass surfaces")
 
@@ -464,6 +503,52 @@ def counterexamples() -> None:
         pass
     if internal_name_in_literal(bad_sidebar_label) is not False:
         fail("counterexample 10b", "internal-name detector flagged a benign sidebar row literal")
+
+    # Ancestor-wrap counterexample: the first glass block's closing brace moves
+    # after the Transcript call. Order and surface count stay intact, but the
+    # transcript is nested inside the header glass ancestor; the bracket-matched
+    # detector must flag this while the plain substring/order check would miss it.
+    bad_ancestor_glass = """
+    val chatContent: @Composable ColumnScope.(ChatLayoutSpec) -> Unit = { layout ->
+        MochiGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            ChatHeader(title = "header")
+            Transcript(
+                state = state,
+                surface = surface,
+            )
+        }
+        MochiGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Composer(draft = draft)
+        }
+    }
+    """
+    if transcript_outside_glass(bad_ancestor_glass) is not False:
+        fail("counterexample 11", "glass hierarchy detector missed an ancestor-wrapped transcript")
+
+    good_glass = """
+    val chatContent: @Composable ColumnScope.(ChatLayoutSpec) -> Unit = { layout ->
+        MochiGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            ChatHeader(title = "header")
+        }
+        Transcript(
+            state = state,
+            surface = surface,
+        )
+        MochiGlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Composer(draft = draft)
+        }
+    }
+    """
+    if transcript_outside_glass(good_glass) is not True:
+        fail("counterexample 11b", "glass hierarchy detector rejected a correctly unwrapped transcript")
 
 
 def main() -> int:
