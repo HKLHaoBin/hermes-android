@@ -68,11 +68,12 @@ private fun HermesRuntime.Snapshot.chatStartupStatus(): ChatStartupStatus = when
         when {
             exitCode != null -> "Hermes exited unexpectedly (code $exitCode)."
             message.startsWith("存储空间不足") || "ENOSPC" in message ->
-                "Hermes startup failed: not enough storage. Free up space and try again."
+                "Hermes startup failed: not enough storage. Use Android Settings to free up space outside Hermes. " +
+                    "Do not clear app data."
             message.startsWith("这个安装包没有内置") -> "Hermes startup failed: this app is missing its runtime."
             message == "runtime ledger admission failed" -> "Hermes startup failed: could not confirm the runtime job."
-            else -> "Hermes startup failed. Check free storage in Android Settings, then close Hermes in Recents " +
-                "and reopen it to retry. Do not clear app data."
+            else -> "Hermes startup failed. Check free space in Android Settings. Do not clear app data. " +
+                "If you report this issue, include your Hermes and Android versions."
         },
     )
 }

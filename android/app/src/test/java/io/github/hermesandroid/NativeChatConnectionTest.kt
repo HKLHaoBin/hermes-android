@@ -312,13 +312,37 @@ class NativeChatConnectionTest {
             harness.connection.reconcile()
             val text = harness.connection.startupStatus.message
             assertTrue(text.contains("failed"))
-            assertTrue(text.contains("reopen"))
+            assertTrue(text.contains("Android Settings"))
+            assertTrue(text.contains("Hermes and Android versions"))
             assertTrue(text.contains("Do not clear app data"))
             assertFalse(text.contains("notification", ignoreCase = true))
             assertFalse(text.contains("fixture-"))
             assertFalse(text.contains("/private"))
             assertNull(harness.connection.stateHolder)
         }
+        harness.connection.close()
+    }
+
+    @Test
+    fun failedNotificationResumeDoesNotPromiseRetryWhenOpeningTheApp() {
+        val owner = InitialRuntimeLaunch()
+        owner.record(HermesService.ACTION_RESUME_JOB, "paused-job")
+        val harness = Harness(HermesRuntime.Snapshot())
+        harness.connection.start()
+        for (detail in listOf("无法启用新的运行环境", "ENOSPC", "存储空间不足")) {
+            val failure = HermesRuntime.Snapshot(phase = HermesRuntime.Phase.ERROR, message = detail)
+            for (autoStart in listOf(false, true)) {
+                harness.runtime = owner.resolve(failure, autoStart, workerAlive = false)
+                assertSame(failure, harness.runtime)
+                harness.connection.reconcile()
+                val text = harness.connection.startupStatus.message
+                assertTrue(text.contains("Android Settings"))
+                assertTrue(text.contains("Do not clear app data"))
+                assertFalse(Regex("reopen|retry|try again|notification", RegexOption.IGNORE_CASE).containsMatchIn(text))
+                assertNull(harness.connection.stateHolder)
+            }
+        }
+        assertTrue(harness.repositories.isEmpty())
         harness.connection.close()
     }
 

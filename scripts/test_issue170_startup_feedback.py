@@ -74,10 +74,20 @@ class StartupFeedbackTest(unittest.TestCase):
     def test_generic_failure_guidance_needs_no_notification_or_raw_diagnostics(self):
         status = source("NativeChatConnection.kt").split("HermesRuntime.Phase.ERROR -> ChatStartupStatus(", 1)[1].split("\n}", 1)[0]
         self.assertNotIn("notification", status.lower())
-        self.assertIn("Android Settings", status)
-        self.assertIn("reopen", status)
-        self.assertIn("Do not clear app data", status)
+        generic = status.rsplit("else ->", 1)[1]
+        self.assertIn("Android Settings", generic)
+        self.assertIn("Hermes and Android versions", generic)
+        self.assertIn("Do not clear app data", generic)
         self.assertNotRegex(status, r"\$\{?message|->\s*message\b|\b(?:token|webCookie|payloadId|runtimeJobId)\b")
+
+    def test_startup_errors_do_not_assume_reopening_requests_a_launch(self):
+        status = source("NativeChatConnection.kt").split("HermesRuntime.Phase.ERROR -> ChatStartupStatus(", 1)[1].split("\n}", 1)[0]
+        self.assertNotRegex(status, r"(?i)\b(?:recents|reopen|relaunch|restart|retry|try again)\b")
+        self.assertNotRegex(status, r"HermesService|ACTION_(?:RE)?START|Prefs\.")
+        storage = status.split('"ENOSPC" in message ->', 1)[1].split("message.startsWith", 1)[0]
+        self.assertIn("not enough storage", storage)
+        self.assertIn("outside Hermes", storage)
+        self.assertIn("Do not clear app data", storage)
 
     def test_unadmitted_chat_has_an_accessible_fallback_not_an_editor(self):
         host = source("ui/chat/HermesChatHost.kt")
