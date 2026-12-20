@@ -17,14 +17,51 @@ class StartupFeedbackTest(unittest.TestCase):
                       "if (autoStart) { HermesService.send(this, HermesService.ACTION_START)", " ".join(activity.split()))
         service = source("HermesService.kt")
         recovery = service.split("fun recoverPersistedRuntimeJobs(", 1)[1].split("fun send(", 1)[0]
-        self.assertLess(recovery.index("if (activeService != null) return@execute"), recovery.index("jobs.recover()"))
         self.assertIn("HermesRuntime.update { it.afterRuntimeRecovery(autoStart, record) }", recovery)
         self.assertNotIn("Phase.STOPPED", recovery)
         projection = service.split("fun HermesRuntime.Snapshot.afterRuntimeRecovery(", 1)[1].split("\n}", 1)[0]
         self.assertIn("if (phase != HermesRuntime.Phase.IDLE) return this", projection)
-        self.assertIn("if (autoStart) recovered else recovered.copy(", projection)
-        self.assertIn("phase = HermesRuntime.Phase.STOPPED", projection)
+        self.assertIn("return recovered.resolveIdleRuntime(launchPending = autoStart)", projection)
+        idle = service.split("fun HermesRuntime.Snapshot.resolveIdleRuntime(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("if (phase != HermesRuntime.Phase.IDLE || launchPending) return this", idle)
+        self.assertIn("phase = HermesRuntime.Phase.STOPPED", idle)
+        self.assertNotIn("Phase.RUNNING", idle)
         self.assertNotIn("Phase.RUNNING", projection)
+
+    def test_notification_only_service_resolves_idle_without_recovering_or_launching(self):
+        service = source("HermesService.kt")
+        commands = service.split("override fun onStartCommand(", 1)[1].split("private fun deferJobControl", 1)[0]
+        no_launch = ("if ((action == ACTION_PAUSE_JOB || action == ACTION_CANCEL_JOB) "
+                     "&& HermesRuntime.snapshot.phase != HermesRuntime.Phase.RUNNING) return@execute")
+        ordered = " ".join(commands.split())
+        self.assertLess(ordered.index("AgentJobCoordinator.cancelJob(it)"), ordered.index(no_launch))
+        self.assertLess(ordered.index("AgentJobCoordinator.pauseJob(it)"), ordered.index(no_launch))
+        self.assertLess(ordered.index(no_launch), ordered.index("launch()"))
+        recovery = service.split("fun recoverPersistedRuntimeJobs(", 1)[1].split("fun send(", 1)[0]
+        active = recovery.split("ProcUtil.sweep", 1)[0]
+        self.assertIn("val owner = activeService", active)
+        self.assertIn("if (owner != null)", active)
+        self.assertIn("HermesRuntime.update", active)
+        self.assertIn("owner.isWorkerActive()", active)
+        self.assertIn("owner.initialLaunch.resolve(", active)
+        self.assertIn("workerAlive = owner.worker?.isAlive == true", active)
+        self.assertLess(active.index("lifecycleCommands.execute"), active.index("val owner = activeService"))
+        self.assertLess(active.index("owner.initialLaunch.resolve("), active.index("return@execute"))
+        self.assertNotRegex(active, r"launch\(\)|RuntimeJobLedger|jobs\.recover|AgentJobCoordinator|ACTION_START")
+
+    def test_pending_launch_is_recorded_before_dispatch_and_controls_cannot_clear_it(self):
+        service = source("HermesService.kt")
+        commands = service.split("override fun onStartCommand(", 1)[1].split("lifecycleCommands.execute", 1)[0]
+        self.assertIn("initialLaunch.record(action, jobId)", commands)
+        self.assertIn("private val initialLaunch = InitialRuntimeLaunch()", service.split("companion object {", 1)[0])
+        tracker = service.split("internal class InitialRuntimeLaunch {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("@Volatile private var requested = false", tracker)
+        record = tracker.split("fun record(", 1)[1].split("fun resolve(", 1)[0]
+        self.assertNotRegex(record, "ACTION_CANCEL_JOB|ACTION_PAUSE_JOB|ACTION_STOP|requested = false")
+        for action in ("ACTION_START", "ACTION_RESTART", "ACTION_RUN_JOBS", "ACTION_RESUME_JOB"):
+            self.assertIn(action, record)
+        self.assertIn("!jobId.isNullOrBlank()", record)
+        self.assertIn("resolveIdleRuntime(launchPending = autoStart || workerAlive || requested)", tracker)
 
     def test_only_a_live_worker_can_leave_a_previous_stop_or_failure_for_preparation(self):
         run = source("HermesService.kt").split("private fun runRuntime()", 1)[1].split("runtimeJobs.begin()", 1)[0]

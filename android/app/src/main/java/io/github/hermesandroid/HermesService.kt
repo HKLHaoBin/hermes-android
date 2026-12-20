@@ -32,6 +32,7 @@ import kotlin.concurrent.thread
 class HermesService : Service() {
 
     private var worker: Thread? = null
+    private val initialLaunch = InitialRuntimeLaunch()
     @Volatile private var process: java.lang.Process? = null
     @Volatile private var pid: Int = 0
     @Volatile private var stopping = false
@@ -60,6 +61,7 @@ class HermesService : Service() {
         val runtimeCommand = action == ACTION_START || action == ACTION_STOP || action == ACTION_RESTART
         val generation = synchronized(this) {
             latestStartId = startId
+            initialLaunch.record(action, jobId)
             if (runtimeCommand) lifecycleGeneration += 1L
             if (action == ACTION_STOP || action == ACTION_RESTART) stopping = true
             if (action == ACTION_START && restartPending) stopping = true
@@ -651,7 +653,18 @@ class HermesService : Service() {
         fun recoverPersistedRuntimeJobs(context: Context, autoStart: Boolean) {
             val app = context.applicationContext
             lifecycleCommands.execute {
-                if (activeService != null) return@execute
+                val owner = activeService
+                if (owner != null) {
+                    // A notification control can own the service without starting a worker.
+                    // Observe it on the launch executor; never sweep or recover under a live owner.
+                    if (HermesRuntime.snapshot.phase == HermesRuntime.Phase.IDLE) {
+                        HermesRuntime.update { snapshot ->
+                            if (!owner.isWorkerActive()) snapshot
+                            else owner.initialLaunch.resolve(snapshot, autoStart, workerAlive = owner.worker?.isAlive == true)
+                        }
+                    }
+                    return@execute
+                }
                 ProcUtil.sweep(PayloadInstaller(app).root.absolutePath)
                 val record = runCatching {
                     val jobs = RuntimeJobLedger(app)
@@ -670,12 +683,33 @@ class HermesService : Service() {
     }
 }
 
+/** Per service, only consulted during initial IDLE. A launch can be queued behind recovery
+ * before a worker exists. Later local controls cannot withdraw that request. */
+internal class InitialRuntimeLaunch {
+    @Volatile private var requested = false
+
+    fun record(action: String, jobId: String?) {
+        when (action) {
+            HermesService.ACTION_START, HermesService.ACTION_RESTART, HermesService.ACTION_RUN_JOBS -> requested = true
+            HermesService.ACTION_RESUME_JOB -> if (!jobId.isNullOrBlank()) requested = true
+        }
+    }
+
+    fun resolve(snapshot: HermesRuntime.Snapshot, autoStart: Boolean, workerAlive: Boolean): HermesRuntime.Snapshot =
+        snapshot.resolveIdleRuntime(launchPending = autoStart || workerAlive || requested)
+}
+
+private fun HermesRuntime.Snapshot.resolveIdleRuntime(launchPending: Boolean): HermesRuntime.Snapshot {
+    if (phase != HermesRuntime.Phase.IDLE || launchPending) return this
+    return copy(phase = HermesRuntime.Phase.STOPPED, message = "运行时未运行")
+}
+
 /** A historical job cannot stop a pending cold launch or replace a later service decision. */
 internal fun HermesRuntime.Snapshot.afterRuntimeRecovery(autoStart: Boolean, record: JobRecord?): HermesRuntime.Snapshot {
     if (phase != HermesRuntime.Phase.IDLE) return this
     val recovered = copy(runtimeJobId = record?.jobId ?: "", runtimeJobState = record?.state?.value ?: "")
     // Keep the initial checking state through service recovery, manifest inspection and cleanup.
-    return if (autoStart) recovered else recovered.copy(phase = HermesRuntime.Phase.STOPPED, message = "运行时未运行")
+    return recovered.resolveIdleRuntime(launchPending = autoStart)
 }
 
 /** Only the active worker can supersede a prior terminal state. Preserve automatic restart diagnostics. */

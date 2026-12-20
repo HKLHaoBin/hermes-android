@@ -210,6 +210,58 @@ private class Harness(
 
 class NativeChatConnectionTest {
     @Test
+    fun notificationOnlyServiceReportsStoppedWithoutAutoStartOrWorker() {
+        val idle = HermesRuntime.Snapshot(appVisible = true, runtimeJobId = "previous", agentJobs = 1)
+        val harness = Harness(idle)
+        val connection = harness.connection
+        connection.start()
+        val checking = connection.startupStatus
+        for (control in listOf(HermesService.ACTION_CANCEL_JOB, HermesService.ACTION_PAUSE_JOB)) {
+            val owner = InitialRuntimeLaunch()
+            owner.record(control, "queued-not-due")
+            harness.runtime = owner.resolve(idle, autoStart = false, workerAlive = false)
+            connection.reconcile()
+            assertEquals(HermesRuntime.Phase.STOPPED, harness.runtime.phase)
+            assertEquals("previous", harness.runtime.runtimeJobId)
+            assertEquals(1, harness.runtime.agentJobs)
+            assertTrue(connection.startupStatus.message.contains("not running"))
+            assertNull(connection.stateHolder)
+            for (pending in listOf(
+                owner.resolve(idle, autoStart = true, workerAlive = false),
+                owner.resolve(idle, autoStart = false, workerAlive = true),
+            )) {
+                harness.runtime = pending
+                connection.reconcile()
+                assertSame(idle, pending)
+                assertEquals(checking, connection.startupStatus)
+                assertNull(connection.stateHolder)
+            }
+        }
+        assertTrue(harness.repositories.isEmpty())
+        connection.close()
+    }
+
+    @Test
+    fun queuedLaunchSurvivesLocalControlsButDoesNotLeakIntoTheNextService() {
+        val idle = HermesRuntime.Snapshot()
+        for (action in listOf(HermesService.ACTION_START, HermesService.ACTION_RESTART,
+            HermesService.ACTION_RUN_JOBS, HermesService.ACTION_RESUME_JOB)) {
+            val owner = InitialRuntimeLaunch()
+            owner.record(action, "job")
+            owner.record(HermesService.ACTION_CANCEL_JOB, "another-job")
+            assertSame(idle, owner.resolve(idle, autoStart = false, workerAlive = false))
+        }
+        val next = InitialRuntimeLaunch()
+        next.record(HermesService.ACTION_RESUME_JOB, null)
+        assertEquals(HermesRuntime.Phase.STOPPED, next.resolve(idle, autoStart = false, workerAlive = false).phase)
+        for (phase in HermesRuntime.Phase.values()) {
+            if (phase == HermesRuntime.Phase.IDLE) continue
+            val newer = admittedSnapshot().copy(phase = phase, message = "diagnostic", exitCode = 9)
+            assertSame(newer, next.resolve(newer, autoStart = false, workerAlive = false))
+        }
+    }
+
+    @Test
     fun coldRecoveryKeepsCheckingUntilInstallationButDisabledAutoStartStops() {
         val initial = HermesRuntime.Snapshot(appVisible = true)
         val harness = Harness(initial)

@@ -774,7 +774,10 @@ class Issue10RecoveryRegressionTests(unittest.TestCase):
         self.assertIn(signature, SERVICE)
         recovery = SERVICE[SERVICE.index(signature):]
         self.assertIn("lifecycleCommands.execute", recovery)
-        self.assertIn("if (activeService != null) return@execute", recovery)
+        owner = recovery[:recovery.index("ProcUtil.sweep")]
+        self.assertIn("val owner = activeService", owner)
+        self.assertLess(owner.index("if (owner != null)"), owner.index("return@execute"))
+        self.assertNotRegex(owner, r"RuntimeJobLedger|jobs\.recover\(|restoreAfterProcessStart")
         self.assertLess(recovery.index("ProcUtil.sweep"), recovery.index("jobs.recover()"))
         self.assertIn("jobs.latest()", recovery)
         self.assertIn("runtimeJobState = record?.state?.value", recovery)
