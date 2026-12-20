@@ -126,10 +126,13 @@ class HermesChatShellLayoutContractTest {
         val canvas = "Spacer(Modifier.matchParentSize().mochiBackdropSource(backdrop).background(colors.canvas))"
         assertTrue(source.contains(canvas))
         assertFalse(source.replace(canvas, "").contains(".mochiBackdropSource("))
-        assertEquals("Exactly two glass bars (top header, bottom composer)", 2, source.windowed("MochiGlassSurface(").count { it == "MochiGlassSurface(" })
-        assertEquals(2, source.windowed("backdrop = backdrop").count { it == "backdrop = backdrop" })
+        val glassNeedle = "MochiGlassSurface("
+        assertEquals("Exactly two glass bars (top header, bottom composer)", 2, source.windowed(glassNeedle.length).count { it == glassNeedle })
+        val backdropNeedle = "backdrop = backdrop"
+        assertEquals(2, source.windowed(backdropNeedle.length).count { it == backdropNeedle })
         assertTrue(source.contains("val solidBarBackground = if (reducedTransparency) surface else Color.Transparent"))
-        assertEquals(2, source.windowed(".background(solidBarBackground)").count { it == ".background(solidBarBackground)" })
+        val fallbackNeedle = ".background(solidBarBackground)"
+        assertEquals(2, source.windowed(fallbackNeedle.length).count { it == fallbackNeedle })
 
         val transcript = functionBody(source, "private fun Transcript(")
         assertFalse("Transcript content layer must not be wrapped in a glass surface", transcript.contains("MochiGlassSurface"))
@@ -157,7 +160,17 @@ class HermesChatShellLayoutContractTest {
 
         val errorBoxStart = source.indexOf(".testTag(\"hermes-chat-error\")")
         assertTrue(errorBoxStart >= 0)
-        val errorBox = source.substring(source.lastIndexOf("Box(", errorBoxStart), errorBoxStart + 200)
+        // Capture the complete Box call (arguments plus content lambda) by matching
+        // parentheses and braces, so the substring does not truncate before the
+        // foreground token used by the inner BasicText.
+        val boxCallStart = source.lastIndexOf("Box(", errorBoxStart)
+        assertTrue(boxCallStart >= 0)
+        val boxArgsStart = source.indexOf('(', boxCallStart)
+        val boxArgs = balancedContent(source, boxArgsStart, '(', ')')
+        val boxBodyStart = source.indexOf('{', boxArgsStart + boxArgs.length + 1)
+        assertTrue(boxBodyStart > boxArgsStart)
+        val boxBody = balancedContent(source, boxBodyStart, '{', '}')
+        val errorBox = source.substring(boxCallStart, boxBodyStart + boxBody.length + 1)
         assertTrue(errorBox.contains("colors.errorContainer"))
         assertTrue(errorBox.contains("colors.onErrorContainer"))
         assertTrue(errorBox.contains("colors.error"))
@@ -237,6 +250,31 @@ class HermesChatShellLayoutContractTest {
         }
         assertTrue(banner.contains("SessionStatus.LOADING"))
         assertTrue(banner.contains("SessionStatus.ERROR"))
+    }
+
+    @Test
+    fun longTitleKeepsWidthForConnectionMarker() {
+        val source = shellSource()
+        val header = functionBody(source, "private fun ChatHeader(")
+
+        // The title takes the remaining Row width with a non-filling weight, so the
+        // fixed 8.dp readiness marker keeps its slot even when a long title fills
+        // the row; the marker itself stays a fixed-size Box outside the connected branch.
+        val titleStart = header.indexOf("BasicText(")
+        val clickableAnchor = header.indexOf(".clickable(onClick = onOpenSessionInfo)")
+        assertTrue(titleStart >= 0)
+        assertTrue(clickableAnchor > titleStart)
+        val titleModifierBlock = header.substring(titleStart, clickableAnchor)
+        assertTrue("title must reserve remaining width without forcing fill", titleModifierBlock.contains("Modifier.weight(1f, fill = false)"))
+        assertTrue("readiness marker keeps a fixed 8.dp slot", header.contains("Box(modifier = Modifier.size(8.dp))"))
+
+        // Abnormal states still mount no connected description on the placeholder.
+        val connectedBranchStart = header.indexOf("if (connected) {")
+        assertTrue(connectedBranchStart >= 0)
+        val connectedBranchEnd = header.indexOf("\n                }", connectedBranchStart)
+        assertTrue(connectedBranchEnd > connectedBranchStart)
+        val headerOutsideBranch = header.substring(0, connectedBranchStart) + header.substring(connectedBranchEnd)
+        assertFalse("placeholder must not carry the connected description", headerOutsideBranch.contains("contentDescription = connectedDescription"))
     }
 
     @Test

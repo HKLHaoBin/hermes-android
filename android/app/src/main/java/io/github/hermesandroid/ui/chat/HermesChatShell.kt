@@ -506,6 +506,7 @@ private fun ChatHeader(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
+                        .weight(1f, fill = false)
                         .clickable(onClick = onOpenSessionInfo)
                         .semantics { role = Role.Button },
                     style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
