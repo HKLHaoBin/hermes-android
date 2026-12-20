@@ -14,6 +14,7 @@ import io.github.hermesandroid.AttachmentSendRequest
 import io.github.hermesandroid.AttachmentTurnReference
 import io.github.hermesandroid.AttachmentUploadReceipt
 import io.github.hermesandroid.PreparedAttachment
+import io.github.hermesandroid.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertFalse
@@ -1442,7 +1443,8 @@ class HermesUiContractTest {
         val owner = repo.attachmentOwner.coordinator
         val picks = Picks()
         picks.add(wrong, previous)
-        assertTrue(picks.pickNotice != null)
+        assertNull(picks.pickNotice)
+        assertEquals(R.string.attachment_not_added, picks.pickNoticeRes)
         assertNull(picks.operation)
         assertEquals(previous.attachments, picks.project(previous))
         owner.pick(old, "content://picker/missing", "missing", previous) { Pick.Failed("read") }
@@ -1526,7 +1528,8 @@ class HermesUiContractTest {
             assertEquals(edit ?: draft.text, accepted.draftText(ComposerState()))
             assertEquals(edit == null, accepted.canDispatch(released, draft, accepted.files()))
             picks.add(file("unrelated"), released)
-            assertTrue(picks.pickNotice != null)
+            assertNull(picks.pickNotice)
+            assertEquals(R.string.attachment_not_added, picks.pickNoticeRes)
             assertEquals(priorEdit, picks.editedText)
             assertNull(picks.operation)
             assertEquals(released.attachments, picks.project(released))

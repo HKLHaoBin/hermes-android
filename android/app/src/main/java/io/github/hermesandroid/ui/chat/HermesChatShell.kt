@@ -511,19 +511,23 @@ private fun ChatHeader(
                     style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
                 )
                 // Compact inline readiness marker that shares the title row; it never
-                // occupies its own line. Abnormal connection wording is rendered only
-                // by StatusBanner, so the header never duplicates the status row.
+                // occupies its own line. The "connected" semantics node exists only for
+                // CONNECTED; every abnormal status is described by StatusBanner alone,
+                // so a screen reader never hears "connected" alongside an error banner.
+                // The fixed-size placeholder keeps the title row width stable whether
+                // the colored marker node is mounted or not.
                 val connected = connectionStatus == ConnectionStatus.CONNECTED
                 val connectedDescription = stringResource(R.string.status_label_connected)
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .background(
-                            if (connected) tokens.colors.accent else tokens.colors.onSurfaceVariant,
-                            CircleShape,
+                Box(modifier = Modifier.size(8.dp)) {
+                    if (connected) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(tokens.colors.accent, CircleShape)
+                                .semantics { contentDescription = connectedDescription },
                         )
-                        .semantics { contentDescription = connectedDescription },
-                )
+                    }
+                }
             }
             if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)
         }

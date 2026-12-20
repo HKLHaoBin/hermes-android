@@ -44,6 +44,7 @@ import io.github.hermesandroid.ui.ModelInventoryState
 import io.github.hermesandroid.ui.ModelRef
 import io.github.hermesandroid.ui.SessionStatus
 import io.github.hermesandroid.ui.TerminalStatus
+import io.github.hermesandroid.ui.ThinkingLength
 import io.github.hermesandroid.ui.theme.HermesRadii
 import io.github.hermesandroid.ui.theme.HermesSpacing
 import io.github.hermesandroid.ui.theme.LocalHermesReducedTransparency
@@ -102,18 +103,37 @@ internal enum class SidebarValueState {
     ERROR,
 }
 
+/**
+ * One sidebar metadata row. [rowKey] is an English, locale-stable identifier used
+ * for the test tag; [labelRes] resolves the localized fixed label in the
+ * composable layer. [value] keeps dynamic data verbatim (model ids, paths,
+ * filenames, raw provider errors); only the fixed label and status wording are
+ * localized.
+ */
 internal data class SessionInfoSidebarRow(
-    val label: String,
+    val rowKey: String,
+    val labelRes: Int,
     val value: String,
     val state: SidebarValueState,
 ) {
+    /**
+     * Localized accessibility label for the row. The label itself is resolved by
+     * the composable host; this plain holder stores the stable key and the
+     * already-localized label so semantics lambda bodies never call resource APIs.
+     */
+    var label: String = ""
+        internal set
+
     val semanticsLabel: String get() = "$label: $value"
+
+    val testTag: String get() = "hermes-session-info-row-$rowKey"
 }
 
 internal data class SessionInfoSidebarProjection(
-    val heading: String,
-    val sessionIdentity: String,
     val rows: List<SessionInfoSidebarRow>,
+    val sessionId: String?,
+    val generation: Long?,
+    val sessionMissing: Boolean,
 )
 
 /** Pure read-only projection from the canonical #35 state contract. */
@@ -128,31 +148,54 @@ internal fun projectSessionInfoSidebar(state: HermesUiState): SessionInfoSidebar
         session.status == SessionStatus.UNKNOWN -> SidebarValueState.UNKNOWN
         else -> SidebarValueState.AVAILABLE
     }
-    val sessionValue = when (sessionState) {
-        SidebarValueState.LOADING -> "Loading"
-        SidebarValueState.ERROR -> "Unavailable"
-        SidebarValueState.UNAVAILABLE -> "No active session"
-        SidebarValueState.UNKNOWN -> "Unknown"
-        SidebarValueState.DEGRADED -> "Degraded"
-        SidebarValueState.AVAILABLE -> session?.title?.takeIf { it.isNotBlank() } ?: "Untitled session"
+    val sessionRowValue = when (sessionState) {
+        SidebarValueState.LOADING -> SidebarRowValue.StateOnly
+        SidebarValueState.ERROR -> SidebarRowValue.StateOnly
+        SidebarValueState.UNAVAILABLE -> SidebarRowValue.NoSession
+        SidebarValueState.UNKNOWN -> SidebarRowValue.StateOnly
+        SidebarValueState.DEGRADED -> SidebarRowValue.StateOnly
+        SidebarValueState.AVAILABLE -> SidebarRowValue.SessionTitle(session?.title?.takeIf { it.isNotBlank() })
     }
-    val identity = session?.let { "${it.sessionId} · generation ${it.generation}" } ?: "No active session"
+    val connectionRow = connectionRow(state.connection.status, state.connection.error)
+    val contextRow = contextRow(state.contextUsage, sessionLoading, session == null)
+    val currentModelRow = modelRow("current-model", R.string.sidebar_row_current_model,
+        state.models, sessionLoading, session == null) { it.currentModel?.let(::modelIdentity) }
+    val defaultModelRow = modelRow("default-model", R.string.sidebar_row_default_model,
+        state.models, sessionLoading, session == null) { it.defaultModel?.let(::modelIdentity) }
+    val availableModelsRow = availableModelsRow(state.models, sessionLoading, session == null)
+    val thinkingRow = thinkingRow(state.models, sessionLoading, session == null)
+    val workspaceRow = workspaceRow(state, sessionLoading, session == null)
+    val terminalRow = terminalRow(state, sessionLoading, session == null)
 
     return SessionInfoSidebarProjection(
-        heading = "Session information",
-        sessionIdentity = identity,
         rows = listOf(
-            SessionInfoSidebarRow("Session", sessionValue, sessionState),
-            connectionRow(state.connection.status, state.connection.error),
-            contextRow(state.contextUsage, sessionLoading, session == null),
-            modelRow("Current model", state.models, sessionLoading, session == null) { it.currentModel?.let(::modelIdentity) },
-            modelRow("Default model", state.models, sessionLoading, session == null) { it.defaultModel?.let(::modelIdentity) },
-            availableModelsRow(state.models, sessionLoading, session == null),
-            thinkingRow(state.models, sessionLoading, session == null),
-            workspaceRow(state, sessionLoading, session == null),
-            terminalRow(state, sessionLoading, session == null),
+            SessionInfoSidebarRow("session", R.string.sidebar_row_session, sessionRowValue.rawValue, sessionState),
+            connectionRow,
+            contextRow,
+            currentModelRow,
+            defaultModelRow,
+            availableModelsRow,
+            thinkingRow,
+            workspaceRow,
+            terminalRow,
         ),
+        sessionId = session?.sessionId,
+        generation = session?.generation,
+        sessionMissing = session == null,
     )
+}
+
+/** Value shape for a row; localized wording is attached by the composable host. */
+private sealed class SidebarRowValue {
+    data object StateOnly : SidebarRowValue()
+    data object NoSession : SidebarRowValue()
+    data class SessionTitle(val title: String?) : SidebarRowValue()
+
+    val rawValue: String get() = when (this) {
+        is StateOnly -> ""
+        is NoSession -> ""
+        is SessionTitle -> title ?: ""
+    }
 }
 
 private fun connectionRow(status: ConnectionStatus, error: String?): SessionInfoSidebarRow {
@@ -163,15 +206,13 @@ private fun connectionRow(status: ConnectionStatus, error: String?): SessionInfo
         ConnectionStatus.ERROR -> SidebarValueState.ERROR
         ConnectionStatus.DISCONNECTED -> SidebarValueState.UNAVAILABLE
     }
-    val value = when (state) {
-        SidebarValueState.LOADING -> "Connecting"
-        SidebarValueState.AVAILABLE -> "Connected"
-        SidebarValueState.DEGRADED -> "Degraded"
-        SidebarValueState.ERROR -> error?.takeIf { it.isNotBlank() } ?: "Error"
-        SidebarValueState.UNAVAILABLE -> "Disconnected"
-        SidebarValueState.UNKNOWN -> "Unknown"
-    }
-    return SessionInfoSidebarRow("Connection", value, state)
+    val errorRaw = error?.takeIf { it.isNotBlank() }
+    return SessionInfoSidebarRow(
+        rowKey = "connection",
+        labelRes = R.string.sidebar_row_connection,
+        value = errorRaw ?: "",
+        state = state,
+    )
 }
 
 private fun modelIdentity(model: ModelRef): String =
@@ -182,34 +223,39 @@ private fun contextRow(
     sessionLoading: Boolean,
     noSession: Boolean,
 ): SessionInfoSidebarRow {
-    if (sessionLoading) return SessionInfoSidebarRow("Context usage", "Loading", SidebarValueState.LOADING)
-    if (noSession) return SessionInfoSidebarRow("Context usage", "Unavailable", SidebarValueState.UNAVAILABLE)
+    if (sessionLoading) return SessionInfoSidebarRow("context-usage", R.string.sidebar_row_context_usage,
+        "", SidebarValueState.LOADING)
+    if (noSession) return SessionInfoSidebarRow("context-usage", R.string.sidebar_row_context_usage,
+        "", SidebarValueState.UNAVAILABLE)
 
     val maximum = context.maximumTokens
     if (maximum == null || maximum <= 0L) {
-        return SessionInfoSidebarRow("Context usage", "Unknown", SidebarValueState.UNKNOWN)
+        return SessionInfoSidebarRow("context-usage", R.string.sidebar_row_context_usage,
+            "", SidebarValueState.UNKNOWN)
     }
     val used = context.usedTokens.coerceAtLeast(0L)
     val percentage = (used.toDouble() / maximum.toDouble()).coerceIn(0.0, 1.0)
     return SessionInfoSidebarRow(
-        label = "Context usage",
+        rowKey = "context-usage",
+        labelRes = R.string.sidebar_row_context_usage,
         value = "$used / $maximum tokens (${(percentage * 100).roundToInt()}%)",
         state = SidebarValueState.AVAILABLE,
     )
 }
 
 private fun modelRow(
-    label: String,
+    rowKey: String,
+    labelRes: Int,
     models: ModelInventoryState,
     sessionLoading: Boolean,
     noSession: Boolean,
     value: (ModelInventoryState) -> String?,
 ): SessionInfoSidebarRow {
-    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow(label, "Loading", SidebarValueState.LOADING)
-    if (models.error != null) return SessionInfoSidebarRow(label, models.error, SidebarValueState.ERROR)
-    if (noSession) return SessionInfoSidebarRow(label, "Unavailable", SidebarValueState.UNAVAILABLE)
-    return value(models)?.let { SessionInfoSidebarRow(label, it, SidebarValueState.AVAILABLE) }
-        ?: SessionInfoSidebarRow(label, "Unknown", SidebarValueState.UNKNOWN)
+    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow(rowKey, labelRes, "", SidebarValueState.LOADING)
+    if (models.error != null) return SessionInfoSidebarRow(rowKey, labelRes, models.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow(rowKey, labelRes, "", SidebarValueState.UNAVAILABLE)
+    return value(models)?.let { SessionInfoSidebarRow(rowKey, labelRes, it, SidebarValueState.AVAILABLE) }
+        ?: SessionInfoSidebarRow(rowKey, labelRes, "", SidebarValueState.UNKNOWN)
 }
 
 private fun availableModelsRow(
@@ -217,14 +263,19 @@ private fun availableModelsRow(
     sessionLoading: Boolean,
     noSession: Boolean,
 ): SessionInfoSidebarRow {
-    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow("Available models", "Loading", SidebarValueState.LOADING)
-    if (models.error != null) return SessionInfoSidebarRow("Available models", models.error, SidebarValueState.ERROR)
-    if (noSession) return SessionInfoSidebarRow("Available models", "Unavailable", SidebarValueState.UNAVAILABLE)
-    if (models.availableModels.isEmpty()) return SessionInfoSidebarRow("Available models", "Unknown", SidebarValueState.UNKNOWN)
+    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow("available-models",
+        R.string.sidebar_row_available_models, "", SidebarValueState.LOADING)
+    if (models.error != null) return SessionInfoSidebarRow("available-models",
+        R.string.sidebar_row_available_models, models.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow("available-models",
+        R.string.sidebar_row_available_models, "", SidebarValueState.UNAVAILABLE)
+    if (models.availableModels.isEmpty()) return SessionInfoSidebarRow("available-models",
+        R.string.sidebar_row_available_models, "", SidebarValueState.UNKNOWN)
     return SessionInfoSidebarRow(
-        "Available models",
-        models.availableModels.joinToString { it.displayName },
-        SidebarValueState.AVAILABLE,
+        rowKey = "available-models",
+        labelRes = R.string.sidebar_row_available_models,
+        value = models.availableModels.joinToString { it.displayName },
+        state = SidebarValueState.AVAILABLE,
     )
 }
 
@@ -233,10 +284,26 @@ private fun thinkingRow(
     sessionLoading: Boolean,
     noSession: Boolean,
 ): SessionInfoSidebarRow {
-    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow("Thinking length", "Loading", SidebarValueState.LOADING)
-    if (models.error != null) return SessionInfoSidebarRow("Thinking length", models.error, SidebarValueState.ERROR)
-    if (noSession) return SessionInfoSidebarRow("Thinking length", "Unavailable", SidebarValueState.UNAVAILABLE)
-    return SessionInfoSidebarRow("Thinking length", models.thinkingLength.name.lowercase(), SidebarValueState.AVAILABLE)
+    if (sessionLoading || models.isLoading) return SessionInfoSidebarRow("thinking-length",
+        R.string.sidebar_row_thinking_length, "", SidebarValueState.LOADING)
+    if (models.error != null) return SessionInfoSidebarRow("thinking-length",
+        R.string.sidebar_row_thinking_length, models.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow("thinking-length",
+        R.string.sidebar_row_thinking_length, "", SidebarValueState.UNAVAILABLE)
+    return SessionInfoSidebarRow(
+        rowKey = "thinking-length",
+        labelRes = R.string.sidebar_row_thinking_length,
+        value = thinkingLengthValueKey(models.thinkingLength),
+        state = SidebarValueState.AVAILABLE,
+    )
+}
+
+/** Stable key for the thinking-length enum; unknown values fall back to a default key. */
+private fun thinkingLengthValueKey(length: ThinkingLength): String = when (length) {
+    ThinkingLength.AUTO -> "auto"
+    ThinkingLength.SHORT -> "short"
+    ThinkingLength.MEDIUM -> "medium"
+    ThinkingLength.LONG -> "long"
 }
 
 private fun workspaceRow(
@@ -244,12 +311,16 @@ private fun workspaceRow(
     sessionLoading: Boolean,
     noSession: Boolean,
 ): SessionInfoSidebarRow {
-    if (sessionLoading || state.workspace.isLoading) return SessionInfoSidebarRow("Workspace", "Loading", SidebarValueState.LOADING)
-    if (state.workspace.error != null) return SessionInfoSidebarRow("Workspace", state.workspace.error, SidebarValueState.ERROR)
-    if (noSession) return SessionInfoSidebarRow("Workspace", "Unavailable", SidebarValueState.UNAVAILABLE)
+    if (sessionLoading || state.workspace.isLoading) return SessionInfoSidebarRow("workspace",
+        R.string.sidebar_row_workspace, "", SidebarValueState.LOADING)
+    if (state.workspace.error != null) return SessionInfoSidebarRow("workspace",
+        R.string.sidebar_row_workspace, state.workspace.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow("workspace",
+        R.string.sidebar_row_workspace, "", SidebarValueState.UNAVAILABLE)
     val path = state.workspace.path?.takeIf { it.isNotBlank() }
-    return path?.let { SessionInfoSidebarRow("Workspace", it, SidebarValueState.AVAILABLE) }
-        ?: SessionInfoSidebarRow("Workspace", "Unknown", SidebarValueState.UNKNOWN)
+    return path?.let { SessionInfoSidebarRow("workspace", R.string.sidebar_row_workspace,
+        it, SidebarValueState.AVAILABLE) }
+        ?: SessionInfoSidebarRow("workspace", R.string.sidebar_row_workspace, "", SidebarValueState.UNKNOWN)
 }
 
 private fun terminalRow(
@@ -257,15 +328,23 @@ private fun terminalRow(
     sessionLoading: Boolean,
     noSession: Boolean,
 ): SessionInfoSidebarRow {
-    if (sessionLoading) return SessionInfoSidebarRow("Terminal", "Loading", SidebarValueState.LOADING)
-    if (state.terminal.error != null) return SessionInfoSidebarRow("Terminal", state.terminal.error, SidebarValueState.ERROR)
-    if (noSession) return SessionInfoSidebarRow("Terminal", "Unavailable", SidebarValueState.UNAVAILABLE)
+    if (sessionLoading) return SessionInfoSidebarRow("terminal", R.string.sidebar_row_terminal,
+        "", SidebarValueState.LOADING)
+    if (state.terminal.error != null) return SessionInfoSidebarRow("terminal",
+        R.string.sidebar_row_terminal, state.terminal.error, SidebarValueState.ERROR)
+    if (noSession) return SessionInfoSidebarRow("terminal", R.string.sidebar_row_terminal,
+        "", SidebarValueState.UNAVAILABLE)
     return when (state.terminal.status) {
-        TerminalStatus.UNAVAILABLE -> SessionInfoSidebarRow("Terminal", "Unavailable", SidebarValueState.UNAVAILABLE)
-        TerminalStatus.IDLE -> SessionInfoSidebarRow("Terminal", "Idle", SidebarValueState.AVAILABLE)
-        TerminalStatus.RUNNING -> SessionInfoSidebarRow("Terminal", "Running", SidebarValueState.AVAILABLE)
-        TerminalStatus.EXITED -> SessionInfoSidebarRow("Terminal", "Exited", SidebarValueState.AVAILABLE)
-        TerminalStatus.ERROR -> SessionInfoSidebarRow("Terminal", "Error", SidebarValueState.ERROR)
+        TerminalStatus.UNAVAILABLE -> SessionInfoSidebarRow("terminal", R.string.sidebar_row_terminal,
+            "", SidebarValueState.UNAVAILABLE)
+        TerminalStatus.IDLE -> SessionInfoSidebarRow("terminal", R.string.sidebar_row_terminal,
+            "idle", SidebarValueState.AVAILABLE)
+        TerminalStatus.RUNNING -> SessionInfoSidebarRow("terminal", R.string.sidebar_row_terminal,
+            "running", SidebarValueState.AVAILABLE)
+        TerminalStatus.EXITED -> SessionInfoSidebarRow("terminal", R.string.sidebar_row_terminal,
+            "exited", SidebarValueState.AVAILABLE)
+        TerminalStatus.ERROR -> SessionInfoSidebarRow("terminal", R.string.sidebar_row_terminal,
+            "", SidebarValueState.ERROR)
     }
 }
 
@@ -330,12 +409,27 @@ private fun SidebarPanel(
     modifier: Modifier,
 ) {
     val tokens = LocalHermesTokens.current
+    val heading = stringResource(R.string.sidebar_heading)
+    val identityDescription = if (projection.sessionMissing) {
+        stringResource(R.string.sidebar_identity_no_session)
+    } else {
+        stringResource(
+            R.string.sidebar_identity_description,
+            projection.sessionId ?: "",
+            projection.generation ?: 0L,
+        )
+    }
+    val rows = projection.rows.map { row ->
+        val localizedLabel = stringResource(row.labelRes)
+        val localizedValue = localizedRowValue(row, row.value)
+        row.copy(label = localizedLabel, value = localizedValue)
+    }
     Column(
         modifier = modifier
             .border(HermesSpacing.Hairline, tokens.colors.outline)
             .padding(HermesSpacing.Large)
             .verticalScroll(rememberScrollState())
-            .semantics { contentDescription = projection.heading },
+            .semantics { contentDescription = heading },
         verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
     ) {
         Row(
@@ -344,7 +438,7 @@ private fun SidebarPanel(
             horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
         ) {
             BasicText(
-                text = projection.heading,
+                text = heading,
                 modifier = Modifier
                     .weight(1f)
                     .semantics { heading() },
@@ -358,17 +452,57 @@ private fun SidebarPanel(
             )
         }
         BasicText(
-            text = projection.sessionIdentity,
+            text = identityDescription,
             modifier = Modifier
                 .fillMaxWidth()
-                .semantics { contentDescription = "Session identity: ${projection.sessionIdentity}" },
+                .semantics { contentDescription = identityDescription },
             style = androidx.compose.ui.text.TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 13.sp),
         )
-        projection.rows.forEach { row ->
+        rows.forEach { row ->
             SidebarMetadataRow(row)
         }
         Spacer(modifier = Modifier.heightIn(min = HermesSpacing.Small))
     }
+}
+
+/** Map a row's stable value key or dynamic payload to its localized display text. */
+@Composable
+private fun localizedRowValue(row: SessionInfoSidebarRow, rawValue: String): String = when (row.state) {
+    SidebarValueState.LOADING -> stringResource(R.string.sidebar_state_loading)
+    SidebarValueState.UNKNOWN -> stringResource(R.string.sidebar_state_unknown)
+    SidebarValueState.UNAVAILABLE -> stringResource(R.string.sidebar_state_unavailable)
+    SidebarValueState.ERROR -> rawValue.ifBlank { stringResource(R.string.sidebar_state_error) }
+    SidebarValueState.DEGRADED -> stringResource(R.string.sidebar_state_degraded)
+    SidebarValueState.AVAILABLE -> when (row.rowKey) {
+        "session" -> rawValue.ifBlank { stringResource(R.string.sidebar_session_untitled) }
+        "connection" -> localizedConnectionValue(rawValue)
+        "thinking-length" -> thinkingLengthLabel(rawValue)
+        "terminal" -> terminalStatusLabel(rawValue)
+        else -> rawValue
+    }
+}
+
+@Composable
+private fun localizedConnectionValue(rawError: String): String = when {
+    rawError.isNotBlank() -> rawError
+    else -> stringResource(R.string.status_label_connected)
+}
+
+@Composable
+private fun thinkingLengthLabel(key: String): String = when (key) {
+    "auto" -> stringResource(R.string.thinking_length_auto)
+    "short" -> stringResource(R.string.thinking_length_short)
+    "medium" -> stringResource(R.string.thinking_length_medium)
+    "long" -> stringResource(R.string.thinking_length_long)
+    else -> stringResource(R.string.thinking_length_auto)
+}
+
+@Composable
+private fun terminalStatusLabel(key: String): String = when (key) {
+    "idle" -> stringResource(R.string.sidebar_terminal_idle)
+    "running" -> stringResource(R.string.sidebar_terminal_running)
+    "exited" -> stringResource(R.string.sidebar_terminal_exited)
+    else -> stringResource(R.string.sidebar_state_unavailable)
 }
 
 @Composable
@@ -382,7 +516,7 @@ private fun SidebarMetadataRow(row: SessionInfoSidebarRow) {
             .background(surface)
             .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Medium))
             .semantics { contentDescription = row.semanticsLabel }
-            .testTag("hermes-session-info-row-${row.label.lowercase().replace(' ', '-')}")
+            .testTag(row.testTag)
             .padding(HermesSpacing.Medium),
         verticalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall),
     ) {

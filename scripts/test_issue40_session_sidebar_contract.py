@@ -50,11 +50,11 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
         ]
         projection = projection[:projection.index("private fun connectionRow")]
         for phrase in (
-            'SessionInfoSidebarRow("Session"',
+            'SessionInfoSidebarRow("session", R.string.sidebar_row_session',
             "connectionRow(state.connection.status, state.connection.error)",
             "contextRow(state.contextUsage, sessionLoading, session == null)",
-            'modelRow("Current model"',
-            'modelRow("Default model"',
+            'modelRow("current-model", R.string.sidebar_row_current_model',
+            'modelRow("default-model", R.string.sidebar_row_default_model',
             "availableModelsRow(state.models, sessionLoading, session == null)",
             "thinkingRow(state.models, sessionLoading, session == null)",
             "workspaceRow(state, sessionLoading, session == null)",
@@ -79,8 +79,10 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
             connection,
             r"ConnectionStatus\.DEGRADED\s*->\s*SidebarValueState\.DEGRADED",
         )
-        self.assertRegex(connection, r"SidebarValueState\.DEGRADED\s*->\s*\"Degraded\"")
-        self.assertRegex(connection, r"SidebarValueState\.ERROR\s*->\s*error\?\.takeIf.*\?\: \"Error\"")
+        # Abnormal wording resolves through string resources in the composable layer;
+        # the projection keeps the state enum and the raw provider error verbatim.
+        self.assertIn("R.string.sidebar_row_connection", connection)
+        self.assertIn("value = errorRaw ?: \"\"", connection)
         self.assertRegex(
             self.sidebar,
             r"(?s:private fun modelIdentity\(model: ModelRef\).*?model\.providerId.*?model\.modelId)",
@@ -105,12 +107,13 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
             "dismissOnClickOutside = true",
             "hermes-session-info-sidebar-compact",
             "hermes-session-info-sidebar-wide",
-            "Session information",
+            "R.string.sidebar_heading",
             "R.string.sidebar_close_description",
             "semanticsLabel",
             "heading()",
             "contentDescription",
             "testTag",
+            "row.testTag",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, self.sidebar)
@@ -120,10 +123,10 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
             "SidebarValueState.LOADING",
             "SidebarValueState.UNKNOWN",
             "SidebarValueState.UNAVAILABLE",
-            '"Loading"',
-            '"Unknown"',
-            '"Unavailable"',
-            '"No active session"',
+            "R.string.sidebar_state_loading",
+            "R.string.sidebar_state_unknown",
+            "R.string.sidebar_state_unavailable",
+            "R.string.sidebar_identity_no_session",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, self.sidebar)

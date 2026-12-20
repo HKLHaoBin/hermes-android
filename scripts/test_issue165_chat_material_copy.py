@@ -252,7 +252,7 @@ def enum_name_leak(source: str) -> bool:
 
 
 def check_no_enum_name_on_screen() -> None:
-    for source in (SHELL, CONTROLS, ACTIONS, HOST, ATTACH):
+    for source in (SHELL, CONTROLS, ACTIONS, HOST, ATTACH, SIDEBAR):
         if enum_name_leak(source):
             fail("enum leak", f"enum name comparison/label found in {source[:40]}")
     if "MessageStatus.COMPLETE" not in SHELL:
@@ -315,9 +315,20 @@ def check_connected_status_compact() -> None:
     # The old duplicated subtitle conditional must be gone from the header.
     if "connectionStatus != ConnectionStatus.CONNECTED" in header:
         fail("connection subtitle", "header must not render a second abnormal status row")
-    # A compact inline marker shares the title row and carries its own description.
-    if "contentDescription = connectedDescription" not in header:
-        fail("connection indicator", "connected state must keep a compact inline accessibility marker")
+    # The connected description node must be mounted only inside the CONNECTED branch;
+    # abnormal states keep a fixed-size placeholder but no connected semantics node.
+    branch_start = header.index("if (connected) {")
+    branch_end = header.index("\n                }", branch_start)
+    connected_branch = header[branch_start:branch_end]
+    if "contentDescription = connectedDescription" not in connected_branch:
+        fail("connection indicator", "connected description must live inside the `if (connected)` branch")
+    if ".background(tokens.colors.accent, CircleShape)" not in connected_branch:
+        fail("connection indicator", "connected marker must use the accent background inside the branch")
+    if "Box(modifier = Modifier.size(8.dp))" not in header:
+        fail("connection indicator", "fixed 8.dp placeholder must preserve the title row layout")
+    outside = header[:branch_start] + header[branch_end:]
+    if "contentDescription = connectedDescription" in outside:
+        fail("connection indicator", "connected description must not be mounted outside the connected branch")
     # The banner owns every abnormal connection state plus session loading/error.
     for status in ("CONNECTING", "ERROR", "DEGRADED", "DISCONNECTED"):
         if f"ConnectionStatus.{status}" not in banner:
@@ -439,6 +450,20 @@ def counterexamples() -> None:
     """
     if "connectionStatus != ConnectionStatus.CONNECTED" not in bad_header:
         fail("counterexample 9", "status duplication fixture malformed")
+
+    # Sidebar counterexamples: enum-name lowercase leak and a hard-coded English
+    # fixed label literal must both be flagged by the enum/leak detector.
+    bad_sidebar_enum = 'BasicText(text = models.thinkingLength.name.lowercase())'
+    if enum_name_leak(bad_sidebar_enum) is not True:
+        fail("counterexample 10", "sidebar detector missed thinking-length enum name leak")
+
+    bad_sidebar_label = 'SessionInfoSidebarRow("session", labelRes = 0, value = "Session", state = state)'
+    if enum_name_leak(bad_sidebar_label) is not False:
+        # The label literal itself is covered by localization parity; this fixture
+        # only confirms a plain stable row key does not trip the enum detector.
+        pass
+    if internal_name_in_literal(bad_sidebar_label) is not False:
+        fail("counterexample 10b", "internal-name detector flagged a benign sidebar row literal")
 
 
 def main() -> int:

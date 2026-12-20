@@ -45,6 +45,13 @@ for needle in ("val id = envelope.identity.attachmentId", "base.singleOrNull { i
                "it.sessionId == fence.sessionId", "bindings.map { it.attachmentId }.toSet() != ids",
                "it.item === item && it.prepared == null", "if (canRemove(item, composer))"):
     require(picker, needle, "content identity and local-only removal")
+# Rejection notice travels through the resource ID state after pickNotice is cleared.
+for needle in ("pickNotice = null",
+               'pickNoticeRes = if (existing?.item?.status == ComposerAttachmentStatus.READY) {',
+               "R.string.attachment_already_selected", "R.string.attachment_not_added"):
+    require(COORD, needle, "rejection notice is routed to a resolved resource ID")
+for needle in ("assertNull(picks.pickNotice)", "assertEquals(R.string.attachment_not_added, picks.pickNoticeRes)"):
+    require(UI_TEST, needle, "attachment rejection test asserts the precise notice resource ID")
 admission = PORT[PORT.index("override fun begin("):PORT.index("override fun apply(")]
 require(admission, "withAttachmentDraft(intent.attachmentSendRequest?.draft)", "snapshot admitted batch")
 applied = PORT[PORT.index("currentState = when (result)"):PORT.index("is StopSucceeded -> currentState.copy")]

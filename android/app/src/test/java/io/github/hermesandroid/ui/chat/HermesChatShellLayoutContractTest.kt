@@ -212,7 +212,23 @@ class HermesChatShellLayoutContractTest {
         val source = shellSource()
         val header = functionBody(source, "private fun ChatHeader(")
         assertFalse("header must not duplicate the abnormal status row", header.contains("connectionStatus != ConnectionStatus.CONNECTED"))
-        assertTrue("connected state keeps a compact inline accessibility marker", header.contains("contentDescription = connectedDescription"))
+
+        // The connected-marker semantics node must live inside the CONNECTED branch:
+        // abnormal states keep an 8.dp layout placeholder but mount no "connected"
+        // description node, so the detector inspects the real conditional body rather
+        // than a whole-file substring match.
+        val connectedBranchStart = header.indexOf("if (connected) {")
+        assertTrue("connected marker must be guarded by `if (connected)`", connectedBranchStart >= 0)
+        val connectedBranchEnd = header.indexOf("\n                }", connectedBranchStart)
+        assertTrue(connectedBranchEnd > connectedBranchStart)
+        val connectedBranch = header.substring(connectedBranchStart, connectedBranchEnd)
+        assertTrue(connectedBranch.contains("contentDescription = connectedDescription"))
+        assertTrue(connectedBranch.contains(".background(tokens.colors.accent, CircleShape)"))
+        // The placeholder outside the branch keeps a fixed 8.dp slot for the title row.
+        assertTrue(header.contains("Box(modifier = Modifier.size(8.dp))"))
+        // No connected description may be mounted on the placeholder or outside the branch.
+        val headerOutsideBranch = header.substring(0, connectedBranchStart) + header.substring(connectedBranchEnd)
+        assertFalse("placeholder must not carry the connected description", headerOutsideBranch.contains("contentDescription = connectedDescription"))
 
         val banner = functionBody(source, "private fun StatusBanner(")
         assertTrue(banner.contains("if (ready) return"))

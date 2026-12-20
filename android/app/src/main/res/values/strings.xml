@@ -144,4 +144,27 @@
     <string name="deferred_host_message">The local chat service is not available yet.</string>
     <string name="sidebar_close">Close</string>
     <string name="sidebar_close_description">Close session information</string>
+
+    <!-- Session information sidebar -->
+    <string name="sidebar_heading">Session information</string>
+    <string name="sidebar_identity_no_session">No active session</string>
+    <string name="sidebar_identity_description">Session identity: %1$s · generation %2$d</string>
+    <string name="sidebar_row_session">Session</string>
+    <string name="sidebar_row_connection">Connection</string>
+    <string name="sidebar_row_context_usage">Context usage</string>
+    <string name="sidebar_row_current_model">Current model</string>
+    <string name="sidebar_row_default_model">Default model</string>
+    <string name="sidebar_row_available_models">Available models</string>
+    <string name="sidebar_row_thinking_length">Thinking length</string>
+    <string name="sidebar_row_workspace">Workspace</string>
+    <string name="sidebar_row_terminal">Terminal</string>
+    <string name="sidebar_state_loading">Loading</string>
+    <string name="sidebar_state_unknown">Unknown</string>
+    <string name="sidebar_state_unavailable">Unavailable</string>
+    <string name="sidebar_state_error">Error</string>
+    <string name="sidebar_state_degraded">Degraded</string>
+    <string name="sidebar_session_untitled">Untitled session</string>
+    <string name="sidebar_terminal_idle">Idle</string>
+    <string name="sidebar_terminal_running">Running</string>
+    <string name="sidebar_terminal_exited">Exited</string>
 </resources>

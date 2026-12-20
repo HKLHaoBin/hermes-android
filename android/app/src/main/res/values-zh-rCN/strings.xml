@@ -144,4 +144,27 @@
     <string name="deferred_host_message">本地聊天服务暂不可用。</string>
     <string name="sidebar_close">关闭</string>
     <string name="sidebar_close_description">关闭会话信息</string>
+
+    <!-- 会话信息侧边栏 -->
+    <string name="sidebar_heading">会话信息</string>
+    <string name="sidebar_identity_no_session">当前无会话</string>
+    <string name="sidebar_identity_description">会话标识：%1$s · 第 %2$d 代</string>
+    <string name="sidebar_row_session">会话</string>
+    <string name="sidebar_row_connection">连接</string>
+    <string name="sidebar_row_context_usage">上下文用量</string>
+    <string name="sidebar_row_current_model">当前模型</string>
+    <string name="sidebar_row_default_model">默认模型</string>
+    <string name="sidebar_row_available_models">可用模型</string>
+    <string name="sidebar_row_thinking_length">思考长度</string>
+    <string name="sidebar_row_workspace">工作区</string>
+    <string name="sidebar_row_terminal">终端</string>
+    <string name="sidebar_state_loading">加载中</string>
+    <string name="sidebar_state_unknown">未知</string>
+    <string name="sidebar_state_unavailable">不可用</string>
+    <string name="sidebar_state_error">错误</string>
+    <string name="sidebar_state_degraded">质量下降</string>
+    <string name="sidebar_session_untitled">未命名会话</string>
+    <string name="sidebar_terminal_idle">空闲</string>
+    <string name="sidebar_terminal_running">运行中</string>
+    <string name="sidebar_terminal_exited">已退出</string>
 </resources>

@@ -14,6 +14,7 @@ import io.github.hermesandroid.ui.TerminalState
 import io.github.hermesandroid.ui.TerminalStatus
 import io.github.hermesandroid.ui.WorkspaceState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import androidx.compose.ui.unit.dp
@@ -23,11 +24,15 @@ class SessionInfoSidebarContractTest {
     fun emptyStateUsesExplicitUnavailableOrUnknownValues() {
         val projection = projectSessionInfoSidebar(HermesUiState())
 
-        assertEquals("No active session", row(projection, "Session").value)
-        assertEquals("Disconnected", row(projection, "Connection").value)
-        assertEquals("Unavailable", row(projection, "Context usage").value)
-        assertEquals("Unavailable", row(projection, "Workspace").value)
-        assertEquals("Unavailable", row(projection, "Terminal").value)
+        // The projection keeps the state enum and a stable value key; localized
+        // wording is attached by the composable host. Assertions target the row
+        // key, state, and dynamic payload rather than the English display label.
+        assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "session").state)
+        assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "connection").state)
+        assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "context-usage").state)
+        assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "workspace").state)
+        assertEquals(SidebarValueState.UNAVAILABLE, row(projection, "terminal").state)
+        assertTrue(projection.rows.all { it.label.isEmpty() })
         assertTrue(projection.rows.all { it.semanticsLabel.contains(": ") })
     }
 
@@ -44,13 +49,12 @@ class SessionInfoSidebarContractTest {
             ),
         )
 
-        assertEquals("Error", row(projection, "Connection").value)
-        assertEquals("provider-a/same-name", row(projection, "Current model").value)
-        assertEquals("provider-b/same-name", row(projection, "Default model").value)
-        assertEquals(
-            "Current model: provider-a/same-name",
-            row(projection, "Current model").semanticsLabel,
-        )
+        assertEquals(SidebarValueState.ERROR, row(projection, "connection").state)
+        assertEquals("provider-a/same-name", row(projection, "current-model").value)
+        assertEquals("provider-b/same-name", row(projection, "default-model").value)
+        // Stable row key drives the test tag; the label field is filled by the host.
+        assertEquals("current-model", row(projection, "current-model").rowKey)
+        assertEquals("hermes-session-info-row-current-model", row(projection, "current-model").testTag)
     }
 
     @Test
@@ -62,8 +66,7 @@ class SessionInfoSidebarContractTest {
             ),
         )
 
-        assertEquals("Degraded", row(projection, "Connection").value)
-        assertEquals(SidebarValueState.DEGRADED, row(projection, "Connection").state)
+        assertEquals(SidebarValueState.DEGRADED, row(projection, "connection").state)
     }
 
     @Test
@@ -79,9 +82,9 @@ class SessionInfoSidebarContractTest {
 
         val projection = projectSessionInfoSidebar(state)
 
-        assertEquals("Loading", row(projection, "Context usage").value)
-        assertEquals("Loading", row(projection, "Current model").value)
-        assertEquals("Loading", row(projection, "Workspace").value)
+        assertEquals(SidebarValueState.LOADING, row(projection, "context-usage").state)
+        assertEquals(SidebarValueState.LOADING, row(projection, "current-model").state)
+        assertEquals(SidebarValueState.LOADING, row(projection, "workspace").state)
         assertTrue(projection.rows.none { it.value.contains("0%") })
     }
 
@@ -94,8 +97,7 @@ class SessionInfoSidebarContractTest {
             ),
         )
 
-        assertEquals("Unknown", row(projection, "Context usage").value)
-        assertEquals(SidebarValueState.UNKNOWN, row(projection, "Context usage").state)
+        assertEquals(SidebarValueState.UNKNOWN, row(projection, "context-usage").state)
     }
 
     @Test
@@ -115,14 +117,19 @@ class SessionInfoSidebarContractTest {
             ),
         )
 
-        assertEquals("Connected", row(projection, "Connection").value)
-        assertEquals("250 / 1000 tokens (25%)", row(projection, "Context usage").value)
-        assertEquals("Alpha", row(projection, "Available models").value)
-        assertEquals("provider-a/alpha", row(projection, "Current model").value)
-        assertEquals("provider-b/beta", row(projection, "Default model").value)
-        assertEquals("auto", row(projection, "Thinking length").value)
-        assertEquals("/workspace/project", row(projection, "Workspace").value)
-        assertEquals("Running", row(projection, "Terminal").value)
+        assertEquals(SidebarValueState.AVAILABLE, row(projection, "connection").state)
+        assertEquals("250 / 1000 tokens (25%)", row(projection, "context-usage").value)
+        assertEquals("Alpha", row(projection, "available-models").value)
+        assertEquals("provider-a/alpha", row(projection, "current-model").value)
+        assertEquals("provider-b/beta", row(projection, "default-model").value)
+        assertEquals("auto", row(projection, "thinking-length").value)
+        assertEquals("/workspace/project", row(projection, "workspace").value)
+        assertEquals("running", row(projection, "terminal").value)
+        // The title and session identity dynamic data stay verbatim in the projection.
+        assertEquals("Work", row(projection, "session").value)
+        assertEquals("populated", projection.sessionId)
+        assertEquals(2L, projection.generation)
+        assertFalse(projection.sessionMissing)
         assertTrue(projection.rows.all { it.semanticsLabel.startsWith("${it.label}: ") })
     }
 
@@ -139,8 +146,8 @@ class SessionInfoSidebarContractTest {
 
         val projection = projectSessionInfoSidebar(current)
 
-        assertEquals("New", row(projection, "Session").value)
-        assertEquals("Loading", row(projection, "Workspace").value)
+        assertEquals("New", row(projection, "session").value)
+        assertEquals(SidebarValueState.LOADING, row(projection, "workspace").state)
         assertTrue(projection.rows.none { it.value == "/old" || it.value == "Old" })
     }
 
@@ -152,6 +159,6 @@ class SessionInfoSidebarContractTest {
 
     private fun row(
         projection: SessionInfoSidebarProjection,
-        label: String,
-    ): SessionInfoSidebarRow = projection.rows.single { it.label == label }
+        rowKey: String,
+    ): SessionInfoSidebarRow = projection.rows.single { it.rowKey == rowKey }
 }
