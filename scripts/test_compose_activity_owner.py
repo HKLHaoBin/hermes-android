@@ -2,6 +2,7 @@
 """Source-only checks for Issue #42's Compose/console Activity ownership."""
 
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -72,6 +73,18 @@ class ComposeActivityOwnerTest(unittest.TestCase):
         destroy = method("onDestroy")
         self.assertIn("chatConnection?.close()", destroy)
         self.assertLess(destroy.index("chatConnection?.close()"), destroy.index("super.onDestroy()"))
+
+    def test_font_scale_is_handled_in_place_by_the_chat_activity(self):
+        android = "{http://schemas.android.com/apk/res/android}"
+        manifest = ET.parse(APP / "src/main/AndroidManifest.xml")
+        activity, = manifest.findall(f"./application/activity[@{android}name='.MainActivity']")
+        self.assertIn("fontScale", activity.get(android + "configChanges", "").split("|"))
+        # The platform label needs a fresh sp conversion, not a new chat connection.
+        self.assertIn(
+            "addOnConfigurationChangedListener { statusLabel.textSize = STATUS_TEXT_SIZE_SP }",
+            method("onCreate"),
+        )
+        self.assertNotRegex(ACTIVITY, r"\brecreate\s*\(")
 
     def test_activity_routes_back_exclusively_to_the_visible_surface(self):
         self.assertNotRegex(ACTIVITY, r"override\s+fun\s+onBackPressed\s*\(")
