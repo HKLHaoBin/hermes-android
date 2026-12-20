@@ -225,7 +225,8 @@ class NativeChatConnectionTest {
             assertEquals(HermesRuntime.Phase.STOPPED, harness.runtime.phase)
             assertEquals("previous", harness.runtime.runtimeJobId)
             assertEquals(1, harness.runtime.agentJobs)
-            assertTrue(connection.startupStatus.message.contains("not running"))
+            val stoppedMessage = requireNotNull(connection.startupStatus.message)
+            assertTrue(stoppedMessage.contains("not running"))
             assertNull(connection.stateHolder)
             for (pending in listOf(
                 owner.resolve(idle, autoStart = true, workerAlive = false),
@@ -279,7 +280,8 @@ class NativeChatConnectionTest {
         }
         harness.runtime = initial.afterRuntimeRecovery(autoStart = false, record = null)
         connection.reconcile()
-        assertTrue(connection.startupStatus.message.contains("not running"))
+        val stoppedMessage = requireNotNull(connection.startupStatus.message)
+        assertTrue(stoppedMessage.contains("not running"))
         assertNull(connection.stateHolder)
         assertTrue(harness.repositories.isEmpty())
         connection.close()
@@ -311,7 +313,7 @@ class NativeChatConnectionTest {
         for (detail in listOf("", "无法启用新的运行环境", "failure /private/fixture-session ${failure.webCookie}")) {
             harness.runtime = failure.copy(message = detail)
             harness.connection.reconcile()
-            val text = harness.connection.startupStatus.message
+            val text = requireNotNull(harness.connection.startupStatus.message)
             assertTrue(text.contains("failed"))
             assertTrue(text.contains("Android Settings"))
             assertTrue(text.contains("Hermes and Android versions"))
@@ -336,7 +338,7 @@ class NativeChatConnectionTest {
                 harness.runtime = owner.resolve(failure, autoStart, workerAlive = false)
                 assertSame(failure, harness.runtime)
                 harness.connection.reconcile()
-                val text = harness.connection.startupStatus.message
+                val text = requireNotNull(harness.connection.startupStatus.message)
                 assertTrue(text.contains("Android Settings"))
                 assertTrue(text.contains("Do not clear app data"))
                 assertFalse(Regex("reopen|retry|try again|notification", RegexOption.IGNORE_CASE).containsMatchIn(text))
@@ -369,13 +371,16 @@ class NativeChatConnectionTest {
         assertEquals(75, connection.startupStatus.installPercent)
         publish(installing.copy(progress = 1f))
         assertNull(connection.stateHolder)
-        assertFalse(connection.startupStatus.message.contains("Ready", ignoreCase = true))
+        val installingMessage = requireNotNull(connection.startupStatus.message)
+        assertFalse(installingMessage.contains("Ready", ignoreCase = true))
         publish(installing.copy(phase = HermesRuntime.Phase.STARTING))
         assertNull(connection.startupStatus.installPercent)
-        assertTrue(connection.startupStatus.message.contains("Starting"))
+        val startingMessage = requireNotNull(connection.startupStatus.message)
+        assertTrue(startingMessage.contains("Starting"))
         publish(admittedSnapshot().copy(pid = 0))
         assertNull(connection.stateHolder)
-        assertTrue(connection.startupStatus.message.contains("unavailable"))
+        val unavailableMessage = requireNotNull(connection.startupStatus.message)
+        assertTrue(unavailableMessage.contains("unavailable"))
         assertTrue(harness.repositories.isEmpty())
 
         publish(admittedSnapshot())
@@ -386,12 +391,15 @@ class NativeChatConnectionTest {
         publish(failed)
         assertNull(connection.stateHolder)
         assertNull(connection.startupStatus.installPercent)
-        assertTrue(connection.startupStatus.message.contains("storage"))
-        assertFalse(connection.startupStatus.message.contains("fixture-"))
+        val storageMessage = requireNotNull(connection.startupStatus.message)
+        assertTrue(storageMessage.contains("storage"))
+        assertFalse(storageMessage.contains("fixture-"))
         publish(failed.copy(message = ""))
-        assertTrue(connection.startupStatus.message.contains("failed"))
+        val failedMessage = requireNotNull(connection.startupStatus.message)
+        assertTrue(failedMessage.contains("failed"))
         publish(failed.copy(phase = HermesRuntime.Phase.STOPPED))
-        assertTrue(connection.startupStatus.message.contains("not running"))
+        val stoppedMessage = requireNotNull(connection.startupStatus.message)
+        assertTrue(stoppedMessage.contains("not running"))
         connection.close()
     }
 

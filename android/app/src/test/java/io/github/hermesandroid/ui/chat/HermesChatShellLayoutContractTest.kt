@@ -229,11 +229,9 @@ class HermesChatShellLayoutContractTest {
         // The connected-marker semantics node must live inside the CONNECTED branch:
         // abnormal states keep an 8.dp layout placeholder but mount no "connected"
         // description node, so the detector inspects the real conditional body rather
-        // than a whole-file substring match.
-        val connectedBranchStart = header.indexOf("if (connected) {")
-        assertTrue("connected marker must be guarded by `if (connected)`", connectedBranchStart >= 0)
-        val connectedBranchEnd = header.indexOf("\n                }", connectedBranchStart)
-        assertTrue(connectedBranchEnd > connectedBranchStart)
+        // than a whole-file substring match. The branch end is found by matching the
+        // `if` opening brace to its own closing brace at the same nesting level.
+        val (connectedBranchStart, connectedBranchEnd) = connectedBranchRange(header)
         val connectedBranch = header.substring(connectedBranchStart, connectedBranchEnd)
         assertTrue(connectedBranch.contains("contentDescription = connectedDescription"))
         assertTrue(connectedBranch.contains(".background(tokens.colors.accent, CircleShape)"))
@@ -276,14 +274,49 @@ class HermesChatShellLayoutContractTest {
         assertFalse("fixed marker must not carry a weight that lets it shrink", markerLine!!.contains("weight("))
 
         // Abnormal states still mount no connected description on the placeholder.
-        val connectedBranchStart = header.indexOf("if (connected) {")
-        assertTrue(connectedBranchStart >= 0)
-        val connectedBranchEnd = header.indexOf("\n                }", connectedBranchStart)
-        assertTrue(connectedBranchEnd > connectedBranchStart)
+        val (connectedBranchStart, connectedBranchEnd) = connectedBranchRange(header)
         val connectedBranch = header.substring(connectedBranchStart, connectedBranchEnd)
         assertTrue("connected accent circle must remain mounted inside the branch", connectedBranch.contains(".background(tokens.colors.accent, CircleShape)"))
         val headerOutsideBranch = header.substring(0, connectedBranchStart) + header.substring(connectedBranchEnd)
         assertFalse("placeholder must not carry the connected description", headerOutsideBranch.contains("contentDescription = connectedDescription"))
+    }
+
+    @Test
+    fun movedConnectedMarkerAfterBranchIsDetectedAsOutside() {
+        // Counterexample for the brace-matched branch detector: the marker Box (dot +
+        // connectedDescription) stays inside the placeholder Box but moves after the
+        // `if (connected)` closing brace. A fixed-indentation end search would still
+        // treat it as branch-local; the brace-matched detector must flag it as outside,
+        // since a non-connected state would then announce "connected" to screen readers.
+        val marker = """
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(tokens.colors.accent, CircleShape)
+                    .semantics { contentDescription = connectedDescription },
+            )
+        """.trimIndent()
+
+        val markerInsideBranch = """
+            Box(modifier = Modifier.size(8.dp)) {
+                if (connected) {
+                    $marker
+                }
+            }
+        """.trimIndent()
+        assertFalse("marker mounted inside the branch must not be flagged", connectedDescriptionOutsideBranch(markerInsideBranch))
+
+        val markerOutsideBranch = """
+            Box(modifier = Modifier.size(8.dp)) {
+                if (connected) {
+                }
+                $marker
+            }
+        """.trimIndent()
+        assertTrue(
+            "marker mounted after the branch but inside the placeholder Box must be flagged",
+            connectedDescriptionOutsideBranch(markerOutsideBranch),
+        )
     }
 
     @Test
@@ -410,6 +443,22 @@ class HermesChatShellLayoutContractTest {
         val bodyStart = source.indexOf('{', signatureStart)
         assertTrue("Missing body for $signature", bodyStart > signatureStart)
         return balancedContent(source, bodyStart, '{', '}')
+    }
+
+    private fun connectedBranchRange(header: String): Pair<Int, Int> {
+        val start = header.indexOf("if (connected) {")
+        assertTrue("connected marker must be guarded by `if (connected)`", start >= 0)
+        val braceStart = header.indexOf('{', start)
+        assertTrue("connected branch opening brace missing", braceStart > start)
+        val body = balancedContent(header, braceStart, '{', '}')
+        val end = braceStart + 1 + body.length
+        return start to end
+    }
+
+    private fun connectedDescriptionOutsideBranch(header: String): Boolean {
+        val (start, end) = connectedBranchRange(header)
+        val outside = header.substring(0, start) + header.substring(end)
+        return outside.contains("contentDescription = connectedDescription")
     }
 
     private fun callArguments(source: String, marker: String): String {

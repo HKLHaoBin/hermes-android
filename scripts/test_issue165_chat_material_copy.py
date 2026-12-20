@@ -103,6 +103,23 @@ def balanced_block(source: str, open_index: int, open: str, close: str) -> str:
     return ""
 
 
+def connected_branch_range(header: str) -> tuple[int, int]:
+    # Locate the `if (connected) {` branch and match its opening brace to the
+    # closing brace at the same nesting level; a fixed-indentation end search can
+    # truncate at the outer placeholder Box's closing brace instead.
+    start = header.index("if (connected) {")
+    brace = header.index("{", start)
+    body = balanced_block(header, brace, "{", "}")
+    end = brace + 1 + len(body)
+    return start, end
+
+
+def connected_description_outside_branch(header: str) -> bool:
+    start, end = connected_branch_range(header)
+    outside = header[:start] + header[end:]
+    return "contentDescription = connectedDescription" in outside
+
+
 def semantics_blocks(source: str) -> list[str]:
     blocks: list[str] = []
     cursor = 0
@@ -356,8 +373,7 @@ def check_connected_status_compact() -> None:
         fail("connection subtitle", "header must not render a second abnormal status row")
     # The connected description node must be mounted only inside the CONNECTED branch;
     # abnormal states keep a fixed-size placeholder but no connected semantics node.
-    branch_start = header.index("if (connected) {")
-    branch_end = header.index("\n                }", branch_start)
+    branch_start, branch_end = connected_branch_range(header)
     connected_branch = header[branch_start:branch_end]
     if "contentDescription = connectedDescription" not in connected_branch:
         fail("connection indicator", "connected description must live inside the `if (connected)` branch")
@@ -365,8 +381,7 @@ def check_connected_status_compact() -> None:
         fail("connection indicator", "connected marker must use the accent background inside the branch")
     if "Box(modifier = Modifier.size(8.dp))" not in header:
         fail("connection indicator", "fixed 8.dp placeholder must preserve the title row layout")
-    outside = header[:branch_start] + header[branch_end:]
-    if "contentDescription = connectedDescription" in outside:
+    if connected_description_outside_branch(header):
         fail("connection indicator", "connected description must not be mounted outside the connected branch")
     # The banner owns every abnormal connection state plus session loading/error.
     for status in ("CONNECTING", "ERROR", "DEGRADED", "DISCONNECTED"):
@@ -549,6 +564,37 @@ def counterexamples() -> None:
     """
     if transcript_outside_glass(good_glass) is not True:
         fail("counterexample 11b", "glass hierarchy detector rejected a correctly unwrapped transcript")
+
+    # Connected-marker counterexample: the marker Box (dot + connectedDescription)
+    # stays inside the placeholder Box but moves after the `if (connected)` closing
+    # brace. The brace-matched detector must flag it as outside; a fixed-indentation
+    # end search would keep it inside and miss the non-connected "connected" announcement.
+    marker = """
+    Box(
+        modifier = Modifier
+            .size(8.dp)
+            .background(tokens.colors.accent, CircleShape)
+            .semantics { contentDescription = connectedDescription },
+    )
+    """
+    good_marker_header = f"""
+    Box(modifier = Modifier.size(8.dp)) {{
+        if (connected) {{
+            {marker}
+        }}
+    }}
+    """
+    bad_marker_header = f"""
+    Box(modifier = Modifier.size(8.dp)) {{
+        if (connected) {{
+        }}
+        {marker}
+    }}
+    """
+    if connected_description_outside_branch(good_marker_header) is not False:
+        fail("counterexample 12", "connected branch detector rejected a marker mounted inside the branch")
+    if connected_description_outside_branch(bad_marker_header) is not True:
+        fail("counterexample 12b", "connected branch detector missed a marker mounted after the branch")
 
 
 def main() -> int:
