@@ -65,6 +65,10 @@ fun HermesModelControls(
     val modelSelectionRejected = stringResource(R.string.model_selection_rejected)
     val modelDefaultNotSaved = stringResource(R.string.model_default_not_saved)
     val thinkingRejected = stringResource(R.string.model_thinking_rejected)
+    val deferredError = stringResource(R.string.model_error_deferred)
+    val providerUnavailableError = stringResource(R.string.model_error_provider_unavailable)
+    val unsupportedError = stringResource(R.string.model_error_unsupported)
+    val staleSessionError = stringResource(R.string.model_error_stale_session)
 
     Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
         Row(
@@ -109,7 +113,14 @@ fun HermesModelControls(
                                 expanded = false
                             } else {
                                 val result = actions.selectModel(intent)
-                                error = modelActionError(result, modelSelectionRejected)
+                                error = modelActionError(
+                                    result,
+                                    deferredError,
+                                    providerUnavailableError,
+                                    unsupportedError,
+                                    staleSessionError,
+                                    modelSelectionRejected,
+                                )
                                 if (result == HermesChatActionResult.APPLIED) expanded = false
                             }
                         },
@@ -129,7 +140,14 @@ fun HermesModelControls(
                     onClick = {
                         val intent = SetDefaultModelIntent(session.fence, nextOperationToken(), current!!)
                         if (binding != null) binding.submit(intent, current)
-                        else error = modelActionError(actions.setDefaultModel(intent), modelDefaultNotSaved)
+                        else error = modelActionError(
+                            actions.setDefaultModel(intent),
+                            deferredError,
+                            providerUnavailableError,
+                            unsupportedError,
+                            staleSessionError,
+                            modelDefaultNotSaved,
+                        )
                     },
                     surface = surface,
                     modifier = Modifier.fillMaxWidth(),
@@ -155,7 +173,14 @@ fun HermesModelControls(
                             onClick = {
                                 val intent = SetThinkingLengthIntent(session.fence, nextOperationToken(), length)
                                 if (binding != null) binding.submit(intent, current)
-                                else error = modelActionError(actions.setThinkingLength(intent), thinkingRejected)
+                                else error = modelActionError(
+                                    actions.setThinkingLength(intent),
+                                    deferredError,
+                                    providerUnavailableError,
+                                    unsupportedError,
+                                    staleSessionError,
+                                    thinkingRejected,
+                                )
                             },
                             surface = surface,
                             modifier = Modifier.weight(1f),
@@ -188,10 +213,13 @@ fun HermesModelControls(
         val visibleError = if (binding == null) error ?: state.models.error else
             listOfNotNull(status?.message, status?.refreshError, state.models.error).distinct().joinToString(" ")
         if (!visibleError.isNullOrBlank()) {
+            // Error wording sits on the plain canvas content layer; the onError role pairs
+            // with an error surface, which this row does not own, so the error semantic role
+            // keeps a readable foreground/background pairing under both themes.
             BasicText(
                 text = visibleError,
                 modifier = Modifier.testTag("hermes-model-error"),
-                style = TextStyle(color = tokens.colors.onError, fontSize = 12.sp),
+                style = TextStyle(color = tokens.colors.error, fontSize = 12.sp),
             )
         }
     }
@@ -219,13 +247,20 @@ internal fun modelControlTag(model: io.github.hermesandroid.ui.ModelRef): String
     append(model.modelId)
 }
 
-@Composable
-private fun modelActionError(result: HermesChatActionResult, rejected: String): String? = when (result) {
+/** Pure result-to-message mapper; localized strings are resolved in composition before this runs. */
+internal fun modelActionError(
+    result: HermesChatActionResult,
+    deferred: String,
+    providerUnavailable: String,
+    unsupported: String,
+    staleSession: String,
+    rejected: String,
+): String? = when (result) {
     HermesChatActionResult.APPLIED -> null
-    HermesChatActionResult.DEFERRED -> stringResource(R.string.model_error_deferred)
-    HermesChatActionResult.PROVIDER_UNAVAILABLE -> stringResource(R.string.model_error_provider_unavailable)
-    HermesChatActionResult.UNSUPPORTED -> stringResource(R.string.model_error_unsupported)
-    HermesChatActionResult.STALE_SESSION -> stringResource(R.string.model_error_stale_session)
+    HermesChatActionResult.DEFERRED -> deferred
+    HermesChatActionResult.PROVIDER_UNAVAILABLE -> providerUnavailable
+    HermesChatActionResult.UNSUPPORTED -> unsupported
+    HermesChatActionResult.STALE_SESSION -> staleSession
     HermesChatActionResult.REJECTED -> rejected
 }
 

@@ -44,8 +44,10 @@ class SessionActionsTests(unittest.TestCase):
         shell = source("ui/chat/HermesChatShell.kt")
         header = shell.split("private fun ChatHeader(", 1)[1].split("private fun StatusBanner", 1)[0]
         self.assertIn("connectionStatus: ConnectionStatus", header)
-        self.assertIn("if (connectionStatus != ConnectionStatus.CONNECTED)", header)
-        self.assertIn("contentDescription = connectionStatus.connectionLabel()", header)
+        # Abnormal connection wording lives only in StatusBanner; the header keeps a
+        # compact inline marker and must not render a second status row.
+        self.assertNotIn("if (connectionStatus != ConnectionStatus.CONNECTED)", header)
+        self.assertIn("contentDescription = connectedDescription", header)
         self.assertIn("connectionStatus = state.connection.status", shell)
         entry = source("ui/chat/HermesSessionActions.kt")
         self.assertIn('ActionButton( label = stringResource(R.string.sessions_button)', entry)

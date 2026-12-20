@@ -181,6 +181,49 @@ class HermesChatShellLayoutContractTest {
     }
 
     @Test
+    fun semanticsBlocksResolveLocallyWithoutComposableCalls() {
+        val source = shellSource()
+        val blocks = mutableListOf<String>()
+        var cursor = 0
+        while (true) {
+            val marker = source.indexOf(".semantics {", cursor)
+            if (marker < 0) break
+            val open = marker + ".semantics {".length - 1
+            blocks += balancedContent(source, open, '{', '}')
+            cursor = open + 1
+        }
+        assertTrue("expected at least one semantics block", blocks.isNotEmpty())
+        val forbidden = listOf(
+            "stringResource(",
+            "connectionLabel()",
+            "roleLabel()",
+            "statusLabel()",
+            "attachmentStatusLabel()",
+        )
+        for (block in blocks) {
+            for (needle in forbidden) {
+                assertFalse("semantics block must not call $needle: $block", block.contains(needle))
+            }
+        }
+    }
+
+    @Test
+    fun abnormalConnectionStatusRendersOnceInBannerOnly() {
+        val source = shellSource()
+        val header = functionBody(source, "private fun ChatHeader(")
+        assertFalse("header must not duplicate the abnormal status row", header.contains("connectionStatus != ConnectionStatus.CONNECTED"))
+        assertTrue("connected state keeps a compact inline accessibility marker", header.contains("contentDescription = connectedDescription"))
+
+        val banner = functionBody(source, "private fun StatusBanner(")
+        assertTrue(banner.contains("if (ready) return"))
+        for (status in listOf("CONNECTING", "ERROR", "DEGRADED", "DISCONNECTED")) {
+            assertTrue("banner misses abnormal status ConnectionStatus.$status", banner.contains("ConnectionStatus.$status"))
+        }
+        assertTrue(banner.contains("SessionStatus.LOADING"))
+        assertTrue(banner.contains("SessionStatus.ERROR"))
+    }
+
+    @Test
     fun sharedActionButtonKeepsMinimumInteractiveBounds() {
         // Runtime Compose UI coverage is skipped in this checkout: the module has no
         // androidTest source set, Compose UI test dependency, instrumentation runner,

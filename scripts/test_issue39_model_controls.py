@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 
@@ -76,6 +77,19 @@ def main() -> int:
     )
     require(controls, "modelControlsAvailable(state.models)", "model controls availability binding")
     require(controls, "internal fun modelControlsAvailable", "model controls availability helper")
+    # modelActionError must be a plain pure mapper; localized strings are resolved in
+    # composition before the plain onClick callbacks invoke it.
+    if re.search(r"@Composable\s*\n(?:internal\s+)?fun modelActionError", controls):
+        raise AssertionError("modelActionError must be a plain function, not @Composable")
+    mapper_start = controls.index("fun modelActionError(")
+    mapper_tail = controls[mapper_start:]
+    mapper_end = mapper_tail.find("\n@Composable")
+    mapper_body = mapper_tail[:mapper_end] if mapper_end >= 0 else mapper_tail
+    if "stringResource(" in mapper_body:
+        raise AssertionError("pure modelActionError mapper must not resolve resources itself")
+    for branch in ("APPLIED -> null", "DEFERRED -> deferred", "PROVIDER_UNAVAILABLE -> providerUnavailable",
+                   "UNSUPPORTED -> unsupported", "STALE_SESSION -> staleSession", "REJECTED -> rejected"):
+        require(controls, branch, "model error mapper branch")
     require(shell, "modelControls: (@Composable", "shell extension point")
     for needle in (
         "providerUnsupportedThinkingLengthPreservesTheLastAcceptedValue",

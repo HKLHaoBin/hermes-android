@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
@@ -496,20 +497,32 @@ private fun ChatHeader(
         horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            BasicText(
-                text = title,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .clickable(onClick = onOpenSessionInfo)
-                    .semantics { role = Role.Button },
-                style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
-            )
-            if (connectionStatus != ConnectionStatus.CONNECTED) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
+            ) {
                 BasicText(
-                    text = connectionStatus.connectionLabel(),
-                    modifier = Modifier.semantics { contentDescription = connectionStatus.connectionLabel() },
-                    style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 14.sp),
+                    text = title,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clickable(onClick = onOpenSessionInfo)
+                        .semantics { role = Role.Button },
+                    style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
+                )
+                // Compact inline readiness marker that shares the title row; it never
+                // occupies its own line. Abnormal connection wording is rendered only
+                // by StatusBanner, so the header never duplicates the status row.
+                val connected = connectionStatus == ConnectionStatus.CONNECTED
+                val connectedDescription = stringResource(R.string.status_label_connected)
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(
+                            if (connected) tokens.colors.accent else tokens.colors.onSurfaceVariant,
+                            CircleShape,
+                        )
+                        .semantics { contentDescription = connectedDescription },
                 )
             }
             if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)
@@ -601,9 +614,9 @@ private fun Transcript(
     modifier: Modifier,
 ) {
     val tokens = LocalHermesTokens.current
-    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val transcriptDescription = stringResource(R.string.transcript_description)
     LazyColumn(
         modifier = modifier
             .pointerInput(focusManager, keyboardController) {
@@ -620,19 +633,20 @@ private fun Transcript(
                     }
                 }
             }
-            .semantics { contentDescription = stringResource(R.string.transcript_description) }
+            .semantics { contentDescription = transcriptDescription }
             .testTag("hermes-chat-messages"),
         contentPadding = PaddingValues(HermesSpacing.Medium),
         verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
     ) {
         if (state.messages.isEmpty()) {
             item(key = "empty-transcript") {
+                val emptyDescription = stringResource(R.string.transcript_empty_description)
                 BasicText(
                     text = stringResource(R.string.transcript_empty),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = HermesSpacing.ExtraLarge)
-                        .semantics { contentDescription = stringResource(R.string.transcript_empty_description) },
+                        .semantics { contentDescription = emptyDescription },
                     style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 15.sp),
                 )
             }
@@ -651,6 +665,8 @@ private fun MessageBubble(message: MessageState) {
     val tokens = LocalHermesTokens.current
     val context = LocalContext.current
     val isUser = message.role == MessageRole.USER
+    val roleLabelText = message.role.roleLabel()
+    val roleDescription = context.getString(R.string.message_role_description, roleLabelText)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
@@ -658,18 +674,13 @@ private fun MessageBubble(message: MessageState) {
         Box(
             modifier = Modifier
                 .widthIn(max = 560.dp)
-                .semantics {
-                    contentDescription = context.getString(
-                        R.string.message_role_description,
-                        message.role.roleLabel(),
-                    )
-                }
+                .semantics { contentDescription = roleDescription }
                 .testTag("hermes-chat-message-${message.id}")
                 .padding(HermesSpacing.Medium),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall)) {
                 BasicText(
-                    text = message.role.roleLabel(),
+                    text = roleLabelText,
                     style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp),
                 )
                 BasicText(

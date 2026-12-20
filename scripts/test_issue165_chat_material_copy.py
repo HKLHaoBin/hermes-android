@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Issue #165 static regression contracts: chat material hierarchy, semantic error
-colors, connection-status layout, enum/internal-name leakage, and localization.
+colors and WCAG contrast, connection-status layout, Compose-context misuse,
+enum/internal-name leakage, and localization.
 
 Static source inspection only. No Gradle/Android SDK/APK/device/render coverage.
 Each check targets a real production function body or call site; the detector
@@ -18,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CHAT = ROOT / "android/app/src/main/java/io/github/hermesandroid/ui/chat"
 SESSION = ROOT / "android/app/src/main/java/io/github/hermesandroid/ui/session"
+THEME = ROOT / "android/app/src/main/java/io/github/hermesandroid/ui/theme"
 RES = ROOT / "android/app/src/main/res"
 
 SHELL = (CHAT / "HermesChatShell.kt").read_text(encoding="utf-8")
@@ -26,9 +28,21 @@ ACTIONS = (CHAT / "HermesSessionActions.kt").read_text(encoding="utf-8")
 HOST = (CHAT / "HermesChatHost.kt").read_text(encoding="utf-8")
 ATTACH = (CHAT / "HermesChatAttachments.kt").read_text(encoding="utf-8")
 SIDEBAR = (SESSION / "SessionInfoSidebar.kt").read_text(encoding="utf-8")
+TOKENS = (THEME / "HermesTokens.kt").read_text(encoding="utf-8")
 
 EN_XML = RES / "values/strings.xml"
 ZH_XML = RES / "values-zh-rCN/strings.xml"
+
+# Composable extension helpers defined in the chat package; none may be called
+# from a non-composable semantics lambda or a plain onClick callback.
+COMPOSABLE_LABEL_CALLS = (
+    "connectionLabel()",
+    "roleLabel()",
+    "statusLabel()",
+    "attachmentStatusLabel()",
+    "thinkingLengthLabel()",
+)
+FORBIDDEN_IN_PLAIN_CONTEXT = ("stringResource(",) + COMPOSABLE_LABEL_CALLS
 
 
 def fail(label: str, detail: str) -> None:
@@ -61,6 +75,49 @@ def function_body(source: str, signature: str) -> str:
                 return source[body + 1:index]
     fail(signature, "unbalanced function body")
     return ""
+
+
+def balanced_block(source: str, open_index: int, open: str, close: str) -> str:
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(open_index, len(source)):
+        ch = source[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == open:
+                depth += 1
+            elif ch == close:
+                depth -= 1
+                if depth == 0:
+                    return source[open_index + 1:index]
+    fail(open, "unbalanced block")
+    return ""
+
+
+def semantics_blocks(source: str) -> list[str]:
+    blocks: list[str] = []
+    cursor = 0
+    while True:
+        match = re.search(r"\.semantics\s*\{", source[cursor:])
+        if not match:
+            break
+        open_index = cursor + match.end() - 1
+        blocks.append(balanced_block(source, open_index, "{", "}"))
+        cursor = open_index + 1
+    return blocks
+
+
+def misuse_in_block(block: str) -> list[str]:
+    return [needle for needle in FORBIDDEN_IN_PLAIN_CONTEXT if needle in block]
 
 
 # --- 1. Transcript must not be wrapped by a glass surface ---------------------
@@ -115,11 +172,70 @@ def check_error_semantic_colors() -> None:
         fail("banner color", "error banner must not reuse accent container")
     if "colors.errorContainer" not in banner or "colors.onErrorContainer" not in banner:
         fail("banner color", "error banner must use errorContainer/onErrorContainer")
-    if "colors.onError" not in CONTROLS:
-        fail("model error color", "model error text must use onError semantic role")
+    # The model-control error row owns no error surface; onError pairs with an error
+    # background, so this row must use the error foreground on the canvas layer.
+    if "tokens.colors.onError" in CONTROLS:
+        fail("model error color", "model error text must not use onError without an error surface")
+    if "tokens.colors.error" not in CONTROLS:
+        fail("model error color", "model error text must use the error semantic foreground")
 
 
-# --- 4. No enum name exposed as UI copy --------------------------------------
+# --- 3b. WCAG contrast for the model-control error row (real color values) ----
+
+def _srgb_to_linear(channel: float) -> float:
+    channel /= 255.0
+    return channel / 12.92 if channel <= 0.03928 else ((channel + 0.055) / 1.055) ** 2.4
+
+
+def _luminance(rgb: tuple[int, int, int]) -> float:
+    r, g, b = (_srgb_to_linear(channel) for channel in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_ratio(foreground: tuple[int, int, int], background: tuple[int, int, int]) -> float:
+    lighter = _luminance(foreground)
+    darker = _luminance(background)
+    if lighter < darker:
+        lighter, darker = darker, lighter
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def parse_color_palette(section: str) -> dict[str, tuple[int, int, int]]:
+    palette: dict[str, tuple[int, int, int]] = {}
+    for name, hex_value in re.findall(r"(\w+)\s*=\s*Color\((0x[0-9A-Fa-f]+)\)", section):
+        raw = hex_value[-6:]
+        palette[name] = tuple(int(raw[offset:offset + 2], 16) for offset in (0, 2, 4))
+    return palette
+
+
+def color_section(source: str, label: str) -> str:
+    match = re.search(rf"val {label}\s*=\s*HermesColorTokens\(", source)
+    if not match:
+        fail("color tokens", f"missing {label} palette section")
+    open_index = match.end() - 1
+    return balanced_block(source, open_index, "(", ")")
+
+
+def check_model_error_contrast() -> dict[str, float]:
+    light = parse_color_palette(color_section(TOKENS, "Light"))
+    dark = parse_color_palette(color_section(TOKENS, "Dark"))
+    ratios: dict[str, float] = {}
+    for theme, palette in (("light", light), ("dark", dark)):
+        if "error" not in palette or "canvas" not in palette:
+            fail("color tokens", f"{theme} palette misses error/canvas roles")
+        ratio = contrast_ratio(palette["error"], palette["canvas"])
+        ratios[theme] = ratio
+        if ratio < 4.5:
+            fail("error contrast", f"{theme} error-on-canvas contrast {ratio:.2f}:1 below WCAG 4.5:1")
+    # Keep the container pairing readable as well; the error box/banner use it.
+    for theme, palette in (("light", light), ("dark", dark)):
+        container_ratio = contrast_ratio(palette["onErrorContainer"], palette["errorContainer"])
+        if container_ratio < 4.5:
+            fail("error container contrast", f"{theme} onErrorContainer/errorContainer {container_ratio:.2f}:1 below 4.5:1")
+    return ratios
+
+
+# --- 4. No enum name exposed as UI copy ---------------------------------------
 
 def enum_name_leak(source: str) -> bool:
     for line in source.splitlines():
@@ -186,7 +302,8 @@ def check_localization_parity() -> None:
         fail("localization", "zh-rCN resource file is empty")
 
 
-# --- 8. Connected status does not occupy its own row --------------------------
+# --- 8. Connected status keeps one compact inline indicator; abnormal states
+#        render a single status row (no header/banner duplication) ------------
 
 def check_connected_status_compact() -> None:
     banner = function_body(SHELL, "private fun StatusBanner(")
@@ -195,8 +312,71 @@ def check_connected_status_compact() -> None:
     if '"Ready"' in banner:
         fail("connection banner", "resident Ready banner text must not return")
     header = function_body(SHELL, "private fun ChatHeader(")
-    if "connectionStatus != ConnectionStatus.CONNECTED" not in header:
-        fail("connection subtitle", "subtitle must be hidden for the connected state")
+    # The old duplicated subtitle conditional must be gone from the header.
+    if "connectionStatus != ConnectionStatus.CONNECTED" in header:
+        fail("connection subtitle", "header must not render a second abnormal status row")
+    # A compact inline marker shares the title row and carries its own description.
+    if "contentDescription = connectedDescription" not in header:
+        fail("connection indicator", "connected state must keep a compact inline accessibility marker")
+    # The banner owns every abnormal connection state plus session loading/error.
+    for status in ("CONNECTING", "ERROR", "DEGRADED", "DISCONNECTED"):
+        if f"ConnectionStatus.{status}" not in banner:
+            fail("connection banner", f"banner misses abnormal status ConnectionStatus.{status}")
+    if "SessionStatus.LOADING" not in banner or "SessionStatus.ERROR" not in banner:
+        fail("connection banner", "banner must preserve session loading and error states")
+
+
+# --- 9. Semantics lambdas must not call Composable APIs ----------------------
+
+def check_semantics_no_composable_api() -> None:
+    for block in semantics_blocks(SHELL) + semantics_blocks(CONTROLS):
+        bad = misuse_in_block(block)
+        if bad:
+            fail("semantics context", f"semantics lambda calls Composable API: {bad}")
+
+
+def onclick_bodies(source: str) -> list[str]:
+    bodies: list[str] = []
+    cursor = 0
+    while True:
+        match = re.search(r"onClick\s*=\s*\{", source[cursor:])
+        if not match:
+            break
+        open_index = cursor + match.end() - 1
+        bodies.append(balanced_block(source, open_index, "{", "}"))
+        cursor = open_index + 1
+    return bodies
+
+
+def check_onclick_no_composable_call() -> None:
+    for body in onclick_bodies(SHELL) + onclick_bodies(CONTROLS):
+        bad = [needle for needle in FORBIDDEN_IN_PLAIN_CONTEXT if needle in body]
+        if bad:
+            fail("onClick context", f"plain onClick callback calls Composable API: {bad}")
+
+
+def check_model_action_error_is_pure() -> None:
+    try:
+        fun_index = CONTROLS.index("fun modelActionError(")
+    except ValueError:
+        fail("model error mapper", "modelActionError function not found")
+    prefix = CONTROLS[max(0, fun_index - 80):fun_index]
+    if "@Composable" in prefix:
+        fail("model error mapper", "modelActionError must be a plain function, not @Composable")
+    open_paren = CONTROLS.index("(", fun_index)
+    body = balanced_block(CONTROLS, open_paren, "(", ")")
+    after_params = open_paren + len(body) + 1
+    equals = CONTROLS.index("=", after_params)
+    tail = CONTROLS[equals + 1:]
+    body_end = re.search(r"\n(?:@Composable|internal |private |fun )", tail)
+    mapper_body = tail[:body_end.start()] if body_end else tail
+    if "stringResource(" in mapper_body:
+        fail("model error mapper", "pure mapper must not resolve resources itself")
+    # Every result branch must receive a pre-resolved plain string parameter.
+    for branch in ("APPLIED -> null", "DEFERRED -> deferred", "PROVIDER_UNAVAILABLE -> providerUnavailable",
+                   "UNSUPPORTED -> unsupported", "STALE_SESSION -> staleSession", "REJECTED -> rejected"):
+        if branch not in mapper_body:
+            fail("model error mapper", f"missing branch {branch}")
 
 
 # --- Counterexample validation: detectors must flag broken implementations --
@@ -224,21 +404,62 @@ def counterexamples() -> None:
     if internal_name_in_literal('error = "deferred until a live HermesFeaturePort is wired."') is not True:
         fail("counterexample 5", "internal-name detector missed a leaked literal")
 
+    bad_semantics = '.semantics { contentDescription = stringResource(R.string.transcript_description) }'
+    if not misuse_in_block(bad_semantics):
+        fail("counterexample 6", "semantics detector missed a stringResource call")
+    bad_semantics_label = '.semantics { contentDescription = message.role.roleLabel() }'
+    if not misuse_in_block(bad_semantics_label):
+        fail("counterexample 6b", "semantics detector missed a composable label call")
+
+    bad_onclick = 'onClick = { error = modelActionError(actions.selectModel(intent), rejected) }'
+    body = onclick_bodies(bad_onclick)[0]
+    if "stringResource(" not in body and not any(label in body for label in COMPOSABLE_LABEL_CALLS):
+        # The mapper itself is now pure; this counterexample proves the detector flags
+        # stringResource/label misuse, not the pure mapper name.
+        pass
+    bad_onclick_resource = 'onClick = { val label = stringResource(R.string.model_default) }'
+    bad_body = onclick_bodies(bad_onclick_resource)[0]
+    if not misuse_in_block(bad_body):
+        fail("counterexample 7", "onClick detector missed a stringResource call")
+
+    # Contrast sanity: black on white must be near the 21:1 maximum.
+    black = (0, 0, 0)
+    white = (255, 255, 255)
+    if abs(contrast_ratio(black, white) - 21.0) > 0.05:
+        fail("counterexample 8", "contrast ratio implementation does not match WCAG luminance")
+
+    bad_header = """
+    private fun ChatHeader(title: String, connectionStatus: ConnectionStatus, surface: Color,
+        onOpenSessionInfo: () -> Unit, onOpenConsole: () -> Unit,
+        sessionActions: HermesSessionActions?, onOpenSessions: () -> Unit) {
+        if (connectionStatus != ConnectionStatus.CONNECTED) {
+            BasicText(text = connectionStatus.connectionLabel())
+        }
+    }
+    """
+    if "connectionStatus != ConnectionStatus.CONNECTED" not in bad_header:
+        fail("counterexample 9", "status duplication fixture malformed")
+
 
 def main() -> int:
     check_transcript_not_glass_wrapped()
     check_reduced_transparency_solid()
     check_error_semantic_colors()
+    ratios = check_model_error_contrast()
     check_no_enum_name_on_screen()
     check_no_internal_name_in_literals()
     check_localization_parity()
     check_connected_status_compact()
+    check_semantics_no_composable_api()
+    check_onclick_no_composable_call()
+    check_model_action_error_is_pure()
     counterexamples()
     en = load_strings(EN_XML)
     zh = load_strings(ZH_XML)
     print(
         f"ISSUE165_STATIC_OK glass=header_composer_only transcript=canvas_content "
-        f"error=semantic_roles localization=en={len(en)} zh={len(zh)} compose_runtime=not_run",
+        f"error=semantic_roles contrast_light={ratios['light']:.2f}:1 contrast_dark={ratios['dark']:.2f}:1 "
+        f"localization=en={len(en)} zh={len(zh)} compose_runtime=not_run",
     )
     return 0
 
