@@ -54,6 +54,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import io.github.hermesandroid.ui.ConnectionStatus
 import io.github.hermesandroid.ui.ComposerAttachmentState
 import io.github.hermesandroid.ui.ComposerAttachmentStatus
@@ -457,6 +458,7 @@ private fun ChatHeader(
     onOpenSessions: () -> Unit,
 ) {
     val tokens = LocalHermesTokens.current
+    var menuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -467,6 +469,9 @@ private fun ChatHeader(
                 text = title,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clickable(onClick = onOpenSessionInfo)
+                    .semantics { role = Role.Button },
                 style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
             )
             BasicText(
@@ -475,26 +480,41 @@ private fun ChatHeader(
             )
             if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)
         }
-        Column(
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(HermesSpacing.Medium),
-        ) {
-            ActionButton(
-                label = "Info",
-                description = "Open session information",
-                tag = "hermes-chat-session-info",
-                enabled = true,
-                onClick = onOpenSessionInfo,
-                surface = surface,
-            )
-            ActionButton(
-                label = "Console",
-                description = "Open Hermes console",
-                tag = "hermes-chat-console",
-                enabled = true,
-                onClick = onOpenConsole,
-                surface = surface,
-            )
+        ActionButton(
+            label = "More",
+            description = "More chat options",
+            tag = "hermes-chat-more",
+            enabled = true,
+            onClick = { menuOpen = true },
+            surface = surface,
+        )
+    }
+    if (menuOpen) {
+        Dialog(onDismissRequest = { menuOpen = false }) {
+            Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.Small)) {
+                ActionButton(
+                    label = "Info",
+                    description = "Open session information",
+                    tag = "hermes-chat-session-info",
+                    enabled = true,
+                    onClick = {
+                        menuOpen = false
+                        onOpenSessionInfo()
+                    },
+                    surface = surface,
+                )
+                ActionButton(
+                    label = "Console",
+                    description = "Open Hermes console",
+                    tag = "hermes-chat-console",
+                    enabled = true,
+                    onClick = {
+                        menuOpen = false
+                        onOpenConsole()
+                    },
+                    surface = surface,
+                )
+            }
         }
     }
 }
@@ -505,13 +525,17 @@ private fun StatusBanner(
     surface: Color,
 ) {
     val tokens = LocalHermesTokens.current
+    val session = state.session
+    val ready = state.connection.status == ConnectionStatus.CONNECTED &&
+        session?.status != SessionStatus.LOADING && session?.status != SessionStatus.ERROR
+    if (ready) return
     val text = when {
-        state.session?.status == SessionStatus.LOADING -> "Loading session…"
+        session?.status == SessionStatus.LOADING -> "Loading session…"
         state.connection.status == ConnectionStatus.CONNECTING -> "Connecting…"
         state.connection.status == ConnectionStatus.ERROR -> "Connection error"
         state.connection.status == ConnectionStatus.DEGRADED -> "Connection degraded"
         state.connection.status == ConnectionStatus.DISCONNECTED -> "Disconnected"
-        state.session?.status == SessionStatus.ERROR -> "Session error"
+        session?.status == SessionStatus.ERROR -> "Session error"
         else -> "Ready"
     }
     val statusColor = if (
@@ -546,9 +570,6 @@ private fun Transcript(
     val keyboardController = LocalSoftwareKeyboardController.current
     LazyColumn(
         modifier = modifier
-            .clip(RoundedCornerShape(HermesRadii.Panel))
-            .background(surface)
-            .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Panel))
             .pointerInput(focusManager, keyboardController) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
@@ -593,9 +614,6 @@ private fun Transcript(
 private fun MessageBubble(message: MessageState) {
     val tokens = LocalHermesTokens.current
     val isUser = message.role == MessageRole.USER
-    val bubbleColor = if (isUser) tokens.colors.accentContainer else tokens.surfaces.surfaceFor(
-        LocalHermesReducedTransparency.current,
-    )
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
@@ -603,9 +621,6 @@ private fun MessageBubble(message: MessageState) {
         Box(
             modifier = Modifier
                 .widthIn(max = 560.dp)
-                .clip(RoundedCornerShape(HermesRadii.Medium))
-                .background(bubbleColor)
-                .border(HermesSpacing.Hairline, tokens.colors.outline, RoundedCornerShape(HermesRadii.Medium))
                 .semantics {
                     contentDescription = "${roleLabel(message.role)} message"
                 }
@@ -699,6 +714,14 @@ private fun Composer(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(HermesSpacing.Small),
         ) {
+            ActionButton(
+                label = "📎",
+                description = "Add attachment",
+                tag = "hermes-chat-attachment",
+                enabled = canPick,
+                onClick = onPickAttachment,
+                surface = surface,
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -722,14 +745,6 @@ private fun Composer(
                 )
             }
             ActionButton(
-                label = "📎",
-                description = "Add attachment",
-                tag = "hermes-chat-attachment",
-                enabled = canPick,
-                onClick = onPickAttachment,
-                surface = surface,
-            )
-            ActionButton(
                 label = "Send",
                 description = "Send message",
                 tag = "hermes-chat-send",
@@ -737,16 +752,18 @@ private fun Composer(
                 onClick = onSend,
                 surface = surface,
             )
+            if (canStop) {
+                ActionButton(
+                    label = "Stop",
+                    description = "Stop response",
+                    tag = "hermes-chat-stop",
+                    enabled = canStop,
+                    onClick = onStop,
+                    surface = surface,
+                    modifier = Modifier.align(Alignment.End),
+                )
+            }
         }
-        ActionButton(
-            label = "Stop",
-            description = "Stop response",
-            tag = "hermes-chat-stop",
-            enabled = canStop,
-            onClick = onStop,
-            surface = surface,
-            modifier = Modifier.align(Alignment.End),
-        )
     }
 }
 
