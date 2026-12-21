@@ -386,6 +386,44 @@ def check_sidebar_row_display_and_source() -> None:
         fail("sidebar row tag", "metadata row must keep its stable testTag")
 
 
+# --- 5c. MessageBubble: BasicText display args must bind the localized role
+#         label, the dynamic message text, and the localized non-complete status;
+#         a raw enum name or a hard-coded status literal must be flagged -------
+
+def message_bubble_body(source: str) -> str:
+    return function_body(source, "private fun MessageBubble(message: MessageState)")
+
+
+def message_bubble_display_bound(body: str) -> bool:
+    texts = basic_text_text_args(body)
+    # Role label, dynamic message text, non-complete status label, in order.
+    if len(texts) != 3:
+        return False
+    if texts[0] != "roleLabelText" or texts[1] != "message.text":
+        return False
+    if texts[2] != "message.status.statusLabel()":
+        return False
+    for arg in (texts[0], texts[2]):
+        if arg.startswith('"') or ".name" in arg:
+            return False
+    return True
+
+
+def check_message_bubble_display_binding() -> None:
+    body = message_bubble_body(SHELL)
+    if not message_bubble_display_bound(body):
+        fail("message bubble display",
+             "MessageBubble BasicText must bind roleLabelText, dynamic message.text, "
+             "and message.status.statusLabel(); no raw enum name or status literal")
+    if "val roleLabelText = message.role.roleLabel()" not in body:
+        fail("message bubble role source", "role label must derive from message.role.roleLabel()")
+    if "message.status != MessageStatus.COMPLETE" not in body:
+        fail("message bubble status guard",
+             "non-complete status row must keep the MessageStatus.COMPLETE judgment")
+    if '.testTag("hermes-chat-message-${message.id}")' not in body:
+        fail("message bubble tag", "bubble must preserve its stable message testTag")
+
+
 # --- 6/7. Resource keys and format-parameter parity between en and zh --------
 
 def load_strings(path: Path) -> dict[str, str]:
@@ -597,6 +635,57 @@ def counterexamples() -> None:
     if sidebar_row_display_bound(sidebar_metadata_row_body(bad_sidebar_value)):
         fail("counterexample 13b", "sidebar row detector missed an enum raw-name value")
 
+    # MessageBubble counterexamples: the role BasicText must render the localized
+    # roleLabelText (not message.role.name), and the non-complete status BasicText
+    # must render message.status.statusLabel() (not a hard-coded literal). Both
+    # bad fixtures keep the roleLabel() mapping, the MessageStatus.COMPLETE guard,
+    # the resource description and the stable message testTag; the generic enum and
+    # internal-name detectors do not catch them, so the bubble-specific detector must.
+    good_bubble = """
+    private fun MessageBubble(message: MessageState) {
+        val roleLabelText = message.role.roleLabel()
+        val roleDescription = context.getString(R.string.message_role_description, roleLabelText)
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .semantics { contentDescription = roleDescription }
+                    .testTag("hermes-chat-message-${message.id}")
+                    .padding(HermesSpacing.Medium),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(HermesSpacing.XSmall)) {
+                    BasicText(
+                        text = roleLabelText,
+                        style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp),
+                    )
+                    BasicText(
+                        text = message.text,
+                        style = TextStyle(color = tokens.colors.onSurface, fontSize = 16.sp),
+                    )
+                    if (message.status != MessageStatus.COMPLETE) {
+                        BasicText(
+                            text = message.status.statusLabel(),
+                            style = TextStyle(color = tokens.colors.onSurfaceVariant, fontSize = 12.sp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    """
+    if not message_bubble_display_bound(message_bubble_body(good_bubble)):
+        fail("counterexample 14", "message bubble detector rejected a correctly bound bubble")
+
+    bad_bubble_role = good_bubble.replace("text = roleLabelText", "text = message.role.name")
+    if message_bubble_display_bound(message_bubble_body(bad_bubble_role)):
+        fail("counterexample 14a",
+             "message bubble detector missed a raw enum role name on the role BasicText")
+
+    bad_bubble_status = good_bubble.replace(
+        "text = message.status.statusLabel()", 'text = "Failed"')
+    if message_bubble_display_bound(message_bubble_body(bad_bubble_status)):
+        fail("counterexample 14b",
+             "message bubble detector missed a hard-coded status literal on the status BasicText")
+
     # Ancestor-wrap counterexample: the first glass block's closing brace moves
     # after the Transcript call. Order and surface count stay intact, but the
     # transcript is nested inside the header glass ancestor; the bracket-matched
@@ -683,6 +772,7 @@ def main() -> int:
     check_no_enum_name_on_screen()
     check_no_internal_name_in_literals()
     check_sidebar_row_display_and_source()
+    check_message_bubble_display_binding()
     check_localization_parity()
     check_connected_status_compact()
     check_semantics_no_composable_api()
