@@ -365,6 +365,64 @@ for needle in ('var actionError by remember(state.sessionFence, attachmentCoordi
                'actionError = stopRejected', 'actionError = sendDeferred',
                'actionError = sendProviderUnavailable'):
     require(SHELL, needle, "session-scoped action notices and current attachment projection")
+
+# The three action notice locals bind to a specific string resource at declaration and
+# are then assigned to `actionError` from their matching `when` branch. Checking only
+# the assigned variable name lets a resource ID be swapped (e.g. `error_stop_rejected`
+# -> `error_rejected_session_state`) while `actionError = stopRejected` still appears:
+# the stop-rejected branch would then display and speak the send-rejected copy instead.
+# Each local must therefore be bound to its own resource ID, and the assignment must
+# occur in the matching dispatch region (send for send* notices, stop for stopRejected).
+NOTICE_BINDINGS = (
+    ("stopRejected", "error_stop_rejected", "stop"),
+    ("sendDeferred", "error_send_deferred", "send"),
+    ("sendProviderUnavailable", "error_send_provider_unavailable", "send"),
+)
+send_region = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
+stop_region = SHELL[SHELL.index("onStop = stop@"):SHELL.index("canRemove = { item ->")]
+
+
+def notice_declaration_binds_resource(shell: str, var: str, resource: str) -> bool:
+    """`val <var> = stringResource(R.string.<resource>)` with the exact resource ID."""
+    pattern = re.compile(
+        rf"val\s+{re.escape(var)}\s*=\s*stringResource\(\s*R\.string\.{re.escape(resource)}\s*\)"
+    )
+    return pattern.search(shell) is not None
+
+
+def notice_assigned_in_region(region: str, var: str) -> bool:
+    return re.search(rf"actionError\s*=\s*{re.escape(var)}\b", region) is not None
+
+
+for var, resource, region_kind in NOTICE_BINDINGS:
+    region = stop_region if region_kind == "stop" else send_region
+    if not notice_declaration_binds_resource(SHELL, var, resource):
+        raise AssertionError(f"action notice `{var}` must bind string resource R.string.{resource}")
+    if not notice_assigned_in_region(region, var):
+        raise AssertionError(f"action notice `{var}` must be assigned to actionError in the {region_kind} dispatch branch")
+
+# Counterexamples: keep each notice local and its `actionError = <var>` assignment intact,
+# but swap only the declared resource ID to a look-alike rejection copy. A name-only
+# assignment check still passes, yet the branch displays and speaks the wrong notice;
+# the resource-binding detector must reject each swapped declaration.
+RESOURCE_SWAP_TARGETS = {
+    "stopRejected": ("error_stop_rejected", "error_rejected_session_state"),
+    "sendDeferred": ("error_send_deferred", "error_rejected_session_state"),
+    "sendProviderUnavailable": ("error_send_provider_unavailable", "error_rejected_session_state"),
+}
+for var, (resource, swapped_resource) in RESOURCE_SWAP_TARGETS.items():
+    bad_swap = SHELL.replace(
+        f"val {var} = stringResource(R.string.{resource})",
+        f"val {var} = stringResource(R.string.{swapped_resource})",
+        1,
+    )
+    if notice_declaration_binds_resource(bad_swap, var, resource):
+        raise AssertionError(f"counterexample: detector missed a swapped resource ID on `{var}`")
+    if not notice_assigned_in_region(
+        stop_region if var == "stopRejected" else send_region, var
+    ):
+        raise AssertionError(f"counterexample: `{var}` assignment was not preserved by the resource-ID swap fixture")
+
 error_text_region = SHELL[SHELL.index("val errorText ="):SHELL.index("val canStop =")]
 action_notice_call = re.compile(
     r"\?\s*:\s*composerActionNotice\(\s*actionError,\s*attachmentState,\s*uncertainNotice,\s*\)"

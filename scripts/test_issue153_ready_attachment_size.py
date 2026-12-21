@@ -68,9 +68,24 @@ def ready_size_passes_let_value_to_format(row: str) -> bool:
     The check covers the full returned expression, allowing line breaks and indentation,
     even when the inner argument, the outer row-format `BasicText` and the existing
     counterexamples are unchanged.
+
+    The `let` matched here is the first one attached to `attachment.sizeBytes`: a
+    chained `?.let(Long::toByte)?.let { ... }` keeps the same `attachment.sizeBytes`
+    source and the second lambda's original body, but the `Long` byte count is truncated
+    through `toByte` first, so a 512 B attachment becomes 0 B. The detector must bind
+    the first `let` directly to `attachment.sizeBytes`; between `?.let` and the opening
+    `{` only whitespace (and no converter reference such as `Long::toByte`) is allowed.
     """
     let_start = row.index("attachment.sizeBytes?.let")
-    brace_open = row.index("{", let_start)
+    # Between `?.let` and the opening brace only whitespace may appear: a converter
+    # reference (e.g. `Long::toByte`) here means this `let` runs before the inspected
+    # lambda, so the byte count has already been narrowed to a `Byte` and may wrap to 0.
+    let_tail = row[let_start + len("attachment.sizeBytes?.let"):]
+    brace_open = let_tail.index("{")
+    gap = let_tail[:brace_open]
+    if not re.fullmatch(r"\s*", gap):
+        return False
+    brace_open = let_start + len("attachment.sizeBytes?.let") + brace_open
     lambda_span = _balanced_call_span(row, brace_open)
     if lambda_span is None:
         return False
@@ -397,5 +412,20 @@ bad_prefix_condition_row = good_row.replace(
 )
 if ready_size_passes_let_value_to_format(bad_prefix_condition_row):
     raise AssertionError("counterexample: detector missed a conditional prefix before the format call")
+
+# Counterexample: keep the sizeBytes source, the inner `it` argument, the getString
+# format resource, the direct `.orEmpty()` suffix and every outer row-format slot, but
+# insert a `Long::toByte` converter on the first `let` and move the inspected lambda to a
+# second `?.let`. The first lambda's original body still looks intact to a bare brace
+# search, yet the non-zero READY byte count has already been narrowed to a `Byte` and
+# can wrap to 0 B; the detector must bind the first `let` directly to `sizeBytes` and
+# reject a converter reference between `?.let` and `{`.
+bad_to_byte_chain_row = good_row.replace(
+    "attachment.sizeBytes?.let {\n",
+    "attachment.sizeBytes?.let(Long::toByte)?.let {\n",
+    1,
+)
+if ready_size_passes_let_value_to_format(bad_to_byte_chain_row):
+    raise AssertionError("counterexample: detector missed a Long::toByte converter on a chained double let")
 
 print("ISSUE153_STATIC_OK")
