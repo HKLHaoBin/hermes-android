@@ -91,11 +91,14 @@ def ready_size_passes_let_value_to_format(row: str) -> bool:
     inner_tail = body[call_close + 1 :]
     if not re.fullmatch(r"\s*", inner_tail):
         return False
-    # The lambda result must reach `.orEmpty()` directly; a different continuation
-    # loses the empty-size fallback for the READY branch.
+    # The lambda result must reach `.orEmpty()` directly: between the paired `let`
+    # closing brace and the READY branch end, only whitespace and `.orEmpty()` are
+    # allowed. A wrapper such as `}?.take(0).orEmpty()` keeps the inner lambda body
+    # and outer slots unchanged yet truncates the formatted byte count to an empty
+    # string, so a bare suffix search for `.orEmpty()` is not sufficient.
     else_end = row.find("} else", brace_close)
     after_lambda = row[brace_close + 1 : else_end if else_end >= 0 else len(row)]
-    return bool(re.search(r"\.orEmpty\(\)", after_lambda))
+    return re.fullmatch(r"\s*\.orEmpty\(\)\s*", after_lambda) is not None
 
 
 def row_format_size_slot_before_name(row: str) -> bool:
@@ -356,5 +359,17 @@ bad_take_zero_row = good_row.replace(
 )
 if ready_size_passes_let_value_to_format(bad_take_zero_row):
     raise AssertionError("counterexample: detector missed a `.take(0)` wrapper around the formatted attachment size")
+
+# Counterexample: keep the inner `let` body, the sizeBytes source, every outer
+# row-format slot and the BasicText unchanged, but insert a `.take(0)` wrapper
+# between the `let` close brace and `.orEmpty()`; the non-zero READY byte count
+# still displays as an empty string even though the lambda body never changes.
+bad_after_lambda_wrapper_row = good_row.replace(
+    "}.orEmpty()",
+    "}?.take(0).orEmpty()",
+    1,
+)
+if ready_size_passes_let_value_to_format(bad_after_lambda_wrapper_row):
+    raise AssertionError("counterexample: detector missed a wrapper between the let close brace and .orEmpty()")
 
 print("ISSUE153_STATIC_OK")
