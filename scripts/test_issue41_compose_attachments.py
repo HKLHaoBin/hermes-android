@@ -1,9 +1,41 @@
 #!/usr/bin/env python3
 """Focused Issue #41 Compose attachment source contract checks."""
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_strings(path: Path) -> dict[str, str]:
+    return {item.attrib["name"]: (item.text or "") for item in ET.parse(path).getroot()}
+
+
+def valid_placeholders(text: str) -> list[str]:
+    """Parse format placeholders semantically.
+
+    `%%` is an escaped literal percent and never counts as a slot; a bare `%`
+    without a positional slot (e.g. the trailing `1$s` after an escaped `%%`
+    pair) is ignored. Returns the matched `%<index>$<type>` slots in order.
+    """
+    slots: list[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] != "%":
+            index += 1
+            continue
+        if index + 1 < len(text) and text[index + 1] == "%":
+            index += 2
+            continue
+        match = re.match(r"%(\d+)\$([sd])", text[index:])
+        if match:
+            slots.append(match.group(0))
+            index += match.end()
+        else:
+            index += 1
+    return slots
+
+
 JAVA = ROOT / "android/app/src/main/java/io/github/hermesandroid"
 ATTACH = (JAVA / "AttachmentCapabilityAdapter.kt").read_text(encoding="utf-8")
 STATE = (JAVA / "ui/HermesUiState.kt").read_text(encoding="utf-8")
@@ -615,11 +647,29 @@ if remove_description_binds_filename(empty_arg_block):
     raise AssertionError("counterexample empty filename: description lost the attachment name and must be flagged")
 if remove_description_binds_filename(enum_arg_block):
     raise AssertionError("counterexample raw status enum name: same-status attachments are indistinguishable and must be flagged")
+
+
+def remove_description_has_filename_slot(text: str) -> bool:
+    return "%1$s" in valid_placeholders(text)
+
+
 for locale in ("values", "values-zh-rCN"):
-    strings = (ROOT / "android/app/src/main/res" / locale / "strings.xml").read_text(encoding="utf-8")
-    remove_line = [line for line in strings.splitlines() if "composer_attachment_remove_description" in line]
-    if not remove_line or "%1$s" not in remove_line[0]:
-        raise AssertionError(f"remove description in {locale} must carry the %1$s filename format placeholder")
+    strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    remove_text = strings.get("composer_attachment_remove_description", "")
+    if not remove_description_has_filename_slot(remove_text):
+        raise AssertionError(
+            f"remove description in {locale} must keep a valid %1$s filename slot; an escaped %% pair does not count"
+        )
+
+# Counterexamples: the good description binds the filename slot. `%%1$s` escapes
+# the leading percent to a literal `%`, so the screen-reader description stays a
+# fixed `移除附件 %1$s` string and cannot distinguish attachments. A substring
+# match still finds `%1$s` after the second `%`; the semantic slot check rejects it.
+if not remove_description_has_filename_slot("Remove attachment %1$s"):
+    raise AssertionError("counterexample: good remove-description fixture was rejected")
+bad_remove_escaped_percent = "移除附件 %%1$s"
+if remove_description_has_filename_slot(bad_remove_escaped_percent):
+    raise AssertionError("counterexample: detector accepted an escaped %%1$s percent as the filename slot")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")

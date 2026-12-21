@@ -1,10 +1,41 @@
 """Static contract for ready attachment byte counts."""
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
-CHAT = Path(__file__).resolve().parents[1] / "android/app/src/main/java/io/github/hermesandroid/ui/chat"
+ROOT = Path(__file__).resolve().parents[1]
+CHAT = ROOT / "android/app/src/main/java/io/github/hermesandroid/ui/chat"
 COORD = (CHAT / "HermesChatAttachments.kt").read_text(encoding="utf-8")
 SHELL = (CHAT / "HermesChatShell.kt").read_text(encoding="utf-8")
+
+
+def load_strings(path: Path) -> dict[str, str]:
+    return {item.attrib["name"]: (item.text or "") for item in ET.parse(path).getroot()}
+
+
+def valid_placeholders(text: str) -> list[str]:
+    """Parse format placeholders semantically.
+
+    `%%` is an escaped literal percent and never counts as a slot; a bare `%`
+    without a positional slot (e.g. `%1$s` split across an escaped pair) is
+    ignored. Returns the matched `%<index>$<type>` slots in source order.
+    """
+    slots: list[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] != "%":
+            index += 1
+            continue
+        if index + 1 < len(text) and text[index + 1] == "%":
+            index += 2
+            continue
+        match = re.match(r"%(\d+)\$([sd])", text[index:])
+        if match:
+            slots.append(match.group(0))
+            index += match.end()
+        else:
+            index += 1
+    return slots
 
 
 def require(text: str, needle: str, label: str) -> None:
@@ -174,6 +205,21 @@ def row_format_size_slot_before_name(row: str) -> bool:
             and args[3] == "name")
 
 
+def size_format_binds_decimal_bytes(text: str) -> bool:
+    """`attachment_size_format` must bind a decimal byte-count slot `%1$d` and
+    keep the byte unit (`B`) in every locale. A `%1$s` slot or a dropped unit
+    renders the READY attachment size as a non-numeric or unit-less label even
+    though the Kotlin layer still computes and passes the byte count."""
+    return "%1$d" in valid_placeholders(text) and "B" in text
+
+
+def row_format_slots_in_order(text: str) -> bool:
+    """`attachment_row_format` must keep the four slots in fixed order: status
+    `%1$s`, failure reason `%2$s`, size `%3$s`, filename `%4$s`; the size slot
+    must appear before the filename slot."""
+    return valid_placeholders(text) == ["%1$s", "%2$s", "%3$s", "%4$s"]
+
+
 def basic_text_attachment_block(row: str) -> str:
     """Balanced `BasicText(...)` block carrying the attachment row testTag."""
     start = row.index("BasicText(")
@@ -302,6 +348,22 @@ attachment_block = basic_text_attachment_block(row)
 if not row_text_directly_uses_format(attachment_block):
     raise AssertionError("attachment BasicText `text` must bind directly to the row-format getString result")
 
+# Resource-level format contract (per locale): the Kotlin layer still computes and
+# passes `size`, but the READY row can stop showing it if the resource drops the
+# size slot, or the byte count can render as a non-numeric/unit-less label if the
+# size format loses `%1$d` or the byte unit.
+for locale in ("values", "values-zh-rCN"):
+    strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    if not size_format_binds_decimal_bytes(strings["attachment_size_format"]):
+        raise AssertionError(
+            f"attachment_size_format in {locale} must bind the %1$d decimal byte count and keep the byte unit"
+        )
+    if not row_format_slots_in_order(strings["attachment_row_format"]):
+        raise AssertionError(
+            f"attachment_row_format in {locale} must keep status, reason, size, filename slots in order, "
+            "with the size slot (%3$s) before the filename slot (%4$s)"
+        )
+
 # Counterexamples: keep the READY size computation but empty the size argument
 # in the row format; the slot check must fail even though every format resource
 # fragment still appears in the source.
@@ -427,5 +489,34 @@ bad_to_byte_chain_row = good_row.replace(
 )
 if ready_size_passes_let_value_to_format(bad_to_byte_chain_row):
     raise AssertionError("counterexample: detector missed a Long::toByte converter on a chained double let")
+
+# Resource-format counterexamples: good fixtures are accepted, then the same
+# slot drop applied to both locales together must be rejected.
+good_size_fmt = " (%1$d B)"
+good_row_fmt = "%1$s%2$s%3$s: %4$s"
+if not size_format_binds_decimal_bytes(good_size_fmt):
+    raise AssertionError("counterexample: good attachment_size_format fixture was rejected")
+if not row_format_slots_in_order(good_row_fmt):
+    raise AssertionError("counterexample: good attachment_row_format fixture was rejected")
+
+# Both locales drop the size slot (%3$s) at once: the Kotlin layer still
+# computes and passes `size`, but the READY row no longer displays it; the
+# detector must reject the row format even though both locales keep the same
+# remaining placeholder sequence 1, 2, 4.
+bad_row_fmt_missing_size = "%1$s%2$s%4$s"
+if row_format_slots_in_order(bad_row_fmt_missing_size):
+    raise AssertionError(
+        "counterexample: detector accepted a row format that lost the size slot in both locales"
+    )
+
+# The size format binds a string slot instead of the decimal byte count, or
+# drops the byte unit; either renders the READY size as a non-numeric or
+# unit-less label while the Kotlin byte-count argument is still passed.
+bad_size_fmt_string_slot = " (%1$s B)"
+bad_size_fmt_no_unit = " (%1$d)"
+if size_format_binds_decimal_bytes(bad_size_fmt_string_slot):
+    raise AssertionError("counterexample: detector accepted a non-decimal slot in attachment_size_format")
+if size_format_binds_decimal_bytes(bad_size_fmt_no_unit):
+    raise AssertionError("counterexample: detector accepted attachment_size_format without the byte unit")
 
 print("ISSUE153_STATIC_OK")
