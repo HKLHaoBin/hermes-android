@@ -51,6 +51,48 @@ def ready_size_reads_size_bytes(row: str) -> bool:
             and "R.string.attachment_size_format" in row)
 
 
+def ready_size_passes_let_value_to_format(row: str) -> bool:
+    """The `sizeBytes?.let { ... }` value (`it`) must be the argument passed to
+    `attachment_size_format`; a hard-coded literal such as `0L` must be rejected
+    even though the source still references `sizeBytes`, the format resource,
+    and the outer row-format slots unchanged.
+    """
+    let_start = row.index("attachment.sizeBytes?.let")
+    format_start = row.index("R.string.attachment_size_format", let_start)
+    call_start = row.rindex("getString(", let_start, format_start)
+    paren_open = row.index("(", call_start)
+    depth = 0
+    in_string = False
+    escaped = False
+    close = -1
+    for index in range(paren_open, len(row)):
+        ch = row[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close = index
+                break
+    if close < 0:
+        return False
+    args = [part for part in split_args(row[paren_open + 1:close]) if part]
+    if not args or args[0] != "R.string.attachment_size_format":
+        return False
+    # Second argument must be the `let` parameter (`it`), not a numeric literal.
+    return len(args) >= 2 and args[1] == "it"
+
+
 def row_format_size_slot_before_name(row: str) -> bool:
     ref_start = row.index("R.string.attachment_row_format")
     call_start = row.rindex("getString(", 0, ref_start)
@@ -104,6 +146,8 @@ for needle in ('val size = if (attachment.status == ComposerAttachmentStatus.REA
 
 if not ready_size_reads_size_bytes(row):
     raise AssertionError("ready branch must read attachment.sizeBytes and format it via attachment_size_format")
+if not ready_size_passes_let_value_to_format(row):
+    raise AssertionError("attachment.sizeBytes?.let value (`it`) must be passed to attachment_size_format, not a hard-coded literal")
 if not row_format_size_slot_before_name(row):
     raise AssertionError("attachment_row_format must pass computed `size` as the size slot before `name`")
 
@@ -127,9 +171,23 @@ if not row_format_size_slot_before_name(good_row):
     raise AssertionError("counterexample: good row fixture was rejected")
 if not ready_size_reads_size_bytes(good_row):
     raise AssertionError("counterexample: good row fixture misses sizeBytes source")
+if not ready_size_passes_let_value_to_format(good_row):
+    raise AssertionError("counterexample: good row fixture does not pass `it` to attachment_size_format")
 
 bad_row = good_row.replace("reason, size, name", 'reason, "", name')
 if row_format_size_slot_before_name(bad_row):
     raise AssertionError("counterexample: detector missed an empty size slot in the row format")
+
+# Counterexample: keep the sizeBytes source, the format resource reference and
+# every outer row-format slot intact, but replace the inner `let` value with a
+# hard-coded `0L`; the byte-count detector must reject this implementation.
+# The legacy source-only check still accepts it (that was the reported gap),
+# so only the inner-argument detector is asserted here.
+bad_inner_row = good_row.replace(
+    "context.getString(R.string.attachment_size_format, it)",
+    "context.getString(R.string.attachment_size_format, 0L)",
+)
+if ready_size_passes_let_value_to_format(bad_inner_row):
+    raise AssertionError("counterexample: detector missed a hard-coded 0L size argument to attachment_size_format")
 
 print("ISSUE153_STATIC_OK")
