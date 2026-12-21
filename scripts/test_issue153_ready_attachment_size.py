@@ -129,9 +129,12 @@ def row_format_size_slot_before_name(row: str) -> bool:
     args = args[1:]
     if len(args) != 4:
         return False
-    # %3$s is the size and %4$s the filename; the size slot must receive the
-    # computed `size`, not an empty literal, and must precede `name`.
-    return args[2] == "size" and args[3] == "name"
+    # %1$s status label, %2$s failure reason, %3$s size, %4$s filename; each slot
+    # must receive its bound value, not an empty literal, in this fixed order.
+    return (args[0] == "attachment.status.attachmentStatusLabel()"
+            and args[1] == "reason"
+            and args[2] == "size"
+            and args[3] == "name")
 
 
 # #153: display measured bytes before a potentially ellipsized filename.
@@ -177,6 +180,16 @@ if not ready_size_passes_let_value_to_format(good_row):
 bad_row = good_row.replace("reason, size, name", 'reason, "", name')
 if row_format_size_slot_before_name(bad_row):
     raise AssertionError("counterexample: detector missed an empty size slot in the row format")
+
+# Counterexample: keep the status label, size computation and filename slots, but
+# clear only the second (reason) slot; failureCode attachments would lose their
+# reason while every format resource fragment still appears in the source.
+bad_reason_row = good_row.replace(
+    "attachment.status.attachmentStatusLabel(), reason, size, name",
+    'attachment.status.attachmentStatusLabel(), "", size, name',
+)
+if row_format_size_slot_before_name(bad_reason_row):
+    raise AssertionError("counterexample: detector missed an empty reason slot in the row format")
 
 # Counterexample: keep the sizeBytes source, the format resource reference and
 # every outer row-format slot intact, but replace the inner `let` value with a

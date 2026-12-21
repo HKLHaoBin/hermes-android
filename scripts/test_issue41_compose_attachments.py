@@ -366,13 +366,50 @@ for needle in ('var actionError by remember(state.sessionFence, attachmentCoordi
                'actionError = sendProviderUnavailable'):
     require(SHELL, needle, "session-scoped action notices and current attachment projection")
 error_text_region = SHELL[SHELL.index("val errorText ="):SHELL.index("val canStop =")]
-require(error_text_region, "attachmentCoordinator.pickNotice", "pickNotice keeps first notice priority")
-require(error_text_region, "attachmentCoordinator.pickNoticeRes?.let", "resource notice keeps second priority")
 action_notice_call = re.compile(
     r"composerActionNotice\(\s*actionError,\s*attachmentState,\s*uncertainNotice,\s*\)"
 )
+
+
+def standalone_pick_notice_index(region: str) -> int:
+    """Index of the plain `attachmentCoordinator.pickNotice` binding, excluding pickNoticeRes."""
+    match = re.search(r"attachmentCoordinator\.pickNotice(?!Res)\b", region)
+    return match.start() if match else -1
+
+
+def error_text_chain_is_ordered(region: str) -> bool:
+    """The fallback chain must bind the standalone pickNotice first, then the
+    pickNoticeRes?.let resource branch, then the three-arg composerActionNotice call."""
+    first = standalone_pick_notice_index(region)
+    res = region.find("attachmentCoordinator.pickNoticeRes?.let")
+    if first < 0 or res < 0 or res < first:
+        return False
+    return action_notice_call.search(region) is not None
+
+
+require(error_text_region, "attachmentCoordinator.pickNoticeRes?.let", "resource notice keeps second priority")
+if not error_text_chain_is_ordered(error_text_region):
+    raise AssertionError("errorText chain must bind pickNotice, then pickNoticeRes?.let, then composerActionNotice(...) in order")
 if action_notice_call.search(error_text_region) is None:
     raise AssertionError("composerActionNotice must receive actionError, attachmentState, uncertainNotice in order")
+
+# Counterexample: remove only the standalone pickNotice first branch while keeping
+# pickNoticeRes?.let and the three-arg composerActionNotice call. A plain substring
+# check for pickNoticeRes would still pass, so the ordered-chain detector must reject it.
+bad_chain = error_text_region.replace(
+    "val errorText = attachmentCoordinator.pickNotice\n        ?: attachmentCoordinator.pickNoticeRes?.let",
+    "val errorText = attachmentCoordinator.pickNoticeRes?.let",
+    1,
+)
+if error_text_chain_is_ordered(bad_chain):
+    raise AssertionError("counterexample: detector missed removal of the standalone pickNotice first branch")
+
+# Shared attachment with no available adapter: rejectIncomingShare sets only pickNotice
+# and clears pickNoticeRes, so the chain must keep pickNotice ahead of the resource branch.
+share_reject = COORD[COORD.index("fun rejectIncomingShare"):COORD.index("}", COORD.index("fun rejectIncomingShare"))]
+require(share_reject, "pickNotice = message", "rejected shared attachment sets pickNotice")
+require(share_reject, "pickNoticeRes = null", "rejected shared attachment clears pickNoticeRes")
+
 null_error_region = error_text_region.replace("actionError,", "null,", 1)
 if action_notice_call.search(null_error_region) is not None:
     raise AssertionError("counterexample null first argument: stop rejection must reach the notice function")
