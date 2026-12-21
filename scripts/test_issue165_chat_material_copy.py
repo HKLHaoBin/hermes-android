@@ -331,6 +331,61 @@ def check_no_internal_name_in_literals() -> None:
             fail("internal name", "internal interface name appears in a user-facing string literal")
 
 
+# --- 5b. Sidebar metadata row: BasicText display args must bind to the
+#         localized row fields, and those fields must come from a resource source -
+
+def sidebar_metadata_row_body(source: str) -> str:
+    return function_body(source, "private fun SidebarMetadataRow(row: SessionInfoSidebarRow)")
+
+
+def basic_text_text_args(body: str) -> list[str]:
+    args: list[str] = []
+    cursor = 0
+    while True:
+        match = re.search(r"BasicText\s*\(", body[cursor:])
+        if not match:
+            break
+        open_index = cursor + match.end() - 1
+        paren = balanced_block(body, open_index, "(", ")")
+        text_match = re.search(r"text\s*=\s*([^,\n]+)", paren)
+        args.append(text_match.group(1).strip() if text_match else "")
+        cursor = open_index + len(paren) + 1
+    return args
+
+
+def sidebar_row_display_bound(body: str) -> bool:
+    texts = basic_text_text_args(body)
+    if len(texts) != 2:
+        return False
+    if texts[0] != "row.label" or texts[1] != "row.value":
+        return False
+    for arg in texts:
+        if arg.startswith('"') or ".name" in arg:
+            return False
+    return True
+
+
+def sidebar_row_localization_source(source: str) -> bool:
+    panel = function_body(source, "private fun SidebarPanel(")
+    return (
+        "val localizedLabel = stringResource(row.labelRes)" in panel
+        and "val localizedValue = localizedRowValue(row, row.value)" in panel
+        and "row.copy(label = localizedLabel, value = localizedValue)" in panel
+    )
+
+
+def check_sidebar_row_display_and_source() -> None:
+    body = sidebar_metadata_row_body(SIDEBAR)
+    if not sidebar_row_display_bound(body):
+        fail("sidebar row display",
+             "BasicText must render localized row.label and row.value; no literal or enum .name")
+    if not sidebar_row_localization_source(SIDEBAR):
+        fail("sidebar row source",
+             "row label/value must be localized via stringResource(labelRes) and localizedRowValue")
+    if ".testTag(row.testTag)" not in body:
+        fail("sidebar row tag", "metadata row must keep its stable testTag")
+
+
 # --- 6/7. Resource keys and format-parameter parity between en and zh --------
 
 def load_strings(path: Path) -> dict[str, str]:
@@ -519,6 +574,29 @@ def counterexamples() -> None:
     if internal_name_in_literal(bad_sidebar_label) is not False:
         fail("counterexample 10b", "internal-name detector flagged a benign sidebar row literal")
 
+    # Sidebar metadata row counterexamples: the row renderer must bind each
+    # BasicText to the localized row field. A hard-coded English label literal
+    # and an enum raw-name value both bypass localization and must be flagged;
+    # the good fixture keeps dynamic fields plus the stable testTag.
+    good_sidebar_row = """
+    private fun SidebarMetadataRow(row: SessionInfoSidebarRow) {
+        Column(modifier = Modifier.testTag(row.testTag)) {
+            BasicText(text = row.label, style = TextStyle())
+            BasicText(text = row.value, style = TextStyle())
+        }
+    }
+    """
+    if not sidebar_row_display_bound(sidebar_metadata_row_body(good_sidebar_row)):
+        fail("counterexample 13", "sidebar row detector rejected a correctly bound row")
+
+    bad_sidebar_label = good_sidebar_row.replace("text = row.label", 'text = "Current model"')
+    if sidebar_row_display_bound(sidebar_metadata_row_body(bad_sidebar_label)):
+        fail("counterexample 13a", "sidebar row detector missed a hard-coded label literal")
+
+    bad_sidebar_value = good_sidebar_row.replace("text = row.value", "text = row.state.name")
+    if sidebar_row_display_bound(sidebar_metadata_row_body(bad_sidebar_value)):
+        fail("counterexample 13b", "sidebar row detector missed an enum raw-name value")
+
     # Ancestor-wrap counterexample: the first glass block's closing brace moves
     # after the Transcript call. Order and surface count stay intact, but the
     # transcript is nested inside the header glass ancestor; the bracket-matched
@@ -604,6 +682,7 @@ def main() -> int:
     ratios = check_model_error_contrast()
     check_no_enum_name_on_screen()
     check_no_internal_name_in_literals()
+    check_sidebar_row_display_and_source()
     check_localization_parity()
     check_connected_status_compact()
     check_semantics_no_composable_api()
