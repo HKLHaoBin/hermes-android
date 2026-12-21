@@ -206,11 +206,19 @@ def row_format_size_slot_before_name(row: str) -> bool:
 
 
 def size_format_binds_decimal_bytes(text: str) -> bool:
-    """`attachment_size_format` must bind a decimal byte-count slot `%1$d` and
-    keep the byte unit (`B`) in every locale. A `%1$s` slot or a dropped unit
-    renders the READY attachment size as a non-numeric or unit-less label even
-    though the Kotlin layer still computes and passes the byte count."""
-    return "%1$d" in valid_placeholders(text) and "B" in text
+    """`attachment_size_format` must bind exactly one decimal byte-count slot
+    `%1$d` and mark it with the bare byte unit `B` in every locale.
+
+    The slot list must match `[%1$d]` exactly: an extra second slot has no
+    matching argument in the getString call, so formatting would throw
+    `MissingFormatArgumentException`. The unit immediately following the slot
+    must be `B` alone: `KB`/`MB` keep a valid `%1$d` and the letter `B`, but
+    the Kotlin layer stores raw bytes without a unit conversion, so a 512-byte
+    attachment would be mislabelled 512 KB."""
+    if valid_placeholders(text) != ["%1$d"]:
+        return False
+    unit_match = re.search(r"%1\$d(\s*)([A-Za-z]+)", text)
+    return bool(unit_match and unit_match.group(2) == "B")
 
 
 def row_format_slots_in_order(text: str) -> bool:
@@ -514,9 +522,15 @@ if row_format_slots_in_order(bad_row_fmt_missing_size):
 # unit-less label while the Kotlin byte-count argument is still passed.
 bad_size_fmt_string_slot = " (%1$s B)"
 bad_size_fmt_no_unit = " (%1$d)"
+bad_size_fmt_kilobytes = " (%1$d KB)"
+bad_size_fmt_extra_slot = " (%1$d B) %2$d"
 if size_format_binds_decimal_bytes(bad_size_fmt_string_slot):
     raise AssertionError("counterexample: detector accepted a non-decimal slot in attachment_size_format")
 if size_format_binds_decimal_bytes(bad_size_fmt_no_unit):
     raise AssertionError("counterexample: detector accepted attachment_size_format without the byte unit")
+if size_format_binds_decimal_bytes(bad_size_fmt_kilobytes):
+    raise AssertionError("counterexample: detector accepted KB (converted unit) for a raw byte count")
+if size_format_binds_decimal_bytes(bad_size_fmt_extra_slot):
+    raise AssertionError("counterexample: detector accepted an extra unmatched slot in attachment_size_format")
 
 print("ISSUE153_STATIC_OK")

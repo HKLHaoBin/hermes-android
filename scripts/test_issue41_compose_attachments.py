@@ -650,7 +650,10 @@ if remove_description_binds_filename(enum_arg_block):
 
 
 def remove_description_has_filename_slot(text: str) -> bool:
-    return "%1$s" in valid_placeholders(text)
+    # The getString call supplies one filename argument only, so the valid slot
+    # list must be exactly `[%1$s]`; an extra second slot (e.g. `%2$s`) has no
+    # matching argument and would raise MissingFormatArgumentException at format time.
+    return valid_placeholders(text) == ["%1$s"]
 
 
 for locale in ("values", "values-zh-rCN"):
@@ -670,6 +673,13 @@ if not remove_description_has_filename_slot("Remove attachment %1$s"):
 bad_remove_escaped_percent = "移除附件 %%1$s"
 if remove_description_has_filename_slot(bad_remove_escaped_percent):
     raise AssertionError("counterexample: detector accepted an escaped %%1$s percent as the filename slot")
+
+# Counterexample: keep the filename slot and the escaped-percent handling, but add
+# a second unmatched slot; the remove-description getString call passes only `name`,
+# so the extra slot would raise MissingFormatArgumentException at format time.
+bad_remove_extra_slot = "Remove attachment %1$s %2$s"
+if remove_description_has_filename_slot(bad_remove_extra_slot):
+    raise AssertionError("counterexample: detector accepted an extra unmatched slot in the remove description")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
