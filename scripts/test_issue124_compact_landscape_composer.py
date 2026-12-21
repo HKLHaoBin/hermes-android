@@ -16,11 +16,53 @@ def require(text: str, needle: str, label: str) -> None:
         raise AssertionError(f"missing {label}: {needle!r}")
 
 
+def shell_viewport(source: str) -> tuple[str, str]:
+    # Bounded shell viewport: the BoxWithConstraints root up to the sidebar host.
+    root = source[source.index("BoxWithConstraints("):source.index("HermesSessionInfoSidebarHost(")]
+    # The content Column that hosts `chatContent(layout)`; its modifier is the
+    # only place the conditional compact-landscape scroll may live.
+    column_start = root.index("Column(")
+    column = root[column_start:]
+    return root, column
+
+
+def root_modifier_argument(root: str) -> str:
+    # Extract the `modifier = ...` argument of the BoxWithConstraints root,
+    # balancing parens so nested modifier calls do not truncate the argument.
+    start = root.index("modifier =") + len("modifier =")
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(root)):
+        ch = root[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and ch == ",":
+            return root[start:index]
+    return root[start:]
+
+
+def root_has_outer_scroll(root: str) -> bool:
+    return ".verticalScroll(" in root_modifier_argument(root)
+
+
 def check_chat_viewport(source: str) -> None:
     # Issue #165: the transcript lives directly on the canvas content layer. Glass
     # surfaces wrap only the header bar and the composer bar; the transcript must
     # not sit inside a glass container, and scrolling stays on the content column.
-    root = source[source.index("BoxWithConstraints("):source.index("HermesSessionInfoSidebarHost(")]
+    root, column = shell_viewport(source)
     region = source[source.index("val chatContent:"):source.index("BoxWithConstraints(")]
     backdrop = "Spacer(Modifier.matchParentSize().mochiBackdropSource(backdrop).background(colors.canvas))"
     require(root, backdrop, "unique backdrop source before glass consumers")
@@ -37,8 +79,14 @@ def check_chat_viewport(source: str) -> None:
     if "MochiGlassSurface(" in transcript:
         raise AssertionError("transcript must not be wrapped in a glass surface")
 
-    require(root, "content = { chatContent(layout) },", "chat placed in the scrolling content column")
-    if ".verticalScroll(" not in root:
+    # The BoxWithConstraints root itself must not scroll: an outer vertical scroll
+    # hands the content unbounded height, so the `maxHeight < 600.dp` compact
+    # landscape predicate cannot hold and the fixed-height transcript branch is
+    # bypassed. The conditional scroll belongs only to the chatContent Column.
+    if root_has_outer_scroll(root):
+        raise AssertionError("BoxWithConstraints root must not apply an outer verticalScroll")
+    require(column, "content = { chatContent(layout) },", "chat placed in the scrolling content column")
+    if ".verticalScroll(" not in column:
         raise AssertionError("compact landscape scroll retained on the content column")
 
     stack = region
@@ -61,6 +109,42 @@ def check_chat_viewport(source: str) -> None:
         require(rows, marker, "empty and populated transcript rows")
 
 
+def counterexamples() -> None:
+    # Counterexample: keep the inner conditional scroll on the content Column but
+    # add an extra outer verticalScroll to the BoxWithConstraints root modifier.
+    # The root guard must reject this; the old whole-screen glass container is
+    # not restored.
+    outer_only_scroll = """
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize().background(colors.canvas).alpha(shellAlpha)
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (layout.compactLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+            content = { chatContent(layout) },
+        )
+        HermesSessionInfoSidebarHost(state = state, isOpen = sessionInfoOpen, onDismissRequest = { })
+    }
+    """
+    bad_root, bad_column = shell_viewport(outer_only_scroll)
+    if not root_has_outer_scroll(bad_root):
+        raise AssertionError("counterexample fixture: outer scroll missing from root modifier")
+    if ".verticalScroll(" not in bad_column:
+        raise AssertionError("counterexample fixture: inner scroll missing from content Column")
+    if not root_has_outer_scroll(bad_root):
+        raise AssertionError("counterexample: root guard missed an outer verticalScroll")
+
+    # Good fixture: the production source must keep the scroll on the Column only.
+    good_source = SHELL.read_text(encoding="utf-8")
+    good_root, good_column = shell_viewport(good_source)
+    if root_has_outer_scroll(good_root):
+        raise AssertionError("counterexample: root guard rejected the production bounded viewport")
+    if ".verticalScroll(" not in good_column:
+        raise AssertionError("counterexample: production content Column lost its conditional scroll")
+
+
 def main() -> int:
     source = re.sub(r"//[^\n]*|/\*.*?\*/", "", SHELL.read_text(encoding="utf-8"), flags=re.S)
 
@@ -74,6 +158,7 @@ def main() -> int:
 
     require(source, "val layout = chatLayoutSpec(maxWidth, maxHeight)", "resolved shell layout")
     check_chat_viewport(source)
+    counterexamples()
 
     call_start = source.index("        Composer(\n")
     call = source[call_start:source.index("\n        )", call_start)]
