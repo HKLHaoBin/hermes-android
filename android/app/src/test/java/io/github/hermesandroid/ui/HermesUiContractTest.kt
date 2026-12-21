@@ -1356,7 +1356,12 @@ class HermesUiContractTest {
         val actionError = rejectedSendNotice(draft, before.composer, rejection)
         assertNull(actionError)
         val uncertainNotice = "Attachment delivery is uncertain. Draft retained."
-        assertEquals(rejection, rejectedSendNotice(null, before.composer, rejection))
+        // The recorded uncertain turn leaves a non-empty composer error; with a null draft the
+        // shell suppresses the rejection notice rather than surfacing the stale composer error.
+        assertNull(rejectedSendNotice(null, before.composer, rejection))
+        // With the composer error cleared and an empty draft, the rejection notice passes through verbatim.
+        val errorFreeComposer = before.composer.copy(error = null)
+        assertEquals(rejection, rejectedSendNotice(null, errorFreeComposer, rejection))
         assertEquals(rejection, rejectedSendNotice(draft, released, rejection))
         assertEquals(rejection, rejectedSendNotice(draft, before.composer.copy(attachments = original.take(1)), rejection))
         assertEquals(rejection, rejectedSendNotice(draft, before.composer.copy(
