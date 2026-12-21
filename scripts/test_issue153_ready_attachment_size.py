@@ -13,12 +13,19 @@ def load_strings(path: Path) -> dict[str, str]:
     return {item.attrib["name"]: (item.text or "") for item in ET.parse(path).getroot()}
 
 
-def valid_placeholders(text: str) -> list[str]:
-    """Parse format placeholders semantically.
+_FORMAT_SLOT = re.compile(r"%(\d+)\$([-+ 0#,(]*\d*(?:\.\d+)?)?([dsS])")
 
-    `%%` is an escaped literal percent and never counts as a slot; a bare `%`
-    without a positional slot (e.g. `%1$s` split across an escaped pair) is
-    ignored. Returns the matched `%<index>$<type>` slots in source order.
+
+def valid_placeholders(text: str) -> list[str]:
+    """Parse format placeholders via a fixed whitelist.
+
+    `%%` is an escaped literal percent and never counts as a slot. A positional
+    slot matches `%<index>$<flags/width><type>` with type one of `d`, `s`, `S`;
+    flags and width such as the zero-padded width in `%2$02d` are retained in
+    the matched token. Any other unconsumed `%` (an unknown conversion) raises
+    instead of being skipped, so a second slot the getString call does not
+    supply cannot slip past the exact slot-list comparison. Returns the matched
+    slots in source order.
     """
     slots: list[str] = []
     index = 0
@@ -29,12 +36,12 @@ def valid_placeholders(text: str) -> list[str]:
         if index + 1 < len(text) and text[index + 1] == "%":
             index += 2
             continue
-        match = re.match(r"%(\d+)\$([sd])", text[index:])
+        match = _FORMAT_SLOT.match(text[index:])
         if match:
             slots.append(match.group(0))
             index += match.end()
         else:
-            index += 1
+            raise AssertionError(f"unrecognised format conversion near {text[index:index + 10]!r}")
     return slots
 
 
@@ -524,6 +531,11 @@ bad_size_fmt_string_slot = " (%1$s B)"
 bad_size_fmt_no_unit = " (%1$d)"
 bad_size_fmt_kilobytes = " (%1$d KB)"
 bad_size_fmt_extra_slot = " (%1$d B) %2$d"
+# Width/flag conversion: `%2$02d` is a zero-padded width-2 decimal. The old
+# scanner only accepted `[sd]` after `$`, ignored the `0`, and dropped this
+# second slot from the list; the getString call passes one byte-count argument,
+# so formatting would raise MissingFormatArgumentException.
+bad_size_fmt_width_slot = " (%1$d B) %2$02d"
 if size_format_binds_decimal_bytes(bad_size_fmt_string_slot):
     raise AssertionError("counterexample: detector accepted a non-decimal slot in attachment_size_format")
 if size_format_binds_decimal_bytes(bad_size_fmt_no_unit):
@@ -532,5 +544,7 @@ if size_format_binds_decimal_bytes(bad_size_fmt_kilobytes):
     raise AssertionError("counterexample: detector accepted KB (converted unit) for a raw byte count")
 if size_format_binds_decimal_bytes(bad_size_fmt_extra_slot):
     raise AssertionError("counterexample: detector accepted an extra unmatched slot in attachment_size_format")
+if size_format_binds_decimal_bytes(bad_size_fmt_width_slot):
+    raise AssertionError("counterexample: detector accepted a width/flag decimal slot in attachment_size_format")
 
 print("ISSUE153_STATIC_OK")

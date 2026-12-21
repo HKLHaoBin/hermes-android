@@ -11,12 +11,18 @@ def load_strings(path: Path) -> dict[str, str]:
     return {item.attrib["name"]: (item.text or "") for item in ET.parse(path).getroot()}
 
 
-def valid_placeholders(text: str) -> list[str]:
-    """Parse format placeholders semantically.
+_FORMAT_SLOT = re.compile(r"%(\d+)\$([-+ 0#,(]*\d*(?:\.\d+)?)?([dsS])")
 
-    `%%` is an escaped literal percent and never counts as a slot; a bare `%`
-    without a positional slot (e.g. the trailing `1$s` after an escaped `%%`
-    pair) is ignored. Returns the matched `%<index>$<type>` slots in order.
+
+def valid_placeholders(text: str) -> list[str]:
+    """Parse format placeholders via a fixed whitelist.
+
+    `%%` is an escaped literal percent and never counts as a slot. A positional
+    slot matches `%<index>$<flags/width><type>` with type one of `d`, `s`, `S`
+    (e.g. the uppercase conversion `%2$S`). Any other unconsumed `%` (an unknown
+    conversion) raises instead of being skipped, so a second slot the getString
+    call does not supply cannot slip past the exact slot-list comparison.
+    Returns the matched slots in source order.
     """
     slots: list[str] = []
     index = 0
@@ -27,12 +33,12 @@ def valid_placeholders(text: str) -> list[str]:
         if index + 1 < len(text) and text[index + 1] == "%":
             index += 2
             continue
-        match = re.match(r"%(\d+)\$([sd])", text[index:])
+        match = _FORMAT_SLOT.match(text[index:])
         if match:
             slots.append(match.group(0))
             index += match.end()
         else:
-            index += 1
+            raise AssertionError(f"unrecognised format conversion near {text[index:index + 10]!r}")
     return slots
 
 
@@ -680,6 +686,13 @@ if remove_description_has_filename_slot(bad_remove_escaped_percent):
 bad_remove_extra_slot = "Remove attachment %1$s %2$s"
 if remove_description_has_filename_slot(bad_remove_extra_slot):
     raise AssertionError("counterexample: detector accepted an extra unmatched slot in the remove description")
+# Uppercase conversion: `%2$S` requires a second argument the remove-description
+# getString call does not pass. The old scanner only accepted `[sd]` after `$`,
+# ignored `S`, and dropped this slot from the list; formatting would raise
+# MissingFormatArgumentException.
+bad_remove_upper_slot = "Remove attachment %1$s %2$S"
+if remove_description_has_filename_slot(bad_remove_upper_slot):
+    raise AssertionError("counterexample: detector accepted an uppercase-conversion slot in the remove description")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")

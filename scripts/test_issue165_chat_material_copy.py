@@ -435,7 +435,7 @@ def check_localization_parity() -> None:
     zh = load_strings(ZH_XML)
     if set(en) != set(zh):
         fail("resource keys", f"missing={set(en) - set(zh)} extra={set(zh) - set(en)}")
-    placeholder = re.compile(r"%\d+\$?[sd]")
+    placeholder = re.compile(r"%\d+\$[-+ 0#,(]*\d*(?:\.\d+)?[dsS]")
     for key in en:
         if placeholder.findall(en[key]) != placeholder.findall(zh[key]):
             fail("format params", f"placeholder mismatch for {key}")
