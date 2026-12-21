@@ -365,6 +365,17 @@ for needle in ('var actionError by remember(state.sessionFence, attachmentCoordi
                'actionError = stopRejected', 'actionError = sendDeferred',
                'actionError = sendProviderUnavailable'):
     require(SHELL, needle, "session-scoped action notices and current attachment projection")
+error_text_region = SHELL[SHELL.index("val errorText ="):SHELL.index("val canStop =")]
+require(error_text_region, "attachmentCoordinator.pickNotice", "pickNotice keeps first notice priority")
+require(error_text_region, "attachmentCoordinator.pickNoticeRes?.let", "resource notice keeps second priority")
+action_notice_call = re.compile(
+    r"composerActionNotice\(\s*actionError,\s*attachmentState,\s*uncertainNotice,\s*\)"
+)
+if action_notice_call.search(error_text_region) is None:
+    raise AssertionError("composerActionNotice must receive actionError, attachmentState, uncertainNotice in order")
+null_error_region = error_text_region.replace("actionError,", "null,", 1)
+if action_notice_call.search(null_error_region) is not None:
+    raise AssertionError("counterexample null first argument: stop rejection must reach the notice function")
 rejection = send.split('HermesChatActionResult.REJECTED ->', 1)[1]
 require(rejection, 'actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState), rejectionNotice)',
         "use post-dispatch state rather than the pre-send composition")
