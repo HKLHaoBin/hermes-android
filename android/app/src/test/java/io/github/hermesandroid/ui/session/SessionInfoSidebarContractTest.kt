@@ -206,9 +206,34 @@ class SessionInfoSidebarContractTest {
 
         val projection = projectSessionInfoSidebar(current)
 
-        assertEquals("New", row(projection, "session").value)
+        // The switched fence keeps the new session id and generation; a LOADING
+        // session projects to StateOnly, so its raw row value stays empty rather
+        // than the pending title. The loading workspace row remains LOADING.
+        assertEquals("new", projection.sessionId)
+        assertEquals(1L, projection.generation)
+        assertEquals(SidebarValueState.LOADING, row(projection, "session").state)
+        assertEquals("", row(projection, "session").value)
         assertEquals(SidebarValueState.LOADING, row(projection, "workspace").state)
         assertTrue(projection.rows.none { it.value == "/old" || it.value == "Old" })
+    }
+
+    @Test
+    fun readySessionTitleIsExposedWhereLoadingTitleIsHeldBack() {
+        val loading = projectSessionInfoSidebar(
+            HermesUiState(
+                session = SessionState(SessionFence("fenced", 2), title = "New", status = SessionStatus.LOADING),
+            ),
+        )
+        assertEquals(SidebarValueState.LOADING, row(loading, "session").state)
+        assertEquals("", row(loading, "session").value)
+
+        val ready = projectSessionInfoSidebar(
+            HermesUiState(
+                session = SessionState(SessionFence("fenced", 2), title = "New", status = SessionStatus.READY),
+            ),
+        )
+        assertEquals(SidebarValueState.AVAILABLE, row(ready, "session").state)
+        assertEquals("New", row(ready, "session").value)
     }
 
     @Test
