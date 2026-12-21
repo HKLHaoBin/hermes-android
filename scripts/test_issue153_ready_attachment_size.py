@@ -58,6 +58,9 @@ def ready_size_passes_let_value_to_format(row: str) -> bool:
 
       - the `let` parameter (`it`) — not a hard-coded literal such as `0L` — is the
         second argument to `attachment_size_format`;
+      - the getString call occupies the whole lambda body: nothing may precede it
+        inside the lambda (e.g. an `if (it < 1024L) "" else ...` conditional hides the
+        formatted byte count behind an empty fallback for small attachments);
       - nothing wraps the format result inside the lambda (e.g. `.take(0)` would
         truncate the formatted byte count to an empty string);
       - the lambda result feeds `.orEmpty()` directly in the READY size branch.
@@ -75,6 +78,17 @@ def ready_size_passes_let_value_to_format(row: str) -> bool:
     body = row[brace_open + 1 : brace_close]
     format_start = body.index("R.string.attachment_size_format")
     call_start = body.rindex("getString(", 0, format_start)
+    # Only whitespace and the getString receiver chain (e.g. `context.`) may sit between
+    # the lambda open brace and the format call: a conditional such as
+    # `if (it < 1024L) "" else context.getString(...)` keeps the `it` argument and the
+    # direct `.orEmpty()` suffix yet renders small attachments' size as an empty string,
+    # so a prefix operand must be rejected as well as a trailing wrapper.
+    prefix = body[:call_start]
+    receiver = re.search(r"[A-Za-z_][A-Za-z0-9_?.]*\.?\s*$", prefix)
+    if receiver:
+        prefix = prefix[: receiver.start()]
+    if not re.fullmatch(r"\s*", prefix):
+        return False
     paren_open = body.index("(", call_start)
     call_span = _balanced_call_span(body, paren_open)
     if call_span is None:
@@ -371,5 +385,17 @@ bad_after_lambda_wrapper_row = good_row.replace(
 )
 if ready_size_passes_let_value_to_format(bad_after_lambda_wrapper_row):
     raise AssertionError("counterexample: detector missed a wrapper between the let close brace and .orEmpty()")
+
+# Counterexample: keep the sizeBytes source, the inner `it` argument, every outer
+# row-format slot and the BasicText unchanged, but insert only a size threshold
+# conditional before the format call; a small READY attachment then renders an empty
+# size even though the argument, the direct `.orEmpty()` suffix and the outer slots
+# never change, so the detector must reject a conditional prefix inside the lambda.
+bad_prefix_condition_row = good_row.replace(
+    "context.getString(R.string.attachment_size_format, it)",
+    'if (it < 1024L) "" else context.getString(R.string.attachment_size_format, it)',
+)
+if ready_size_passes_let_value_to_format(bad_prefix_condition_row):
+    raise AssertionError("counterexample: detector missed a conditional prefix before the format call")
 
 print("ISSUE153_STATIC_OK")
