@@ -165,13 +165,85 @@ def basic_text_attachment_block(row: str) -> str:
     return row[start:]
 
 
+def _balanced_call_span(text: str, open_index: int) -> tuple[int, int] | None:
+    """Return (open paren index, matching close paren index) for the call opened at
+    `open_index`; parens/braces/strings are tracked the same way as split_args."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(open_index, len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                return open_index, index
+    return None
+
+
 def row_text_directly_uses_format(block: str) -> bool:
     """The tagged attachment BasicText must bind `text` directly to the row-format
-    getString result. A wrapper such as `name.takeIf { ... } ?: getString(...)`
-    displays the filename alone and drops the size and reason slots."""
+    getString result. The whole top-level `text = ...` argument is extracted: a wrapper
+    such as `name.takeLast(name.length)` around `getString(...)` keeps the resource and
+    four arguments in the source but displays only the filename, dropping status, reason
+    and size; an outer wrapper must therefore be rejected.
+
+    Checks performed on the same getString call:
+      - first argument is R.string.attachment_row_format;
+      - the remaining four arguments are status label, reason, size, name in order;
+      - only whitespace sits between the call's closing `)` and the `text` argument's
+        trailing separator (comma or the BasicText closing paren).
+    """
     if "hermes-chat-attachment-" not in block:
         return False
-    return re.search(r"text\s*=\s*context\.getString\(", block) is not None
+    text_eq = re.search(r"text\s*=\s*", block)
+    if text_eq is None:
+        return False
+    arg_start = text_eq.end()
+    # Locate the getString call that supplies the row-format resource.
+    getstring = block.find("context.getString(", arg_start)
+    if getstring < 0:
+        return False
+    # The top-level text argument must begin at this getString call: anything between
+    # `text =` and the call (e.g. `name.takeIf { ... } ?: `, a `?.`/`?:` chain, or a
+    # method wrapper) means the row-format result is only a fallback or nested operand
+    # and the displayed value can skip the status, reason and size slots.
+    if not re.fullmatch(r"\s*", block[arg_start:getstring]):
+        return False
+    paren_open = block.index("(", getstring)
+    span = _balanced_call_span(block, paren_open)
+    if span is None:
+        return False
+    _, close = span
+    args = [part for part in split_args(block[paren_open + 1 : close]) if part]
+    if not args or args[0] != "R.string.attachment_row_format":
+        return False
+    args = args[1:]
+    if len(args) != 4:
+        return False
+    if not (args[0] == "attachment.status.attachmentStatusLabel()"
+            and args[1] == "reason"
+            and args[2] == "size"
+            and args[3] == "name"):
+        return False
+    # The getString close paren must end the top-level text argument: only whitespace may
+    # follow it up to the next comma (argument separator) or the BasicText closing `)`.
+    tail = block[close + 1 :]
+    separator = re.search(r"[,)]", tail)
+    if separator is None:
+        return False
+    return re.fullmatch(r"\s*", tail[: separator.start()]) is not None
 
 
 # #153: display measured bytes before a potentially ellipsized filename.
@@ -230,6 +302,19 @@ bad_display_row = good_row.replace(
 )
 if row_text_directly_uses_format(basic_text_attachment_block(bad_display_row)):
     raise AssertionError("counterexample: detector missed a filename-only wrapper around the row format")
+
+# Counterexample: keep the resource reference, the four row-format arguments and the
+# inner byte-count computation unchanged, but wrap only the getString result in
+# `name.length`-preserving `takeLast` so the row displays the filename alone; the
+# status label, failure reason and size are lost even though the source still lists every
+# format fragment and argument.
+bad_take_last_row = good_row.replace(
+    "    ),\n",
+    "    ).takeLast(name.length),\n",
+    1,
+)
+if row_text_directly_uses_format(basic_text_attachment_block(bad_take_last_row)):
+    raise AssertionError("counterexample: detector missed a takeLast wrapper around the row-format text argument")
 
 bad_row = good_row.replace("reason, size, name", 'reason, "", name')
 if row_format_size_slot_before_name(bad_row):

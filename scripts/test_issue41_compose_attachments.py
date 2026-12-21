@@ -380,26 +380,37 @@ def standalone_pick_notice_index(region: str) -> int:
     return match.start() if match else -1
 
 
-intervening_declaration = re.compile(r"\b(?:val|var|fun)\s+")
+# Continuous chain: from `val errorText =`, the standalone pickNotice operand, then a
+# `?:` operator, then the pickNoticeRes?.let resource branch, then a second `?:` operator,
+# then the three-arg composerActionNotice call. Only whitespace (spaces, tabs, line
+# breaks) may appear between an operand and the next `?:`; a separate statement such as
+# an undecorated `composer.error` line, or a `val`/`var`/`fun` declaration, breaks the
+# chain so the notice call feeds a discarded expression instead of `errorText`.
+error_text_chain = re.compile(
+    r"val\s+errorText\s*=\s*"
+    r"attachmentCoordinator\.pickNotice(?!Res)\b"
+    r"(?P<gap1>\s*)\?\s*:"
+    r"(?P<gap2>\s*)attachmentCoordinator\.pickNoticeRes\?\.let\s*\{\s*stringResource\(it\)\s*\}"
+    r"(?P<gap3>\s*)\?\s*:"
+    r"(?P<gap4>\s*)composerActionNotice\(\s*"
+    r"actionError\s*,\s*attachmentState\s*,\s*uncertainNotice\s*,\s*\)"
+)
 
 
 def error_text_chain_is_ordered(region: str) -> bool:
     """The fallback chain inside the same `val errorText =` assignment must bind the
     standalone pickNotice first, then the `?:` pickNoticeRes?.let resource branch, then
     the `?:` three-arg composerActionNotice call; whitespace and line breaks are allowed.
-    The three operands must stay continuous inside this one assignment: a separate
-    `val`/`var`/`fun` declaration between two `?:` branches means the notice call feeds
-    another variable instead of `errorText`, and must be rejected."""
-    first = standalone_pick_notice_index(region)
-    res_match = pick_res_branch.search(region)
-    call_match = action_notice_call.search(region)
-    if first < 0 or res_match is None or call_match is None:
+    The three operands and two `?:` operators must match continuously inside this one
+    assignment: any non-whitespace fragment between an operand and the next `?:` means
+    the notice call feeds another variable or a discarded expression instead of
+    `errorText`, and must be rejected."""
+    match = error_text_chain.search(region)
+    if match is None:
         return False
-    if not (first < res_match.start() < call_match.start()):
-        return False
-    equals = region.index("=")
-    chain = region[equals + 1 : call_match.start()]
-    return intervening_declaration.search(chain) is None
+    # Each gap may contain whitespace only; a stray statement line (e.g. a standalone
+    # `composer.error` without a `?:` prefix) leaves a non-whitespace fragment here.
+    return all(re.fullmatch(r"\s*", match.group(name)) for name in ("gap1", "gap2", "gap3", "gap4"))
 
 
 require(error_text_region, "attachmentCoordinator.pickNoticeRes?.let", "resource notice keeps second priority")
@@ -441,6 +452,19 @@ bad_declaration = error_text_region.replace(
 )
 if error_text_chain_is_ordered(bad_declaration):
     raise AssertionError("counterexample: detector missed an intervening declaration splitting the errorText chain")
+
+# Counterexample: keep both `?:` operators, the resource branch and the whole
+# composerActionNotice call, but insert an undecorated standalone `composer.error` line
+# between the resource branch and the notice call. No `val`/`var`/`fun` keyword appears,
+# so a declaration blacklist would still pass; the standalone expression's result is
+# discarded and the notice call no longer feeds the errorText assignment.
+bad_standalone = error_text_region.replace(
+    "\n        ?: composerActionNotice(",
+    "\n        composer.error\n        ?: composerActionNotice(",
+    1,
+)
+if error_text_chain_is_ordered(bad_standalone):
+    raise AssertionError("counterexample: detector missed a standalone non-declaration expression splitting the errorText chain")
 
 # Shared attachment with no available adapter: rejectIncomingShare sets only pickNotice
 # and clears pickNoticeRes, so the chain must keep pickNotice ahead of the resource branch.
