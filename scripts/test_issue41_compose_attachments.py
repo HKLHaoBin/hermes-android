@@ -380,16 +380,26 @@ def standalone_pick_notice_index(region: str) -> int:
     return match.start() if match else -1
 
 
+intervening_declaration = re.compile(r"\b(?:val|var|fun)\s+")
+
+
 def error_text_chain_is_ordered(region: str) -> bool:
     """The fallback chain inside the same `val errorText =` assignment must bind the
     standalone pickNotice first, then the `?:` pickNoticeRes?.let resource branch, then
-    the `?:` three-arg composerActionNotice call; whitespace and line breaks are allowed."""
+    the `?:` three-arg composerActionNotice call; whitespace and line breaks are allowed.
+    The three operands must stay continuous inside this one assignment: a separate
+    `val`/`var`/`fun` declaration between two `?:` branches means the notice call feeds
+    another variable instead of `errorText`, and must be rejected."""
     first = standalone_pick_notice_index(region)
     res_match = pick_res_branch.search(region)
     call_match = action_notice_call.search(region)
     if first < 0 or res_match is None or call_match is None:
         return False
-    return first < res_match.start() < call_match.start()
+    if not (first < res_match.start() < call_match.start()):
+        return False
+    equals = region.index("=")
+    chain = region[equals + 1 : call_match.start()]
+    return intervening_declaration.search(chain) is None
 
 
 require(error_text_region, "attachmentCoordinator.pickNoticeRes?.let", "resource notice keeps second priority")
@@ -419,6 +429,18 @@ bad_second_op = error_text_region.replace(
 )
 if error_text_chain_is_ordered(bad_second_op):
     raise AssertionError("counterexample: detector missed removal of the second ?: that binds composerActionNotice into errorText")
+
+# Counterexample: keep both `?:` operators and the whole composerActionNotice call, but
+# insert a separate `val` declaration between the resource branch and the notice call.
+# The notice then feeds another variable instead of the errorText assignment; the three
+# operands still appear in order, so a position-only detector would wrongly accept it.
+bad_declaration = error_text_region.replace(
+    "\n        ?: composerActionNotice(",
+    "\n        val fallback = composer.error\n        ?: composerActionNotice(",
+    1,
+)
+if error_text_chain_is_ordered(bad_declaration):
+    raise AssertionError("counterexample: detector missed an intervening declaration splitting the errorText chain")
 
 # Shared attachment with no available adapter: rejectIncomingShare sets only pickNotice
 # and clears pickNoticeRes, so the chain must keep pickNotice ahead of the resource branch.

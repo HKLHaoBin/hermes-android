@@ -1,4 +1,5 @@
 """Static contract for ready attachment byte counts."""
+import re
 from pathlib import Path
 
 CHAT = Path(__file__).resolve().parents[1] / "android/app/src/main/java/io/github/hermesandroid/ui/chat"
@@ -137,6 +138,42 @@ def row_format_size_slot_before_name(row: str) -> bool:
             and args[3] == "name")
 
 
+def basic_text_attachment_block(row: str) -> str:
+    """Balanced `BasicText(...)` block carrying the attachment row testTag."""
+    start = row.index("BasicText(")
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(row)):
+        ch = row[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return row[start : index + 1]
+    return row[start:]
+
+
+def row_text_directly_uses_format(block: str) -> bool:
+    """The tagged attachment BasicText must bind `text` directly to the row-format
+    getString result. A wrapper such as `name.takeIf { ... } ?: getString(...)`
+    displays the filename alone and drops the size and reason slots."""
+    if "hermes-chat-attachment-" not in block:
+        return False
+    return re.search(r"text\s*=\s*context\.getString\(", block) is not None
+
+
 # #153: display measured bytes before a potentially ellipsized filename.
 ready = COORD.split("val ready = ComposerAttachmentState(", 1)[1].split(")", 1)[0]
 require(ready, "sizeBytes = envelope.identity.size", "prepared byte count")
@@ -153,6 +190,9 @@ if not ready_size_passes_let_value_to_format(row):
     raise AssertionError("attachment.sizeBytes?.let value (`it`) must be passed to attachment_size_format, not a hard-coded literal")
 if not row_format_size_slot_before_name(row):
     raise AssertionError("attachment_row_format must pass computed `size` as the size slot before `name`")
+attachment_block = basic_text_attachment_block(row)
+if not row_text_directly_uses_format(attachment_block):
+    raise AssertionError("attachment BasicText `text` must bind directly to the row-format getString result")
 
 # Counterexamples: keep the READY size computation but empty the size argument
 # in the row format; the slot check must fail even though every format resource
@@ -168,6 +208,7 @@ BasicText(
         R.string.attachment_row_format,
         attachment.status.attachmentStatusLabel(), reason, size, name,
     ),
+    modifier = Modifier.testTag("hermes-chat-attachment-${attachment.selectionId}"),
 )
 '''
 if not row_format_size_slot_before_name(good_row):
@@ -176,6 +217,19 @@ if not ready_size_reads_size_bytes(good_row):
     raise AssertionError("counterexample: good row fixture misses sizeBytes source")
 if not ready_size_passes_let_value_to_format(good_row):
     raise AssertionError("counterexample: good row fixture does not pass `it` to attachment_size_format")
+if not row_text_directly_uses_format(basic_text_attachment_block(good_row)):
+    raise AssertionError("counterexample: good row fixture does not bind text directly to the row format")
+
+# Counterexample: keep the size computation and all four row-format slots, but wrap the
+# getString result behind a filename-only `takeIf` entry; the size and reason disappear
+# from the displayed row even though every format fragment still appears in the source.
+bad_display_row = good_row.replace(
+    "text = context.getString(",
+    "text = name.takeIf { it.isNotBlank() } ?: context.getString(",
+    1,
+)
+if row_text_directly_uses_format(basic_text_attachment_block(bad_display_row)):
+    raise AssertionError("counterexample: detector missed a filename-only wrapper around the row format")
 
 bad_row = good_row.replace("reason, size, name", 'reason, "", name')
 if row_format_size_slot_before_name(bad_row):
