@@ -1352,7 +1352,7 @@ class HermesUiContractTest {
         assertEquals(original, local.project(ComposerState()))
         assertEquals(original, local.project(released))
 
-        val rejection = "Send rejected by the current session state."
+        val rejection = "拒绝提示·测试专用"
         val actionError = rejectedSendNotice(draft, before.composer, rejection)
         assertNull(actionError)
         val uncertainNotice = "Attachment delivery is uncertain. Draft retained."
