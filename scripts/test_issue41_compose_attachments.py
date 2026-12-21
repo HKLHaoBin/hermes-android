@@ -415,6 +415,43 @@ for needle in ("minOf(120.dp, maxHeight / 4)", "LazyColumn(", ".heightIn(max = l
     require(region, needle, "bounded scrolling attachment rows with removal")
 require(region.split("if (canRemove(attachment))", 1)[1], 'R.string.composer_attachment_remove_description',
         "READY and failed picks share a status-neutral removal description")
+remove_marker = 'hermes-chat-remove-${attachment.selectionId}'
+remove_block = region[region.index("if (canRemove(attachment))"):]
+if remove_marker not in remove_block:
+    raise AssertionError("remove ActionButton exposes the selection-scoped test tag")
+for needle in ("label = stringResource(R.string.composer_attachment_remove)", remove_marker,
+               "onClick = { onRemove(attachment) }"):
+    require(remove_block, needle, "remove button keeps label, selection tag and removal callback")
+
+
+def remove_description_binds_filename(block: str) -> bool:
+    if "description = context.getString(" not in block:
+        return False
+    desc = block[block.index("description ="):block.index("tag =")]
+    if "R.string.composer_attachment_remove_description" not in desc:
+        return False
+    if "attachment.status.name" in desc:
+        return False
+    arg = desc.split("R.string.composer_attachment_remove_description,", 1)[1].strip().splitlines()[0].strip()
+    return arg == "name,"
+
+
+if not remove_description_binds_filename(remove_block):
+    raise AssertionError("remove description must use the filename resource with the current attachment `name` as its format argument")
+# In-memory counterexamples keep the resource key, label, tag and removal callback; only the
+# format argument is swapped: an empty string loses the filename, a raw status enum name reads
+# READY/FAILED and cannot distinguish multiple attachments sharing the same status.
+empty_arg_block = remove_block.replace("name,", '"",', 1)
+enum_arg_block = remove_block.replace("name,", "attachment.status.name,", 1)
+if remove_description_binds_filename(empty_arg_block):
+    raise AssertionError("counterexample empty filename: description lost the attachment name and must be flagged")
+if remove_description_binds_filename(enum_arg_block):
+    raise AssertionError("counterexample raw status enum name: same-status attachments are indistinguishable and must be flagged")
+for locale in ("values", "values-zh-rCN"):
+    strings = (ROOT / "android/app/src/main/res" / locale / "strings.xml").read_text(encoding="utf-8")
+    remove_line = [line for line in strings.splitlines() if "composer_attachment_remove_description" in line]
+    if not remove_line or "%1$s" not in remove_line[0]:
+        raise AssertionError(f"remove description in {locale} must carry the %1$s filename format placeholder")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
