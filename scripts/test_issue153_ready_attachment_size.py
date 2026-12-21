@@ -53,45 +53,49 @@ def ready_size_reads_size_bytes(row: str) -> bool:
 
 
 def ready_size_passes_let_value_to_format(row: str) -> bool:
-    """The `sizeBytes?.let { ... }` value (`it`) must be the argument passed to
-    `attachment_size_format`; a hard-coded literal such as `0L` must be rejected
-    even though the source still references `sizeBytes`, the format resource,
-    and the outer row-format slots unchanged.
+    """The READY `attachment.sizeBytes?.let { ... }` expression must return the plain
+    `attachment_size_format` getString result:
+
+      - the `let` parameter (`it`) — not a hard-coded literal such as `0L` — is the
+        second argument to `attachment_size_format`;
+      - nothing wraps the format result inside the lambda (e.g. `.take(0)` would
+        truncate the formatted byte count to an empty string);
+      - the lambda result feeds `.orEmpty()` directly in the READY size branch.
+
+    The check covers the full returned expression, allowing line breaks and indentation,
+    even when the inner argument, the outer row-format `BasicText` and the existing
+    counterexamples are unchanged.
     """
     let_start = row.index("attachment.sizeBytes?.let")
-    format_start = row.index("R.string.attachment_size_format", let_start)
-    call_start = row.rindex("getString(", let_start, format_start)
-    paren_open = row.index("(", call_start)
-    depth = 0
-    in_string = False
-    escaped = False
-    close = -1
-    for index in range(paren_open, len(row)):
-        ch = row[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                close = index
-                break
-    if close < 0:
+    brace_open = row.index("{", let_start)
+    lambda_span = _balanced_call_span(row, brace_open)
+    if lambda_span is None:
         return False
-    args = [part for part in split_args(row[paren_open + 1:close]) if part]
+    _, brace_close = lambda_span
+    body = row[brace_open + 1 : brace_close]
+    format_start = body.index("R.string.attachment_size_format")
+    call_start = body.rindex("getString(", 0, format_start)
+    paren_open = body.index("(", call_start)
+    call_span = _balanced_call_span(body, paren_open)
+    if call_span is None:
+        return False
+    _, call_close = call_span
+    args = [part for part in split_args(body[paren_open + 1 : call_close]) if part]
     if not args or args[0] != "R.string.attachment_size_format":
         return False
     # Second argument must be the `let` parameter (`it`), not a numeric literal.
-    return len(args) >= 2 and args[1] == "it"
+    if len(args) < 2 or args[1] != "it":
+        return False
+    # No wrapper chain may sit between the getString result and the lambda close: only
+    # whitespace may follow the balanced getString call inside the lambda body.
+    inner_tail = body[call_close + 1 :]
+    if not re.fullmatch(r"\s*", inner_tail):
+        return False
+    # The lambda result must reach `.orEmpty()` directly; a different continuation
+    # loses the empty-size fallback for the READY branch.
+    else_end = row.find("} else", brace_close)
+    after_lambda = row[brace_close + 1 : else_end if else_end >= 0 else len(row)]
+    return bool(re.search(r"\.orEmpty\(\)", after_lambda))
 
 
 def row_format_size_slot_before_name(row: str) -> bool:
@@ -341,5 +345,16 @@ bad_inner_row = good_row.replace(
 )
 if ready_size_passes_let_value_to_format(bad_inner_row):
     raise AssertionError("counterexample: detector missed a hard-coded 0L size argument to attachment_size_format")
+
+# Counterexample: keep the sizeBytes source, the resource reference, the inner `it`
+# argument and every outer row-format slot intact, but wrap only the format result in
+# `.take(0)`; the non-zero READY byte count displays as an empty string even though
+# the inner argument, the outer BasicText and the existing counterexamples are unchanged.
+bad_take_zero_row = good_row.replace(
+    "context.getString(R.string.attachment_size_format, it)",
+    "context.getString(R.string.attachment_size_format, it).take(0)",
+)
+if ready_size_passes_let_value_to_format(bad_take_zero_row):
+    raise AssertionError("counterexample: detector missed a `.take(0)` wrapper around the formatted attachment size")
 
 print("ISSUE153_STATIC_OK")
