@@ -144,6 +144,7 @@ def attachment_status_label_function(shell: str) -> str:
     marker = "private fun ComposerAttachmentStatus.attachmentStatusLabel()"
     start = shell.index(marker)
     brace = shell.index("{", start)
+    close = None
     depth = 0
     in_string = False
     escaped = False
@@ -164,8 +165,14 @@ def attachment_status_label_function(shell: str) -> str:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return shell[start:index + 1]
-    raise AssertionError("attachmentStatusLabel when body is unbalanced")
+                close = index
+                break
+    if close is None:
+        raise AssertionError("attachmentStatusLabel when body is unbalanced")
+    line_end = shell.find("\n", close + 1)
+    if line_end == -1:
+        line_end = len(shell)
+    return shell[start:line_end]
 
 
 def attachment_status_label_body(function: str) -> str:
@@ -173,10 +180,20 @@ def attachment_status_label_body(function: str) -> str:
     return function[brace + 1:function.rindex("}")]
 
 
+def attachment_status_when_suffix_clean(function: str) -> bool:
+    suffix = function[function.rindex("}") + 1:].strip()
+    return suffix == ""
+
+
 def attachment_status_pairs_match(body: str) -> bool:
+    branch_pattern = re.compile(r"^\s*ComposerAttachmentStatus\.(\w+)\s*->\s*(.+?)\s*$", re.MULTILINE)
+    branches = {entry: expression for entry, expression in branch_pattern.findall(body)}
+    expected_entries = {entry for entry, _ in ATTACHMENT_STATUS_PAIRS}
+    if set(branches) != expected_entries:
+        return False
     for entry, resource in ATTACHMENT_STATUS_PAIRS:
-        expected = f"ComposerAttachmentStatus.{entry} -> stringResource(R.string.{resource})"
-        if expected not in body:
+        expected = f"stringResource(R.string.{resource})"
+        if branches[entry] != expected:
             return False
     return True
 
@@ -204,6 +221,11 @@ if not attachment_status_selector_matches(label_function):
         "attachmentStatusLabel must select on `when (this)`; a fixed enum constant selector "
         "would render every attachment state as one label"
     )
+if not attachment_status_when_suffix_clean(label_function):
+    raise AssertionError(
+        "attachmentStatusLabel's `when` expression must return its branch expression directly; "
+        "a post-when wrapper can empty every status label while preserving each branch substring"
+    )
 
 # Counterexample A: keep every entry, pair and resource reference; replace only
 # the selector `this` with a fixed READY constant. The selector detector must
@@ -215,6 +237,22 @@ if attachment_status_selector_matches(fixed_selector_function):
     raise AssertionError(
         "counterexample: detector accepted a fixed READY selector instead of `when (this)`"
     )
+
+# Counterexample B: keep the complete `when` selector, entries and resource
+# references, but wrap the whole `when` result in `.take(0)`. The suffix
+# detector must reject the collapsed label even though each branch still appears.
+wrapped_when_function = label_function[:label_function.rindex("}")] + "}.take(0)"
+if attachment_status_when_suffix_clean(wrapped_when_function):
+    raise AssertionError("counterexample: detector accepted a whole-result `.take(0)` wrapper")
+
+# Counterexample C: keep the FAILED entry, resource ID and call substring, but
+# wrap only that branch expression in `.take(0)`. The exact branch-expression
+# detector must reject the wrapper even though the paired substring still occurs.
+failed_expected = "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed)"
+failed_wrapped = "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed).take(0)"
+wrapped_failed_body = label_body.replace(failed_expected, failed_wrapped)
+if attachment_status_pairs_match(wrapped_failed_body):
+    raise AssertionError("counterexample: detector accepted a FAILED branch `.take(0)` wrapper")
 
 # Each status resource must keep its frozen per-locale copy; the key, resource
 # ID and Kotlin binding alone cannot detect a swapped-in label from another status.
