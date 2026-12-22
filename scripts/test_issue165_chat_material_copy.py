@@ -450,6 +450,13 @@ EXPECTED_RESOURCE_COPY = {
         "en": "Send rejected: provider unavailable.",
         "zh": "发送被拒绝：提供方不可用。",
     },
+    "attachment_status_preparing": {"en": "Preparing", "zh": "准备中"},
+    "attachment_status_ready": {"en": "Ready", "zh": "就绪"},
+    "attachment_status_uploading": {"en": "Uploading", "zh": "上传中"},
+    "attachment_status_confirmed": {"en": "Sent", "zh": "已发送"},
+    "attachment_status_failed": {"en": "Failed", "zh": "失败"},
+    "attachment_status_uncertain": {"en": "Uncertain", "zh": "不确定"},
+    "attachment_status_unsupported": {"en": "Unsupported", "zh": "不支持"},
 }
 
 
@@ -830,6 +837,16 @@ def counterexamples() -> None:
         swapped_remove_zh["composer_attachment_remove_description"],
     ):
         fail("counterexample 15d", "resource-copy detector accepted an add-action Chinese remove description")
+    # Counterexample: keep the Kotlin, keys and resource IDs; swap only the
+    # Chinese READY/FAILED status labels. The exact-copy detector must reject the
+    # single-language swap even though the English copy and references are unchanged.
+    swapped_status_zh = dict(copy_zh)
+    swapped_status_zh["attachment_status_ready"] = copy_zh["attachment_status_failed"]
+    swapped_status_zh["attachment_status_failed"] = copy_zh["attachment_status_ready"]
+    if resource_copy_matches_expected(
+        "attachment_status_ready", "zh", swapped_status_zh["attachment_status_ready"]
+    ):
+        fail("counterexample 15e", "resource-copy detector accepted a zh-only READY/FAILED status-label swap")
 
 
 def main() -> int:

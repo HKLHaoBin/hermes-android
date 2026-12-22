@@ -115,8 +115,10 @@ require(SHELL, "attachment.failureCode?.let", "visible delivery reason")
 # presence check for `attachmentStatusLabel()` cannot catch a READY/FAILED
 # resource swap: the call site, arguments, resource set and both-locale
 # placeholders stay unchanged, yet READY renders the failed copy and FAILED
-# renders the ready copy. The `when` body below must keep the seven entry ->
-# resource pairs intact, and the swapped READY/FAILED counterexample must fail.
+# renders the ready copy. The `when` selector must stay `this` (a fixed enum
+# constant would render every state as one label), the seven entry -> resource
+# pairs must stay intact, and each resource's frozen English/Chinese copy must
+# match. The fixed-selector and single-language swap counterexamples must fail.
 ATTACHMENT_STATUS_PAIRS = (
     ("PREPARING", "attachment_status_preparing"),
     ("READY", "attachment_status_ready"),
@@ -127,8 +129,18 @@ ATTACHMENT_STATUS_PAIRS = (
     ("UNSUPPORTED", "attachment_status_unsupported"),
 )
 
+ATTACHMENT_STATUS_COPY = {
+    "attachment_status_preparing": {"values": "Preparing", "values-zh-rCN": "准备中"},
+    "attachment_status_ready": {"values": "Ready", "values-zh-rCN": "就绪"},
+    "attachment_status_uploading": {"values": "Uploading", "values-zh-rCN": "上传中"},
+    "attachment_status_confirmed": {"values": "Sent", "values-zh-rCN": "已发送"},
+    "attachment_status_failed": {"values": "Failed", "values-zh-rCN": "失败"},
+    "attachment_status_uncertain": {"values": "Uncertain", "values-zh-rCN": "不确定"},
+    "attachment_status_unsupported": {"values": "Unsupported", "values-zh-rCN": "不支持"},
+}
 
-def attachment_status_label_body(shell: str) -> str:
+
+def attachment_status_label_function(shell: str) -> str:
     marker = "private fun ComposerAttachmentStatus.attachmentStatusLabel()"
     start = shell.index(marker)
     brace = shell.index("{", start)
@@ -152,8 +164,13 @@ def attachment_status_label_body(shell: str) -> str:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return shell[brace + 1:index]
+                return shell[start:index + 1]
     raise AssertionError("attachmentStatusLabel when body is unbalanced")
+
+
+def attachment_status_label_body(function: str) -> str:
+    brace = function.index("{")
+    return function[brace + 1:function.rindex("}")]
 
 
 def attachment_status_pairs_match(body: str) -> bool:
@@ -164,12 +181,60 @@ def attachment_status_pairs_match(body: str) -> bool:
     return True
 
 
-label_body = attachment_status_label_body(SHELL)
+def attachment_status_selector_matches(function: str) -> bool:
+    return "= when (this)" in function
+
+
+def attachment_status_copy_matches(locale: str, strings: dict[str, str]) -> bool:
+    for resource, copy in ATTACHMENT_STATUS_COPY.items():
+        if strings.get(resource, "") != copy[locale]:
+            return False
+    return True
+
+
+label_function = attachment_status_label_function(SHELL)
+label_body = attachment_status_label_body(label_function)
 if not attachment_status_pairs_match(label_body):
     raise AssertionError(
         "attachmentStatusLabel must bind each ComposerAttachmentStatus entry to its own "
         "status resource; READY/FAILED resources must not be swapped"
     )
+if not attachment_status_selector_matches(label_function):
+    raise AssertionError(
+        "attachmentStatusLabel must select on `when (this)`; a fixed enum constant selector "
+        "would render every attachment state as one label"
+    )
+
+# Counterexample A: keep every entry, pair and resource reference; replace only
+# the selector `this` with a fixed READY constant. The selector detector must
+# reject the fixed selector even though the entry -> resource pairs still match.
+fixed_selector_function = label_function.replace(
+    "= when (this)", "= when (ComposerAttachmentStatus.READY)"
+)
+if attachment_status_selector_matches(fixed_selector_function):
+    raise AssertionError(
+        "counterexample: detector accepted a fixed READY selector instead of `when (this)`"
+    )
+
+# Each status resource must keep its frozen per-locale copy; the key, resource
+# ID and Kotlin binding alone cannot detect a swapped-in label from another status.
+for locale in ("values", "values-zh-rCN"):
+    status_strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    if not attachment_status_copy_matches(locale, status_strings):
+        raise AssertionError(
+            f"attachment status R.string entries in {locale} must keep their frozen expected "
+            "copy; the resource key, ID and Kotlin binding must not be swapped for another status's wording"
+        )
+
+# Counterexample B: keep the Kotlin, keys and resource IDs; swap only the
+# Chinese READY/FAILED label copy. The per-locale copy detector must reject the
+# single-language swap even though the English copy and resource references are unchanged.
+zh_status_strings = load_strings(ROOT / "android/app/src/main/res/values-zh-rCN/strings.xml")
+swapped_zh_status = dict(zh_status_strings)
+swapped_zh_status["attachment_status_ready"] = zh_status_strings["attachment_status_failed"]
+swapped_zh_status["attachment_status_failed"] = zh_status_strings["attachment_status_ready"]
+if attachment_status_copy_matches("values-zh-rCN", swapped_zh_status):
+    raise AssertionError("counterexample: detector accepted a zh-only READY/FAILED status-label swap")
 
 # Counterexample: keep every entry, call and resource reference; swap only the
 # READY and FAILED resource IDs. The paired detector must reject the swap even
