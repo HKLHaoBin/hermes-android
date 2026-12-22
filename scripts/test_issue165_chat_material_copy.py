@@ -430,6 +430,33 @@ def load_strings(path: Path) -> dict[str, str]:
     return {item.attrib["name"]: (item.text or "") for item in ET.parse(path).getroot()}
 
 
+# Frozen per-locale expected copy for the remove description and the three action
+# notices. Key/resource-ID/placeholder parity alone cannot detect a swapped-in copy
+# from another notice; these texts must match byte-for-byte in both locales.
+EXPECTED_RESOURCE_COPY = {
+    "composer_attachment_remove_description": {
+        "en": "Remove attachment %1$s",
+        "zh": "移除附件 %1$s",
+    },
+    "error_stop_rejected": {
+        "en": "Stop rejected by the current session state.",
+        "zh": "停止被当前会话状态拒绝。",
+    },
+    "error_send_deferred": {
+        "en": "Send deferred: the local chat service is not connected.",
+        "zh": "发送暂缓：本地聊天服务尚未连接。",
+    },
+    "error_send_provider_unavailable": {
+        "en": "Send rejected: provider unavailable.",
+        "zh": "发送被拒绝：提供方不可用。",
+    },
+}
+
+
+def resource_copy_matches_expected(key: str, locale: str, actual: str) -> bool:
+    return actual == EXPECTED_RESOURCE_COPY[key][locale]
+
+
 def check_localization_parity() -> None:
     en = load_strings(EN_XML)
     zh = load_strings(ZH_XML)
@@ -439,6 +466,14 @@ def check_localization_parity() -> None:
     for key in en:
         if placeholder.findall(en[key]) != placeholder.findall(zh[key]):
             fail("format params", f"placeholder mismatch for {key}")
+    # Exact expected-copy check: the remove description and three action notices
+    # must not keep the key and placeholder while swapping in another notice's
+    # wording (e.g. error_stop_rejected receiving the error_rejected_session_state copy).
+    for key, expected in EXPECTED_RESOURCE_COPY.items():
+        if en.get(key, "") != expected["en"]:
+            fail("resource copy", f"{key} English copy differs from the frozen expected text")
+        if zh.get(key, "") != expected["zh"]:
+            fail("resource copy", f"{key} Chinese copy differs from the frozen expected text")
     # Every R.string reference in main Kotlin must resolve to a declared key.
     kotlin_sources = [SHELL, CONTROLS, ACTIONS, HOST, ATTACH, SIDEBAR]
     refs = set()
@@ -762,6 +797,39 @@ def counterexamples() -> None:
         fail("counterexample 12", "connected branch detector rejected a marker mounted inside the branch")
     if connected_description_outside_branch(bad_marker_header) is not True:
         fail("counterexample 12b", "connected branch detector missed a marker mounted after the branch")
+
+    # Resource-copy counterexamples: keep the key, placeholder and resource reference,
+    # but replace only the declared copy. The exact-copy detector must reject both the
+    # session-state wording swapped into error_stop_rejected and the add-action wording
+    # swapped into the remove description; key/placeholder parity alone would miss these.
+    copy_en = load_strings(EN_XML)
+    copy_zh = load_strings(ZH_XML)
+    swapped_stop_en = dict(copy_en)
+    swapped_stop_en["error_stop_rejected"] = swapped_stop_en["error_rejected_session_state"]
+    if resource_copy_matches_expected(
+        "error_stop_rejected", "en", swapped_stop_en["error_stop_rejected"]
+    ):
+        fail("counterexample 15", "resource-copy detector accepted swapped session-state copy for error_stop_rejected (en)")
+    swapped_stop_zh = dict(copy_zh)
+    swapped_stop_zh["error_stop_rejected"] = swapped_stop_zh["error_rejected_session_state"]
+    if resource_copy_matches_expected(
+        "error_stop_rejected", "zh", swapped_stop_zh["error_stop_rejected"]
+    ):
+        fail("counterexample 15b", "resource-copy detector accepted swapped session-state copy for error_stop_rejected (zh)")
+    swapped_remove_en = dict(copy_en)
+    swapped_remove_en["composer_attachment_remove_description"] = "Add attachment %1$s"
+    if resource_copy_matches_expected(
+        "composer_attachment_remove_description", "en",
+        swapped_remove_en["composer_attachment_remove_description"],
+    ):
+        fail("counterexample 15c", "resource-copy detector accepted an add-action English remove description")
+    swapped_remove_zh = dict(copy_zh)
+    swapped_remove_zh["composer_attachment_remove_description"] = "添加附件 %1$s"
+    if resource_copy_matches_expected(
+        "composer_attachment_remove_description", "zh",
+        swapped_remove_zh["composer_attachment_remove_description"],
+    ):
+        fail("counterexample 15d", "resource-copy detector accepted an add-action Chinese remove description")
 
 
 def main() -> int:

@@ -461,6 +461,63 @@ for var, (resource, swapped_resource) in RESOURCE_SWAP_TARGETS.items():
     ):
         raise AssertionError(f"counterexample: `{var}` assignment was not preserved by the resource-ID swap fixture")
 
+# The resource-ID binding above catches a swapped ID, but not the case where the key,
+# ID and placeholder stay unchanged while the declared copy itself is replaced by another
+# notice's wording. Each notice copy must therefore match the frozen per-locale expected
+# value: otherwise the stop-rejected branch could display and speak the send-rejected
+# session-state copy (error_rejected_session_state) on a stop dispatch.
+NOTICE_COPY_KEYS = (
+    "error_stop_rejected",
+    "error_send_deferred",
+    "error_send_provider_unavailable",
+)
+NOTICE_EXPECTED_COPY = {
+    "error_stop_rejected": {
+        "values": "Stop rejected by the current session state.",
+        "values-zh-rCN": "停止被当前会话状态拒绝。",
+    },
+    "error_send_deferred": {
+        "values": "Send deferred: the local chat service is not connected.",
+        "values-zh-rCN": "发送暂缓：本地聊天服务尚未连接。",
+    },
+    "error_send_provider_unavailable": {
+        "values": "Send rejected: provider unavailable.",
+        "values-zh-rCN": "发送被拒绝：提供方不可用。",
+    },
+}
+
+
+def notice_copy_matches_expected(resource: str, locale: str, actual: str) -> bool:
+    """The notice copy must equal the frozen per-locale expected text, not merely
+    share the key, resource ID or placeholder with another notice."""
+    return actual == NOTICE_EXPECTED_COPY[resource][locale]
+
+
+for locale in ("values", "values-zh-rCN"):
+    notice_strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    for resource in NOTICE_COPY_KEYS:
+        actual = notice_strings.get(resource, "")
+        if not notice_copy_matches_expected(resource, locale, actual):
+            raise AssertionError(
+                f"action notice R.string.{resource} in {locale} must keep its frozen expected "
+                "copy; the key, resource ID and placeholder must not be swapped for another notice's wording"
+            )
+
+# Counterexample: keep the stopRejected resource ID, declaration and actionError
+# assignment, but replace only its copy with the send-rejected session-state text
+# (error_rejected_session_state). The content detector must reject it even though no
+# resource ID changed. The same swap is checked in both locales.
+for locale in ("values", "values-zh-rCN"):
+    notice_strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    swapped = dict(notice_strings)
+    swapped["error_stop_rejected"] = swapped["error_rejected_session_state"]
+    if notice_copy_matches_expected(
+        "error_stop_rejected", locale, swapped["error_stop_rejected"]
+    ):
+        raise AssertionError(
+            f"counterexample: detector accepted swapped session-state copy for error_stop_rejected in {locale}"
+        )
+
 error_text_region = SHELL[SHELL.index("val errorText ="):SHELL.index("val canStop =")]
 action_notice_call = re.compile(
     r"\?\s*:\s*composerActionNotice\(\s*actionError,\s*attachmentState,\s*uncertainNotice,\s*\)"
@@ -664,6 +721,11 @@ def remove_description_has_filename_slot(text: str) -> bool:
 
 _FAILURE_WORDS = ("failed", "failure", "error", "失败", "错误")
 
+REMOVE_DESCRIPTION_EXPECTED = {
+    "values": "Remove attachment %1$s",
+    "values-zh-rCN": "移除附件 %1$s",
+}
+
 
 def remove_description_is_neutral(text: str) -> bool:
     """The shared remove button also removes removable READY files, so its
@@ -671,6 +733,14 @@ def remove_description_is_neutral(text: str) -> bool:
     failed or error state."""
     lowered = text.lower()
     return not any(word in lowered for word in _FAILURE_WORDS)
+
+
+def remove_description_matches_expected(text: str, locale: str) -> bool:
+    """The removal description must equal the frozen per-locale expected copy.
+    The neutrality wordlist alone cannot catch an opposite-action wording such
+    as `Add attachment %1$s`, which keeps the filename slot yet reads out an add
+    operation while the button actually removes the attachment."""
+    return text == REMOVE_DESCRIPTION_EXPECTED[locale]
 
 
 for locale in ("values", "values-zh-rCN"):
@@ -683,6 +753,11 @@ for locale in ("values", "values-zh-rCN"):
     if not remove_description_is_neutral(remove_text):
         raise AssertionError(
             f"remove description in {locale} must stay status-neutral; the shared button also removes READY files"
+        )
+    if not remove_description_matches_expected(remove_text, locale):
+        raise AssertionError(
+            f"remove description in {locale} must keep its frozen expected copy; the shared button removes "
+            "READY files and the action wording must stay Remove/移除, not Add/添加"
         )
 
 # Counterexamples: the good description binds the filename slot. `%%1$s` escapes
@@ -718,6 +793,16 @@ if remove_description_is_neutral(bad_remove_failed_en):
     raise AssertionError("counterexample: detector accepted a failure-specific English remove description")
 if remove_description_is_neutral(bad_remove_failed_zh):
     raise AssertionError("counterexample: detector accepted a failure-specific Chinese remove description")
+
+# Opposite-action counterexamples keep the valid `%1$s` filename slot and stay free
+# of failure words, so the neutrality wordlist passes them; the exact-copy detector
+# must reject them because the button reads out an add operation while it removes.
+bad_remove_add_en = "Add attachment %1$s"
+bad_remove_add_zh = "添加附件 %1$s"
+if remove_description_matches_expected(bad_remove_add_en, "values"):
+    raise AssertionError("counterexample: detector accepted an add-action English remove description")
+if remove_description_matches_expected(bad_remove_add_zh, "values-zh-rCN"):
+    raise AssertionError("counterexample: detector accepted an add-action Chinese remove description")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
