@@ -110,6 +110,80 @@ for kind, status in (("Unsupported", "UNSUPPORTED"), ("Uncertain", "UNCERTAIN"))
 require(picker, "is AttachmentPreparationResult.Unsupported -> Pick.Failed(prepared.code.value)", "recoverable local preparation")
 require(SHELL, "attachment.status.attachmentStatusLabel()", "visible delivery status")
 require(SHELL, "attachment.failureCode?.let", "visible delivery reason")
+
+# The label extension maps each enum entry to its own status resource. A bare
+# presence check for `attachmentStatusLabel()` cannot catch a READY/FAILED
+# resource swap: the call site, arguments, resource set and both-locale
+# placeholders stay unchanged, yet READY renders the failed copy and FAILED
+# renders the ready copy. The `when` body below must keep the seven entry ->
+# resource pairs intact, and the swapped READY/FAILED counterexample must fail.
+ATTACHMENT_STATUS_PAIRS = (
+    ("PREPARING", "attachment_status_preparing"),
+    ("READY", "attachment_status_ready"),
+    ("UPLOADING", "attachment_status_uploading"),
+    ("CONFIRMED", "attachment_status_confirmed"),
+    ("FAILED", "attachment_status_failed"),
+    ("UNCERTAIN", "attachment_status_uncertain"),
+    ("UNSUPPORTED", "attachment_status_unsupported"),
+)
+
+
+def attachment_status_label_body(shell: str) -> str:
+    marker = "private fun ComposerAttachmentStatus.attachmentStatusLabel()"
+    start = shell.index(marker)
+    brace = shell.index("{", start)
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(brace, len(shell)):
+        ch = shell[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return shell[brace + 1:index]
+    raise AssertionError("attachmentStatusLabel when body is unbalanced")
+
+
+def attachment_status_pairs_match(body: str) -> bool:
+    for entry, resource in ATTACHMENT_STATUS_PAIRS:
+        expected = f"ComposerAttachmentStatus.{entry} -> stringResource(R.string.{resource})"
+        if expected not in body:
+            return False
+    return True
+
+
+label_body = attachment_status_label_body(SHELL)
+if not attachment_status_pairs_match(label_body):
+    raise AssertionError(
+        "attachmentStatusLabel must bind each ComposerAttachmentStatus entry to its own "
+        "status resource; READY/FAILED resources must not be swapped"
+    )
+
+# Counterexample: keep every entry, call and resource reference; swap only the
+# READY and FAILED resource IDs. The paired detector must reject the swap even
+# though the label function still appears at the call site.
+swapped_label_body = label_body.replace(
+    "ComposerAttachmentStatus.READY -> stringResource(R.string.attachment_status_ready)",
+    "ComposerAttachmentStatus.READY -> stringResource(R.string.attachment_status_failed)",
+).replace(
+    "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed)",
+    "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_ready)",
+)
+if attachment_status_pairs_match(swapped_label_body):
+    raise AssertionError("counterexample: detector accepted a READY/FAILED status-resource swap")
+
 if any(value in snapshot for value in ("sourceUri", "PreparedAttachment", "ByteArray")):
     raise AssertionError("do not capture URI or bytes in the repository snapshot")
 port = COORD[COORD.index("internal class AttachmentFeaturePort"):COORD.index("internal fun AttachmentDraft.sendResult")]
