@@ -662,12 +662,27 @@ def remove_description_has_filename_slot(text: str) -> bool:
     return valid_placeholders(text) == ["%1$s"]
 
 
+_FAILURE_WORDS = ("failed", "failure", "error", "失败", "错误")
+
+
+def remove_description_is_neutral(text: str) -> bool:
+    """The shared remove button also removes removable READY files, so its
+    screen-reader description must stay status-neutral and must not name a
+    failed or error state."""
+    lowered = text.lower()
+    return not any(word in lowered for word in _FAILURE_WORDS)
+
+
 for locale in ("values", "values-zh-rCN"):
     strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
     remove_text = strings.get("composer_attachment_remove_description", "")
     if not remove_description_has_filename_slot(remove_text):
         raise AssertionError(
             f"remove description in {locale} must keep a valid %1$s filename slot; an escaped %% pair does not count"
+        )
+    if not remove_description_is_neutral(remove_text):
+        raise AssertionError(
+            f"remove description in {locale} must stay status-neutral; the shared button also removes READY files"
         )
 
 # Counterexamples: the good description binds the filename slot. `%%1$s` escapes
@@ -693,6 +708,16 @@ if remove_description_has_filename_slot(bad_remove_extra_slot):
 bad_remove_upper_slot = "Remove attachment %1$s %2$S"
 if remove_description_has_filename_slot(bad_remove_upper_slot):
     raise AssertionError("counterexample: detector accepted an uppercase-conversion slot in the remove description")
+# Neutrality counterexamples keep the valid `%1$s` filename slot but switch the
+# wording to a failure-specific description. The shared button removes READY and
+# failed picks alike, so such wording must be rejected even though the slot and
+# bilingual placeholder parity still hold.
+bad_remove_failed_en = "Remove failed attachment %1$s"
+bad_remove_failed_zh = "移除失败附件 %1$s"
+if remove_description_is_neutral(bad_remove_failed_en):
+    raise AssertionError("counterexample: detector accepted a failure-specific English remove description")
+if remove_description_is_neutral(bad_remove_failed_zh):
+    raise AssertionError("counterexample: detector accepted a failure-specific Chinese remove description")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")

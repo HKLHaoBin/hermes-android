@@ -212,20 +212,45 @@ def row_format_size_slot_before_name(row: str) -> bool:
             and args[3] == "name")
 
 
+def _active_numeric_slot_suffix(text: str):
+    """Return the text after the single non-escaped `%1$d` slot, skipping `%%` pairs.
+
+    An escaped `%%1$d` renders as a fixed literal `%1$d` and must not supply the
+    byte unit; the unit is bound to the one active numeric slot only.
+    """
+    index = 0
+    while index < len(text):
+        if text[index] != "%":
+            index += 1
+            continue
+        if index + 1 < len(text) and text[index + 1] == "%":
+            index += 2
+            continue
+        match = re.match(r"%1\$d", text[index:])
+        if match:
+            return text[index + match.end():]
+        index += 1
+    return None
+
+
 def size_format_binds_decimal_bytes(text: str) -> bool:
     """`attachment_size_format` must bind exactly one decimal byte-count slot
     `%1$d` and mark it with the bare byte unit `B` in every locale.
 
     The slot list must match `[%1$d]` exactly: an extra second slot has no
     matching argument in the getString call, so formatting would throw
-    `MissingFormatArgumentException`. The unit immediately following the slot
-    must be `B` alone: `KB`/`MB` keep a valid `%1$d` and the letter `B`, but
-    the Kotlin layer stores raw bytes without a unit conversion, so a 512-byte
-    attachment would be mislabelled 512 KB."""
+    `MissingFormatArgumentException`. The unit read from the active slot's own
+    suffix must be bare `B`: `KB`/`MB` keep a valid `%1$d` and the letter `B`,
+    but the Kotlin layer stores raw bytes without a unit conversion, so a
+    512-byte attachment would be mislabelled 512 KB. A slash suffix such as
+    `B/s` marks a transfer rate and is rejected; the unit is not matched by an
+    independent global `B` search that could pick up an escaped-literal `B`."""
     if valid_placeholders(text) != ["%1$d"]:
         return False
-    unit_match = re.search(r"%1\$d(\s*)([A-Za-z]+)", text)
-    return bool(unit_match and unit_match.group(2) == "B")
+    suffix = _active_numeric_slot_suffix(text)
+    if suffix is None:
+        return False
+    return re.match(r"\s*B\s*[)）]?\s*$", suffix) is not None
 
 
 def row_format_slots_in_order(text: str) -> bool:
@@ -536,6 +561,14 @@ bad_size_fmt_extra_slot = " (%1$d B) %2$d"
 # second slot from the list; the getString call passes one byte-count argument,
 # so formatting would raise MissingFormatArgumentException.
 bad_size_fmt_width_slot = " (%1$d B) %2$02d"
+# `B/s` is a transfer-rate unit: the slot list stays `[%1$d]` and a letter-only
+# global match still sees `B`, but the Kotlin layer stores raw bytes and the
+# size must not be labelled a rate. The active slot's suffix must be bare B.
+bad_size_fmt_rate_unit = " (%1$d B/s)"
+# Escaped-literal trap: `%%1$d B` renders a fixed `%1$d` with a `B`, while the
+# active numeric slot uses `KB`. The unit must come from the active slot's own
+# suffix, not an independent global `B` search.
+bad_size_fmt_escaped_unit = "(%%1$d B: %1$d KB)"
 if size_format_binds_decimal_bytes(bad_size_fmt_string_slot):
     raise AssertionError("counterexample: detector accepted a non-decimal slot in attachment_size_format")
 if size_format_binds_decimal_bytes(bad_size_fmt_no_unit):
@@ -546,5 +579,9 @@ if size_format_binds_decimal_bytes(bad_size_fmt_extra_slot):
     raise AssertionError("counterexample: detector accepted an extra unmatched slot in attachment_size_format")
 if size_format_binds_decimal_bytes(bad_size_fmt_width_slot):
     raise AssertionError("counterexample: detector accepted a width/flag decimal slot in attachment_size_format")
+if size_format_binds_decimal_bytes(bad_size_fmt_rate_unit):
+    raise AssertionError("counterexample: detector accepted a transfer-rate unit B/s for a raw byte count")
+if size_format_binds_decimal_bytes(bad_size_fmt_escaped_unit):
+    raise AssertionError("counterexample: detector matched an escaped-literal B instead of the active slot's KB unit")
 
 print("ISSUE153_STATIC_OK")
