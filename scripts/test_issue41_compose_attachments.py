@@ -704,12 +704,14 @@ def notice_assigned_in_branch(region: str, var: str, label: str) -> bool:
     if branch is None:
         return False
     # The variable must be assigned as the complete notice expression: a member
-    # suffix (`sendDeferred.take(0)`) or safe-call wrapper (`sendDeferred?.take(0)`)
-    # would leave actionError empty and lose the deferred notice; a plain word
-    # boundary before the dot would accept that wrapper, so reject any following
-    # member/safe-call access explicitly.
+    # suffix (`sendDeferred.take(0)`), safe-call wrapper (`sendDeferred?.take(0)`),
+    # non-null assertion (`sendDeferred!!.take(0)`) or an identifier-extended name
+    # (`sendDeferredEmpty`) would leave actionError empty / bind a different variable
+    # and lose the deferred notice; a plain word boundary before the operator would
+    # accept those wrappers, so reject identifier continuation and member/safe-call/
+    # non-null-access operators explicitly.
     return re.search(
-        rf"actionError\s*=\s*{re.escape(var)}(?!\s*[?.])",
+        rf"actionError\s*=\s*{re.escape(var)}(?![A-Za-z0-9_])(?!\s*[?.!])",
         branch.group("body"),
     ) is not None
 
@@ -727,6 +729,20 @@ for var, resource, region_kind, label in NOTICE_BINDINGS:
     )
     if notice_assigned_in_branch(bad_member_assignment, var, label):
         raise AssertionError(f"counterexample: detector accepted a member-wrapper suffix on the `{var}` branch assignment")
+    bad_nonnull_assignment = region.replace(
+        f"actionError = {var}",
+        f"actionError = {var}!!.take(0)",
+        1,
+    )
+    if notice_assigned_in_branch(bad_nonnull_assignment, var, label):
+        raise AssertionError(f"counterexample: detector accepted a `!!` wrapper on the `{var}` branch assignment")
+    bad_extended_assignment = region.replace(
+        f"actionError = {var}",
+        f"actionError = {var}Empty",
+        1,
+    )
+    if notice_assigned_in_branch(bad_extended_assignment, var, label):
+        raise AssertionError(f"counterexample: detector accepted an identifier-extended variable on the `{var}` branch assignment")
 
 # Counterexamples: keep each notice local and its `actionError = <var>` assignment intact,
 # but swap only the declared resource ID to a look-alike rejection copy. A name-only

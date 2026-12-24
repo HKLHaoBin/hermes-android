@@ -415,43 +415,85 @@ def message_bubble_display_bound(body: str) -> bool:
 # FAILED -> message_status_pending) or a swapped locale copy cannot slip through.
 ENUM_LABEL_BINDINGS = {
     "private fun ConnectionStatus.connectionLabel(): String": {
-        "CONNECTING": "status_label_connecting",
-        "CONNECTED": "status_label_connected",
-        "DEGRADED": "status_label_degraded",
-        "ERROR": "status_label_error",
-        "DISCONNECTED": "status_label_disconnected",
+        "source": SHELL,
+        "branches": {
+            "CONNECTING": "status_label_connecting",
+            "CONNECTED": "status_label_connected",
+            "DEGRADED": "status_label_degraded",
+            "ERROR": "status_label_error",
+            "DISCONNECTED": "status_label_disconnected",
+        },
     },
     "private fun MessageRole.roleLabel(): String": {
-        "USER": "role_user",
-        "ASSISTANT": "role_assistant",
-        "SYSTEM": "role_system",
-        "TOOL": "role_tool",
+        "source": SHELL,
+        "branches": {
+            "USER": "role_user",
+            "ASSISTANT": "role_assistant",
+            "SYSTEM": "role_system",
+            "TOOL": "role_tool",
+        },
     },
     "private fun MessageStatus.statusLabel(): String": {
-        "PENDING": "message_status_pending",
-        "STREAMING": "message_status_streaming",
-        "COMPLETE": "",
-        "FAILED": "message_status_failed",
-        "STOPPED": "message_status_stopped",
+        "source": SHELL,
+        "branches": {
+            "PENDING": "message_status_pending",
+            "STREAMING": "message_status_streaming",
+            "COMPLETE": "",
+            "FAILED": "message_status_failed",
+            "STOPPED": "message_status_stopped",
+        },
     },
     "private fun ComposerAttachmentStatus.attachmentStatusLabel(): String": {
-        "PREPARING": "attachment_status_preparing",
-        "READY": "attachment_status_ready",
-        "UPLOADING": "attachment_status_uploading",
-        "CONFIRMED": "attachment_status_confirmed",
-        "FAILED": "attachment_status_failed",
-        "UNCERTAIN": "attachment_status_uncertain",
-        "UNSUPPORTED": "attachment_status_unsupported",
+        "source": SHELL,
+        "branches": {
+            "PREPARING": "attachment_status_preparing",
+            "READY": "attachment_status_ready",
+            "UPLOADING": "attachment_status_uploading",
+            "CONFIRMED": "attachment_status_confirmed",
+            "FAILED": "attachment_status_failed",
+            "UNCERTAIN": "attachment_status_uncertain",
+            "UNSUPPORTED": "attachment_status_unsupported",
+        },
+    },
+    # Sidebar visible-copy mappers branch on string keys rather than enum cases;
+    # each branch (and the `else` fallback) must keep its own resource so a
+    # swapped thinking-length or terminal copy cannot render under a green check.
+    "private fun thinkingLengthLabel(key: String): String": {
+        "source": SIDEBAR,
+        "branches": {
+            "auto": "thinking_length_auto",
+            "short": "thinking_length_short",
+            "medium": "thinking_length_medium",
+            "long": "thinking_length_long",
+            "else": "thinking_length_auto",
+        },
+    },
+    "private fun terminalStatusLabel(key: String): String": {
+        "source": SIDEBAR,
+        "branches": {
+            "idle": "sidebar_terminal_idle",
+            "running": "sidebar_terminal_running",
+            "exited": "sidebar_terminal_exited",
+            "else": "sidebar_state_unavailable",
+        },
     },
 }
 
-_BRANCH_PATTERN = re.compile(r"^\s*\w+\.(\w+)\s*->\s*(.+?)\s*$", re.MULTILINE)
+_BRANCH_PATTERN = re.compile(
+    r'^\s*(?:"(?P<literal>[^"]+)"|(?:\w+\.)?(?P<case>\w+)|else)\s*->\s*(?P<expression>.+?)\s*$',
+    re.MULTILINE,
+)
 
 
-def label_branches_match(signature: str, source: str) -> bool:
+def label_branches_match(signature: str, source_override: str | None = None) -> bool:
+    binding = ENUM_LABEL_BINDINGS[signature]
+    expected = binding["branches"]
+    source = binding["source"] if source_override is None else source_override
     body = function_body(source, signature)
-    expected = ENUM_LABEL_BINDINGS[signature]
-    branches = {entry: expression for entry, expression in _BRANCH_PATTERN.findall(body)}
+    branches: dict[str, str] = {}
+    for match in _BRANCH_PATTERN.finditer(body):
+        entry = match.group("literal") or match.group("case") or "else"
+        branches[entry] = match.group("expression")
     if set(branches) != set(expected):
         return False
     for entry, resource in expected.items():
@@ -466,7 +508,7 @@ def label_branches_match(signature: str, source: str) -> bool:
 
 def check_enum_label_resource_bindings() -> None:
     for signature in ENUM_LABEL_BINDINGS:
-        if not label_branches_match(signature, SHELL):
+        if not label_branches_match(signature):
             fail(
                 "enum label resource binding",
                 f"{signature} must bind each enum branch to its own resource; swapped or "
@@ -535,6 +577,15 @@ EXPECTED_RESOURCE_COPY = {
     "status_label_degraded": {"en": "Degraded", "zh": "质量下降"},
     "status_label_error": {"en": "Connection error", "zh": "连接错误"},
     "status_label_disconnected": {"en": "Disconnected", "zh": "未连接"},
+    # Sidebar thinking-length, terminal and visible state copy: swapping either
+    # locale's wording between these paired keys must keep the parity check green
+    # no matter that the key set and placeholders are unchanged.
+    "thinking_length_auto": {"en": "Auto", "zh": "自动"},
+    "thinking_length_long": {"en": "Long", "zh": "长"},
+    "sidebar_terminal_idle": {"en": "Idle", "zh": "空闲"},
+    "sidebar_terminal_exited": {"en": "Exited", "zh": "已退出"},
+    "sidebar_state_loading": {"en": "Loading", "zh": "加载中"},
+    "sidebar_state_error": {"en": "Error", "zh": "错误"},
 }
 
 
@@ -823,6 +874,27 @@ def counterexamples() -> None:
     )
     if label_branches_match("private fun MessageStatus.statusLabel(): String", swapped_status_shell):
         fail("counterexample 16b", "enum label detector accepted a FAILED -> pending status-resource swap")
+
+    # Sidebar mapper counterexamples: swap only the auto/long or idle/exited branch
+    # resource; the sidebar branch-binding detector must reject it even though the
+    # `thinkingLengthLabel()` / `terminalStatusLabel()` call sites are unchanged.
+    swapped_thinking = SIDEBAR.replace(
+        '"auto" -> stringResource(R.string.thinking_length_auto)',
+        '"auto" -> stringResource(R.string.thinking_length_long)',
+    )
+    if label_branches_match(
+        "private fun thinkingLengthLabel(key: String): String", swapped_thinking
+    ):
+        fail("counterexample 16d", "thinking-length detector accepted an auto -> long copy swap")
+
+    swapped_terminal = SIDEBAR.replace(
+        '"idle" -> stringResource(R.string.sidebar_terminal_idle)',
+        '"idle" -> stringResource(R.string.sidebar_terminal_exited)',
+    )
+    if label_branches_match(
+        "private fun terminalStatusLabel(key: String): String", swapped_terminal
+    ):
+        fail("counterexample 16e", "terminal detector accepted an idle -> exited copy swap")
 
     # Connection-label copy counterexample: swap the connected/disconnected visible
     # copy between the two resources while keys, placeholders and the
