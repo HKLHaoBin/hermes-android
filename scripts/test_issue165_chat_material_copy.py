@@ -493,14 +493,26 @@ ROW_VALUE_STATE_BINDINGS = {
     "DISCONNECTED": "status_label_disconnected",
 }
 
-ROW_KEY_RESOURCE_BINDINGS = {
-    "session": "sidebar_session_untitled",
+# The session rowKey expression must match byte-for-byte: the blank raw value falls
+# back to the untitled-session resource, while a non-blank title stays as-is. A
+# substring-only check would accept an unconditional resource that drops the title.
+ROW_KEY_EXACT_BINDINGS = {
+    "session": 'rawValue.ifBlank { stringResource(R.string.sidebar_session_untitled) }',
 }
 
 ROW_KEY_CALL_BINDINGS = {
     "connection": "localizedConnectionValue(rawValue)",
     "thinking-length": "thinkingLengthLabel(rawValue)",
     "terminal": "terminalStatusLabel(rawValue)",
+}
+
+# localizedConnectionValue body branches: a non-blank raw error renders the error
+# text; the blank fallback must bind the connected resource. The else branch must
+# not be routed to the disconnected resource even though the call site is unchanged.
+CONNECTION_VALUE_BODY = {
+    "non_blank": "rawError.isNotBlank() -> rawError",
+    "else_connected": "else -> stringResource(R.string.status_label_connected)",
+    "else_disconnected": "else -> stringResource(R.string.status_label_disconnected)",
 }
 
 _BRANCH_PATTERN = re.compile(
@@ -573,9 +585,8 @@ def row_value_bindings_match(source: str) -> bool:
             entry = match.group("literal") or match.group("case") or "else"
             key_branches[entry] = match.group("expression").strip()
 
-        for key, resource in ROW_KEY_RESOURCE_BINDINGS.items():
-            expression = key_branches.get(key)
-            if expression is None or f"stringResource(R.string.{resource})" not in expression:
+        for key, expected_expression in ROW_KEY_EXACT_BINDINGS.items():
+            if key_branches.get(key) != expected_expression:
                 return False
         for key, call in ROW_KEY_CALL_BINDINGS.items():
             if key_branches.get(key) != call:
@@ -591,6 +602,25 @@ def check_sidebar_row_value_bindings() -> None:
             "sidebar row value binding",
             "localizedRowValue must bind each SidebarValueState branch to its own resource "
             "and keep the nested rowKey dispatch; a swapped state/key mapping renders the wrong copy",
+        )
+
+
+def connection_value_body_match(source: str) -> bool:
+    body = function_body(source, "private fun localizedConnectionValue(")
+    expected = CONNECTION_VALUE_BODY
+    return (
+        expected["non_blank"] in body
+        and expected["else_connected"] in body
+        and expected["else_disconnected"] not in body
+    )
+
+
+def check_connection_value_body() -> None:
+    if not connection_value_body_match(SIDEBAR):
+        fail(
+            "connection value body",
+            "localizedConnectionValue must return the non-blank raw error, bind the "
+            "connected resource on the else branch, and must not route to disconnected",
         )
 
 
@@ -659,8 +689,11 @@ EXPECTED_RESOURCE_COPY = {
     # locale's wording between these paired keys must keep the parity check green
     # no matter that the key set and placeholders are unchanged.
     "thinking_length_auto": {"en": "Auto", "zh": "自动"},
+    "thinking_length_short": {"en": "Short", "zh": "短"},
+    "thinking_length_medium": {"en": "Medium", "zh": "中"},
     "thinking_length_long": {"en": "Long", "zh": "长"},
     "sidebar_terminal_idle": {"en": "Idle", "zh": "空闲"},
+    "sidebar_terminal_running": {"en": "Running", "zh": "运行中"},
     "sidebar_terminal_exited": {"en": "Exited", "zh": "已退出"},
     "sidebar_state_loading": {"en": "Loading", "zh": "加载中"},
     "sidebar_state_error": {"en": "Error", "zh": "错误"},
@@ -995,6 +1028,26 @@ def counterexamples() -> None:
     if row_value_bindings_match(swapped_row_key):
         fail("counterexample 16g", "row-value detector accepted a session rowKey fallback swap")
 
+    # Counterexample 16h: session rowKey drops the blank fallback and renders the
+    # untitled-session resource unconditionally; the exact-expression detector must
+    # reject it even though the resource key still appears in the expression.
+    unconditional_session = SIDEBAR.replace(
+        '"session" -> rawValue.ifBlank { stringResource(R.string.sidebar_session_untitled) }',
+        '"session" -> stringResource(R.string.sidebar_session_untitled)',
+    )
+    if row_value_bindings_match(unconditional_session):
+        fail("counterexample 16h", "row-value detector accepted an unconditional session resource")
+
+    # Counterexample 16i: localizedConnectionValue else branch routes to the
+    # disconnected resource; the body-binding detector must reject it although the
+    # `localizedConnectionValue(rawValue)` call site is unchanged.
+    swapped_connection_body = SIDEBAR.replace(
+        "else -> stringResource(R.string.status_label_connected)",
+        "else -> stringResource(R.string.status_label_disconnected)",
+    )
+    if connection_value_body_match(swapped_connection_body):
+        fail("counterexample 16i", "connection-value body detector accepted an else -> disconnected swap")
+
     # Connection-label copy counterexample: swap the connected/disconnected visible
     # copy between the two resources while keys, placeholders and the
     # `ConnectionStatus.* -> stringResource(...)` branches stay unchanged. The exact
@@ -1012,6 +1065,23 @@ def counterexamples() -> None:
         ):
             fail("counterexample 16d",
                  f"exact copy detector accepted a swapped disconnected/connected {locale} label")
+
+    # Frozen-copy counterexamples for the newly pinned sidebar thinking-length and
+    # terminal texts: swapping the paired locale wording under an unchanged key must
+    # still be rejected byte-for-byte.
+    for locale in ("en", "zh"):
+        if resource_copy_matches_expected(
+            "thinking_length_short", locale,
+            EXPECTED_RESOURCE_COPY["thinking_length_medium"][locale],
+        ):
+            fail("counterexample 16j",
+                 f"exact copy detector accepted a swapped short/medium thinking-length {locale} copy")
+        if resource_copy_matches_expected(
+            "sidebar_terminal_idle", locale,
+            EXPECTED_RESOURCE_COPY["sidebar_terminal_running"][locale],
+        ):
+            fail("counterexample 16k",
+                 f"exact copy detector accepted a swapped idle/running terminal {locale} copy")
 
     # Ancestor-wrap counterexample: the first glass block's closing brace moves
     # after the Transcript call. Order and surface count stay intact, but the
@@ -1173,6 +1243,7 @@ def main() -> int:
     check_message_bubble_display_binding()
     check_enum_label_resource_bindings()
     check_sidebar_row_value_bindings()
+    check_connection_value_body()
     check_localization_parity()
     check_connected_status_compact()
     check_semantics_no_composable_api()
