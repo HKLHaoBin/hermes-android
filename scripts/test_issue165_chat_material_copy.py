@@ -434,6 +434,15 @@ ENUM_LABEL_BINDINGS = {
         "FAILED": "message_status_failed",
         "STOPPED": "message_status_stopped",
     },
+    "private fun ComposerAttachmentStatus.attachmentStatusLabel(): String": {
+        "PREPARING": "attachment_status_preparing",
+        "READY": "attachment_status_ready",
+        "UPLOADING": "attachment_status_uploading",
+        "CONFIRMED": "attachment_status_confirmed",
+        "FAILED": "attachment_status_failed",
+        "UNCERTAIN": "attachment_status_uncertain",
+        "UNSUPPORTED": "attachment_status_unsupported",
+    },
 }
 
 _BRANCH_PATTERN = re.compile(r"^\s*\w+\.(\w+)\s*->\s*(.+?)\s*$", re.MULTILINE)
@@ -513,6 +522,14 @@ EXPECTED_RESOURCE_COPY = {
     "attachment_status_failed": {"en": "Failed", "zh": "失败"},
     "attachment_status_uncertain": {"en": "Uncertain", "zh": "不确定"},
     "attachment_status_unsupported": {"en": "Unsupported", "zh": "不支持"},
+    "role_user": {"en": "You", "zh": "你"},
+    "role_assistant": {"en": "Hermes", "zh": "Hermes"},
+    "role_system": {"en": "System", "zh": "系统"},
+    "role_tool": {"en": "Tool", "zh": "工具"},
+    "message_status_pending": {"en": "Pending", "zh": "等待中"},
+    "message_status_streaming": {"en": "Streaming", "zh": "正在回复"},
+    "message_status_failed": {"en": "Failed", "zh": "失败"},
+    "message_status_stopped": {"en": "Stopped", "zh": "已停止"},
 }
 
 
@@ -921,6 +938,34 @@ def counterexamples() -> None:
         "attachment_status_ready", "zh", swapped_status_zh["attachment_status_ready"]
     ):
         fail("counterexample 15e", "resource-copy detector accepted a zh-only READY/FAILED status-label swap")
+
+    # Counterexample: swap the USER/SYSTEM role wording in both locales while
+    # every R.string branch stays unchanged. The exact-copy detector must reject
+    # the both-locales role copy swap even though key and branch-ID parity holds.
+    swapped_role_en = dict(copy_en)
+    swapped_role_en["role_user"] = copy_en["role_system"]
+    swapped_role_en["role_system"] = copy_en["role_user"]
+    if resource_copy_matches_expected("role_user", "en", swapped_role_en["role_user"]):
+        fail("counterexample 15f", "resource-copy detector accepted an en-only USER/SYSTEM role copy swap")
+    swapped_role_zh = dict(copy_zh)
+    swapped_role_zh["role_user"] = copy_zh["role_system"]
+    swapped_role_zh["role_system"] = copy_zh["role_user"]
+    if resource_copy_matches_expected("role_user", "zh", swapped_role_zh["role_user"]):
+        fail("counterexample 15g", "resource-copy detector accepted a zh-only USER/SYSTEM role copy swap")
+
+    # Counterexample: swap PENDING/FAILED message-status wording in both locales;
+    # the branch-ID check alone would stay green, so the exact-copy detector must
+    # reject the swapped visible copy.
+    swapped_msg_en = dict(copy_en)
+    swapped_msg_en["message_status_pending"] = copy_en["message_status_failed"]
+    swapped_msg_en["message_status_failed"] = copy_en["message_status_pending"]
+    if resource_copy_matches_expected("message_status_pending", "en", swapped_msg_en["message_status_pending"]):
+        fail("counterexample 15h", "resource-copy detector accepted an en-only PENDING/FAILED status copy swap")
+    swapped_msg_zh = dict(copy_zh)
+    swapped_msg_zh["message_status_pending"] = copy_zh["message_status_failed"]
+    swapped_msg_zh["message_status_failed"] = copy_zh["message_status_pending"]
+    if resource_copy_matches_expected("message_status_pending", "zh", swapped_msg_zh["message_status_pending"]):
+        fail("counterexample 15i", "resource-copy detector accepted a zh-only PENDING/FAILED status copy swap")
 
 
 def main() -> int:

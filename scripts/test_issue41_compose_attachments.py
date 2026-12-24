@@ -226,15 +226,33 @@ def attachment_status_when_suffix_clean(function: str) -> bool:
 
 
 
+def _normalize_branch_expression(expression: str) -> str:
+    return " ".join(expression.split())
+
+
 def attachment_status_pairs_match(body: str) -> bool:
-    branch_pattern = re.compile(r"^\s*ComposerAttachmentStatus\.(\w+)\s*->\s*(.+?)\s*$", re.MULTILINE)
-    branches = {entry: expression for entry, expression in branch_pattern.findall(body)}
+    # A branch expression may continue onto the following line (e.g. the resource
+    # call on one line and a wrapper such as `.take(0)` on the next). Parse each
+    # branch from its arrow to the next branch marker or the function closing
+    # brace, so a continuation wrapper attached after the expected call cannot
+    # be silently ignored.
+    branch_pattern = re.compile(
+        r"^\s*ComposerAttachmentStatus\.(\w+)\s*->\s*(.+?)(?=\n\s*ComposerAttachmentStatus\.|\s*\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    branches = {entry: _normalize_branch_expression(expression)
+                for entry, expression in branch_pattern.findall(body)}
     expected_entries = {entry for entry, _ in ATTACHMENT_STATUS_PAIRS}
     if set(branches) != expected_entries:
         return False
     for entry, resource in ATTACHMENT_STATUS_PAIRS:
         expected = f"stringResource(R.string.{resource})"
         if branches[entry] != expected:
+            return False
+        # A per-branch member wrapper on the same line or a continuation line
+        # (e.g. the call followed by a newline `.take(0)`) empties that status
+        # label; the branch must return the direct resource expression.
+        if branches[entry] != _normalize_branch_expression(expected):
             return False
     return True
 
@@ -303,6 +321,17 @@ failed_wrapped = "ComposerAttachmentStatus.FAILED -> stringResource(R.string.att
 wrapped_failed_body = label_body.replace(failed_expected, failed_wrapped)
 if attachment_status_pairs_match(wrapped_failed_body):
     raise AssertionError("counterexample: detector accepted a FAILED branch `.take(0)` wrapper")
+
+# Counterexample C2: the FAILED branch wrapper continues on the next line after
+# the resource call. The branch parser must capture the continuation chain and
+# reject the collapsed label even though the expected call substring still appears.
+failed_newline_wrapped = (
+    "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed)\n"
+    "        .take(0)"
+)
+newline_wrapped_failed_body = label_body.replace(failed_expected, failed_newline_wrapped)
+if attachment_status_pairs_match(newline_wrapped_failed_body):
+    raise AssertionError("counterexample: detector accepted a FAILED branch newline-continuation `.take(0)` wrapper")
 
 # Each status resource must keep its frozen per-locale copy; the key, resource
 # ID and Kotlin binding alone cannot detect a swapped-in label from another status.
