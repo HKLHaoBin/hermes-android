@@ -251,6 +251,32 @@ class HermesChatShellLayoutContractTest {
     }
 
     @Test
+    fun connectedDotSuppressedWhileSessionLoadingOrError() {
+        val source = shellSource()
+        val header = functionBody(source, "private fun ChatHeader(")
+
+        // The header receives the session status so the marker can stay hidden while
+        // the session itself is LOADING or ERROR; those states are described by the
+        // StatusBanner alone instead of a connected dot plus an abnormal banner.
+        assertTrue("header must receive the session status to gate the marker", header.contains("sessionStatus: SessionStatus?,"))
+        assertTrue("connected marker must exclude a LOADING session", header.contains("sessionStatus != SessionStatus.LOADING"))
+        assertTrue("connected marker must exclude an ERROR session", header.contains("sessionStatus != SessionStatus.ERROR"))
+        assertTrue(
+            "connected flag must combine connection and session readiness",
+            header.contains("val connected = connectionStatus == ConnectionStatus.CONNECTED && sessionReady"),
+        )
+
+        // The call site forwards the current session status to the header.
+        assertTrue(source.contains("sessionStatus = session?.status,"))
+
+        // The banner keeps the same ready gate: CONNECTED plus a non-LOADING, non-ERROR
+        // session, so the two surface states never announce "connected" together.
+        val banner = functionBody(source, "private fun StatusBanner(")
+        assertTrue(banner.contains("state.connection.status == ConnectionStatus.CONNECTED &&"))
+        assertTrue(banner.contains("session?.status != SessionStatus.LOADING && session?.status != SessionStatus.ERROR"))
+    }
+
+    @Test
     fun longTitleKeepsWidthForConnectionMarker() {
         val source = shellSource()
         val header = functionBody(source, "private fun ChatHeader(")

@@ -218,6 +218,7 @@ fun HermesChatShell(
             ChatHeader(
                 title = session?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_title_default),
                 connectionStatus = state.connection.status,
+                sessionStatus = session?.status,
                 surface = surface,
                 onOpenSessionInfo = { sessionInfoOpen = true },
                 onOpenConsole = onOpenConsole,
@@ -483,6 +484,7 @@ internal fun chatLayoutSpec(
 private fun ChatHeader(
     title: String,
     connectionStatus: ConnectionStatus,
+    sessionStatus: SessionStatus?,
     surface: Color,
     onOpenSessionInfo: () -> Unit,
     onOpenConsole: () -> Unit,
@@ -512,12 +514,15 @@ private fun ChatHeader(
                     style = TextStyle(color = tokens.colors.onCanvas, fontSize = 24.sp),
                 )
                 // Compact inline readiness marker that shares the title row; it never
-                // occupies its own line. The "connected" semantics node exists only for
-                // CONNECTED; every abnormal status is described by StatusBanner alone,
-                // so a screen reader never hears "connected" alongside an error banner.
+                // occupies its own line. The "connected" semantics node exists only when
+                // the connection is CONNECTED and the session itself is not LOADING or
+                // ERROR; every abnormal status is described by StatusBanner alone, so a
+                // screen reader never hears "connected" alongside a loading/error banner.
                 // The fixed-size placeholder keeps the title row width stable whether
                 // the colored marker node is mounted or not.
-                val connected = connectionStatus == ConnectionStatus.CONNECTED
+                val sessionReady = sessionStatus != SessionStatus.LOADING &&
+                    sessionStatus != SessionStatus.ERROR
+                val connected = connectionStatus == ConnectionStatus.CONNECTED && sessionReady
                 val connectedDescription = stringResource(R.string.status_label_connected)
                 Box(modifier = Modifier.size(8.dp)) {
                     if (connected) {
