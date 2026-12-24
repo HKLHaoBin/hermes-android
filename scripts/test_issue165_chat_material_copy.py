@@ -479,6 +479,30 @@ ENUM_LABEL_BINDINGS = {
     },
 }
 
+# localizedRowValue maps a SidebarValueState to its own resource; the AVAILABLE
+# state then dispatches on the stable rowKey. The detector pins both layers so a
+# swapped state resource (LOADING <-> ERROR) or a swapped rowKey mapper cannot
+# render the wrong sidebar copy while the call sites stay unchanged.
+ROW_VALUE_STATE_BINDINGS = {
+    "LOADING": "sidebar_state_loading",
+    "UNKNOWN": "sidebar_state_unknown",
+    "UNAVAILABLE": "sidebar_state_unavailable",
+    "ERROR": "sidebar_state_error",
+    "DEGRADED": "sidebar_state_degraded",
+    "CONNECTING": "status_label_connecting",
+    "DISCONNECTED": "status_label_disconnected",
+}
+
+ROW_KEY_RESOURCE_BINDINGS = {
+    "session": "sidebar_session_untitled",
+}
+
+ROW_KEY_CALL_BINDINGS = {
+    "connection": "localizedConnectionValue(rawValue)",
+    "thinking-length": "thinkingLengthLabel(rawValue)",
+    "terminal": "terminalStatusLabel(rawValue)",
+}
+
 _BRANCH_PATTERN = re.compile(
     r'^\s*(?:"(?P<literal>[^"]+)"|(?:\w+\.)?(?P<case>\w+)|else)\s*->\s*(?P<expression>.+?)\s*$',
     re.MULTILINE,
@@ -514,6 +538,60 @@ def check_enum_label_resource_bindings() -> None:
                 f"{signature} must bind each enum branch to its own resource; swapped or "
                 "missing mappings silently render the wrong role/status/connection copy",
             )
+
+
+def row_value_bindings_match(source: str) -> bool:
+    try:
+        body = function_body(source, "private fun localizedRowValue(")
+
+        state_branches: dict[str, str] = {}
+        for match in _BRANCH_PATTERN.finditer(body):
+            entry = match.group("case") or match.group("literal") or "else"
+            state_branches[entry] = match.group("expression").strip()
+
+        if set(ROW_VALUE_STATE_BINDINGS) - set(state_branches):
+            return False
+        for state, resource in ROW_VALUE_STATE_BINDINGS.items():
+            expression = state_branches[state]
+            resource_ref = f"stringResource(R.string.{resource})"
+            if state == "ERROR":
+                # ERROR falls back to the state resource only when the raw value is blank.
+                if resource_ref not in expression or "ifBlank" not in expression:
+                    return False
+            elif expression != resource_ref:
+                return False
+
+        if "AVAILABLE" not in state_branches:
+            return False
+        nested_marker = "when (row.rowKey)"
+        if nested_marker not in body:
+            return False
+        brace = body.index("{", body.index(nested_marker))
+        nested = balanced_block(body, brace, "{", "}")
+        key_branches: dict[str, str] = {}
+        for match in _BRANCH_PATTERN.finditer(nested):
+            entry = match.group("literal") or match.group("case") or "else"
+            key_branches[entry] = match.group("expression").strip()
+
+        for key, resource in ROW_KEY_RESOURCE_BINDINGS.items():
+            expression = key_branches.get(key)
+            if expression is None or f"stringResource(R.string.{resource})" not in expression:
+                return False
+        for key, call in ROW_KEY_CALL_BINDINGS.items():
+            if key_branches.get(key) != call:
+                return False
+        return key_branches.get("else") == "rawValue"
+    except Exception:
+        return False
+
+
+def check_sidebar_row_value_bindings() -> None:
+    if not row_value_bindings_match(SIDEBAR):
+        fail(
+            "sidebar row value binding",
+            "localizedRowValue must bind each SidebarValueState branch to its own resource "
+            "and keep the nested rowKey dispatch; a swapped state/key mapping renders the wrong copy",
+        )
 
 
 def check_message_bubble_display_binding() -> None:
@@ -586,6 +664,10 @@ EXPECTED_RESOURCE_COPY = {
     "sidebar_terminal_exited": {"en": "Exited", "zh": "已退出"},
     "sidebar_state_loading": {"en": "Loading", "zh": "加载中"},
     "sidebar_state_error": {"en": "Error", "zh": "错误"},
+    "sidebar_state_unknown": {"en": "Unknown", "zh": "未知"},
+    "sidebar_state_unavailable": {"en": "Unavailable", "zh": "不可用"},
+    "sidebar_state_degraded": {"en": "Degraded", "zh": "质量下降"},
+    "sidebar_session_untitled": {"en": "Untitled session", "zh": "未命名会话"},
 }
 
 
@@ -896,6 +978,23 @@ def counterexamples() -> None:
     ):
         fail("counterexample 16e", "terminal detector accepted an idle -> exited copy swap")
 
+    # Row-value mapper counterexamples: swap only the LOADING state resource or the
+    # session rowKey fallback; the state/key branch detector must reject it even
+    # though localizedRowValue() and the nested label call sites are unchanged.
+    swapped_row_state = SIDEBAR.replace(
+        "SidebarValueState.LOADING -> stringResource(R.string.sidebar_state_loading)",
+        "SidebarValueState.LOADING -> stringResource(R.string.sidebar_state_error)",
+    )
+    if row_value_bindings_match(swapped_row_state):
+        fail("counterexample 16f", "row-value detector accepted a LOADING -> error state resource swap")
+
+    swapped_row_key = SIDEBAR.replace(
+        '"session" -> rawValue.ifBlank { stringResource(R.string.sidebar_session_untitled) }',
+        '"session" -> rawValue',
+    )
+    if row_value_bindings_match(swapped_row_key):
+        fail("counterexample 16g", "row-value detector accepted a session rowKey fallback swap")
+
     # Connection-label copy counterexample: swap the connected/disconnected visible
     # copy between the two resources while keys, placeholders and the
     # `ConnectionStatus.* -> stringResource(...)` branches stay unchanged. The exact
@@ -1073,6 +1172,7 @@ def main() -> int:
     check_sidebar_row_display_and_source()
     check_message_bubble_display_binding()
     check_enum_label_resource_bindings()
+    check_sidebar_row_value_bindings()
     check_localization_parity()
     check_connected_status_compact()
     check_semantics_no_composable_api()

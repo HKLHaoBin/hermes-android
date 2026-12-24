@@ -254,11 +254,15 @@ class HermesChatShellLayoutContractTest {
     fun connectedDotSuppressedWhileSessionLoadingOrError() {
         val source = shellSource()
         val header = functionBody(source, "private fun ChatHeader(")
+        // The session status is a ChatHeader parameter; the parameter list lives
+        // outside the function body interior, so the signature/argument list must
+        // be inspected instead of the brace-matched body.
+        val headerParameters = callArguments(source, "private fun ChatHeader(")
 
         // The header receives the session status so the marker can stay hidden while
         // the session itself is LOADING or ERROR; those states are described by the
         // StatusBanner alone instead of a connected dot plus an abnormal banner.
-        assertTrue("header must receive the session status to gate the marker", header.contains("sessionStatus: SessionStatus?,"))
+        assertTrue("header must receive the session status to gate the marker", headerParameters.contains("sessionStatus: SessionStatus?,"))
         assertTrue("connected marker must exclude a LOADING session", header.contains("sessionStatus != SessionStatus.LOADING"))
         assertTrue("connected marker must exclude an ERROR session", header.contains("sessionStatus != SessionStatus.ERROR"))
         assertTrue(
