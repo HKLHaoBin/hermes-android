@@ -530,6 +530,11 @@ EXPECTED_RESOURCE_COPY = {
     "message_status_streaming": {"en": "Streaming", "zh": "正在回复"},
     "message_status_failed": {"en": "Failed", "zh": "失败"},
     "message_status_stopped": {"en": "Stopped", "zh": "已停止"},
+    "status_label_connecting": {"en": "Connecting", "zh": "正在连接"},
+    "status_label_connected": {"en": "Connected", "zh": "已连接"},
+    "status_label_degraded": {"en": "Degraded", "zh": "质量下降"},
+    "status_label_error": {"en": "Connection error", "zh": "连接错误"},
+    "status_label_disconnected": {"en": "Disconnected", "zh": "未连接"},
 }
 
 
@@ -818,6 +823,24 @@ def counterexamples() -> None:
     )
     if label_branches_match("private fun MessageStatus.statusLabel(): String", swapped_status_shell):
         fail("counterexample 16b", "enum label detector accepted a FAILED -> pending status-resource swap")
+
+    # Connection-label copy counterexample: swap the connected/disconnected visible
+    # copy between the two resources while keys, placeholders and the
+    # `ConnectionStatus.* -> stringResource(...)` branches stay unchanged. The exact
+    # frozen-copy pin must reject the swapped visible text in both locales.
+    for locale in ("en", "zh"):
+        if resource_copy_matches_expected(
+            "status_label_connected", locale,
+            EXPECTED_RESOURCE_COPY["status_label_disconnected"][locale],
+        ):
+            fail("counterexample 16c",
+                 f"exact copy detector accepted a swapped connected/disconnected {locale} label")
+        if resource_copy_matches_expected(
+            "status_label_disconnected", locale,
+            EXPECTED_RESOURCE_COPY["status_label_connected"][locale],
+        ):
+            fail("counterexample 16d",
+                 f"exact copy detector accepted a swapped disconnected/connected {locale} label")
 
     # Ancestor-wrap counterexample: the first glass block's closing brace moves
     # after the Transcript call. Order and surface count stay intact, but the

@@ -680,12 +680,13 @@ def notice_declaration_binds_resource(shell: str, var: str, resource: str) -> bo
     """`val <var> = stringResource(R.string.<resource>)` with the exact resource ID.
 
     The declaration must end at the resource call: no member suffix (e.g. `.take(0)`)
-    may wrap the `stringResource` result, otherwise the bound notice becomes an empty
-    string and the corresponding stop/send rejection notice is lost.
+    or safe-call wrapper (e.g. `?.take(0)`) may wrap the `stringResource` result, on
+    either the same line or the next continuation line; otherwise the bound notice
+    becomes an empty string and the corresponding stop/send rejection notice is lost.
     """
     pattern = re.compile(
         rf"val\s+{re.escape(var)}\s*=\s*stringResource\(\s*R\.string\.{re.escape(resource)}\s*\)"
-        rf"(?!\s*\.)[ \t]*(?:\r?\n|$)"
+        rf"(?!\s*[?.])[ \t]*(?:\r?\n|$)"
     )
     return pattern.search(shell) is not None
 
@@ -702,7 +703,15 @@ def notice_assigned_in_branch(region: str, var: str, label: str) -> bool:
     )
     if branch is None:
         return False
-    return re.search(rf"actionError\s*=\s*{re.escape(var)}\b", branch.group("body")) is not None
+    # The variable must be assigned as the complete notice expression: a member
+    # suffix (`sendDeferred.take(0)`) or safe-call wrapper (`sendDeferred?.take(0)`)
+    # would leave actionError empty and lose the deferred notice; a plain word
+    # boundary before the dot would accept that wrapper, so reject any following
+    # member/safe-call access explicitly.
+    return re.search(
+        rf"actionError\s*=\s*{re.escape(var)}(?!\s*[?.])",
+        branch.group("body"),
+    ) is not None
 
 
 for var, resource, region_kind, label in NOTICE_BINDINGS:
@@ -711,6 +720,13 @@ for var, resource, region_kind, label in NOTICE_BINDINGS:
         raise AssertionError(f"action notice `{var}` must bind string resource R.string.{resource}")
     if not notice_assigned_in_branch(region, var, label):
         raise AssertionError(f"action notice `{var}` must be assigned to actionError inside the {label} branch")
+    bad_member_assignment = region.replace(
+        f"actionError = {var}",
+        f"actionError = {var}.take(0)",
+        1,
+    )
+    if notice_assigned_in_branch(bad_member_assignment, var, label):
+        raise AssertionError(f"counterexample: detector accepted a member-wrapper suffix on the `{var}` branch assignment")
 
 # Counterexamples: keep each notice local and its `actionError = <var>` assignment intact,
 # but swap only the declared resource ID to a look-alike rejection copy. A name-only
@@ -747,6 +763,13 @@ for var, resource, _, _ in NOTICE_BINDINGS:
     )
     if notice_declaration_binds_resource(bad_wrapper, var, resource):
         raise AssertionError(f"counterexample: detector accepted a `.take(0)` suffix on the `{var}` declaration")
+    bad_wrapper_next_line = SHELL.replace(
+        f"val {var} = stringResource(R.string.{resource})",
+        f"val {var} = stringResource(R.string.{resource})\n    ?.take(0)",
+        1,
+    )
+    if notice_declaration_binds_resource(bad_wrapper_next_line, var, resource):
+        raise AssertionError(f"counterexample: detector accepted a newline safe-call wrapper on the `{var}` declaration")
 
 # Counterexample: keep both notice locals and their resource bindings, but swap the
 # assignment targets between the DEFERRED and PROVIDER_UNAVAILABLE branches. A region-only
