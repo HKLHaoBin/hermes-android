@@ -181,8 +181,42 @@ def attachment_status_label_body(function: str) -> str:
 
 
 def attachment_status_when_suffix_clean(function: str) -> bool:
-    suffix = function[function.rindex("}") + 1:].strip()
+    # The `when` result must be bound directly to its branch expressions. A
+    # member chain attached after the closing brace on a following line (e.g.
+    # `}` newline `.take(0)`) still empties every status label, so the suffix
+    # check must inspect the remainder after the closing brace on every line,
+    # not just the same line that `rindex("}")` lands on.
+    brace = function.index("{", function.index("attachmentStatusLabel()"))
+    close = None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(brace, len(function)):
+        ch = function[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                close = index
+                break
+    if close is None:
+        raise AssertionError("attachmentStatusLabel when body is unbalanced")
+    suffix = function[close + 1:].strip()
     return suffix == ""
+
+
+
 
 
 def attachment_status_pairs_match(body: str) -> bool:
@@ -935,8 +969,11 @@ def remove_description_binds_filename(block: str) -> bool:
     if "attachment.status.name" in desc:
         return False
     # The getString call must be the complete description expression: a member suffix
-    # such as `.take(0)` would empty the description and drop the filename identifier.
-    if re.search(r"getString\([^()]*\)\s*\.", desc):
+    # such as `.take(0)` or a safe-call chain (`?.let { ... } ?: ""`) would empty the
+    # description and drop the filename identifier. The call's closing paren may be
+    # followed by `?.`, `.`, `?:`, `!!` or a lambda; any of those means the getString
+    # result is no longer the description expression itself.
+    if re.search(r"getString\([^()]*\)\s*(?:\?\.|\.|\?\?|!!)", desc):
         return False
     arg = desc.split("R.string.composer_attachment_remove_description,", 1)[1].strip().splitlines()[0].strip()
     return arg == "name,"
