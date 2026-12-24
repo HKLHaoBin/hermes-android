@@ -589,32 +589,49 @@ for needle in ('var actionError by remember(state.sessionFence, attachmentCoordi
 # Each local must therefore be bound to its own resource ID, and the assignment must
 # occur in the matching dispatch region (send for send* notices, stop for stopRejected).
 NOTICE_BINDINGS = (
-    ("stopRejected", "error_stop_rejected", "stop"),
-    ("sendDeferred", "error_send_deferred", "send"),
-    ("sendProviderUnavailable", "error_send_provider_unavailable", "send"),
+    ("stopRejected", "error_stop_rejected", "stop", "HermesChatActionResult.REJECTED"),
+    ("sendDeferred", "error_send_deferred", "send", "HermesChatActionResult.DEFERRED"),
+    ("sendProviderUnavailable", "error_send_provider_unavailable", "send", "HermesChatActionResult.PROVIDER_UNAVAILABLE"),
 )
 send_region = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
 stop_region = SHELL[SHELL.index("onStop = stop@"):SHELL.index("canRemove = { item ->")]
 
 
 def notice_declaration_binds_resource(shell: str, var: str, resource: str) -> bool:
-    """`val <var> = stringResource(R.string.<resource>)` with the exact resource ID."""
+    """`val <var> = stringResource(R.string.<resource>)` with the exact resource ID.
+
+    The declaration must end at the resource call: no member suffix (e.g. `.take(0)`)
+    may wrap the `stringResource` result, otherwise the bound notice becomes an empty
+    string and the corresponding stop/send rejection notice is lost.
+    """
     pattern = re.compile(
         rf"val\s+{re.escape(var)}\s*=\s*stringResource\(\s*R\.string\.{re.escape(resource)}\s*\)"
+        rf"(?!\s*\.)[ \t]*(?:\r?\n|$)"
     )
     return pattern.search(shell) is not None
 
 
-def notice_assigned_in_region(region: str, var: str) -> bool:
-    return re.search(rf"actionError\s*=\s*{re.escape(var)}\b", region) is not None
+def notice_assigned_in_branch(region: str, var: str, label: str) -> bool:
+    """The `actionError = <var>` assignment must sit inside the matching dispatch
+    `when` branch labelled `label`; a match anywhere in the broad send/stop region
+    would let the deferred and provider-unavailable copies be swapped across branches.
+    """
+    branch = re.search(
+        rf"{re.escape(label)}\s*->\s*\{{(?P<body>.*?)\}}",
+        region,
+        re.DOTALL,
+    )
+    if branch is None:
+        return False
+    return re.search(rf"actionError\s*=\s*{re.escape(var)}\b", branch.group("body")) is not None
 
 
-for var, resource, region_kind in NOTICE_BINDINGS:
+for var, resource, region_kind, label in NOTICE_BINDINGS:
     region = stop_region if region_kind == "stop" else send_region
     if not notice_declaration_binds_resource(SHELL, var, resource):
         raise AssertionError(f"action notice `{var}` must bind string resource R.string.{resource}")
-    if not notice_assigned_in_region(region, var):
-        raise AssertionError(f"action notice `{var}` must be assigned to actionError in the {region_kind} dispatch branch")
+    if not notice_assigned_in_branch(region, var, label):
+        raise AssertionError(f"action notice `{var}` must be assigned to actionError inside the {label} branch")
 
 # Counterexamples: keep each notice local and its `actionError = <var>` assignment intact,
 # but swap only the declared resource ID to a look-alike rejection copy. A name-only
@@ -625,6 +642,8 @@ RESOURCE_SWAP_TARGETS = {
     "sendDeferred": ("error_send_deferred", "error_rejected_session_state"),
     "sendProviderUnavailable": ("error_send_provider_unavailable", "error_rejected_session_state"),
 }
+LABEL_BY_VAR = {var: label for var, _, _, label in NOTICE_BINDINGS}
+REGION_BY_VAR = {var: region_kind for var, _, region_kind, _ in NOTICE_BINDINGS}
 for var, (resource, swapped_resource) in RESOURCE_SWAP_TARGETS.items():
     bad_swap = SHELL.replace(
         f"val {var} = stringResource(R.string.{resource})",
@@ -633,10 +652,41 @@ for var, (resource, swapped_resource) in RESOURCE_SWAP_TARGETS.items():
     )
     if notice_declaration_binds_resource(bad_swap, var, resource):
         raise AssertionError(f"counterexample: detector missed a swapped resource ID on `{var}`")
-    if not notice_assigned_in_region(
-        stop_region if var == "stopRejected" else send_region, var
-    ):
+    swap_region = stop_region if REGION_BY_VAR[var] == "stop" else send_region
+    if not notice_assigned_in_branch(swap_region, var, LABEL_BY_VAR[var]):
         raise AssertionError(f"counterexample: `{var}` assignment was not preserved by the resource-ID swap fixture")
+
+# Counterexample: keep the resource ID, declaration and matching-branch assignment, but
+# wrap the `stringResource` result in `.take(0)`; the declaration then yields an empty
+# string and the corresponding stop/send rejection notice is lost. The declaration
+# detector must reject the member suffix on the resource call.
+for var, resource, _, _ in NOTICE_BINDINGS:
+    bad_wrapper = SHELL.replace(
+        f"val {var} = stringResource(R.string.{resource})",
+        f"val {var} = stringResource(R.string.{resource}).take(0)",
+        1,
+    )
+    if notice_declaration_binds_resource(bad_wrapper, var, resource):
+        raise AssertionError(f"counterexample: detector accepted a `.take(0)` suffix on the `{var}` declaration")
+
+# Counterexample: keep both notice locals and their resource bindings, but swap the
+# assignment targets between the DEFERRED and PROVIDER_UNAVAILABLE branches. A region-only
+# detector still sees both locals somewhere in the send region; the branch-bound detector
+# must reject the mismatched branch binding for each notice.
+bad_branch_swap = send_region.replace(
+    "actionError = sendDeferred",
+    "actionError = __DEFERRED_SLOT__",
+).replace(
+    "actionError = sendProviderUnavailable",
+    "actionError = sendDeferred",
+).replace(
+    "actionError = __DEFERRED_SLOT__",
+    "actionError = sendProviderUnavailable",
+)
+if notice_assigned_in_branch(bad_branch_swap, "sendDeferred", LABEL_BY_VAR["sendDeferred"]):
+    raise AssertionError("counterexample: detector accepted sendDeferred outside the DEFERRED branch")
+if notice_assigned_in_branch(bad_branch_swap, "sendProviderUnavailable", LABEL_BY_VAR["sendProviderUnavailable"]):
+    raise AssertionError("counterexample: detector accepted sendProviderUnavailable outside the PROVIDER_UNAVAILABLE branch")
 
 # The resource-ID binding above catches a swapped ID, but not the case where the key,
 # ID and placeholder stay unchanged while the declared copy itself is replaced by another
@@ -723,7 +773,7 @@ error_text_chain = re.compile(
     r"(?P<gap2>\s*)attachmentCoordinator\.pickNoticeRes\?\.let\s*\{\s*stringResource\(it\)\s*\}"
     r"(?P<gap3>\s*)\?\s*:"
     r"(?P<gap4>\s*)composerActionNotice\(\s*"
-    r"actionError\s*,\s*attachmentState\s*,\s*uncertainNotice\s*,\s*\)"
+    r"actionError\s*,\s*attachmentState\s*,\s*uncertainNotice\s*,\s*\)(?=\s*(?:\?:|$))"
 )
 
 
@@ -795,6 +845,18 @@ bad_standalone = error_text_region.replace(
 )
 if error_text_chain_is_ordered(bad_standalone):
     raise AssertionError("counterexample: detector missed a standalone non-declaration expression splitting the errorText chain")
+
+# Counterexample: keep both `?:` operators and every notice call argument, but wrap the
+# composerActionNotice result in `.take(0)`; errorText then becomes an empty non-null
+# string instead of the action/uncertain-attachment notice. The chain detector must
+# reject a member suffix on the final notice operand before the next `?:`.
+bad_notice_wrapper = error_text_region.replace(
+    "            uncertainNotice,\n        ) ?: composer.error",
+    "            uncertainNotice,\n        ).take(0) ?: composer.error",
+    1,
+)
+if error_text_chain_is_ordered(bad_notice_wrapper):
+    raise AssertionError("counterexample: detector accepted a `.take(0)` suffix on the composerActionNotice final operand")
 
 # Shared attachment with no available adapter: rejectIncomingShare sets only pickNotice
 # and clears pickNoticeRes, so the chain must keep pickNotice ahead of the resource branch.
@@ -872,6 +934,10 @@ def remove_description_binds_filename(block: str) -> bool:
         return False
     if "attachment.status.name" in desc:
         return False
+    # The getString call must be the complete description expression: a member suffix
+    # such as `.take(0)` would empty the description and drop the filename identifier.
+    if re.search(r"getString\([^()]*\)\s*\.", desc):
+        return False
     arg = desc.split("R.string.composer_attachment_remove_description,", 1)[1].strip().splitlines()[0].strip()
     return arg == "name,"
 
@@ -887,6 +953,18 @@ if remove_description_binds_filename(empty_arg_block):
     raise AssertionError("counterexample empty filename: description lost the attachment name and must be flagged")
 if remove_description_binds_filename(enum_arg_block):
     raise AssertionError("counterexample raw status enum name: same-status attachments are indistinguishable and must be flagged")
+
+# Counterexample: keep the resource key, filename argument, label and tag, but wrap the
+# getString description in `.take(0)`; the accessibility description then becomes empty
+# and no longer identifies the attachment by filename. The description detector must
+# reject the member suffix on the getString call.
+empty_desc_wrapper = remove_block.replace(
+    "                                    name,\n                                ),",
+    "                                    name,\n                                ).take(0),",
+    1,
+)
+if remove_description_binds_filename(empty_desc_wrapper):
+    raise AssertionError("counterexample: detector accepted a `.take(0)` suffix on the remove-description getString")
 
 
 def remove_description_has_filename_slot(text: str) -> bool:
