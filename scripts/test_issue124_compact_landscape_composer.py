@@ -58,6 +58,63 @@ def root_has_outer_scroll(root: str) -> bool:
     return ".verticalScroll(" in root_modifier_argument(root)
 
 
+def column_has_gated_scroll(column: str) -> bool:
+    normalized = "".join(column.split())
+    gated = (
+        ".then(if(layout.compactLandscape)"
+        "Modifier.verticalScroll(rememberScrollState())elseModifier)"
+    )
+    return gated in normalized
+
+
+def _balanced_end(source: str, open_index: int, open: str, close: str) -> int:
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(open_index, len(source)):
+        ch = source[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == open:
+            depth += 1
+        elif ch == close:
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(source)
+
+
+def transcript_wrapped_in_glass(region: str) -> bool:
+    # Match each MochiGlassSurface( to its balanced closing paren, then check the
+    # Transcript call position against every glass block range. A wrapper opened
+    # before `Transcript(` (the previous token) would be missed by a slice that
+    # ends at the next glass opener, so the block range, not a substring slice,
+    # decides whether the transcript sits inside a glass surface.
+    transcript_index = region.index("Transcript(")
+    cursor = 0
+    while True:
+        glass = region.find("MochiGlassSurface(", cursor)
+        if glass == -1:
+            break
+        open_paren = region.index("(", glass)
+        block_end = _balanced_end(region, open_paren, "(", ")")
+        brace = region.find("{", block_end)
+        if brace != -1 and brace - block_end <= 2:
+            block_end = _balanced_end(region, brace, "{", "}")
+        if glass < transcript_index < block_end:
+            return True
+        cursor = block_end + 1
+    return False
+
+
 def check_chat_viewport(source: str) -> None:
     # Issue #165: the transcript lives directly on the canvas content layer. Glass
     # surfaces wrap only the header bar and the composer bar; the transcript must
@@ -75,8 +132,7 @@ def check_chat_viewport(source: str) -> None:
     if region.count("backdrop = backdrop") != 2:
         raise AssertionError("both glass bars must reuse the shared backdrop")
 
-    transcript = region[region.index("Transcript("):region.index("MochiGlassSurface(", region.index("Transcript("))]
-    if "MochiGlassSurface(" in transcript:
+    if transcript_wrapped_in_glass(region):
         raise AssertionError("transcript must not be wrapped in a glass surface")
 
     # The BoxWithConstraints root itself must not scroll: an outer vertical scroll
@@ -86,8 +142,16 @@ def check_chat_viewport(source: str) -> None:
     if root_has_outer_scroll(root):
         raise AssertionError("BoxWithConstraints root must not apply an outer verticalScroll")
     require(column, "content = { chatContent(layout) },", "chat placed in the scrolling content column")
-    if ".verticalScroll(" not in column:
-        raise AssertionError("compact landscape scroll retained on the content column")
+    # The scroll belongs to the compact-landscape branch only: the content Column
+    # gates `.verticalScroll(rememberScrollState())` behind
+    # `if (layout.compactLandscape) ... else Modifier`. An unconditional scroll on
+    # the Column must be rejected even though the `.verticalScroll(` substring still
+    # appears, because the non-compact layout must not inherit the compact scroll.
+    if not column_has_gated_scroll(column):
+        raise AssertionError(
+            "content column must gate the verticalScroll on the compact-landscape branch; "
+            "a non-compact layout must not receive an unconditional scroll"
+        )
 
     stack = region
     for child in ("ChatHeader(", "modelControls?.invoke(", "StatusBanner(", "Transcript("):
@@ -141,8 +205,45 @@ def counterexamples() -> None:
     good_root, good_column = shell_viewport(good_source)
     if root_has_outer_scroll(good_root):
         raise AssertionError("counterexample: root guard rejected the production bounded viewport")
-    if ".verticalScroll(" not in good_column:
-        raise AssertionError("counterexample: production content Column lost its conditional scroll")
+    if not column_has_gated_scroll(good_column):
+        raise AssertionError("counterexample: production content Column lost its gated compact scroll")
+
+    # Counterexample: the Column scroll becomes unconditional (no
+    # `if (layout.compactLandscape)` gate). The gated-scroll detector must reject
+    # this even though the `.verticalScroll(` substring is still present.
+    unconditional_scroll = """
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        content = { chatContent(layout) },
+    )
+    """
+    if column_has_gated_scroll(unconditional_scroll):
+        raise AssertionError("counterexample: detector accepted an unconditional Column verticalScroll")
+
+    # Counterexample: the Transcript sits inside its own MochiGlassSurface while
+    # the total glass count stays two (header/composer glass dropped). The slice
+    # guard must fire over the transcript-to-composer range rather than stopping at
+    # the glass token it searches for.
+    bad_transcript_region = """
+    MochiGlassSurface(backdrop = backdrop) { ChatHeader(title = title) }
+    StatusBanner(state = state, surface = surface)
+    MochiGlassSurface(backdrop = backdrop) {
+        Transcript(state = state, surface = surface, modifier = modifier)
+    }
+    Composer(draft = draft)
+    """
+    if not transcript_wrapped_in_glass(bad_transcript_region):
+        raise AssertionError("counterexample: transcript guard missed a glass-wrapped Transcript")
+    good_transcript_region = """
+    MochiGlassSurface(backdrop = backdrop) { ChatHeader(title = title) }
+    StatusBanner(state = state, surface = surface)
+    Transcript(state = state, surface = surface, modifier = modifier)
+    Composer(draft = draft)
+    """
+    if transcript_wrapped_in_glass(good_transcript_region):
+        raise AssertionError("counterexample: transcript guard rejected the production unwrapped transcript")
 
 
 def main() -> int:

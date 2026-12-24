@@ -92,6 +92,14 @@ class Issue40SessionSidebarSourceTests(unittest.TestCase):
         localized = self.sidebar[self.sidebar.index("private fun localizedRowValue"):]
         self.assertIn("SidebarValueState.CONNECTING -> stringResource(R.string.status_label_connecting)", localized)
         self.assertIn("SidebarValueState.DISCONNECTED -> stringResource(R.string.status_label_disconnected)", localized)
+        # DEGRADED resolves to its own localized wording; the ERROR row falls back
+        # to the error state resource when the raw provider value is blank, so a
+        # raw-blank or missing-fallback change must not leave the script green.
+        self.assertIn("SidebarValueState.DEGRADED -> stringResource(R.string.sidebar_state_degraded)", localized)
+        self.assertIn(
+            "SidebarValueState.ERROR -> rawValue.ifBlank { stringResource(R.string.sidebar_state_error) }",
+            localized,
+        )
         # Abnormal wording resolves through string resources in the composable layer;
         # the projection keeps the state enum and the raw provider error verbatim.
         self.assertIn("R.string.sidebar_row_connection", connection)

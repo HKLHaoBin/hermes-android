@@ -409,6 +409,62 @@ def message_bubble_display_bound(body: str) -> bool:
     return True
 
 
+# Enum-to-resource bindings for the composable label extensions. The call-site
+# detector already pins roleLabel()/statusLabel() on the bubble; this table binds
+# each enum branch to its own resource so a swapped ID (e.g. USER -> role_system,
+# FAILED -> message_status_pending) or a swapped locale copy cannot slip through.
+ENUM_LABEL_BINDINGS = {
+    "private fun ConnectionStatus.connectionLabel(): String": {
+        "CONNECTING": "status_label_connecting",
+        "CONNECTED": "status_label_connected",
+        "DEGRADED": "status_label_degraded",
+        "ERROR": "status_label_error",
+        "DISCONNECTED": "status_label_disconnected",
+    },
+    "private fun MessageRole.roleLabel(): String": {
+        "USER": "role_user",
+        "ASSISTANT": "role_assistant",
+        "SYSTEM": "role_system",
+        "TOOL": "role_tool",
+    },
+    "private fun MessageStatus.statusLabel(): String": {
+        "PENDING": "message_status_pending",
+        "STREAMING": "message_status_streaming",
+        "COMPLETE": "",
+        "FAILED": "message_status_failed",
+        "STOPPED": "message_status_stopped",
+    },
+}
+
+_BRANCH_PATTERN = re.compile(r"^\s*\w+\.(\w+)\s*->\s*(.+?)\s*$", re.MULTILINE)
+
+
+def label_branches_match(signature: str, source: str) -> bool:
+    body = function_body(source, signature)
+    expected = ENUM_LABEL_BINDINGS[signature]
+    branches = {entry: expression for entry, expression in _BRANCH_PATTERN.findall(body)}
+    if set(branches) != set(expected):
+        return False
+    for entry, resource in expected.items():
+        expression = branches[entry]
+        if resource == "":
+            if expression != '""':
+                return False
+        elif expression != f"stringResource(R.string.{resource})":
+            return False
+    return True
+
+
+def check_enum_label_resource_bindings() -> None:
+    for signature in ENUM_LABEL_BINDINGS:
+        if not label_branches_match(signature, SHELL):
+            fail(
+                "enum label resource binding",
+                f"{signature} must bind each enum branch to its own resource; swapped or "
+                "missing mappings silently render the wrong role/status/connection copy",
+            )
+
+
 def check_message_bubble_display_binding() -> None:
     body = message_bubble_body(SHELL)
     if not message_bubble_display_bound(body):
@@ -728,6 +784,24 @@ def counterexamples() -> None:
         fail("counterexample 14b",
              "message bubble detector missed a hard-coded status literal on the status BasicText")
 
+    # Counterexample 16: keep the call sites and label functions intact; swap only
+    # the USER role resource to role_system inside roleLabel(). The branch-binding
+    # detector must reject the swapped enum mapping even though roleLabel() still
+    # appears on the bubble call site.
+    swapped_role_shell = SHELL.replace(
+        "MessageRole.USER -> stringResource(R.string.role_user)",
+        "MessageRole.USER -> stringResource(R.string.role_system)",
+    )
+    if label_branches_match("private fun MessageRole.roleLabel(): String", swapped_role_shell):
+        fail("counterexample 16", "enum label detector accepted a USER -> role_system resource swap")
+
+    swapped_status_shell = SHELL.replace(
+        "MessageStatus.FAILED -> stringResource(R.string.message_status_failed)",
+        "MessageStatus.FAILED -> stringResource(R.string.message_status_pending)",
+    )
+    if label_branches_match("private fun MessageStatus.statusLabel(): String", swapped_status_shell):
+        fail("counterexample 16b", "enum label detector accepted a FAILED -> pending status-resource swap")
+
     # Ancestor-wrap counterexample: the first glass block's closing brace moves
     # after the Transcript call. Order and surface count stay intact, but the
     # transcript is nested inside the header glass ancestor; the bracket-matched
@@ -858,6 +932,7 @@ def main() -> int:
     check_no_internal_name_in_literals()
     check_sidebar_row_display_and_source()
     check_message_bubble_display_binding()
+    check_enum_label_resource_bindings()
     check_localization_parity()
     check_connected_status_compact()
     check_semantics_no_composable_api()

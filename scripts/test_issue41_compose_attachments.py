@@ -169,10 +169,17 @@ def attachment_status_label_function(shell: str) -> str:
                 break
     if close is None:
         raise AssertionError("attachmentStatusLabel when body is unbalanced")
-    line_end = shell.find("\n", close + 1)
-    if line_end == -1:
-        line_end = len(shell)
-    return shell[start:line_end]
+    # Keep any member chain attached to the `when` result on the following lines
+    # (e.g. `}` newline `.take(0)`) inside the returned function string: the
+    # suffix clean check must inspect the full expression chain, not just the
+    # first line after the closing brace. The function ends at the next top-level
+    # declaration.
+    next_decl = len(shell)
+    for marker in ("\nprivate fun ", "\ninternal fun ", "\nprivate val ", "\ninternal val "):
+        candidate = shell.find(marker, close + 1)
+        if candidate != -1:
+            next_decl = min(next_decl, candidate)
+    return shell[start:next_decl]
 
 
 def attachment_status_label_body(function: str) -> str:
@@ -278,6 +285,15 @@ if attachment_status_selector_matches(fixed_selector_function):
 wrapped_when_function = label_function[:label_function.rindex("}")] + "}.take(0)"
 if attachment_status_when_suffix_clean(wrapped_when_function):
     raise AssertionError("counterexample: detector accepted a whole-result `.take(0)` wrapper")
+
+# Counterexample B2: the chain wraps the `when` result on the line after the
+# closing brace instead of on the same line. The extractor must retain that
+# following-line chain so the suffix detector still rejects the collapsed label.
+newline_wrapped_function = (
+    label_function[:label_function.rindex("}")] + "}\n    .take(0)"
+)
+if attachment_status_when_suffix_clean(newline_wrapped_function):
+    raise AssertionError("counterexample: detector accepted a newline `.take(0)` wrapper after the when brace")
 
 # Counterexample C: keep the FAILED entry, resource ID and call substring, but
 # wrap only that branch expression in `.take(0)`. The exact branch-expression
