@@ -72,7 +72,7 @@ def main() -> int:
     require(shell, "if (sessionActions != null) SessionEntry(sessionActions, surface, onOpenSessions)", "SessionEntry binding")
 
     # The Sessions control restores the native route before presenting the Compose panel.
-    click = entry[entry.index('label = "Sessions"'):entry.index("if (!open || input.stopped) return")]
+    click = entry[entry.index('label = stringResource(R.string.sessions_button)'):entry.index("if (!open || input.stopped) return")]
     require(click, "onOpenSessions()", "native Sessions route before opening panel")
     require(click, "open = true", "native Sessions panel visibility")
     if click.index("onOpenSessions()") > click.index("open = true"):
@@ -83,8 +83,8 @@ def main() -> int:
 
     # The panel stays visible in Compose and preserves list/create/close actions and data.
     require(entry, "Dialog(onDismissRequest = { open = false })", "native Compose Sessions dialog")
-    for label in ("Close sessions", "Refresh sessions", "New session"):
-        require(entry, f'SessionButton("{label}"', f"Sessions panel control {label}")
+    for key in ("sessions_close", "sessions_refresh", "sessions_new"):
+        require(entry, f"SessionButton(stringResource(R.string.{key})", f"Sessions panel control {key}")
     require(entry, "itemsIndexed(input.catalog.rows", "existing session list rendering")
     require(entry, "input.dispatch(Intent.Select(row.id))", "session switching through owner intent")
     if re.search(r"replaceSession\(|deleteSession\(|removeSession\(", entry):

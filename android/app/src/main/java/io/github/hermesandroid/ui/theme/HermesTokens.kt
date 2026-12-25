@@ -35,6 +35,10 @@ data class HermesColorTokens(
     val surfaceVariant: Color,
     val onSurfaceVariant: Color,
     val outline: Color,
+    val error: Color,
+    val onError: Color,
+    val errorContainer: Color,
+    val onErrorContainer: Color,
     val glass: HermesGlassTokens,
 ) {
     companion object {
@@ -51,6 +55,10 @@ data class HermesColorTokens(
             surfaceVariant = Color(0xFFE1E8E1),
             onSurfaceVariant = Color(0xFF5C625D),
             outline = Color(0xFF7A817B),
+            error = Color(0xFFBA1A1A),
+            onError = Color.White,
+            errorContainer = Color(0xFFF9DEDC),
+            onErrorContainer = Color(0xFF410E0B),
             glass = HermesGlassTokens(
                 tint = Color(0xFFF7FBF7).copy(alpha = 0.18f),
                 content = Color(0xFF17201B),
@@ -74,6 +82,10 @@ data class HermesColorTokens(
             surfaceVariant = Color(0xFF27312B),
             onSurfaceVariant = Color(0xFFB5C0B8),
             outline = Color(0xFF89968D),
+            error = Color(0xFFFFB4AB),
+            onError = Color(0xFF690005),
+            errorContainer = Color(0xFF410E0B),
+            onErrorContainer = Color(0xFFF9DEDC),
             glass = HermesGlassTokens(
                 tint = Color(0xFF9BCDB5).copy(alpha = 0.14f),
                 content = Color(0xFFF3FAF5),

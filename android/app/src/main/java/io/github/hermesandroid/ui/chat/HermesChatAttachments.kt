@@ -15,6 +15,7 @@ import io.github.hermesandroid.AttachmentPreparationResult
 import io.github.hermesandroid.AttachmentSendRequest
 import io.github.hermesandroid.ComposerDraftCustody
 import io.github.hermesandroid.ComposerDraftSession
+import io.github.hermesandroid.R
 import io.github.hermesandroid.PreparedAttachment
 import io.github.hermesandroid.ui.AttachmentOperationBinding
 import io.github.hermesandroid.ui.ComposerAttachmentState
@@ -195,8 +196,12 @@ internal open class ComposerAttachmentSelections<T : Any>(
     var pickNotice by mutableStateOf<String?>(null)
         private set
 
+    var pickNoticeRes by mutableStateOf<Int?>(null)
+        private set
+
     fun rejectIncomingShare(message: String) {
         pickNotice = message
+        pickNoticeRes = null
     }
 
     protected fun readyAttachments() = selections.map { requireNotNull(it.prepared) }
@@ -384,6 +389,7 @@ internal open class ComposerAttachmentSelections<T : Any>(
         // Fence the preparation window before any adapter/external work begins.
         advanceCustodyRevision()
         pickNotice = null
+        pickNoticeRes = null
         val pending = ComposerAttachmentState(
             UUID.randomUUID().toString(), filename?.ifBlank { null } ?: "Attachment", ComposerAttachmentStatus.PREPARING,
         )
@@ -420,9 +426,12 @@ internal open class ComposerAttachmentSelections<T : Any>(
             (composer.attachments.isNotEmpty() && snapshot == null) ||
             (snapshot != null && snapshot.filename != envelope.filename)
         ) {
-            pickNotice = if (existing?.item?.status == ComposerAttachmentStatus.READY) {
-                "This file is already selected."
-            } else "File not added. Re-select a file from the retained batch."
+            pickNotice = null
+            pickNoticeRes = if (existing?.item?.status == ComposerAttachmentStatus.READY) {
+                R.string.attachment_already_selected
+            } else {
+                R.string.attachment_not_added
+            }
             selections = base
             return
         }
@@ -480,6 +489,7 @@ internal open class ComposerAttachmentSelections<T : Any>(
         }
         selections = emptyList()
         pickNotice = null
+        pickNoticeRes = null
     }
 
     fun finish(result: SendResult, clearDraft: Boolean) = finish(result, clearDraft, null)
@@ -494,6 +504,7 @@ internal open class ComposerAttachmentSelections<T : Any>(
             return
         }
         pickNotice = null
+        pickNoticeRes = null
         val delivery = when (result) {
             is SendSucceeded -> result.attachmentDelivery
             is SendFailed -> result.attachmentDelivery

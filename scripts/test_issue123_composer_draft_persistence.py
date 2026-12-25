@@ -257,7 +257,7 @@ def main():
 
     # Production shell stays a single composer bound to typed coordinator state; no auto-send/duplicate control.
     require(shell, "val draft = attachmentCoordinator.draftText(composer)", "restored draft renders into the existing composer")
-    require(shell, "onDraftChanged = {\n                attachmentCoordinator.editedText = it", "edits persist through typed coordinator")
+    require(shell, "onDraftChanged = {\n                    attachmentCoordinator.editedText = it", "edits persist through typed coordinator")
     if shell.count("BasicTextField(") != 1:
         raise AssertionError("must keep exactly one composer input")
     if ".send(" in store or "SendMessageIntent" in store or "/api/chat" in store:

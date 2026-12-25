@@ -1,9 +1,47 @@
 #!/usr/bin/env python3
 """Focused Issue #41 Compose attachment source contract checks."""
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_strings(path: Path) -> dict[str, str]:
+    return {item.attrib["name"]: (item.text or "") for item in ET.parse(path).getroot()}
+
+
+_FORMAT_SLOT = re.compile(r"%(\d+)\$([-+ 0#,(]*\d*(?:\.\d+)?)?([dsS])")
+
+
+def valid_placeholders(text: str) -> list[str]:
+    """Parse format placeholders via a fixed whitelist.
+
+    `%%` is an escaped literal percent and never counts as a slot. A positional
+    slot matches `%<index>$<flags/width><type>` with type one of `d`, `s`, `S`
+    (e.g. the uppercase conversion `%2$S`). Any other unconsumed `%` (an unknown
+    conversion) raises instead of being skipped, so a second slot the getString
+    call does not supply cannot slip past the exact slot-list comparison.
+    Returns the matched slots in source order.
+    """
+    slots: list[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] != "%":
+            index += 1
+            continue
+        if index + 1 < len(text) and text[index + 1] == "%":
+            index += 2
+            continue
+        match = _FORMAT_SLOT.match(text[index:])
+        if match:
+            slots.append(match.group(0))
+            index += match.end()
+        else:
+            raise AssertionError(f"unrecognised format conversion near {text[index:index + 10]!r}")
+    return slots
+
+
 JAVA = ROOT / "android/app/src/main/java/io/github/hermesandroid"
 ATTACH = (JAVA / "AttachmentCapabilityAdapter.kt").read_text(encoding="utf-8")
 STATE = (JAVA / "ui/HermesUiState.kt").read_text(encoding="utf-8")
@@ -45,6 +83,13 @@ for needle in ("val id = envelope.identity.attachmentId", "base.singleOrNull { i
                "it.sessionId == fence.sessionId", "bindings.map { it.attachmentId }.toSet() != ids",
                "it.item === item && it.prepared == null", "if (canRemove(item, composer))"):
     require(picker, needle, "content identity and local-only removal")
+# Rejection notice travels through the resource ID state after pickNotice is cleared.
+for needle in ("pickNotice = null",
+               'pickNoticeRes = if (existing?.item?.status == ComposerAttachmentStatus.READY) {',
+               "R.string.attachment_already_selected", "R.string.attachment_not_added"):
+    require(COORD, needle, "rejection notice is routed to a resolved resource ID")
+for needle in ("assertNull(picks.pickNotice)", "assertEquals(R.string.attachment_not_added, picks.pickNoticeRes)"):
+    require(UI_TEST, needle, "attachment rejection test asserts the precise notice resource ID")
 admission = PORT[PORT.index("override fun begin("):PORT.index("override fun apply(")]
 require(admission, "withAttachmentDraft(intent.attachmentSendRequest?.draft)", "snapshot admitted batch")
 applied = PORT[PORT.index("currentState = when (result)"):PORT.index("is StopSucceeded -> currentState.copy")]
@@ -63,8 +108,264 @@ for kind, status in (("Unsupported", "UNSUPPORTED"), ("Uncertain", "UNCERTAIN"))
     require(snapshot, f"is AttachmentDeliveryResult.{kind} -> copy(status = ComposerAttachmentStatus.{status}, failureCode = delivery.code.value)",
             "typed retained delivery outcome")
 require(picker, "is AttachmentPreparationResult.Unsupported -> Pick.Failed(prepared.code.value)", "recoverable local preparation")
-require(SHELL, "attachment.status.name.lowercase()", "visible delivery status")
+require(SHELL, "attachment.status.attachmentStatusLabel()", "visible delivery status")
 require(SHELL, "attachment.failureCode?.let", "visible delivery reason")
+
+# The label extension maps each enum entry to its own status resource. A bare
+# presence check for `attachmentStatusLabel()` cannot catch a READY/FAILED
+# resource swap: the call site, arguments, resource set and both-locale
+# placeholders stay unchanged, yet READY renders the failed copy and FAILED
+# renders the ready copy. The `when` selector must stay `this` (a fixed enum
+# constant would render every state as one label), the seven entry -> resource
+# pairs must stay intact, and each resource's frozen English/Chinese copy must
+# match. The fixed-selector and single-language swap counterexamples must fail.
+ATTACHMENT_STATUS_PAIRS = (
+    ("PREPARING", "attachment_status_preparing"),
+    ("READY", "attachment_status_ready"),
+    ("UPLOADING", "attachment_status_uploading"),
+    ("CONFIRMED", "attachment_status_confirmed"),
+    ("FAILED", "attachment_status_failed"),
+    ("UNCERTAIN", "attachment_status_uncertain"),
+    ("UNSUPPORTED", "attachment_status_unsupported"),
+)
+
+ATTACHMENT_STATUS_COPY = {
+    "attachment_status_preparing": {"values": "Preparing", "values-zh-rCN": "准备中"},
+    "attachment_status_ready": {"values": "Ready", "values-zh-rCN": "就绪"},
+    "attachment_status_uploading": {"values": "Uploading", "values-zh-rCN": "上传中"},
+    "attachment_status_confirmed": {"values": "Sent", "values-zh-rCN": "已发送"},
+    "attachment_status_failed": {"values": "Failed", "values-zh-rCN": "失败"},
+    "attachment_status_uncertain": {"values": "Uncertain", "values-zh-rCN": "不确定"},
+    "attachment_status_unsupported": {"values": "Unsupported", "values-zh-rCN": "不支持"},
+}
+
+
+def attachment_status_label_function(shell: str) -> str:
+    marker = "private fun ComposerAttachmentStatus.attachmentStatusLabel()"
+    start = shell.index(marker)
+    brace = shell.index("{", start)
+    close = None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(brace, len(shell)):
+        ch = shell[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                close = index
+                break
+    if close is None:
+        raise AssertionError("attachmentStatusLabel when body is unbalanced")
+    # Keep any member chain attached to the `when` result on the following lines
+    # (e.g. `}` newline `.take(0)`) inside the returned function string: the
+    # suffix clean check must inspect the full expression chain, not just the
+    # first line after the closing brace. The function ends at the next top-level
+    # declaration.
+    next_decl = len(shell)
+    for marker in ("\nprivate fun ", "\ninternal fun ", "\nprivate val ", "\ninternal val "):
+        candidate = shell.find(marker, close + 1)
+        if candidate != -1:
+            next_decl = min(next_decl, candidate)
+    return shell[start:next_decl]
+
+
+def attachment_status_label_body(function: str) -> str:
+    brace = function.index("{")
+    return function[brace + 1:function.rindex("}")]
+
+
+def attachment_status_when_suffix_clean(function: str) -> bool:
+    # The `when` result must be bound directly to its branch expressions. A
+    # member chain attached after the closing brace on a following line (e.g.
+    # `}` newline `.take(0)`) still empties every status label, so the suffix
+    # check must inspect the remainder after the closing brace on every line,
+    # not just the same line that `rindex("}")` lands on.
+    brace = function.index("{", function.index("attachmentStatusLabel()"))
+    close = None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(brace, len(function)):
+        ch = function[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                close = index
+                break
+    if close is None:
+        raise AssertionError("attachmentStatusLabel when body is unbalanced")
+    suffix = function[close + 1:].strip()
+    return suffix == ""
+
+
+
+
+
+def _normalize_branch_expression(expression: str) -> str:
+    return " ".join(expression.split())
+
+
+def attachment_status_pairs_match(body: str) -> bool:
+    # A branch expression may continue onto the following line (e.g. the resource
+    # call on one line and a wrapper such as `.take(0)` on the next). Parse each
+    # branch from its arrow to the next branch marker or the function closing
+    # brace, so a continuation wrapper attached after the expected call cannot
+    # be silently ignored.
+    branch_pattern = re.compile(
+        r"^\s*ComposerAttachmentStatus\.(\w+)\s*->\s*(.+?)(?=\n\s*ComposerAttachmentStatus\.|\s*\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    branches = {entry: _normalize_branch_expression(expression)
+                for entry, expression in branch_pattern.findall(body)}
+    expected_entries = {entry for entry, _ in ATTACHMENT_STATUS_PAIRS}
+    if set(branches) != expected_entries:
+        return False
+    for entry, resource in ATTACHMENT_STATUS_PAIRS:
+        expected = f"stringResource(R.string.{resource})"
+        if branches[entry] != expected:
+            return False
+        # A per-branch member wrapper on the same line or a continuation line
+        # (e.g. the call followed by a newline `.take(0)`) empties that status
+        # label; the branch must return the direct resource expression.
+        if branches[entry] != _normalize_branch_expression(expected):
+            return False
+    return True
+
+
+def attachment_status_selector_matches(function: str) -> bool:
+    return "= when (this)" in function
+
+
+def attachment_status_copy_matches(locale: str, strings: dict[str, str]) -> bool:
+    for resource, copy in ATTACHMENT_STATUS_COPY.items():
+        if strings.get(resource, "") != copy[locale]:
+            return False
+    return True
+
+
+label_function = attachment_status_label_function(SHELL)
+label_body = attachment_status_label_body(label_function)
+if not attachment_status_pairs_match(label_body):
+    raise AssertionError(
+        "attachmentStatusLabel must bind each ComposerAttachmentStatus entry to its own "
+        "status resource; READY/FAILED resources must not be swapped"
+    )
+if not attachment_status_selector_matches(label_function):
+    raise AssertionError(
+        "attachmentStatusLabel must select on `when (this)`; a fixed enum constant selector "
+        "would render every attachment state as one label"
+    )
+if not attachment_status_when_suffix_clean(label_function):
+    raise AssertionError(
+        "attachmentStatusLabel's `when` expression must return its branch expression directly; "
+        "a post-when wrapper can empty every status label while preserving each branch substring"
+    )
+
+# Counterexample A: keep every entry, pair and resource reference; replace only
+# the selector `this` with a fixed READY constant. The selector detector must
+# reject the fixed selector even though the entry -> resource pairs still match.
+fixed_selector_function = label_function.replace(
+    "= when (this)", "= when (ComposerAttachmentStatus.READY)"
+)
+if attachment_status_selector_matches(fixed_selector_function):
+    raise AssertionError(
+        "counterexample: detector accepted a fixed READY selector instead of `when (this)`"
+    )
+
+# Counterexample B: keep the complete `when` selector, entries and resource
+# references, but wrap the whole `when` result in `.take(0)`. The suffix
+# detector must reject the collapsed label even though each branch still appears.
+wrapped_when_function = label_function[:label_function.rindex("}")] + "}.take(0)"
+if attachment_status_when_suffix_clean(wrapped_when_function):
+    raise AssertionError("counterexample: detector accepted a whole-result `.take(0)` wrapper")
+
+# Counterexample B2: the chain wraps the `when` result on the line after the
+# closing brace instead of on the same line. The extractor must retain that
+# following-line chain so the suffix detector still rejects the collapsed label.
+newline_wrapped_function = (
+    label_function[:label_function.rindex("}")] + "}\n    .take(0)"
+)
+if attachment_status_when_suffix_clean(newline_wrapped_function):
+    raise AssertionError("counterexample: detector accepted a newline `.take(0)` wrapper after the when brace")
+
+# Counterexample C: keep the FAILED entry, resource ID and call substring, but
+# wrap only that branch expression in `.take(0)`. The exact branch-expression
+# detector must reject the wrapper even though the paired substring still occurs.
+failed_expected = "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed)"
+failed_wrapped = "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed).take(0)"
+wrapped_failed_body = label_body.replace(failed_expected, failed_wrapped)
+if attachment_status_pairs_match(wrapped_failed_body):
+    raise AssertionError("counterexample: detector accepted a FAILED branch `.take(0)` wrapper")
+
+# Counterexample C2: the FAILED branch wrapper continues on the next line after
+# the resource call. The branch parser must capture the continuation chain and
+# reject the collapsed label even though the expected call substring still appears.
+failed_newline_wrapped = (
+    "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed)\n"
+    "        .take(0)"
+)
+newline_wrapped_failed_body = label_body.replace(failed_expected, failed_newline_wrapped)
+if attachment_status_pairs_match(newline_wrapped_failed_body):
+    raise AssertionError("counterexample: detector accepted a FAILED branch newline-continuation `.take(0)` wrapper")
+
+# Each status resource must keep its frozen per-locale copy; the key, resource
+# ID and Kotlin binding alone cannot detect a swapped-in label from another status.
+for locale in ("values", "values-zh-rCN"):
+    status_strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    if not attachment_status_copy_matches(locale, status_strings):
+        raise AssertionError(
+            f"attachment status R.string entries in {locale} must keep their frozen expected "
+            "copy; the resource key, ID and Kotlin binding must not be swapped for another status's wording"
+        )
+
+# Counterexample B: keep the Kotlin, keys and resource IDs; swap only the
+# Chinese READY/FAILED label copy. The per-locale copy detector must reject the
+# single-language swap even though the English copy and resource references are unchanged.
+zh_status_strings = load_strings(ROOT / "android/app/src/main/res/values-zh-rCN/strings.xml")
+swapped_zh_status = dict(zh_status_strings)
+swapped_zh_status["attachment_status_ready"] = zh_status_strings["attachment_status_failed"]
+swapped_zh_status["attachment_status_failed"] = zh_status_strings["attachment_status_ready"]
+if attachment_status_copy_matches("values-zh-rCN", swapped_zh_status):
+    raise AssertionError("counterexample: detector accepted a zh-only READY/FAILED status-label swap")
+
+# Counterexample: keep every entry, call and resource reference; swap only the
+# READY and FAILED resource IDs. The paired detector must reject the swap even
+# though the label function still appears at the call site.
+swapped_label_body = label_body.replace(
+    "ComposerAttachmentStatus.READY -> stringResource(R.string.attachment_status_ready)",
+    "ComposerAttachmentStatus.READY -> stringResource(R.string.attachment_status_failed)",
+).replace(
+    "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_failed)",
+    "ComposerAttachmentStatus.FAILED -> stringResource(R.string.attachment_status_ready)",
+)
+if attachment_status_pairs_match(swapped_label_body):
+    raise AssertionError("counterexample: detector accepted a READY/FAILED status-resource swap")
+
 if any(value in snapshot for value in ("sourceUri", "PreparedAttachment", "ByteArray")):
     raise AssertionError("do not capture URI or bytes in the repository snapshot")
 port = COORD[COORD.index("internal class AttachmentFeaturePort"):COORD.index("internal fun AttachmentDraft.sendResult")]
@@ -352,19 +653,348 @@ for step in ('owner.finish(cleared', 'composer = restored', 'listOf(null, "edite
     require(busy, step, "availability refresh preserves bound text without changing admission")
     busy = busy.split(step, 1)[1]
 for needle in ('var actionError by remember(state.sessionFence, attachmentCoordinator)',
-               'attachmentCoordinator.pickNotice ?: composerActionNotice(actionError, attachmentState)',
+               'attachmentCoordinator.pickNoticeRes?.let { stringResource(it) }',
+               'composerActionNotice(', 'attachmentState,', 'uncertainNotice',
                'val attachmentState = attachmentCoordinator.project(composer)', 'when (actions.stop(intent))',
-               'actionError = "Stop rejected by the current session state."', 'actionError = "Send deferred:',
-               'actionError = "Send rejected: provider unavailable."'):
+               'actionError = stopRejected', 'actionError = sendDeferred',
+               'actionError = sendProviderUnavailable'):
     require(SHELL, needle, "session-scoped action notices and current attachment projection")
+
+# The three action notice locals bind to a specific string resource at declaration and
+# are then assigned to `actionError` from their matching `when` branch. Checking only
+# the assigned variable name lets a resource ID be swapped (e.g. `error_stop_rejected`
+# -> `error_rejected_session_state`) while `actionError = stopRejected` still appears:
+# the stop-rejected branch would then display and speak the send-rejected copy instead.
+# Each local must therefore be bound to its own resource ID, and the assignment must
+# occur in the matching dispatch region (send for send* notices, stop for stopRejected).
+NOTICE_BINDINGS = (
+    ("stopRejected", "error_stop_rejected", "stop", "HermesChatActionResult.REJECTED"),
+    ("sendDeferred", "error_send_deferred", "send", "HermesChatActionResult.DEFERRED"),
+    ("sendProviderUnavailable", "error_send_provider_unavailable", "send", "HermesChatActionResult.PROVIDER_UNAVAILABLE"),
+)
+send_region = SHELL[SHELL.index("onSend = send@"):SHELL.index("onStop = stop@")]
+stop_region = SHELL[SHELL.index("onStop = stop@"):SHELL.index("canRemove = { item ->")]
+
+
+def notice_declaration_binds_resource(shell: str, var: str, resource: str) -> bool:
+    """`val <var> = stringResource(R.string.<resource>)` with the exact resource ID.
+
+    The declaration must end at the resource call: no member suffix (e.g. `.take(0)`)
+    or safe-call wrapper (e.g. `?.take(0)`) may wrap the `stringResource` result, on
+    either the same line or the next continuation line; otherwise the bound notice
+    becomes an empty string and the corresponding stop/send rejection notice is lost.
+    """
+    pattern = re.compile(
+        rf"val\s+{re.escape(var)}\s*=\s*stringResource\(\s*R\.string\.{re.escape(resource)}\s*\)"
+        rf"(?!\s*[?.])[ \t]*(?:\r?\n|$)"
+    )
+    return pattern.search(shell) is not None
+
+
+def notice_assigned_in_branch(region: str, var: str, label: str) -> bool:
+    """The `actionError = <var>` assignment must sit inside the matching dispatch
+    `when` branch labelled `label`; a match anywhere in the broad send/stop region
+    would let the deferred and provider-unavailable copies be swapped across branches.
+    """
+    branch = re.search(
+        rf"{re.escape(label)}\s*->\s*\{{(?P<body>.*?)\}}",
+        region,
+        re.DOTALL,
+    )
+    if branch is None:
+        return False
+    # The variable must be assigned as the complete notice expression: a member
+    # suffix (`sendDeferred.take(0)`), safe-call wrapper (`sendDeferred?.take(0)`),
+    # non-null assertion (`sendDeferred!!.take(0)`) or an identifier-extended name
+    # (`sendDeferredEmpty`) would leave actionError empty / bind a different variable
+    # and lose the deferred notice; a plain word boundary before the operator would
+    # accept those wrappers, so reject identifier continuation and member/safe-call/
+    # non-null-access operators explicitly.
+    return re.search(
+        rf"actionError\s*=\s*{re.escape(var)}(?![A-Za-z0-9_])(?!\s*[?.!])",
+        branch.group("body"),
+    ) is not None
+
+
+for var, resource, region_kind, label in NOTICE_BINDINGS:
+    region = stop_region if region_kind == "stop" else send_region
+    if not notice_declaration_binds_resource(SHELL, var, resource):
+        raise AssertionError(f"action notice `{var}` must bind string resource R.string.{resource}")
+    if not notice_assigned_in_branch(region, var, label):
+        raise AssertionError(f"action notice `{var}` must be assigned to actionError inside the {label} branch")
+    bad_member_assignment = region.replace(
+        f"actionError = {var}",
+        f"actionError = {var}.take(0)",
+        1,
+    )
+    if notice_assigned_in_branch(bad_member_assignment, var, label):
+        raise AssertionError(f"counterexample: detector accepted a member-wrapper suffix on the `{var}` branch assignment")
+    bad_nonnull_assignment = region.replace(
+        f"actionError = {var}",
+        f"actionError = {var}!!.take(0)",
+        1,
+    )
+    if notice_assigned_in_branch(bad_nonnull_assignment, var, label):
+        raise AssertionError(f"counterexample: detector accepted a `!!` wrapper on the `{var}` branch assignment")
+    bad_extended_assignment = region.replace(
+        f"actionError = {var}",
+        f"actionError = {var}Empty",
+        1,
+    )
+    if notice_assigned_in_branch(bad_extended_assignment, var, label):
+        raise AssertionError(f"counterexample: detector accepted an identifier-extended variable on the `{var}` branch assignment")
+
+# Counterexamples: keep each notice local and its `actionError = <var>` assignment intact,
+# but swap only the declared resource ID to a look-alike rejection copy. A name-only
+# assignment check still passes, yet the branch displays and speaks the wrong notice;
+# the resource-binding detector must reject each swapped declaration.
+RESOURCE_SWAP_TARGETS = {
+    "stopRejected": ("error_stop_rejected", "error_rejected_session_state"),
+    "sendDeferred": ("error_send_deferred", "error_rejected_session_state"),
+    "sendProviderUnavailable": ("error_send_provider_unavailable", "error_rejected_session_state"),
+}
+LABEL_BY_VAR = {var: label for var, _, _, label in NOTICE_BINDINGS}
+REGION_BY_VAR = {var: region_kind for var, _, region_kind, _ in NOTICE_BINDINGS}
+for var, (resource, swapped_resource) in RESOURCE_SWAP_TARGETS.items():
+    bad_swap = SHELL.replace(
+        f"val {var} = stringResource(R.string.{resource})",
+        f"val {var} = stringResource(R.string.{swapped_resource})",
+        1,
+    )
+    if notice_declaration_binds_resource(bad_swap, var, resource):
+        raise AssertionError(f"counterexample: detector missed a swapped resource ID on `{var}`")
+    swap_region = stop_region if REGION_BY_VAR[var] == "stop" else send_region
+    if not notice_assigned_in_branch(swap_region, var, LABEL_BY_VAR[var]):
+        raise AssertionError(f"counterexample: `{var}` assignment was not preserved by the resource-ID swap fixture")
+
+# Counterexample: keep the resource ID, declaration and matching-branch assignment, but
+# wrap the `stringResource` result in `.take(0)`; the declaration then yields an empty
+# string and the corresponding stop/send rejection notice is lost. The declaration
+# detector must reject the member suffix on the resource call.
+for var, resource, _, _ in NOTICE_BINDINGS:
+    bad_wrapper = SHELL.replace(
+        f"val {var} = stringResource(R.string.{resource})",
+        f"val {var} = stringResource(R.string.{resource}).take(0)",
+        1,
+    )
+    if notice_declaration_binds_resource(bad_wrapper, var, resource):
+        raise AssertionError(f"counterexample: detector accepted a `.take(0)` suffix on the `{var}` declaration")
+    bad_wrapper_next_line = SHELL.replace(
+        f"val {var} = stringResource(R.string.{resource})",
+        f"val {var} = stringResource(R.string.{resource})\n    ?.take(0)",
+        1,
+    )
+    if notice_declaration_binds_resource(bad_wrapper_next_line, var, resource):
+        raise AssertionError(f"counterexample: detector accepted a newline safe-call wrapper on the `{var}` declaration")
+
+# Counterexample: keep both notice locals and their resource bindings, but swap the
+# assignment targets between the DEFERRED and PROVIDER_UNAVAILABLE branches. A region-only
+# detector still sees both locals somewhere in the send region; the branch-bound detector
+# must reject the mismatched branch binding for each notice.
+bad_branch_swap = send_region.replace(
+    "actionError = sendDeferred",
+    "actionError = __DEFERRED_SLOT__",
+).replace(
+    "actionError = sendProviderUnavailable",
+    "actionError = sendDeferred",
+).replace(
+    "actionError = __DEFERRED_SLOT__",
+    "actionError = sendProviderUnavailable",
+)
+if notice_assigned_in_branch(bad_branch_swap, "sendDeferred", LABEL_BY_VAR["sendDeferred"]):
+    raise AssertionError("counterexample: detector accepted sendDeferred outside the DEFERRED branch")
+if notice_assigned_in_branch(bad_branch_swap, "sendProviderUnavailable", LABEL_BY_VAR["sendProviderUnavailable"]):
+    raise AssertionError("counterexample: detector accepted sendProviderUnavailable outside the PROVIDER_UNAVAILABLE branch")
+
+# The resource-ID binding above catches a swapped ID, but not the case where the key,
+# ID and placeholder stay unchanged while the declared copy itself is replaced by another
+# notice's wording. Each notice copy must therefore match the frozen per-locale expected
+# value: otherwise the stop-rejected branch could display and speak the send-rejected
+# session-state copy (error_rejected_session_state) on a stop dispatch.
+NOTICE_COPY_KEYS = (
+    "error_stop_rejected",
+    "error_send_deferred",
+    "error_send_provider_unavailable",
+)
+NOTICE_EXPECTED_COPY = {
+    "error_stop_rejected": {
+        "values": "Stop rejected by the current session state.",
+        "values-zh-rCN": "停止被当前会话状态拒绝。",
+    },
+    "error_send_deferred": {
+        "values": "Send deferred: the local chat service is not connected.",
+        "values-zh-rCN": "发送暂缓：本地聊天服务尚未连接。",
+    },
+    "error_send_provider_unavailable": {
+        "values": "Send rejected: provider unavailable.",
+        "values-zh-rCN": "发送被拒绝：提供方不可用。",
+    },
+}
+
+
+def notice_copy_matches_expected(resource: str, locale: str, actual: str) -> bool:
+    """The notice copy must equal the frozen per-locale expected text, not merely
+    share the key, resource ID or placeholder with another notice."""
+    return actual == NOTICE_EXPECTED_COPY[resource][locale]
+
+
+for locale in ("values", "values-zh-rCN"):
+    notice_strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    for resource in NOTICE_COPY_KEYS:
+        actual = notice_strings.get(resource, "")
+        if not notice_copy_matches_expected(resource, locale, actual):
+            raise AssertionError(
+                f"action notice R.string.{resource} in {locale} must keep its frozen expected "
+                "copy; the key, resource ID and placeholder must not be swapped for another notice's wording"
+            )
+
+# Counterexample: keep the stopRejected resource ID, declaration and actionError
+# assignment, but replace only its copy with the send-rejected session-state text
+# (error_rejected_session_state). The content detector must reject it even though no
+# resource ID changed. The same swap is checked in both locales.
+for locale in ("values", "values-zh-rCN"):
+    notice_strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    swapped = dict(notice_strings)
+    swapped["error_stop_rejected"] = swapped["error_rejected_session_state"]
+    if notice_copy_matches_expected(
+        "error_stop_rejected", locale, swapped["error_stop_rejected"]
+    ):
+        raise AssertionError(
+            f"counterexample: detector accepted swapped session-state copy for error_stop_rejected in {locale}"
+        )
+
+error_text_region = SHELL[SHELL.index("val errorText ="):SHELL.index("val canStop =")]
+action_notice_call = re.compile(
+    r"\?\s*:\s*composerActionNotice\(\s*actionError,\s*attachmentState,\s*uncertainNotice,\s*\)"
+)
+pick_res_branch = re.compile(
+    r"\?\s*:\s*attachmentCoordinator\.pickNoticeRes\?\.let\s*\{\s*stringResource\(it\)\s*\}"
+)
+
+
+def standalone_pick_notice_index(region: str) -> int:
+    """Index of the plain `attachmentCoordinator.pickNotice` binding, excluding pickNoticeRes."""
+    match = re.search(r"attachmentCoordinator\.pickNotice(?!Res)\b", region)
+    return match.start() if match else -1
+
+
+# Continuous chain: from `val errorText =`, the standalone pickNotice operand, then a
+# `?:` operator, then the pickNoticeRes?.let resource branch, then a second `?:` operator,
+# then the three-arg composerActionNotice call. Only whitespace (spaces, tabs, line
+# breaks) may appear between an operand and the next `?:`; a separate statement such as
+# an undecorated `composer.error` line, or a `val`/`var`/`fun` declaration, breaks the
+# chain so the notice call feeds a discarded expression instead of `errorText`.
+error_text_chain = re.compile(
+    r"val\s+errorText\s*=\s*"
+    r"attachmentCoordinator\.pickNotice(?!Res)\b"
+    r"(?P<gap1>\s*)\?\s*:"
+    r"(?P<gap2>\s*)attachmentCoordinator\.pickNoticeRes\?\.let\s*\{\s*stringResource\(it\)\s*\}"
+    r"(?P<gap3>\s*)\?\s*:"
+    r"(?P<gap4>\s*)composerActionNotice\(\s*"
+    r"actionError\s*,\s*attachmentState\s*,\s*uncertainNotice\s*,\s*\)(?=\s*(?:\?:|$))"
+)
+
+
+def error_text_chain_is_ordered(region: str) -> bool:
+    """The fallback chain inside the same `val errorText =` assignment must bind the
+    standalone pickNotice first, then the `?:` pickNoticeRes?.let resource branch, then
+    the `?:` three-arg composerActionNotice call; whitespace and line breaks are allowed.
+    The three operands and two `?:` operators must match continuously inside this one
+    assignment: any non-whitespace fragment between an operand and the next `?:` means
+    the notice call feeds another variable or a discarded expression instead of
+    `errorText`, and must be rejected."""
+    match = error_text_chain.search(region)
+    if match is None:
+        return False
+    # Each gap may contain whitespace only; a stray statement line (e.g. a standalone
+    # `composer.error` without a `?:` prefix) leaves a non-whitespace fragment here.
+    return all(re.fullmatch(r"\s*", match.group(name)) for name in ("gap1", "gap2", "gap3", "gap4"))
+
+
+require(error_text_region, "attachmentCoordinator.pickNoticeRes?.let", "resource notice keeps second priority")
+if not error_text_chain_is_ordered(error_text_region):
+    raise AssertionError("errorText chain must bind pickNotice, then ?: pickNoticeRes?.let, then ?: composerActionNotice(...) in order")
+if action_notice_call.search(error_text_region) is None:
+    raise AssertionError("composerActionNotice must be bound through ?: and receive actionError, attachmentState, uncertainNotice in order")
+
+# Counterexample: remove only the standalone pickNotice first branch while keeping
+# pickNoticeRes?.let and the three-arg composerActionNotice call. A plain substring
+# check for pickNoticeRes would still pass, so the ordered-chain detector must reject it.
+bad_chain = error_text_region.replace(
+    "val errorText = attachmentCoordinator.pickNotice\n        ?: attachmentCoordinator.pickNoticeRes?.let",
+    "val errorText = attachmentCoordinator.pickNoticeRes?.let",
+    1,
+)
+if error_text_chain_is_ordered(bad_chain):
+    raise AssertionError("counterexample: detector missed removal of the standalone pickNotice first branch")
+
+# Counterexample: keep the whole composerActionNotice call but delete only the second
+# `?:` that binds it into the errorText assignment; the call then becomes a discarded
+# standalone expression while the first two branches and all arguments still match.
+bad_second_op = error_text_region.replace(
+    "\n        ?: composerActionNotice(",
+    "\n        composerActionNotice(",
+    1,
+)
+if error_text_chain_is_ordered(bad_second_op):
+    raise AssertionError("counterexample: detector missed removal of the second ?: that binds composerActionNotice into errorText")
+
+# Counterexample: keep both `?:` operators and the whole composerActionNotice call, but
+# insert a separate `val` declaration between the resource branch and the notice call.
+# The notice then feeds another variable instead of the errorText assignment; the three
+# operands still appear in order, so a position-only detector would wrongly accept it.
+bad_declaration = error_text_region.replace(
+    "\n        ?: composerActionNotice(",
+    "\n        val fallback = composer.error\n        ?: composerActionNotice(",
+    1,
+)
+if error_text_chain_is_ordered(bad_declaration):
+    raise AssertionError("counterexample: detector missed an intervening declaration splitting the errorText chain")
+
+# Counterexample: keep both `?:` operators, the resource branch and the whole
+# composerActionNotice call, but insert an undecorated standalone `composer.error` line
+# between the resource branch and the notice call. No `val`/`var`/`fun` keyword appears,
+# so a declaration blacklist would still pass; the standalone expression's result is
+# discarded and the notice call no longer feeds the errorText assignment.
+bad_standalone = error_text_region.replace(
+    "\n        ?: composerActionNotice(",
+    "\n        composer.error\n        ?: composerActionNotice(",
+    1,
+)
+if error_text_chain_is_ordered(bad_standalone):
+    raise AssertionError("counterexample: detector missed a standalone non-declaration expression splitting the errorText chain")
+
+# Counterexample: keep both `?:` operators and every notice call argument, but wrap the
+# composerActionNotice result in `.take(0)`; errorText then becomes an empty non-null
+# string instead of the action/uncertain-attachment notice. The chain detector must
+# reject a member suffix on the final notice operand before the next `?:`.
+bad_notice_wrapper = error_text_region.replace(
+    "            uncertainNotice,\n        ) ?: composer.error",
+    "            uncertainNotice,\n        ).take(0) ?: composer.error",
+    1,
+)
+if error_text_chain_is_ordered(bad_notice_wrapper):
+    raise AssertionError("counterexample: detector accepted a `.take(0)` suffix on the composerActionNotice final operand")
+
+# Shared attachment with no available adapter: rejectIncomingShare sets only pickNotice
+# and clears pickNoticeRes, so the chain must keep pickNotice ahead of the resource branch.
+share_reject = COORD[COORD.index("fun rejectIncomingShare"):COORD.index("}", COORD.index("fun rejectIncomingShare"))]
+require(share_reject, "pickNotice = message", "rejected shared attachment sets pickNotice")
+require(share_reject, "pickNoticeRes = null", "rejected shared attachment clears pickNoticeRes")
+
+null_error_region = error_text_region.replace("actionError,", "null,", 1)
+if action_notice_call.search(null_error_region) is not None:
+    raise AssertionError("counterexample null first argument: stop rejection must reach the notice function")
 rejection = send.split('HermesChatActionResult.REJECTED ->', 1)[1]
-require(rejection, 'actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState))',
+require(rejection, 'actionError = rejectedSendNotice(request?.draft, latestActions.composerFor(latestState), rejectionNotice)',
         "use post-dispatch state rather than the pre-send composition")
 if rejection.count('actionError =') != 1 or 'Send rejected by' in rejection:
     raise AssertionError("do not persist generic rejection for uncertain delivery")
-for needle in ('val actionError = rejectedSendNotice(draft, before.composer)', 'assertNull(actionError)',
-               'assertEquals(rejection, rejectedSendNotice(draft, released))', 'composerActionNotice(actionError, local.project(',
-               'assertNull(composerActionNotice(actionError, rows))', 'assertEquals(rejection, composerActionNotice(rejection, rows))',
+for needle in ('val actionError = rejectedSendNotice(draft, before.composer, rejection)', 'assertNull(actionError)',
+               'assertEquals(rejection, rejectedSendNotice(draft, released, rejection))',
+               'composerActionNotice(actionError, local.project(before.composer), uncertainNotice)',
+               'assertNull(composerActionNotice(actionError, rows, uncertainNotice))',
+               'assertEquals(rejection, composerActionNotice(rejection, rows, uncertainNotice))',
                'assertEquals(HermesChatActionResult.REJECTED, outcome.action)', 'rejectedSendNotice(send.attachmentSendRequest?.draft,'):
     require(UI_TEST, needle, "applied uncertainty is not a sticky rejection after reconciliation")
 require(applied, 'draftText = if (result.message.attachmentBindings.isEmpty()) "" else delivered.draftText',
@@ -399,16 +1029,160 @@ composer = SHELL[composer_start:composer_end.start()]
 region, controls = composer.split("\n        Row(", 1)
 for needle in ("minOf(120.dp, maxHeight / 4)", "LazyColumn(", ".heightIn(max = listLimit)",
                "items(attachmentState) { attachment ->", "attachment.filename.take(96)", "maxLines = 2",
-               "TextOverflow.Ellipsis", "attachment.status.name.lowercase()", "if (canRemove(attachment))",
+               "TextOverflow.Ellipsis", "attachment.status.attachmentStatusLabel()", "if (canRemove(attachment))",
                "hermes-chat-attachment-${attachment.selectionId}", "hermes-chat-remove-${attachment.selectionId}",
                "onClick = { onRemove(attachment) }"):
     require(region, needle, "bounded scrolling attachment rows with removal")
-require(region.split("if (canRemove(attachment))", 1)[1], 'description = "Remove attachment $name"',
+require(region.split("if (canRemove(attachment))", 1)[1], 'R.string.composer_attachment_remove_description',
         "READY and failed picks share a status-neutral removal description")
+remove_marker = 'hermes-chat-remove-${attachment.selectionId}'
+remove_block = region[region.index("if (canRemove(attachment))"):]
+if remove_marker not in remove_block:
+    raise AssertionError("remove ActionButton exposes the selection-scoped test tag")
+for needle in ("label = stringResource(R.string.composer_attachment_remove)", remove_marker,
+               "onClick = { onRemove(attachment) }"):
+    require(remove_block, needle, "remove button keeps label, selection tag and removal callback")
+
+
+def remove_description_binds_filename(block: str) -> bool:
+    if "description = context.getString(" not in block:
+        return False
+    desc = block[block.index("description ="):block.index("tag =")]
+    if "R.string.composer_attachment_remove_description" not in desc:
+        return False
+    if "attachment.status.name" in desc:
+        return False
+    # The getString call must be the complete description expression: a member suffix
+    # such as `.take(0)` or a safe-call chain (`?.let { ... } ?: ""`) would empty the
+    # description and drop the filename identifier. The call's closing paren may be
+    # followed by `?.`, `.`, `?:`, `!!` or a lambda; any of those means the getString
+    # result is no longer the description expression itself.
+    if re.search(r"getString\([^()]*\)\s*(?:\?\.|\.|\?\?|!!)", desc):
+        return False
+    arg = desc.split("R.string.composer_attachment_remove_description,", 1)[1].strip().splitlines()[0].strip()
+    return arg == "name,"
+
+
+if not remove_description_binds_filename(remove_block):
+    raise AssertionError("remove description must use the filename resource with the current attachment `name` as its format argument")
+# In-memory counterexamples keep the resource key, label, tag and removal callback; only the
+# format argument is swapped: an empty string loses the filename, a raw status enum name reads
+# READY/FAILED and cannot distinguish multiple attachments sharing the same status.
+empty_arg_block = remove_block.replace("name,", '"",', 1)
+enum_arg_block = remove_block.replace("name,", "attachment.status.name,", 1)
+if remove_description_binds_filename(empty_arg_block):
+    raise AssertionError("counterexample empty filename: description lost the attachment name and must be flagged")
+if remove_description_binds_filename(enum_arg_block):
+    raise AssertionError("counterexample raw status enum name: same-status attachments are indistinguishable and must be flagged")
+
+# Counterexample: keep the resource key, filename argument, label and tag, but wrap the
+# getString description in `.take(0)`; the accessibility description then becomes empty
+# and no longer identifies the attachment by filename. The description detector must
+# reject the member suffix on the getString call.
+empty_desc_wrapper = remove_block.replace(
+    "                                    name,\n                                ),",
+    "                                    name,\n                                ).take(0),",
+    1,
+)
+if remove_description_binds_filename(empty_desc_wrapper):
+    raise AssertionError("counterexample: detector accepted a `.take(0)` suffix on the remove-description getString")
+
+
+def remove_description_has_filename_slot(text: str) -> bool:
+    # The getString call supplies one filename argument only, so the valid slot
+    # list must be exactly `[%1$s]`; an extra second slot (e.g. `%2$s`) has no
+    # matching argument and would raise MissingFormatArgumentException at format time.
+    return valid_placeholders(text) == ["%1$s"]
+
+
+_FAILURE_WORDS = ("failed", "failure", "error", "失败", "错误")
+
+REMOVE_DESCRIPTION_EXPECTED = {
+    "values": "Remove attachment %1$s",
+    "values-zh-rCN": "移除附件 %1$s",
+}
+
+
+def remove_description_is_neutral(text: str) -> bool:
+    """The shared remove button also removes removable READY files, so its
+    screen-reader description must stay status-neutral and must not name a
+    failed or error state."""
+    lowered = text.lower()
+    return not any(word in lowered for word in _FAILURE_WORDS)
+
+
+def remove_description_matches_expected(text: str, locale: str) -> bool:
+    """The removal description must equal the frozen per-locale expected copy.
+    The neutrality wordlist alone cannot catch an opposite-action wording such
+    as `Add attachment %1$s`, which keeps the filename slot yet reads out an add
+    operation while the button actually removes the attachment."""
+    return text == REMOVE_DESCRIPTION_EXPECTED[locale]
+
+
+for locale in ("values", "values-zh-rCN"):
+    strings = load_strings(ROOT / "android/app/src/main/res" / locale / "strings.xml")
+    remove_text = strings.get("composer_attachment_remove_description", "")
+    if not remove_description_has_filename_slot(remove_text):
+        raise AssertionError(
+            f"remove description in {locale} must keep a valid %1$s filename slot; an escaped %% pair does not count"
+        )
+    if not remove_description_is_neutral(remove_text):
+        raise AssertionError(
+            f"remove description in {locale} must stay status-neutral; the shared button also removes READY files"
+        )
+    if not remove_description_matches_expected(remove_text, locale):
+        raise AssertionError(
+            f"remove description in {locale} must keep its frozen expected copy; the shared button removes "
+            "READY files and the action wording must stay Remove/移除, not Add/添加"
+        )
+
+# Counterexamples: the good description binds the filename slot. `%%1$s` escapes
+# the leading percent to a literal `%`, so the screen-reader description stays a
+# fixed `移除附件 %1$s` string and cannot distinguish attachments. A substring
+# match still finds `%1$s` after the second `%`; the semantic slot check rejects it.
+if not remove_description_has_filename_slot("Remove attachment %1$s"):
+    raise AssertionError("counterexample: good remove-description fixture was rejected")
+bad_remove_escaped_percent = "移除附件 %%1$s"
+if remove_description_has_filename_slot(bad_remove_escaped_percent):
+    raise AssertionError("counterexample: detector accepted an escaped %%1$s percent as the filename slot")
+
+# Counterexample: keep the filename slot and the escaped-percent handling, but add
+# a second unmatched slot; the remove-description getString call passes only `name`,
+# so the extra slot would raise MissingFormatArgumentException at format time.
+bad_remove_extra_slot = "Remove attachment %1$s %2$s"
+if remove_description_has_filename_slot(bad_remove_extra_slot):
+    raise AssertionError("counterexample: detector accepted an extra unmatched slot in the remove description")
+# Uppercase conversion: `%2$S` requires a second argument the remove-description
+# getString call does not pass. The old scanner only accepted `[sd]` after `$`,
+# ignored `S`, and dropped this slot from the list; formatting would raise
+# MissingFormatArgumentException.
+bad_remove_upper_slot = "Remove attachment %1$s %2$S"
+if remove_description_has_filename_slot(bad_remove_upper_slot):
+    raise AssertionError("counterexample: detector accepted an uppercase-conversion slot in the remove description")
+# Neutrality counterexamples keep the valid `%1$s` filename slot but switch the
+# wording to a failure-specific description. The shared button removes READY and
+# failed picks alike, so such wording must be rejected even though the slot and
+# bilingual placeholder parity still hold.
+bad_remove_failed_en = "Remove failed attachment %1$s"
+bad_remove_failed_zh = "移除失败附件 %1$s"
+if remove_description_is_neutral(bad_remove_failed_en):
+    raise AssertionError("counterexample: detector accepted a failure-specific English remove description")
+if remove_description_is_neutral(bad_remove_failed_zh):
+    raise AssertionError("counterexample: detector accepted a failure-specific Chinese remove description")
+
+# Opposite-action counterexamples keep the valid `%1$s` filename slot and stay free
+# of failure words, so the neutrality wordlist passes them; the exact-copy detector
+# must reject them because the button reads out an add operation while it removes.
+bad_remove_add_en = "Add attachment %1$s"
+bad_remove_add_zh = "添加附件 %1$s"
+if remove_description_matches_expected(bad_remove_add_en, "values"):
+    raise AssertionError("counterexample: detector accepted an add-action English remove description")
+if remove_description_matches_expected(bad_remove_add_zh, "values-zh-rCN"):
+    raise AssertionError("counterexample: detector accepted an add-action Chinese remove description")
 for needle in ("BasicTextField(", 'tag = "hermes-chat-attachment"', 'tag = "hermes-chat-send"', 'tag = "hermes-chat-stop"'):
     require(controls, needle, "composer controls outside the attachment list")
 require(dispatch, "!coordinator.acceptsText(intent.text)", "distinguish confirmed clearance from an explicit edit")
-require(SHELL, "onDraftChanged = {\n                attachmentCoordinator.editedText = it", "user owns text edits")
+require(SHELL, "onDraftChanged = {\n                    attachmentCoordinator.editedText = it", "user owns text edits")
 require(SHELL, "attachmentCoordinator.editedText = share.text", "incoming share owns its text edit")
 if SHELL.count("editedText") != 2 or "editedText" in send or "editedText" in HOST:
     raise AssertionError("Send must not promote submitted text to an edit, even when deferred or rejected")

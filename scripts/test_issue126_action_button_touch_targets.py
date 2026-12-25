@@ -221,7 +221,7 @@ def main() -> int:
     attachment_call = attachments[0]
     require((named_argument(attachment_call, "label") or "").strip() == '"📎"', "Attachment label changed")
     require(
-        (named_argument(attachment_call, "description") or "").strip() == '"Add attachment"',
+        (named_argument(attachment_call, "description") or "").strip() == "stringResource(R.string.composer_attachment_description)",
         "Attachment semantics description changed",
     )
     require((named_argument(attachment_call, "enabled") or "").strip() == "canPick", "Attachment enabled state changed")

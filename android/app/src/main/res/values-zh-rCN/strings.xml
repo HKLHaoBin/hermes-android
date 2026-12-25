@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hermes</string>
+    <string name="channel_name">Hermes 运行状态</string>
+    <string name="channel_desc">Hermes Agent 在后台运行时显示</string>
+    <string name="job_channel_name">Hermes Agent 任务</string>
+    <string name="job_channel_desc">后台 Agent 任务的排队、进度和恢复通知</string>
+    <string name="notif_installing">正在准备运行环境…</string>
+    <string name="notif_starting">Hermes 正在启动…</string>
+    <string name="notif_running">Hermes 正在运行</string>
+    <string name="notif_running_text">本机智能体服务已就绪，点按打开。</string>
+    <string name="notif_error">Hermes 已停止</string>
+    <string name="action_stop">停止</string>
+
+    <!-- 聊天界面：标题、操作与连接状态 -->
+    <string name="chat_title_default">Hermes 聊天</string>
+    <string name="action_more">更多</string>
+    <string name="action_more_description">更多聊天选项</string>
+    <string name="action_info">信息</string>
+    <string name="action_info_description">打开会话信息</string>
+    <string name="action_console">控制台</string>
+    <string name="action_console_description">打开 Hermes 控制台</string>
+
+    <string name="status_loading_session">正在加载会话…</string>
+    <string name="status_connecting">正在连接…</string>
+    <string name="status_connection_error">连接错误</string>
+    <string name="status_connection_degraded">连接质量下降</string>
+    <string name="status_disconnected">未连接</string>
+    <string name="status_session_error">会话错误</string>
+    <string name="status_label_connecting">正在连接</string>
+    <string name="status_label_connected">已连接</string>
+    <string name="status_label_degraded">质量下降</string>
+    <string name="status_label_error">连接错误</string>
+    <string name="status_label_disconnected">未连接</string>
+
+    <!-- 消息列表与消息行 -->
+    <string name="transcript_empty">暂无消息。</string>
+    <string name="transcript_empty_description">暂无聊天消息</string>
+    <string name="transcript_description">Hermes 聊天消息</string>
+    <string name="role_user">你</string>
+    <string name="role_assistant">Hermes</string>
+    <string name="role_system">系统</string>
+    <string name="role_tool">工具</string>
+    <string name="message_role_description">%1$s 消息</string>
+    <string name="message_status_pending">等待中</string>
+    <string name="message_status_streaming">正在回复</string>
+    <string name="message_status_failed">失败</string>
+    <string name="message_status_stopped">已停止</string>
+
+    <!-- 输入栏 -->
+    <string name="composer_hint">输入消息…</string>
+    <string name="composer_attachment_description">添加附件</string>
+    <string name="composer_attachment_remove">移除</string>
+    <string name="composer_attachment_remove_description">移除附件 %1$s</string>
+    <string name="action_stop_description">停止回复</string>
+    <string name="action_send">发送</string>
+    <string name="action_send_description">发送消息</string>
+
+    <!-- 错误与状态说明 -->
+    <string name="error_box_description">聊天错误：%1$s</string>
+    <string name="banner_description">连接状态：%1$s</string>
+    <string name="error_draft_retained">草稿已保留：无法确认消息已送达或草稿已清空。</string>
+    <string name="error_send_deferred">发送暂缓：本地聊天服务尚未连接。</string>
+    <string name="error_send_provider_unavailable">发送被拒绝：提供方不可用。</string>
+    <string name="error_send_unsupported">发送被拒绝：请求不受支持。</string>
+    <string name="error_send_stale_session">发送被拒绝，因为会话已发生变化。</string>
+    <string name="error_rejected_session_state">发送被当前会话状态拒绝。</string>
+    <string name="error_stop_deferred">停止暂缓：本地聊天服务尚未连接。</string>
+    <string name="error_stop_provider_unavailable">停止被拒绝：提供方不可用。</string>
+    <string name="error_stop_unsupported">停止被拒绝：请求不受支持。</string>
+    <string name="error_stop_stale_session">停止被拒绝，因为会话已发生变化。</string>
+    <string name="error_stop_rejected">停止被当前会话状态拒绝。</string>
+    <string name="attachment_uncertain">附件送达状态不确定，草稿已保留。</string>
+    <string name="share_attachment_unsupported">该分享附件暂不受支持。</string>
+    <string name="share_content_empty">分享内容为空或不受支持。</string>
+    <string name="attachment_already_selected">该文件已被选择。</string>
+    <string name="attachment_not_added">文件未添加，请从保留的批次中重新选择。</string>
+
+    <!-- 附件行 -->
+    <string name="attachment_status_preparing">准备中</string>
+    <string name="attachment_status_ready">就绪</string>
+    <string name="attachment_status_uploading">上传中</string>
+    <string name="attachment_status_confirmed">已发送</string>
+    <string name="attachment_status_failed">失败</string>
+    <string name="attachment_status_uncertain">不确定</string>
+    <string name="attachment_status_unsupported">不支持</string>
+    <string name="attachment_failure_format">（%1$s）</string>
+    <string name="attachment_size_format">（%1$d B）</string>
+    <string name="attachment_row_format">%1$s%2$s%3$s：%4$s</string>
+
+    <!-- 模型控制 -->
+    <string name="model_unavailable">不可用</string>
+    <string name="model_picker_description">选择当前会话模型</string>
+    <string name="model_select_description">选择 %1$s</string>
+    <string name="model_selection_rejected">模型选择被拒绝。</string>
+    <string name="model_default">默认</string>
+    <string name="model_use_as_default">设为默认</string>
+    <string name="model_default_description">将此模型保存为默认模型</string>
+    <string name="model_default_not_saved">默认模型未能保存。</string>
+    <string name="model_thinking">思考长度</string>
+    <string name="model_thinking_description">将思考长度设为 %1$s</string>
+    <string name="model_thinking_rejected">思考长度设置被拒绝。</string>
+    <string name="model_repository_changed">模型控制不可用：数据来源已变化。</string>
+    <string name="model_waiting_confirmation">等待模型确认…</string>
+    <string name="model_refreshing">正在刷新模型…</string>
+    <string name="model_change_confirmed">模型变更已确认。</string>
+    <string name="model_refresh">刷新模型</string>
+    <string name="model_refresh_description">重新加载可用模型</string>
+    <string name="model_error_deferred">提供方不可用：模型控制暂缓执行。</string>
+    <string name="model_error_provider_unavailable">提供方不可用：模型控制被拒绝。</string>
+    <string name="model_error_unsupported">不支持的模型控制：提供方拒绝了该值。</string>
+    <string name="model_error_stale_session">会话已变化：模型控制未应用。</string>
+    <string name="thinking_length_auto">自动</string>
+    <string name="thinking_length_short">短</string>
+    <string name="thinking_length_medium">中</string>
+    <string name="thinking_length_long">长</string>
+
+    <!-- 会话面板 -->
+    <string name="sessions_button">会话</string>
+    <string name="sessions_button_description">打开会话并创建新会话</string>
+    <string name="sessions_close">关闭会话列表</string>
+    <string name="sessions_refresh">刷新会话</string>
+    <string name="sessions_retry_history">重试历史记录</string>
+    <string name="sessions_new">新建会话</string>
+    <string name="session_current_prefix">当前：%1$s</string>
+    <string name="session_untitled">未命名</string>
+    <string name="session_notice_busy">请等待当前消息完成。</string>
+    <string name="session_notice_draft_recovery">草稿已保留。请选择原始会话；或关闭会话列表，复制文字并清空输入框后再切换。</string>
+    <string name="session_notice_creating">正在创建会话…</string>
+    <string name="session_notice_created_checking">会话已创建，正在检查列表…</string>
+    <string name="session_notice_created_not_listed">会话已创建但未出现在列表中，未切换会话。请刷新后再次检查。</string>
+    <string name="session_notice_created_unverified">会话已创建，但无法确认选择结果。请刷新列表。</string>
+    <string name="session_notice_not_dispatched">创建请求尚未发送。</string>
+    <string name="session_notice_uncertain">无法确认创建结果。创建其他会话前请先检查列表。</string>
+    <string name="session_notice_loading_list">正在加载会话…</string>
+    <string name="session_notice_empty">暂无会话。</string>
+    <string name="session_notice_load_failed">无法加载会话。</string>
+    <string name="session_notice_loading_history">正在加载历史记录…</string>
+    <string name="session_notice_history_failed">无法加载历史记录。</string>
+    <string name="session_notice_history_empty">所选会话暂无消息。</string>
+
+    <!-- 启动与暂缓状态 -->
+    <string name="startup_checking_runtime">正在检查本地 Hermes 运行环境…</string>
+    <string name="deferred_host_message">本地聊天服务暂不可用。</string>
+    <string name="sidebar_close">关闭</string>
+    <string name="sidebar_close_description">关闭会话信息</string>
+
+    <!-- 会话信息侧边栏 -->
+    <string name="sidebar_heading">会话信息</string>
+    <string name="sidebar_identity_no_session">当前无会话</string>
+    <string name="sidebar_identity_description">会话标识：%1$s · 第 %2$d 代</string>
+    <string name="sidebar_row_session">会话</string>
+    <string name="sidebar_row_connection">连接</string>
+    <string name="sidebar_row_context_usage">上下文用量</string>
+    <string name="sidebar_row_current_model">当前模型</string>
+    <string name="sidebar_row_default_model">默认模型</string>
+    <string name="sidebar_row_available_models">可用模型</string>
+    <string name="sidebar_row_thinking_length">思考长度</string>
+    <string name="sidebar_row_workspace">工作区</string>
+    <string name="sidebar_row_terminal">终端</string>
+    <string name="sidebar_state_loading">加载中</string>
+    <string name="sidebar_state_unknown">未知</string>
+    <string name="sidebar_state_unavailable">不可用</string>
+    <string name="sidebar_state_error">错误</string>
+    <string name="sidebar_state_degraded">质量下降</string>
+    <string name="sidebar_session_untitled">未命名会话</string>
+    <string name="sidebar_terminal_idle">空闲</string>
+    <string name="sidebar_terminal_running">运行中</string>
+    <string name="sidebar_terminal_exited">已退出</string>
+</resources>

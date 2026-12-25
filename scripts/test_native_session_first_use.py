@@ -195,8 +195,8 @@ class NativeSessionFirstUseSourceTests(unittest.TestCase):
         self.assertIn("shownCandidate?.history ?: history", actions)
         self.assertIn("!pending.initialAdmission && read.listing == ReadPhase.Ready", actions)
         panel = read(MAIN / "ui/chat/HermesSessionActions.kt")
-        self.assertIn('SessionButton("Retry history"', panel.split("if (input.history == Phase.Failed)", 1)[1].split("\n            }", 1)[0])
-        self.assertIn("Refresh the list.", panel.split("Creation.CreatedUnverified ->", 1)[1].splitlines()[0])
+        self.assertIn('SessionButton(stringResource(R.string.sessions_retry_history)', panel.split("if (input.history == Phase.Failed)", 1)[1].split("\n            }", 1)[0])
+        self.assertIn("R.string.session_notice_created_unverified", panel.split("Creation.CreatedUnverified ->", 1)[1].splitlines()[0])
 
     def test_initial_admission_late_callbacks_are_invalidated_by_generation_or_retirement(self):
         owner = read(MAIN / "NativeSessionOwner.kt")

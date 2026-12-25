@@ -1,14 +1,170 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Hermes</string>
-    <string name="channel_name">Hermes 运行状态</string>
-    <string name="channel_desc">Hermes Agent 在后台运行时显示</string>
-    <string name="job_channel_name">Hermes Agent 任务</string>
-    <string name="job_channel_desc">后台 Agent 任务的排队、进度和恢复通知</string>
-    <string name="notif_installing">正在准备运行环境…</string>
-    <string name="notif_starting">Hermes 正在启动…</string>
-    <string name="notif_running">Hermes 正在运行</string>
-    <string name="notif_running_text">本机智能体服务已就绪，点按打开</string>
-    <string name="notif_error">Hermes 已停止</string>
-    <string name="action_stop">停止</string>
+    <string name="channel_name">Hermes status</string>
+    <string name="channel_desc">Shown while the Hermes Agent runs in the background</string>
+    <string name="job_channel_name">Hermes Agent tasks</string>
+    <string name="job_channel_desc">Queued, progress and recovery notifications for background Agent tasks</string>
+    <string name="notif_installing">Preparing the runtime environment…</string>
+    <string name="notif_starting">Starting Hermes…</string>
+    <string name="notif_running">Hermes is running</string>
+    <string name="notif_running_text">The local agent service is ready. Tap to open.</string>
+    <string name="notif_error">Hermes has stopped</string>
+    <string name="action_stop">Stop</string>
+
+    <!-- Chat shell: title, actions and connection status -->
+    <string name="chat_title_default">Hermes Chat</string>
+    <string name="action_more">More</string>
+    <string name="action_more_description">More chat options</string>
+    <string name="action_info">Info</string>
+    <string name="action_info_description">Open session information</string>
+    <string name="action_console">Console</string>
+    <string name="action_console_description">Open Hermes console</string>
+
+    <string name="status_loading_session">Loading session…</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connection_error">Connection error</string>
+    <string name="status_connection_degraded">Connection degraded</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="status_session_error">Session error</string>
+    <string name="status_label_connecting">Connecting</string>
+    <string name="status_label_connected">Connected</string>
+    <string name="status_label_degraded">Degraded</string>
+    <string name="status_label_error">Connection error</string>
+    <string name="status_label_disconnected">Disconnected</string>
+
+    <!-- Transcript and message rows -->
+    <string name="transcript_empty">No messages yet.</string>
+    <string name="transcript_empty_description">No chat messages</string>
+    <string name="transcript_description">Hermes chat messages</string>
+    <string name="role_user">You</string>
+    <string name="role_assistant">Hermes</string>
+    <string name="role_system">System</string>
+    <string name="role_tool">Tool</string>
+    <string name="message_role_description">%1$s message</string>
+    <string name="message_status_pending">Pending</string>
+    <string name="message_status_streaming">Streaming</string>
+    <string name="message_status_failed">Failed</string>
+    <string name="message_status_stopped">Stopped</string>
+
+    <!-- Composer -->
+    <string name="composer_hint">Write a message…</string>
+    <string name="composer_attachment_description">Add attachment</string>
+    <string name="composer_attachment_remove">Remove</string>
+    <string name="composer_attachment_remove_description">Remove attachment %1$s</string>
+    <string name="action_stop_description">Stop response</string>
+    <string name="action_send">Send</string>
+    <string name="action_send_description">Send message</string>
+
+    <!-- Error and status descriptions -->
+    <string name="error_box_description">Chat error: %1$s</string>
+    <string name="banner_description">Connection status: %1$s</string>
+    <string name="error_draft_retained">Draft retained: delivery or draft clearance could not be verified.</string>
+    <string name="error_send_deferred">Send deferred: the local chat service is not connected.</string>
+    <string name="error_send_provider_unavailable">Send rejected: provider unavailable.</string>
+    <string name="error_send_unsupported">Send rejected: unsupported request.</string>
+    <string name="error_send_stale_session">Send rejected because the session changed.</string>
+    <string name="error_rejected_session_state">Send rejected by the current session state.</string>
+    <string name="error_stop_deferred">Stop deferred: the local chat service is not connected.</string>
+    <string name="error_stop_provider_unavailable">Stop rejected: provider unavailable.</string>
+    <string name="error_stop_unsupported">Stop rejected: unsupported request.</string>
+    <string name="error_stop_stale_session">Stop rejected because the session changed.</string>
+    <string name="error_stop_rejected">Stop rejected by the current session state.</string>
+    <string name="attachment_uncertain">Attachment delivery is uncertain. Draft retained.</string>
+    <string name="share_attachment_unsupported">This shared attachment is not supported yet.</string>
+    <string name="share_content_empty">This shared content is empty or unsupported.</string>
+    <string name="attachment_already_selected">This file is already selected.</string>
+    <string name="attachment_not_added">File not added. Re-select a file from the retained batch.</string>
+
+    <!-- Attachment rows -->
+    <string name="attachment_status_preparing">Preparing</string>
+    <string name="attachment_status_ready">Ready</string>
+    <string name="attachment_status_uploading">Uploading</string>
+    <string name="attachment_status_confirmed">Sent</string>
+    <string name="attachment_status_failed">Failed</string>
+    <string name="attachment_status_uncertain">Uncertain</string>
+    <string name="attachment_status_unsupported">Unsupported</string>
+    <string name="attachment_failure_format"> (%1$s)</string>
+    <string name="attachment_size_format"> (%1$d B)</string>
+    <string name="attachment_row_format">%1$s%2$s%3$s: %4$s</string>
+
+    <!-- Model controls -->
+    <string name="model_unavailable">Unavailable</string>
+    <string name="model_picker_description">Select the current session model</string>
+    <string name="model_select_description">Select %1$s</string>
+    <string name="model_selection_rejected">Model selection was rejected.</string>
+    <string name="model_default">Default</string>
+    <string name="model_use_as_default">Use as default</string>
+    <string name="model_default_description">Persist this model as the default model</string>
+    <string name="model_default_not_saved">Default model was not saved.</string>
+    <string name="model_thinking">Thinking</string>
+    <string name="model_thinking_description">Set thinking length to %1$s</string>
+    <string name="model_thinking_rejected">Thinking length was rejected.</string>
+    <string name="model_repository_changed">Model controls unavailable: repository changed.</string>
+    <string name="model_waiting_confirmation">Waiting for model confirmation…</string>
+    <string name="model_refreshing">Refreshing models…</string>
+    <string name="model_change_confirmed">Model change confirmed.</string>
+    <string name="model_refresh">Refresh models</string>
+    <string name="model_refresh_description">Reload available models</string>
+    <string name="model_error_deferred">Provider unavailable: model controls are deferred.</string>
+    <string name="model_error_provider_unavailable">Provider unavailable: model control was rejected.</string>
+    <string name="model_error_unsupported">Unsupported model control: the provider rejected this value.</string>
+    <string name="model_error_stale_session">Session changed: model control was not applied.</string>
+    <string name="thinking_length_auto">Auto</string>
+    <string name="thinking_length_short">Short</string>
+    <string name="thinking_length_medium">Medium</string>
+    <string name="thinking_length_long">Long</string>
+
+    <!-- Sessions panel -->
+    <string name="sessions_button">Sessions</string>
+    <string name="sessions_button_description">Open sessions and create a session</string>
+    <string name="sessions_close">Close sessions</string>
+    <string name="sessions_refresh">Refresh sessions</string>
+    <string name="sessions_retry_history">Retry history</string>
+    <string name="sessions_new">New session</string>
+    <string name="session_current_prefix">Current: %1$s</string>
+    <string name="session_untitled">Untitled</string>
+    <string name="session_notice_busy">Wait for the active message to finish.</string>
+    <string name="session_notice_draft_recovery">Draft kept. Select its original session, or close Sessions, copy the text and clear the editor before switching.</string>
+    <string name="session_notice_creating">Creating session…</string>
+    <string name="session_notice_created_checking">Session created. Checking the list…</string>
+    <string name="session_notice_created_not_listed">Session created but not listed. No switch made. Refresh to check again.</string>
+    <string name="session_notice_created_unverified">Session created. Could not verify selection. Refresh the list.</string>
+    <string name="session_notice_not_dispatched">Creation request was not sent.</string>
+    <string name="session_notice_uncertain">Creation could not be confirmed. Check the list before creating another session.</string>
+    <string name="session_notice_loading_list">Loading sessions…</string>
+    <string name="session_notice_empty">No sessions listed.</string>
+    <string name="session_notice_load_failed">Could not load sessions.</string>
+    <string name="session_notice_loading_history">Loading history…</string>
+    <string name="session_notice_history_failed">Could not load history.</string>
+    <string name="session_notice_history_empty">No messages in the selected session.</string>
+
+    <!-- Startup and deferred state -->
+    <string name="startup_checking_runtime">Checking the local Hermes runtime…</string>
+    <string name="deferred_host_message">The local chat service is not available yet.</string>
+    <string name="sidebar_close">Close</string>
+    <string name="sidebar_close_description">Close session information</string>
+
+    <!-- Session information sidebar -->
+    <string name="sidebar_heading">Session information</string>
+    <string name="sidebar_identity_no_session">No active session</string>
+    <string name="sidebar_identity_description">Session identity: %1$s · generation %2$d</string>
+    <string name="sidebar_row_session">Session</string>
+    <string name="sidebar_row_connection">Connection</string>
+    <string name="sidebar_row_context_usage">Context usage</string>
+    <string name="sidebar_row_current_model">Current model</string>
+    <string name="sidebar_row_default_model">Default model</string>
+    <string name="sidebar_row_available_models">Available models</string>
+    <string name="sidebar_row_thinking_length">Thinking length</string>
+    <string name="sidebar_row_workspace">Workspace</string>
+    <string name="sidebar_row_terminal">Terminal</string>
+    <string name="sidebar_state_loading">Loading</string>
+    <string name="sidebar_state_unknown">Unknown</string>
+    <string name="sidebar_state_unavailable">Unavailable</string>
+    <string name="sidebar_state_error">Error</string>
+    <string name="sidebar_state_degraded">Degraded</string>
+    <string name="sidebar_session_untitled">Untitled session</string>
+    <string name="sidebar_terminal_idle">Idle</string>
+    <string name="sidebar_terminal_running">Running</string>
+    <string name="sidebar_terminal_exited">Exited</string>
 </resources>

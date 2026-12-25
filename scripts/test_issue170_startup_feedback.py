@@ -98,10 +98,16 @@ class StartupFeedbackTest(unittest.TestCase):
         self.assertIn("ChatStartupNotice(connectionHost.startupStatus)", fallback)
         notice = host.split("private fun ChatStartupNotice(", 1)[1].split("\n}", 1)[0]
         self.assertIn("text = status.message", notice)
+        self.assertIn("?: stringResource(R.string.startup_checking_runtime)", notice)
         self.assertIn("liveRegion = LiveRegionMode.Polite", notice)
         self.assertIn("status.installPercent?.let", notice)
         self.assertNotIn("liveRegion", notice.split("status.installPercent?.let", 1)[1])
         self.assertNotRegex(notice, r"HermesChatHost\(|BasicTextField|ConnectionStatus|HermesRuntime")
+        # A null default means the composable resolves the localized default prompt;
+        # the host must not carry a hard-coded English default message that masks it.
+        declaration = host.split("data class ChatStartupStatus(", 1)[1].split(")", 1)[0]
+        self.assertIn("message: String? = null", declaration)
+        self.assertNotIn("Checking the local Hermes runtime", host)
 
     def test_progress_and_failure_are_observable_even_when_holder_stays_null(self):
         connection = source("NativeChatConnection.kt")

@@ -27,7 +27,7 @@ class HermesChatShellLayoutContractTest {
     fun transcriptSourceKeepsEmptyAndMessageRows() {
         val source = shellSource()
 
-        assertTrue(source.contains("text = \"No messages yet.\""))
+        assertTrue(source.contains("text = stringResource(R.string.transcript_empty)"))
         assertTrue(source.contains("items = state.messages"))
         assertTrue(source.contains("MessageBubble(message = message)"))
     }
@@ -126,11 +126,227 @@ class HermesChatShellLayoutContractTest {
         val canvas = "Spacer(Modifier.matchParentSize().mochiBackdropSource(backdrop).background(colors.canvas))"
         assertTrue(source.contains(canvas))
         assertFalse(source.replace(canvas, "").contains(".mochiBackdropSource("))
-        assertTrue(source.indexOf(canvas) < source.indexOf("MochiGlassSurface("))
-        assertTrue(source.contains("MochiGlassSurface("))
-        assertTrue(source.contains("backdrop = backdrop"))
-        assertTrue(source.contains("LocalHermesReducedTransparency.current"))
-        assertTrue(source.contains("surfaceFor(reducedTransparency)"))
+        val glassNeedle = "MochiGlassSurface("
+        assertEquals("Exactly two glass bars (top header, bottom composer)", 2, source.windowed(glassNeedle.length).count { it == glassNeedle })
+        val backdropNeedle = "backdrop = backdrop"
+        assertEquals(2, source.windowed(backdropNeedle.length).count { it == backdropNeedle })
+        assertTrue(source.contains("val solidBarBackground = if (reducedTransparency) surface else Color.Transparent"))
+        val fallbackNeedle = ".background(solidBarBackground)"
+        assertEquals(2, source.windowed(fallbackNeedle.length).count { it == fallbackNeedle })
+
+        val transcript = functionBody(source, "private fun Transcript(")
+        assertFalse("Transcript content layer must not be wrapped in a glass surface", transcript.contains("MochiGlassSurface"))
+    }
+
+    @Test
+    fun connectedReadyBannerReturnsBeforeRenderingStatusRow() {
+        val source = shellSource()
+        val banner = functionBody(source, "private fun StatusBanner(")
+
+        assertTrue(banner.contains("val ready = state.connection.status == ConnectionStatus.CONNECTED &&"))
+        assertTrue(banner.contains("if (ready) return"))
+        assertFalse("Connected-ready state must not keep a resident Ready banner literal", banner.contains("Ready"))
+    }
+
+    @Test
+    fun errorStatesUseSemanticErrorTokensNotAccent() {
+        val source = shellSource()
+        val banner = functionBody(source, "private fun StatusBanner(")
+
+        assertTrue(banner.contains("tokens.colors.errorContainer"))
+        assertTrue(banner.contains("tokens.colors.onErrorContainer"))
+        assertFalse(banner.contains("accentContainer"))
+        assertFalse(banner.contains("accent"))
+
+        val errorBoxStart = source.indexOf(".testTag(\"hermes-chat-error\")")
+        assertTrue(errorBoxStart >= 0)
+        // Capture the complete Box call (arguments plus content lambda) by matching
+        // parentheses and braces, so the substring does not truncate before the
+        // foreground token used by the inner BasicText.
+        val boxCallStart = source.lastIndexOf("Box(", errorBoxStart)
+        assertTrue(boxCallStart >= 0)
+        val boxArgsStart = source.indexOf('(', boxCallStart)
+        val boxArgs = balancedContent(source, boxArgsStart, '(', ')')
+        val boxBodyStart = source.indexOf('{', boxArgsStart + boxArgs.length + 1)
+        assertTrue(boxBodyStart > boxArgsStart)
+        val boxBody = balancedContent(source, boxBodyStart, '{', '}')
+        val errorBox = source.substring(boxCallStart, boxBodyStart + boxBody.length + 1)
+        assertTrue(errorBox.contains("colors.errorContainer"))
+        assertTrue(errorBox.contains("colors.onErrorContainer"))
+        assertTrue(errorBox.contains("colors.error"))
+    }
+
+    @Test
+    fun enumLabelsResolveThroughResourcesInsteadOfNames() {
+        val source = shellSource()
+        for (signature in listOf(
+            "private fun ConnectionStatus.connectionLabel(): String",
+            "private fun MessageRole.roleLabel(): String",
+            "private fun MessageStatus.statusLabel(): String",
+            "private fun ComposerAttachmentStatus.attachmentStatusLabel(): String",
+        )) {
+            val body = functionBody(source, signature)
+            assertTrue("$signature must map every branch to a string resource", body.contains("R.string."))
+            assertFalse("$signature must not expose enum names to the UI", body.contains(".name"))
+        }
+        assertTrue(source.contains("message.status != MessageStatus.COMPLETE"))
+        assertFalse(source.contains("message.status.name"))
+    }
+
+    @Test
+    fun semanticsBlocksResolveLocallyWithoutComposableCalls() {
+        val source = shellSource()
+        val blocks = mutableListOf<String>()
+        var cursor = 0
+        while (true) {
+            val marker = source.indexOf(".semantics {", cursor)
+            if (marker < 0) break
+            val open = marker + ".semantics {".length - 1
+            blocks += balancedContent(source, open, '{', '}')
+            cursor = open + 1
+        }
+        assertTrue("expected at least one semantics block", blocks.isNotEmpty())
+        val forbidden = listOf(
+            "stringResource(",
+            "connectionLabel()",
+            "roleLabel()",
+            "statusLabel()",
+            "attachmentStatusLabel()",
+        )
+        for (block in blocks) {
+            for (needle in forbidden) {
+                assertFalse("semantics block must not call $needle: $block", block.contains(needle))
+            }
+        }
+    }
+
+    @Test
+    fun abnormalConnectionStatusRendersOnceInBannerOnly() {
+        val source = shellSource()
+        val header = functionBody(source, "private fun ChatHeader(")
+        assertFalse("header must not duplicate the abnormal status row", header.contains("connectionStatus != ConnectionStatus.CONNECTED"))
+
+        // The connected-marker semantics node must live inside the CONNECTED branch:
+        // abnormal states keep an 8.dp layout placeholder but mount no "connected"
+        // description node, so the detector inspects the real conditional body rather
+        // than a whole-file substring match. The branch end is found by matching the
+        // `if` opening brace to its own closing brace at the same nesting level.
+        val (connectedBranchStart, connectedBranchEnd) = connectedBranchRange(header)
+        val connectedBranch = header.substring(connectedBranchStart, connectedBranchEnd)
+        assertTrue(connectedBranch.contains("contentDescription = connectedDescription"))
+        assertTrue(connectedBranch.contains(".background(tokens.colors.accent, CircleShape)"))
+        // The placeholder outside the branch keeps a fixed 8.dp slot for the title row.
+        assertTrue(header.contains("Box(modifier = Modifier.size(8.dp))"))
+        // No connected description may be mounted on the placeholder or outside the branch.
+        val headerOutsideBranch = header.substring(0, connectedBranchStart) + header.substring(connectedBranchEnd)
+        assertFalse("placeholder must not carry the connected description", headerOutsideBranch.contains("contentDescription = connectedDescription"))
+
+        val banner = functionBody(source, "private fun StatusBanner(")
+        assertTrue(banner.contains("if (ready) return"))
+        for (status in listOf("CONNECTING", "ERROR", "DEGRADED", "DISCONNECTED")) {
+            assertTrue("banner misses abnormal status ConnectionStatus.$status", banner.contains("ConnectionStatus.$status"))
+        }
+        assertTrue(banner.contains("SessionStatus.LOADING"))
+        assertTrue(banner.contains("SessionStatus.ERROR"))
+    }
+
+    @Test
+    fun connectedDotSuppressedWhileSessionLoadingOrError() {
+        val source = shellSource()
+        val header = functionBody(source, "private fun ChatHeader(")
+        // The session status is a ChatHeader parameter; the parameter list lives
+        // outside the function body interior, so the signature/argument list must
+        // be inspected instead of the brace-matched body.
+        val headerParameters = callArguments(source, "private fun ChatHeader(")
+
+        // The header receives the session status so the marker can stay hidden while
+        // the session itself is LOADING or ERROR; those states are described by the
+        // StatusBanner alone instead of a connected dot plus an abnormal banner.
+        assertTrue("header must receive the session status to gate the marker", headerParameters.contains("sessionStatus: SessionStatus?,"))
+        assertTrue("connected marker must exclude a LOADING session", header.contains("sessionStatus != SessionStatus.LOADING"))
+        assertTrue("connected marker must exclude an ERROR session", header.contains("sessionStatus != SessionStatus.ERROR"))
+        assertTrue(
+            "connected flag must combine connection and session readiness",
+            header.contains("val connected = connectionStatus == ConnectionStatus.CONNECTED && sessionReady"),
+        )
+
+        // The call site forwards the current session status to the header.
+        assertTrue(source.contains("sessionStatus = session?.status,"))
+
+        // The banner keeps the same ready gate: CONNECTED plus a non-LOADING, non-ERROR
+        // session, so the two surface states never announce "connected" together.
+        val banner = functionBody(source, "private fun StatusBanner(")
+        assertTrue(banner.contains("state.connection.status == ConnectionStatus.CONNECTED &&"))
+        assertTrue(banner.contains("session?.status != SessionStatus.LOADING && session?.status != SessionStatus.ERROR"))
+    }
+
+    @Test
+    fun longTitleKeepsWidthForConnectionMarker() {
+        val source = shellSource()
+        val header = functionBody(source, "private fun ChatHeader(")
+
+        // The title takes the remaining Row width with a non-filling weight, so the
+        // fixed 8.dp readiness marker keeps its slot even when a long title fills
+        // the row; the marker itself stays a fixed-size Box outside the connected branch.
+        val titleStart = header.indexOf("BasicText(")
+        val clickableAnchor = header.indexOf(".clickable(onClick = onOpenSessionInfo)")
+        assertTrue(titleStart >= 0)
+        assertTrue(clickableAnchor > titleStart)
+        val titleStyleStart = header.indexOf("style =", titleStart)
+        assertTrue(titleStyleStart > clickableAnchor)
+        val titleBlock = header.substring(titleStart, titleStyleStart)
+        val titleModifierBlock = normalized(header.substring(titleStart, clickableAnchor))
+        assertTrue("title must reserve remaining width without forcing fill", titleModifierBlock.contains("Modifier.weight(1f,fill=false)"))
+        assertTrue("long title must truncate with an ellipsis instead of widening the row", titleBlock.contains("overflow = TextOverflow.Ellipsis"))
+        assertTrue("readiness marker keeps a fixed 8.dp slot", header.contains("Box(modifier = Modifier.size(8.dp))"))
+        val markerLine = header.lines().firstOrNull { it.contains("Box(modifier = Modifier.size(8.dp))") }
+        assertNotNull("fixed 8.dp marker placeholder must exist", markerLine)
+        assertFalse("fixed marker must not carry a weight that lets it shrink", markerLine!!.contains("weight("))
+
+        // Abnormal states still mount no connected description on the placeholder.
+        val (connectedBranchStart, connectedBranchEnd) = connectedBranchRange(header)
+        val connectedBranch = header.substring(connectedBranchStart, connectedBranchEnd)
+        assertTrue("connected accent circle must remain mounted inside the branch", connectedBranch.contains(".background(tokens.colors.accent, CircleShape)"))
+        val headerOutsideBranch = header.substring(0, connectedBranchStart) + header.substring(connectedBranchEnd)
+        assertFalse("placeholder must not carry the connected description", headerOutsideBranch.contains("contentDescription = connectedDescription"))
+    }
+
+    @Test
+    fun movedConnectedMarkerAfterBranchIsDetectedAsOutside() {
+        // Counterexample for the brace-matched branch detector: the marker Box (dot +
+        // connectedDescription) stays inside the placeholder Box but moves after the
+        // `if (connected)` closing brace. A fixed-indentation end search would still
+        // treat it as branch-local; the brace-matched detector must flag it as outside,
+        // since a non-connected state would then announce "connected" to screen readers.
+        val marker = """
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(tokens.colors.accent, CircleShape)
+                    .semantics { contentDescription = connectedDescription },
+            )
+        """.trimIndent()
+
+        val markerInsideBranch = """
+            Box(modifier = Modifier.size(8.dp)) {
+                if (connected) {
+                    $marker
+                }
+            }
+        """.trimIndent()
+        assertFalse("marker mounted inside the branch must not be flagged", connectedDescriptionOutsideBranch(markerInsideBranch))
+
+        val markerOutsideBranch = """
+            Box(modifier = Modifier.size(8.dp)) {
+                if (connected) {
+                }
+                $marker
+            }
+        """.trimIndent()
+        assertTrue(
+            "marker mounted after the branch but inside the placeholder Box must be flagged",
+            connectedDescriptionOutsideBranch(markerOutsideBranch),
+        )
     }
 
     @Test
@@ -227,7 +443,7 @@ class HermesChatShellLayoutContractTest {
         assertNotNull("Missing compact attachment ActionButton", attachment)
         val attachmentCall = attachment!!
         assertEquals("\"📎\"", namedArgument(attachmentCall, "label")?.trim())
-        assertEquals("\"Add attachment\"", namedArgument(attachmentCall, "description")?.trim())
+        assertEquals("stringResource(R.string.composer_attachment_description)", namedArgument(attachmentCall, "description")?.trim())
         assertEquals("canPick", namedArgument(attachmentCall, "enabled")?.trim())
         assertEquals("onPickAttachment", namedArgument(attachmentCall, "onClick")?.trim())
         assertNull(
@@ -257,6 +473,22 @@ class HermesChatShellLayoutContractTest {
         val bodyStart = source.indexOf('{', signatureStart)
         assertTrue("Missing body for $signature", bodyStart > signatureStart)
         return balancedContent(source, bodyStart, '{', '}')
+    }
+
+    private fun connectedBranchRange(header: String): Pair<Int, Int> {
+        val start = header.indexOf("if (connected) {")
+        assertTrue("connected marker must be guarded by `if (connected)`", start >= 0)
+        val braceStart = header.indexOf('{', start)
+        assertTrue("connected branch opening brace missing", braceStart > start)
+        val body = balancedContent(header, braceStart, '{', '}')
+        val end = braceStart + 1 + body.length
+        return start to end
+    }
+
+    private fun connectedDescriptionOutsideBranch(header: String): Boolean {
+        val (start, end) = connectedBranchRange(header)
+        val outside = header.substring(0, start) + header.substring(end)
+        return outside.contains("contentDescription = connectedDescription")
     }
 
     private fun callArguments(source: String, marker: String): String {
